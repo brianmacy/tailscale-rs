@@ -17,6 +17,7 @@ directly, or [`native-tls`].
 ## Root Certificates
 
 `ts_tls_util` uses [`webpki_roots::TLS_SERVER_ROOTS`] as the set of root certificates to form
-a root-of-trust. These are the same root certificates trusted by Mozilla. This crate currently
+a root-of-trust, except those of eMudhra, whose authority leaked signing keys (TS-2026-013). Apart
+from that, these are the same root certificates trusted by Mozilla. This crate currently
 **does not** check Certificate Revocation Lists (CRLs) to determine if any of the root
 certificates have been revoked.
