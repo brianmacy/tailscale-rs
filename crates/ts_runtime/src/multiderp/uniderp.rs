@@ -1,4 +1,5 @@
 use std::{
+    convert::Infallible,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -20,6 +21,7 @@ use ts_transport::{BatchRecvIter, DynEndpoint, UnderlayTransport, UnderlayTransp
 
 use crate::{
     Task,
+    backoff::Backoff,
     dataplane::{DataplaneActor, NewUnderlayTransport},
     derp_latency,
     env::Env,
@@ -69,8 +71,13 @@ impl Uniderp {
 }
 
 async fn start_runner(mut runner: Runner) {
-    if let Err(e) = runner.run().await {
-        tracing::error!(error = %e, region_id = %runner.region_id, "running derp client");
+    let mut backoff = Backoff::default();
+
+    loop {
+        let started = Instant::now();
+        let Err(e) = runner.run().await;
+        tracing::error!(error = %e, region_id = %runner.region_id, "derp client failed, will reconnect");
+        backoff.wait(started.elapsed()).await;
     }
 }
 
@@ -223,7 +230,7 @@ impl Runner {
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
-    async fn run(&mut self) -> Result<(), ts_derp::Error> {
+    async fn run(&mut self) -> Result<Infallible, ts_derp::Error> {
         loop {
             let pending = self.wait_for_activity().await;
             let transport = self.connect(pending).await?;

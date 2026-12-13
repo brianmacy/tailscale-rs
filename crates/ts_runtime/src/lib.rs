@@ -2,7 +2,7 @@
 
 extern crate ts_netstack_smoltcp as netstack;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use kameo::message::Context;
 use tokio::sync::Mutex;
@@ -12,6 +12,7 @@ use crate::{
     multiderp::Multiderp, netstack_actor::NetstackActor, peer_tracker::PeerTracker,
 };
 
+mod backoff;
 /// Control runner.
 pub mod control_runner;
 mod dataplane;
@@ -141,6 +142,8 @@ impl kameo::Actor for Runtime {
                 env: env.clone(),
             },
         )
+        // It stops whenever the connection to control is lost, however often that happens.
+        .restart_limit(u32::MAX, Duration::ZERO)
         .spawn()
         .await;
 

@@ -1,4 +1,5 @@
 use alloc::collections::BTreeMap;
+use core::time::Duration;
 
 use bytes::Bytes;
 use futures_util::Stream;
@@ -11,6 +12,10 @@ use ts_packetfilter_state as pf_state;
 use url::Url;
 
 use crate::{DialPlan, NodeId, NodeStatus};
+
+/// Control sends a keep-alive about once a minute, so the connection is dead if nothing arrives for
+/// this long. TCP does not notice by itself while there is nothing to send.
+const CONTROL_SILENCE_LIMIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
 pub enum MapStreamError {
@@ -103,11 +108,16 @@ pub struct StateUpdate {
 }
 
 /// Read a stream of netmap responses from `reader`, converting them into `StateUpdate`s.
+///
+/// Ends if the connection fails or control goes silent.
 pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
     futures_util::stream::unfold(reader, async |mut reader| {
-        let msg_len = reader
-            .read_u32_le()
+        let msg_len = tokio::time::timeout(CONTROL_SILENCE_LIMIT, reader.read_u32_le())
             .await
+            .inspect_err(|_| {
+                tracing::error!("control went silent");
+            })
+            .ok()?
             .inspect_err(|e| {
                 tracing::error!(error = %e, "could not read netmap length");
             })
@@ -280,4 +290,31 @@ pub async fn send_map_request(
     }
 
     Ok(resp.into_read())
+}
+
+#[cfg(test)]
+mod test {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stream_ends_when_control_goes_silent() {
+        let (ours, mut control) = tokio::io::duplex(1024);
+        let mut updates = core::pin::pin!(map_stream(ours));
+        let keep_alive = br#"{"KeepAlive":true}"#;
+
+        // Regular keep-alives keep it going.
+        for _ in 0..5 {
+            tokio::time::sleep(CONTROL_SILENCE_LIMIT / 2).await;
+            control.write_u32_le(keep_alive.len() as u32).await.unwrap();
+            control.write_all(keep_alive).await.unwrap();
+            assert!(updates.next().await.is_some());
+        }
+
+        let last = tokio::time::Instant::now();
+        assert!(updates.next().await.is_none());
+        assert_eq!(last.elapsed(), CONTROL_SILENCE_LIMIT);
+    }
 }

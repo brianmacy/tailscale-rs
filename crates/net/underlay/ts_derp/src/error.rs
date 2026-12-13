@@ -25,6 +25,18 @@ pub enum Error {
     #[error("received unexpected DERP frame type '{0}'")]
     UnexpectedRecvFrameType(crate::frame::FrameType),
 
+    /// Dialing a server failed.
+    #[error(transparent)]
+    Dial(#[from] crate::dial::Error),
+
+    /// No server in the region could be dialed.
+    #[error("no DERP server in the region could be reached")]
+    NoServerReachable,
+
+    /// The server stopped sending, including its regular keep-alives.
+    #[error("DERP server went silent")]
+    ServerSilent,
+
     /// Error in HTTP connection.
     #[error("http error")]
     Http,

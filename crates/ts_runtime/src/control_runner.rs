@@ -1,5 +1,5 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use futures::StreamExt;
 use kameo::{
@@ -16,11 +16,18 @@ use ts_control::{
 
 use crate::{
     Task,
+    backoff::Backoff,
     derp_latency::{self, DerpLatencyMeasurer},
     direct,
     env::Env,
     kv,
 };
+
+/// Pause before reconnecting when control was reached but a request failed.
+const RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// How long to wait for control to answer an update about this node.
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Actor responsible for maintaining the connection to control.
 ///
@@ -109,16 +116,19 @@ impl kameo::Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let client = params
-            .env
-            .ask::<DialerActor, _>(
-                None,
-                DialNext {
-                    url: params.config.server_url.clone(),
-                },
-                true,
-            )
-            .await?;
+        let mut backoff = Backoff::default();
+        let client = loop {
+            let dial = DialNext {
+                url: params.config.server_url.clone(),
+            };
+
+            match params.env.ask::<DialerActor, _>(None, dial, true).await {
+                Ok(client) => break client,
+                Err(e) => tracing::error!(error = %e, "could not reach control, will retry"),
+            }
+
+            backoff.wait(Duration::ZERO).await;
+        };
 
         Task::supervise_with(&slf, {
             let aref = slf.downgrade();
@@ -332,22 +342,35 @@ impl ControlRunner {
         f(request).await
     }
 
-    async fn update_map_request(&self) {
+    /// Tell control about a change to this node. Stops the actor, so that it reconnects, if that
+    /// fails.
+    async fn update_map_request(&self, ctx: &mut Context<Self, ()>) {
         let RegState::Registered(conn) = &self.state else {
             tracing::debug!("attempt to update map request while not registered");
             return;
         };
 
-        self.with_map_request(false, async |req| {
+        let update = self.with_map_request(false, async |req| {
             send_map_request(
                 req,
                 &self.params.config.server_url.join("machine/map").unwrap(),
                 conn,
             )
             .await
-        })
-        .await
-        .unwrap();
+        });
+
+        match tokio::time::timeout(UPDATE_TIMEOUT, update).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "could not update control, will reconnect");
+                tokio::time::sleep(RETRY_DELAY).await;
+                ctx.stop();
+            }
+            Err(_) => {
+                tracing::error!("control did not answer an update, will reconnect");
+                ctx.stop();
+            }
+        }
     }
 }
 
@@ -393,7 +416,8 @@ impl Message<RegisterResult> for ControlRunner {
                 return;
             }
             Err(e) => {
-                tracing::error!(error = %e, "unable to register with control server");
+                tracing::error!(error = %e, "unable to register with control server, will retry");
+                tokio::time::sleep(RETRY_DELAY).await;
                 ctx.stop();
                 return;
             }
@@ -408,8 +432,16 @@ impl Message<RegisterResult> for ControlRunner {
 
                 send_map_request(req, &map_url, &conn).await
             })
-            .await
-            .unwrap();
+            .await;
+        let reader = match reader {
+            Ok(reader) => reader,
+            Err(e) => {
+                tracing::error!(error = %e, "could not get the netmap, will reconnect");
+                tokio::time::sleep(RETRY_DELAY).await;
+                ctx.stop();
+                return;
+            }
+        };
 
         let stream = map_stream(reader).map(Arc::new);
 
@@ -440,7 +472,7 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             StreamMessage::Next(msg) => msg,
 
             StreamMessage::Finished(_) => {
-                tracing::error!("state update stream terminated");
+                tracing::error!("state update stream terminated, will reconnect");
                 ctx.stop();
                 return;
             }
@@ -505,13 +537,13 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
 impl Message<direct::NewEndpoints> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, msg: direct::NewEndpoints, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, msg: direct::NewEndpoints, ctx: &mut Context<Self, Self::Reply>) {
         if self.endpoints == msg.0.as_ref() {
             return;
         }
 
         self.endpoints = msg.0.to_vec();
-        self.update_map_request().await;
+        self.update_map_request(ctx).await;
     }
 }
 
@@ -526,7 +558,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for ControlRunner {
         match msg {
             StreamMessage::Next(notifications) => {
                 if kv::has_derp_latency(&notifications) {
-                    self.update_map_request().await;
+                    self.update_map_request(ctx).await;
                 }
             }
             StreamMessage::Finished(()) => {

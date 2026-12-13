@@ -1,0 +1,58 @@
+//! Delays between attempts to reconnect.
+
+use std::time::Duration;
+
+const FIRST: Duration = Duration::from_secs(1);
+const LONGEST: Duration = Duration::from_secs(30);
+
+/// Doubles the delay after each failure, up to a limit.
+pub struct Backoff {
+    next: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self { next: FIRST }
+    }
+}
+
+impl Backoff {
+    /// Wait before trying again. `worked_for` is how long the last connection lasted: one that
+    /// lasted starts over with a short delay.
+    pub async fn wait(&mut self, worked_for: Duration) {
+        tokio::time::sleep(self.next_delay(worked_for)).await;
+    }
+
+    fn next_delay(&mut self, worked_for: Duration) -> Duration {
+        if worked_for > LONGEST {
+            *self = Self::default();
+        }
+
+        let delay = self.next;
+        self.next = (delay * 2).min(LONGEST);
+        delay
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn delays_grow_and_start_over() {
+        let mut backoff = Backoff::default();
+        let mut delays = |worked_for, n| -> Vec<_> {
+            (0..n)
+                .map(|_| {
+                    backoff
+                        .next_delay(Duration::from_secs(worked_for))
+                        .as_secs()
+                })
+                .collect()
+        };
+
+        assert_eq!(delays(0, 7), [1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(delays(60, 1), [1]);
+        assert_eq!(delays(0, 1), [2]);
+    }
+}
