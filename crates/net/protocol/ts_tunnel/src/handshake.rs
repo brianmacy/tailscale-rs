@@ -315,7 +315,8 @@ impl Handshake {
     /// The session must be confirmed before it can be used to communicate, by calling
     /// [`Handshake::confirm`] with valid data packets from the initiator.
     ///
-    /// Responding abandons any other handshake that was already in flight.
+    /// Responding abandons any other handshake that was already in flight. Repeated and older
+    /// initiations are ignored.
     pub fn respond(
         &mut self,
         handshake: ReceivedHandshake,
@@ -324,11 +325,12 @@ impl Handshake {
         now: Instant,
     ) -> Option<PacketMut> {
         if let Some(last_seen_timestamp) = self.last_seen_timestamp
-            && handshake.timestamp < last_seen_timestamp
+            && handshake.timestamp <= last_seen_timestamp
         {
             tracing::trace!("handshake replay detected, bailing out");
             return None;
         }
+        self.last_seen_timestamp = Some(handshake.timestamp);
 
         let session_handle = endpoint.ids.allocate_session(peer.id);
         let mut response = HandshakeResponse {
@@ -468,6 +470,40 @@ mod tests {
         b_session.encrypt(&mut packets);
         let a_received = a_session.decrypt(packets);
         assert_eq!(a_received, b_plaintext);
+    }
+
+    // Regression test for https://github.com/tailscale/tailscale-rs/issues/441
+    #[test]
+    fn test_repeated_and_older_initiations_ignored() {
+        let (a_static, b_static) = (NodeKeyPair::random(), NodeKeyPair::random());
+        let psk = rand::random();
+
+        let mut a_state = EndpointState::from(a_static.clone());
+        let mut a_handshake = Handshake::new(&b_static.public);
+        let a_peer = PeerConfig::new(PeerId(1), b_static.public, psk);
+        let older = a_handshake.initiate(&mut a_state, &a_peer, Instant::now());
+        let newer = a_handshake.initiate(&mut a_state, &a_peer, Instant::now());
+
+        let b_mac_recv = MACReceiver::new(&b_static.public);
+        let mut b_handshake = Handshake::new(&a_static.public);
+        let mut b_state = EndpointState::from(b_static.clone());
+        let b_peer = PeerConfig::new(PeerId(2), a_static.public, psk);
+        let mut responds_to = |packet: &PacketMut| {
+            let received = ReceivedHandshake::new(packet.clone(), &b_static, &b_mac_recv)
+                .expect("B should parse the initiation message");
+            b_handshake
+                .respond(received, &mut b_state, &b_peer, Instant::now())
+                .is_some()
+        };
+
+        assert!(responds_to(&newer));
+        assert!(!responds_to(&newer), "repeated initiation");
+        assert!(!responds_to(&older), "older initiation");
+        assert!(responds_to(&a_handshake.initiate(
+            &mut a_state,
+            &a_peer,
+            Instant::now()
+        )));
     }
 
     // Regression test for https://github.com/tailscale/tailscale-rs/issues/334

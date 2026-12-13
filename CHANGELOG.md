@@ -10,6 +10,10 @@ Put changes for the upcoming release here!
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
   in a future release.
+- Fixed (ts_tunnel): ignore repeated and older handshake initiations. Before, a duplicate broke the
+  session being set up.
+- Security (ts_tls_util): no longer trust eMudhra's root certificates, whose authority leaked signing
+  keys (TS-2026-013).
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
