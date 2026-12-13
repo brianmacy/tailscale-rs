@@ -1,7 +1,7 @@
 //! Peer delta update tracking.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::IpAddr,
     sync::{
         Arc,
@@ -15,13 +15,14 @@ use kameo::{
     reply::ReplySender,
 };
 use ts_bart::RoutingTable;
-use ts_control::Node;
+use ts_control::{Node, UserId, UserProfile};
 use ts_transport::PeerId;
 
 use crate::{Error, env::Env, kv};
 
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
+    users: HashMap<UserId, UserProfile>,
     seen_state_update: bool,
     pending_requests: Vec<Pending>,
     env: Env,
@@ -59,6 +60,25 @@ impl PeerTracker {
 
         ids.iter().filter_map(|id| txn.Peers.get(id)).collect()
     }
+
+    fn user_by_tailnet_ip_opt(&self, ip: IpAddr) -> Option<&UserProfile> {
+        let node = self.peer_by_tailnet_ip_opt(ip)?;
+        acting_user(node.user_id, &node.tags, &self.users)
+    }
+}
+
+/// The user that a node of `user_id` with these `tags` acts as. `None` if it is tagged, because it
+/// then acts as its tags instead, or if control has not told us about the user.
+fn acting_user<'a>(
+    user_id: UserId,
+    tags: &[String],
+    users: &'a HashMap<UserId, UserProfile>,
+) -> Option<&'a UserProfile> {
+    if !tags.is_empty() {
+        return None;
+    }
+
+    users.get(&user_id)
 }
 
 impl kameo::Actor for PeerTracker {
@@ -70,6 +90,7 @@ impl kameo::Actor for PeerTracker {
         env.register(None, &slf).await?;
 
         Ok(Self {
+            users: HashMap::default(),
             pending_requests: Default::default(),
             seen_state_update: false,
             env,
@@ -81,6 +102,7 @@ enum Pending {
     PeerByName(PeerByName, ReplySender<Option<Node>>),
     AcceptedRoute(PeerByAcceptedRoute, ReplySender<Vec<Node>>),
     TailnetIp(PeerByTailnetIp, ReplySender<Option<Node>>),
+    UserByTailnetIp(UserByTailnetIp, ReplySender<Option<UserProfile>>),
 }
 
 // For messages with arguments, a struct is generated with the args as fields. They aren't
@@ -182,6 +204,32 @@ mod msg_impl {
 
             deleg
         }
+
+        /// Lookup the user that the peer with the given tailnet IP address acts as.
+        ///
+        /// `None` if there is no such peer, if it is tagged, or if its user is unknown.
+        #[message(ctx)]
+        pub fn user_by_tailnet_ip(
+            &mut self,
+            ctx: &mut Context<Self, DelegatedReply<Option<UserProfile>>>,
+            ip: IpAddr,
+        ) -> DelegatedReply<Option<UserProfile>> {
+            let (deleg, sender) = ctx.reply_sender();
+            let Some(sender) = sender else { return deleg };
+
+            if !self.seen_state_update {
+                tracing::debug!(query = %ip, "no peer state seen yet, queueing request");
+
+                self.pending_requests
+                    .push(Pending::UserByTailnetIp(UserByTailnetIp { ip }, sender));
+
+                return deleg;
+            }
+
+            sender.send(self.user_by_tailnet_ip_opt(ip).cloned());
+
+            deleg
+        }
     }
 }
 
@@ -201,6 +249,10 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         msg: Arc<ts_control::StateUpdate>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
+        for user in &msg.user_profiles {
+            self.users.insert(user.id, user.clone());
+        }
+
         let Some(peer_update) = &msg.peer_update else {
             return;
         };
@@ -341,10 +393,36 @@ impl PeerTracker {
                 Pending::TailnetIp(PeerByTailnetIp { ip }, reply) => {
                     reply.send(self.peer_by_tailnet_ip_opt(ip));
                 }
+                Pending::UserByTailnetIp(UserByTailnetIp { ip }, reply) => {
+                    reply.send(self.user_by_tailnet_ip_opt(ip).cloned());
+                }
                 Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, reply) => {
                     reply.send(self.get_route(ip.into()));
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn user(id: UserId) -> UserProfile {
+        UserProfile {
+            id,
+            login_name: format!("user{id}@example.com"),
+            display_name: None,
+        }
+    }
+
+    #[test]
+    fn acting_user_is_none_for_tagged_and_unknown() {
+        let users = HashMap::from([(1, user(1)), (2, user(2))]);
+        let server = ["tag:server".to_string()];
+
+        assert_eq!(acting_user(2, &[], &users), Some(&user(2)));
+        assert_eq!(acting_user(2, &server, &users), None);
+        assert_eq!(acting_user(3, &[], &users), None);
     }
 }

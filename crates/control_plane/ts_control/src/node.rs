@@ -13,6 +13,30 @@ const LAST_SEEN_FORMAT: &str = "%F %T %Z";
 /// The unique id of a node.
 pub type Id = i64;
 
+/// The unique id of a Tailscale user.
+pub type UserId = i64;
+
+/// A Tailscale user.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UserProfile {
+    /// The user's id.
+    pub id: UserId,
+    /// The user's login name: an email address or "email-ish" string such as `alice@github`.
+    pub login_name: String,
+    /// The user's display name, if known.
+    pub display_name: Option<String>,
+}
+
+impl From<&ts_control_serde::UserProfile<'_>> for UserProfile {
+    fn from(value: &ts_control_serde::UserProfile<'_>) -> Self {
+        Self {
+            id: value.id,
+            login_name: value.login_name.to_owned(),
+            display_name: value.display_name.map(str::to_owned),
+        }
+    }
+}
+
 /// The stable ID of a node.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StableId(pub String);
@@ -164,6 +188,10 @@ pub struct Node {
     /// The node capabilities assigned to this node.
     pub node_capabilities: BTreeMap<String, Vec<String>>,
 
+    /// The user who created this node.
+    ///
+    /// If the node has [`tags`](Node::tags), it acts as those tags and _not_ as this user.
+    pub user_id: UserId,
     /// The tags assigned to this node.
     pub tags: Vec<String>,
 
@@ -345,6 +373,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.into()))
                 .collect(),
+            user_id: value.user,
             tags: value
                 .tags
                 .as_ref()

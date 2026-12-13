@@ -92,6 +92,9 @@ pub struct StateUpdate {
     pub node: Option<crate::Node>,
     /// Updates to the set of peers in the netmap.
     pub peer_update: Option<PeerUpdate>,
+    /// Users who own nodes in the netmap. Only new and changed users are sent after the first
+    /// update.
+    pub user_profiles: Vec<crate::UserProfile>,
     /// Send a ping request.
     pub ping: Option<PingRequest>,
     /// Update to the packet filter.
@@ -202,6 +205,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
         Some((
             StateUpdate {
                 peer_update,
+                user_profiles: map_response.user_profiles.iter().map(Into::into).collect(),
                 node: map_response.node.as_ref().map(Into::into),
                 derp: map_response
                     .derp_map
@@ -280,4 +284,35 @@ pub async fn send_map_request(
     }
 
     Ok(resp.into_read())
+}
+
+#[cfg(test)]
+mod test {
+    use futures_util::StreamExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn state_update_links_peers_to_users() {
+        let netmap = include_bytes!("../../../ts_control_serde/tests/data/map_response.json");
+        let mut message = (netmap.len() as u32).to_le_bytes().to_vec();
+        message.extend_from_slice(netmap);
+
+        let updates: Vec<_> = map_stream(message.as_slice()).collect().await;
+        let [update] = updates.as_slice() else {
+            panic!("expected one update, got {}", updates.len());
+        };
+        let Some(PeerUpdate::Delta { upsert, .. }) = &update.peer_update else {
+            panic!("expected a delta update");
+        };
+
+        let [user] = update.user_profiles.as_slice() else {
+            panic!("expected one user");
+        };
+        assert_eq!(user.login_name, "bogus-test-tailscale@github");
+        assert_eq!(user.display_name.as_deref(), Some("Bogus Test"));
+        assert_eq!(update.node.as_ref().unwrap().user_id, user.id);
+        assert!(!upsert.is_empty());
+        assert!(upsert.iter().all(|peer| peer.user_id == user.id));
+    }
 }

@@ -30,7 +30,7 @@ pub use dial_plan::{DialCandidate, DialMode, DialPlan};
 pub use map_request_builder::MapRequestBuilder;
 pub use node::{
     Id as NodeId, Node, NodeLastSeen, NodeStatus, NodeUpdate, StableId as StableNodeId,
-    TailnetAddress,
+    TailnetAddress, UserId, UserProfile,
 };
 pub use ts_control_serde::{Endpoint, EndpointType, MapRequest};
 
