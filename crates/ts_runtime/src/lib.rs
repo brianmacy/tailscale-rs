@@ -54,6 +54,10 @@ pub struct Config {
     pub auth_key: Option<String>,
     /// The keys to use.
     pub keys: ts_keys::NodeState,
+    /// Bytes of buffer for each direction of each UDP socket.
+    pub udp_buffer_size: usize,
+    /// Datagrams each direction of each UDP socket can hold.
+    pub udp_message_count: usize,
 }
 
 impl kameo::Actor for Runtime {
@@ -118,6 +122,8 @@ impl kameo::Actor for Runtime {
                 env.clone(),
                 netstack::netcore::Config {
                     tcp_buffer_size: 64 * 1024,
+                    udp_buffer_size: config.udp_buffer_size,
+                    udp_message_count: config.udp_message_count,
                     command_channel_capacity: Some(128),
                     ..Default::default()
                 },

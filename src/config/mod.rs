@@ -48,6 +48,15 @@ pub struct Config {
     ///
     /// [KB article on ephemeral nodes]: https://tailscale.com/docs/features/ephemeral-nodes
     pub ephemeral: bool,
+
+    /// Bytes of buffer for each direction of each UDP socket.
+    ///
+    /// Datagrams that arrive while the buffer is full are dropped, so raise this and
+    /// [`udp_message_count`](Config::udp_message_count) together for high-bandwidth traffic.
+    pub udp_buffer_size: usize,
+
+    /// Datagrams each direction of each UDP socket can hold.
+    pub udp_message_count: usize,
 }
 
 impl Config {
@@ -182,6 +191,8 @@ impl Default for Config {
             requested_hostname: None,
             requested_tags: vec![],
             ephemeral: false,
+            udp_buffer_size: 4 * 1024,
+            udp_message_count: 32,
         }
     }
 }
