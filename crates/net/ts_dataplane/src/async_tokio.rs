@@ -298,10 +298,18 @@ impl DataPlane {
             SelectResult::UnderlayUp((underlay_id, ep, pkts)) => {
                 let InboundResult {
                     to_local,
-                    to_peers,
+                    mut to_peers,
+                    to_source,
                     disco,
                     stun,
-                } = core.sync.process_inbound(pkts);
+                } = core.sync.process_inbound(&ep, pkts);
+
+                if !to_source.is_empty() {
+                    to_peers
+                        .entry((underlay_id, ep.clone()))
+                        .or_default()
+                        .extend(to_source);
+                }
 
                 if !disco.is_empty()
                     && core

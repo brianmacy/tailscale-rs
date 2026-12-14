@@ -4,6 +4,7 @@ mod config;
 mod endpoint;
 mod handshake;
 mod ids;
+mod load;
 mod macs;
 mod messages;
 mod queue;
@@ -16,4 +17,5 @@ pub use ts_keys::{NodeKeyPair, NodePrivateKey, NodePublicKey};
 pub use crate::{
     config::{PeerConfig, PeerId, Psk},
     endpoint::{Endpoint, Event, EventResult, RecvResult, SendResult},
+    load::Source,
 };

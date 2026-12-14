@@ -12,8 +12,8 @@ use ts_bart::RoutingTable;
 use ts_packet::PacketMut;
 use ts_packetfilter::{FilterExt, IpProto};
 use ts_time::{Handle, Scheduler, TimeRange};
-use ts_transport::PeerId;
-use ts_tunnel::{Endpoint, NodeKeyPair};
+use ts_transport::{DynEndpoint, PeerId};
+use ts_tunnel::{Endpoint, NodeKeyPair, Source};
 
 pub mod async_tokio;
 pub mod overlay_router;
@@ -142,9 +142,10 @@ impl DataPlane {
         OutboundResult { to_peers, loopback }
     }
 
-    /// Processes packets received from elsewhere.
+    /// Processes packets received from elsewhere, which all came from the given address.
     pub fn process_inbound(
         &mut self,
+        from: &DynEndpoint,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> InboundResult {
         let (wireguard, disco, stun) = packets.into_iter().fold(
@@ -166,8 +167,17 @@ impl DataPlane {
             },
         );
 
-        let ts_tunnel::RecvResult { to_local, to_peers } =
-            self.wireguard.recv(Instant::now(), wireguard);
+        let from = from
+            .as_udp()
+            .map(Source::Udp)
+            .or_else(|| from.as_derp().map(Source::Derp))
+            .unwrap_or(Source::Other);
+
+        let ts_tunnel::RecvResult {
+            to_local,
+            to_peers,
+            to_source,
+        } = self.wireguard.recv(Instant::now(), from, wireguard);
 
         let to_local = to_local
             .into_iter()
@@ -278,6 +288,7 @@ impl DataPlane {
         InboundResult {
             to_local,
             to_peers,
+            to_source,
             disco,
             stun,
         }
@@ -386,6 +397,9 @@ pub struct InboundResult {
     pub to_local: overlay_router::inbound::Result,
     /// Encrypted packets to be sent to wireguard peers by the underlay.
     pub to_peers: underlay_router::outbound::Result,
+
+    /// Packets to be sent back by the underlay to the address that the processed ones came from.
+    pub to_source: Vec<PacketMut>,
 
     /// Encrypted disco packets to be handled externally.
     pub disco: Vec<PacketMut>,

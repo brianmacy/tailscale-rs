@@ -57,6 +57,15 @@ pub enum MessageType {
     TransportData = 4,
 }
 
+/// The fields that all handshake messages start with.
+#[repr(C)]
+#[derive(TryFromBytes, Immutable, KnownLayout, Unaligned)]
+pub struct HandshakeHeader {
+    pub msg_type: MessageType,
+    pub _reserved: [u8; 3],
+    pub sender_id: SessionId,
+}
+
 #[repr(C)]
 #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 pub struct HandshakeInitiation {
