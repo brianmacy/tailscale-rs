@@ -31,8 +31,8 @@ impl From<&ts_control_serde::UserProfile<'_>> for UserProfile {
     fn from(value: &ts_control_serde::UserProfile<'_>) -> Self {
         Self {
             id: value.id,
-            login_name: value.login_name.to_owned(),
-            display_name: value.display_name.map(str::to_owned),
+            login_name: value.login_name.to_string(),
+            display_name: value.display_name.as_deref().map(str::to_owned),
         }
     }
 }
@@ -374,7 +374,7 @@ impl TailnetAddress {
 
 impl From<&ts_control_serde::Node<'_>> for Node {
     fn from(value: &ts_control_serde::Node) -> Self {
-        let fqdn_without_trailing_dot = value.name.strip_suffix('.').unwrap_or(value.name);
+        let fqdn_without_trailing_dot = value.name.strip_suffix('.').unwrap_or(&value.name);
 
         let (hostname, tailnet) = match fqdn_without_trailing_dot.split_once('.') {
             Some((hostname, tailnet)) => (hostname, Some(tailnet.to_owned())),

@@ -133,10 +133,12 @@ fn register_request<'a>(
         version: CapabilityVersion::CURRENT,
         node_key: node_keystate.node_keys.public,
         hostinfo: HostInfo {
-            hostname: config.hostname.as_deref(),
-            app: client_name,
-            ipn_version: crate::PKG_VERSION,
-            request_tags: config.request_tags(),
+            hostname: config.hostname.as_deref().map(Into::into),
+            app: client_name.into(),
+            ipn_version: crate::PKG_VERSION.into(),
+            request_tags: config
+                .request_tags()
+                .map(|tags| tags.into_iter().map(Into::into).collect()),
             ..Default::default()
         },
         nl_key: Some(node_keystate.network_lock_keys.public),

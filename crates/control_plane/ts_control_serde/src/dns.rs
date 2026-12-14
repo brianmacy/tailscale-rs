@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::{
     collections::BTreeMap,
     string::{String, ToString},
@@ -175,7 +176,7 @@ pub enum Record<'a> {
         /// The fully-qualified domain name of the record to add.
         ///
         /// The trailing dot is optional.
-        name: &'a str,
+        name: Cow<'a, str>,
 
         /// The IP address bound to `name`.
         value: Ipv4Addr,
@@ -185,7 +186,7 @@ pub enum Record<'a> {
         /// The fully-qualified domain name of the record to add.
         ///
         /// The trailing dot is optional.
-        name: &'a str,
+        name: Cow<'a, str>,
 
         /// The IP address bound to `name`.
         value: Ipv6Addr,
@@ -195,11 +196,11 @@ pub enum Record<'a> {
         /// The fully-qualified domain name of the record to add.
         ///
         /// The trailing dot is optional.
-        name: &'a str,
+        name: Cow<'a, str>,
         /// The type of the record.
-        ty: &'a str,
+        ty: Cow<'a, str>,
         /// The IP address in string form.
-        value: &'a str,
+        value: Cow<'a, str>,
     },
 }
 
@@ -214,10 +215,10 @@ impl<'a, 'de: 'a> serde::Deserialize<'de> for Record<'a> {
         #[serde(rename_all = "PascalCase", default)]
         struct GenericRecord<'a> {
             #[serde(borrow)]
-            name: &'a str,
-            value: &'a str,
+            name: Cow<'a, str>,
+            value: Cow<'a, str>,
             #[serde(rename = "Type")]
-            ty: &'a str,
+            ty: Cow<'a, str>,
         }
 
         let rec = <GenericRecord as serde::Deserialize>::deserialize(deserializer)?;

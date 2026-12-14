@@ -80,7 +80,7 @@ impl<'a> MapRequestBuilder<'a> {
 
     /// Set the [`HostInfo::hostname`] field.
     pub fn hostname(mut self, hostname: &'a str) -> Self {
-        self.host_info_mut().hostname = Some(hostname);
+        self.host_info_mut().hostname = Some(hostname.into());
         self
     }
 

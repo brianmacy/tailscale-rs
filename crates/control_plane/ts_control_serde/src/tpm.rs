@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 /// Contains information about a TPM 2.0 device present on a Tailscale node. All fields are read
@@ -21,14 +22,14 @@ pub struct TpmInfo<'a> {
     /// See: Part 2, Section 6.13 of the
     /// [TPM 2.0 Library Specification](https://trustedcomputinggroup.org/resource/tpm-library-specification/).
     #[serde(borrow)]
-    pub vendor: &'a str,
+    pub vendor: Cow<'a, str>,
     /// A free-form, vendor-defined TPM model. Read from the TPM device's `TPM_PT_VENDOR_TPM_TYPE`
     /// property tag.
     ///
     /// See: Part 2, Section 6.13 of the
     /// [TPM 2.0 Library Specification](https://trustedcomputinggroup.org/resource/tpm-library-specification/).
     #[serde(borrow)]
-    pub model: &'a str,
+    pub model: Cow<'a, str>,
     /// A free-form, vendor-defined version number for the TPM firmware. Read from the two
     /// `TPM_PT_FIRMWARE_VERSION_{1,2}` property tags on the TPM device, and represented as a
     /// single string.
@@ -42,7 +43,7 @@ pub struct TpmInfo<'a> {
     /// For info on this value and general data attestation, see Part 2, Section 10.12.12 of the
     /// [TPM 2.0 Library Specification](https://trustedcomputinggroup.org/resource/tpm-library-specification/).
     #[serde(borrow)]
-    pub firmware_version: &'a str,
+    pub firmware_version: Cow<'a, str>,
     /// The TPM 2.0 spec revision encoded as a single number. Before revision 184, TCG used the
     /// "01.83" format for revision 183; as of revision 184 and later, the revision is represented
     /// as an unsigned integer, e.g. `184`.

@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use core::{
     fmt,
@@ -52,7 +53,7 @@ pub struct DerpServer<'a> {
     /// A unique server name (across all regions). It is NOT a host name. Typically of the form
     /// `<region ID><suffix>`, e.g. "1b", "2a", "3b".
     #[serde(borrow)]
-    pub name: &'a str,
+    pub name: Cow<'a, str>,
     /// The [`RegionId`] of the [`Region`] that this [`DerpServer`] is running in.
     #[serde(rename = "RegionID")]
     pub region_id: RegionId,
@@ -60,7 +61,7 @@ pub struct DerpServer<'a> {
     /// unique; multiple servers may have the same [`DerpServer::hostname`] but otherwise vary in
     /// configuration.
     #[serde(rename = "HostName", borrow)]
-    pub hostname: &'a str,
+    pub hostname: Cow<'a, str>,
 
     /// If populated, specifies this [`DerpServer`]'s expected TLS certificate common name. When
     /// populated, a Tailscale node should use this field to validate the DERP server's TLS
@@ -75,7 +76,7 @@ pub struct DerpServer<'a> {
     ///
     /// If `None`, the Tailscale node should use [`DerpServer::hostname`] instead.
     #[serde(borrow, default)]
-    pub cert_name: Option<&'a str>,
+    pub cert_name: Option<Cow<'a, str>>,
 
     /// How a Tailscale node should resolve this server's IPv4 address.
     #[serde(rename = "IPv4", default)]
@@ -262,11 +263,11 @@ pub struct Region<'a> {
     /// A short name for the region. It's usually a popular city or airport code in the region:
     /// "nyc", "sf", "sin", "fra", etc.
     #[serde(rename = "RegionCode", borrow)]
-    pub code: &'a str,
+    pub code: Cow<'a, str>,
     /// A long English name for the region: "New York City", "San Francisco", "Singapore",
     /// "Frankfurt", etc.
     #[serde(rename = "RegionName", borrow)]
-    pub name: &'a str,
+    pub name: Cow<'a, str>,
 
     /// The geographical latitude coordinate of the DERP region's city center, in degrees. Note
     /// that this is the rough center of the city, not the datacenter.

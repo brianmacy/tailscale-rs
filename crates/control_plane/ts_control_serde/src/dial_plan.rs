@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::{net::IpAddr, time::Duration};
 
@@ -35,7 +36,7 @@ pub struct ControlIpCandidate<'a> {
     /// ACE requires the hostname even if an IP address is provided because the hostname is a
     /// required part of an HTTPS CONNECT request to the control plane.
     #[serde(rename = "ACEHost", borrow)]
-    pub ace_host: Option<&'a str>,
+    pub ace_host: Option<Cow<'a, str>>,
 
     /// Number of seconds this Tailscale node should wait between starting the overall control
     /// plane connection process, and attempting to connect to this candidate control server.

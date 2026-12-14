@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use serde::Deserialize;
 use url::Url;
 
@@ -15,7 +16,7 @@ pub struct ClientVersion<'a> {
     /// Tailscale node's platform and package type. This will be `None` only if
     /// [`ClientVersion::running_latest`] is `true`.
     #[serde(borrow)]
-    pub latest_version: &'a str,
+    pub latest_version: Cow<'a, str>,
     /// Indicates this Tailscale node is missing an important security update. The update may be in
     /// [`ClientVersion::latest_version`] or any earlier version.
     ///
@@ -35,5 +36,5 @@ pub struct ClientVersion<'a> {
     /// The text to show in the notification. Only populated when [`ClientVersion::notify`] is
     /// `true`.
     #[serde(borrow)]
-    pub notify_text: Option<&'a str>,
+    pub notify_text: Option<Cow<'a, str>>,
 }

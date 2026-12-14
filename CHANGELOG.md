@@ -25,6 +25,8 @@ Put changes for the upcoming release here!
   old one. Before, it was truncated and written in place, so a crash could leave it torn.
 - Fixed (ts_control_serde): a registration response with JSON escapes in a string, such as `\u0026`
   in the auth URL or a quote in an error message, no longer fails to parse.
+- Fixed (ts_control_serde): names with escapes, such as the display name `AT&T`, no longer make the
+  whole netmap fail to parse. **Breaking** (Rust API): these fields are now `Cow<str>`.
 - Security (ts_runtime): disco messages from peers whose key has expired are ignored.
 - **Breaking** (ts_derp): `TlsValidationConfig::SelfSigned::sha256` is 32 bytes, the size of a SHA-256
   hash. Before, `sha256-raw:` names of DERP servers never parsed, because 128 hex digits were

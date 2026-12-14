@@ -1,4 +1,4 @@
-use alloc::{collections::BTreeMap, string::String};
+use alloc::{borrow::Cow, collections::BTreeMap, string::String};
 
 use serde::{Deserialize, Serialize};
 
@@ -20,12 +20,12 @@ pub enum LinkType<'a> {
     Mobile,
     /// A network link type that doesn't fall under the other categories.
     #[serde(untagged, borrow)]
-    Other(&'a str),
+    Other(Cow<'a, str>),
 }
 
 /// Information about a Tailscale node's host networking state.
 #[serde_with::apply(
-    &str => #[serde(borrow)] #[serde(skip_serializing_if = "str::is_empty")],
+    Cow => #[serde(borrow)] #[serde(skip_serializing_if = "str::is_empty")],
     Option => #[serde(skip_serializing_if = "Option::is_none")],
      _ => #[serde(default)],
 )]
@@ -83,5 +83,5 @@ pub struct NetInfo<'a> {
     /// As of 2023-08-19, this field is Linux-specific. Empty means either this Tailscale node is
     /// not running on Linux, or indicates a configuration in which the host firewall rules are
     /// not managed by Tailscale.
-    pub firewall_mode: &'a str,
+    pub firewall_mode: Cow<'a, str>,
 }

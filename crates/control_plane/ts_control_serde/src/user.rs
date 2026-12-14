@@ -83,11 +83,11 @@ pub struct UserProfile<'a> {
     /// An email address or "email-ish" string (e.g. "alice@github") associated with this Tailscale
     /// user's [`UserProfile`], according to the IdP. For display purposes only.
     #[serde(borrow, default)]
-    pub login_name: &'a str,
+    pub login_name: Cow<'a, str>,
     /// If populated, the display name of this Tailscale user (e.g. "Alice Smith"), according to
     /// the IdP.
     #[serde(borrow, default)]
-    pub display_name: Option<&'a str>,
+    pub display_name: Option<Cow<'a, str>>,
     /// If populated, a URL to a profile picture representing this Tailscale user.
     #[serde(
         rename = "ProfilePicURL",

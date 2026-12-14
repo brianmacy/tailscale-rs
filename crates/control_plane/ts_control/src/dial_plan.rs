@@ -87,7 +87,7 @@ impl TryFrom<&ControlIpCandidate<'_>> for DialCandidate {
     type Error = ();
 
     fn try_from(value: &ControlIpCandidate<'_>) -> Result<Self, Self::Error> {
-        let mode = if let Some(ace_host) = value.ace_host {
+        let mode = if let Some(ace_host) = &value.ace_host {
             DialMode::Ace {
                 host: ace_host.to_string(),
                 ip: value.ip,

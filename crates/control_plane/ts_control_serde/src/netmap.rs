@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::net::SocketAddr;
 
@@ -254,7 +255,7 @@ pub struct MapResponse<'a> {
     /// stream. The client can determine whether it's reattaching to a prior stream by seeing
     /// whether this value matches the requested [`MapResponse::map_session_handle`].
     #[serde(borrow)]
-    pub map_session_handle: &'a str,
+    pub map_session_handle: Cow<'a, str>,
     /// Sequence number within a named map session (a response where the first message contains a
     /// [`MapResponse::map_session_handle`]). The sequence number may be omitted on responses that
     /// don't change the state of the stream, such as KeepAlive or certain types of PingRequests.
@@ -272,7 +273,7 @@ pub struct MapResponse<'a> {
     pub ping_request: Option<PingRequest>,
     /// If non-`None`, a URL for the client to open to complete an action. The client should
     /// debounce identical URLs and only open it once for the same URL.
-    pub pop_browser_url: Option<&'a str>,
+    pub pop_browser_url: Option<Cow<'a, str>>,
 
     /// Describes the Tailscale node making the map request (ie, the "self" node). Starting with
     /// capability version 18, a value of `None` means unchanged.
@@ -336,7 +337,7 @@ pub struct MapResponse<'a> {
     ///
     /// Do not depend on the exact format of this field; more forms will be added in the future. If
     /// empty, the value is unchanged.
-    pub domain: &'a str,
+    pub domain: Cow<'a, str>,
 
     /// Indicates whether this node's tailnet has requested that info about services be included in
     /// [`Node::host_info`]. If `None`, the most recent non-empty MapResponse value in the HTTP
@@ -432,7 +433,7 @@ pub struct MapResponse<'a> {
 
     /// If populated, the per-tailnet log ID to be used when writing data plane audit logs.
     #[serde(rename = "DomainDataPlaneAuditLogID")]
-    pub domain_data_plane_audit_log_id: Option<&'a str>,
+    pub domain_data_plane_audit_log_id: Option<Cow<'a, str>>,
 
     /// Deprecated. If populated, contains debug settings from the control server that this
     /// Tailscale node should set.
