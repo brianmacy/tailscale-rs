@@ -13,6 +13,8 @@ Put changes for the upcoming release here!
 - Security (ts_runtime): disco messages are only accepted from peers, and malformed ones no longer
   stop the answers to pings. Before, anyone who knew our disco key could make us send pings to any
   address.
+- Fixed (ts_runtime): pings that arrive through DERP are answered, as in the Go client. `tailscale ping`
+  got no answer without a direct path.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

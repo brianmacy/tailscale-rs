@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use bytes::{Bytes, BytesMut};
 use itertools::Itertools;
@@ -12,7 +12,17 @@ use ts_transport::DynEndpoint;
 use ts_util::fmt::IterFmt;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
-use crate::{dataplane::IncomingDiscoMsg, env::Env};
+use crate::{dataplane::IncomingDiscoMsg, derp_latency, env::Env, kv};
+
+const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("disco");
+
+/// What we report as the address of peers that reached us through DERP. As in Go, it is not a real one
+/// (`DerpMagicIPAddr`), and the port is the region, which is our own.
+fn derp_address(store: &kv::KvStore) -> SocketAddr {
+    let region = derp_latency::preferred_region(store, KV_OWNER);
+    let port = region.and_then(|region| u16::try_from(region.0.get()).ok());
+    (Ipv4Addr::new(127, 3, 3, 40), port.unwrap_or_default()).into()
+}
 
 pub struct Disco {
     env: Env,
@@ -98,10 +108,10 @@ impl Message<IncomingDiscoMsg> for Disco {
                 };
                 tracing::debug!(?ping, "got ping");
 
-                let Some(sender) = msg.sender.as_udp() else {
-                    tracing::warn!(?ping, "ping is from non-udp peer, bail");
-                    return;
-                };
+                let sender = msg
+                    .sender
+                    .as_udp()
+                    .unwrap_or_else(|| derp_address(self.env.kv_store()));
 
                 let buf = Self::mk_pkt::<Pong>(
                     Pong::size(),
@@ -271,7 +281,10 @@ mod tests {
                 if answer.ep == last {
                     break;
                 }
-                to.push(answer.ep.as_udp().unwrap().to_string());
+                to.push(match answer.ep.as_udp() {
+                    Some(addr) => addr.to_string(),
+                    None => "derp".to_string(),
+                });
             }
             assert_eq!(to, expected);
         }
@@ -318,6 +331,16 @@ mod tests {
         us.answers(&[]).await;
 
         // The sender that DERP reports has to be the one with the disco key.
+        for (node, keys, expected) in [
+            (&peer, &peer, &["derp"][..]),
+            (&other, &peer, &[]),
+            (&peer, &stranger, &[]),
+        ] {
+            let derp = DynEndpoint::derp(node.node_keys.public);
+            us.receive(&derp, &keys.disco_keys, MessageType::Ping, &[0; 44]);
+            us.answers(expected).await;
+        }
+
         let cmm = call_me_maybe(&["192.0.2.2:1", "[2001:db8::2]:2"]);
         for (node, keys, expected) in [
             (&peer, &peer, &["192.0.2.2:1", "[2001:db8::2]:2"][..]),
