@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use core::fmt::Debug;
 
 use jiff::Timestamp;
@@ -169,11 +170,58 @@ pub struct RegisterResponse<'a> {
     /// registered and the control plane will send another [`RegisterResponse`] where
     /// `machine_authorized` is `true`.
     #[serde(rename = "AuthURL", borrow)]
-    pub auth_url: &'a str,
+    pub auth_url: Cow<'a, str>,
     /// If set, this is the current node key signature that needs to be re-signed for the node's new
     /// node key.
-    pub node_key_signature: Option<&'a str>,
+    #[serde(borrow)]
+    pub node_key_signature: Option<Cow<'a, str>>,
     /// If populated, indicates that authorization failed; all other fields must be ignored.
     #[serde(borrow)]
-    pub error: &'a str,
+    pub error: Cow<'a, str>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go's encoder writes `&` as `\u0026`, and quotes in messages as `\"`, so a response
+    /// can't always borrow its strings from the input.
+    #[test]
+    fn response_strings_with_escapes() {
+        let json = r#"{
+            "User": {"ID": 1, "DisplayName": "AT\u0026T"},
+            "Login": {"ID": 1, "Provider": "git\u0068ub", "LoginName": "o\"brien@github"},
+            "NodeKeyExpired": false,
+            "MachineAuthorized": false,
+            "AuthURL": "https://login.example.com/a/1?x=1\u0026y=2",
+            "NodeKeySignature": "sig\/nature",
+            "Error": "key \"tskey-abc\" is expired\n"
+        }"#;
+
+        let resp: RegisterResponse = serde_json::from_str(json).unwrap();
+
+        assert_eq!(resp.user.display_name.as_deref(), Some("AT&T"));
+        assert_eq!(resp.login.provider, "github");
+        assert_eq!(resp.login.login_name, "o\"brien@github");
+        assert_eq!(resp.auth_url, "https://login.example.com/a/1?x=1&y=2");
+        assert_eq!(resp.node_key_signature.as_deref(), Some("sig/nature"));
+        assert_eq!(resp.error, "key \"tskey-abc\" is expired\n");
+    }
+
+    #[test]
+    fn response_strings_without_escapes_are_borrowed() {
+        let json = r#"{
+            "User": {"ID": 1},
+            "Login": {"ID": 1, "Provider": "", "LoginName": ""},
+            "NodeKeyExpired": false,
+            "MachineAuthorized": true,
+            "AuthURL": "",
+            "NodeKeySignature": null,
+            "Error": "plain"
+        }"#;
+
+        let resp: RegisterResponse = serde_json::from_str(json).unwrap();
+
+        assert!(matches!(resp.error, alloc::borrow::Cow::Borrowed("plain")));
+    }
 }

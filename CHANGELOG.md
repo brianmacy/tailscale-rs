@@ -23,6 +23,8 @@ Put changes for the upcoming release here!
   builds) with the registration request.
 - Fixed (tailscale): the key file is written to a temporary file that is synced and renamed over the
   old one. Before, it was truncated and written in place, so a crash could leave it torn.
+- Fixed (ts_control_serde): a registration response with JSON escapes in a string, such as `\u0026`
+  in the auth URL or a quote in an error message, no longer fails to parse.
 - Fixed (ts_tunnel): ignore repeated and older handshake initiations. Before, a duplicate broke the
   session being set up.
 - Security (ts_tls_util): no longer trust eMudhra's root certificates, whose authority leaked signing
