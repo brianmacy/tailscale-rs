@@ -50,6 +50,70 @@ fn test_map_response_with_escaped_names() {
     assert_eq!(resp.peers_changed.unwrap()[0].name, "host.example.ts.net.");
 }
 
+/// The names of the fields are the ones that Go writes.
+#[test]
+fn test_go_field_names() {
+    const TEST_NODE: &str = r#"{
+        "ID": 1,
+        "StableID": "n1",
+        "Name": "host.example.ts.net.",
+        "Hostinfo": {
+            "IPNVersion": "1.106.4",
+            "BackendLogID": "b",
+            "OS": "macOS",
+            "OSVersion": "26.0",
+            "RoutableIPs": ["10.0.0.0/8"],
+            "WoLMACs": ["00:11:22:33:44:55"],
+            "sshHostKeys": ["ssh-ed25519 AAAA"],
+            "ExitNodeID": "n2",
+            "Env": "kn",
+            "Services": [{"Proto": "peerapi4", "Port": 1}, {"Proto": "new-kind", "Port": 2}],
+            "TPM": {"Manufacturer": "MSFT", "Model": 3, "FirmwareVersion": 18446744073709551615},
+            "NetInfo": {
+                "MappingVariesByDestIP": false,
+                "WorkingIPv6": true,
+                "OSHasIPv6": true,
+                "WorkingUDP": true,
+                "WorkingICMPv4": true,
+                "UPnP": true,
+                "PMP": true,
+                "PCP": true,
+                "PreferredDERP": 1,
+                "DERPLatency": {"1-v4": 0.5}
+            }
+        }
+    }"#;
+
+    let node = serde_json::from_str::<Node>(TEST_NODE).expect("could not parse Node");
+    let host_info = node.host_info;
+    assert_eq!(host_info.ipn_version, "1.106.4");
+    assert_eq!(host_info.backend_log_id, "b");
+    assert_eq!(host_info.os, "macOS");
+    assert_eq!(host_info.os_version, "26.0");
+    assert_eq!(host_info.routable_ips.map(|ips| ips.len()), Some(1));
+    assert_eq!(host_info.wol_macs.map(|macs| macs.len()), Some(1));
+    assert_eq!(host_info.ssh_host_keys.map(|keys| keys.len()), Some(1));
+    assert_eq!(host_info.exit_node_id, "n2");
+    assert_eq!(host_info.env.to_string(), "kn");
+    assert_eq!(host_info.services.map(|services| services.len()), Some(2));
+    assert_eq!(host_info.tpm.unwrap().firmware_version, u64::MAX);
+    let net_info = host_info.net_info.unwrap();
+    assert_eq!(net_info.mapping_varies_by_dest_ip, Some(false));
+    for known in [
+        net_info.working_ipv6,
+        net_info.os_has_ipv6,
+        net_info.working_udp,
+        net_info.working_icmpv4,
+        net_info.upnp,
+        net_info.pmp,
+        net_info.pcp,
+    ] {
+        assert_eq!(known, Some(true));
+    }
+    assert!(net_info.preferred_derp.is_some());
+    assert_eq!(net_info.derp_latency.unwrap()["1-v4"], 0.5);
+}
+
 /// The same for what a device says about itself.
 #[test]
 fn test_host_info_with_escaped_names() {

@@ -27,6 +27,9 @@ Put changes for the upcoming release here!
   in the auth URL or a quote in an error message, no longer fails to parse.
 - Fixed (ts_control_serde): names with escapes, such as the display name `AT&T`, no longer make the
   whole netmap fail to parse. **Breaking** (Rust API): these fields are now `Cow<str>`.
+- Fixed (ts_control_serde): use Go's names and types for the fields of `Hostinfo`, `NetInfo`, `TPMInfo`
+  and `Service`. Before, what control sent in them was dropped. **Breaking** (Rust API): `TpmInfo`'s
+  numbers are numbers, and `ServiceProto` can hold an unknown kind.
 - Security (ts_runtime): disco messages from peers whose key has expired are ignored.
 - **Breaking** (ts_derp): `TlsValidationConfig::SelfSigned::sha256` is 32 bytes, the size of a SHA-256
   hash. Before, `sha256-raw:` names of DERP servers never parsed, because 128 hex digits were
