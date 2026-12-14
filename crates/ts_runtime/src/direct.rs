@@ -339,10 +339,18 @@ impl Message<SendDisco> for DirectActor {
             return;
         }
 
-        if let Err(e) = self.send(&buf, ep, ctx.actor_ref()).await {
-            tracing::warn!(?ep, error = %e, "sending disco msg");
-        } else {
-            tracing::trace!(?ep, "sent disco msg");
+        match self.send(&buf, ep, ctx.actor_ref()).await {
+            Ok(()) => tracing::trace!(?ep, "sent disco msg"),
+            // Peers usually have addresses that can't be reached from here, and we try them every few seconds.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable
+                ) =>
+            {
+                tracing::debug!(?ep, error = %e, "sending disco msg");
+            }
+            Err(e) => tracing::warn!(?ep, error = %e, "sending disco msg"),
         }
     }
 }
