@@ -75,7 +75,8 @@ impl Aead {
             panic!("Aead used more than twice");
         }
         let mut ret = [0; 12];
-        ret[0] = self.nonce;
+        // Four zero bytes, then the counter as a little-endian u64. See section 12.3 of the Noise spec.
+        ret[4] = self.nonce;
         self.nonce += 1;
         ret
     }
