@@ -49,7 +49,7 @@ edition = "2024"
 license = "BSD-3-Clause"
 publish = true
 # Upstream's version, then the number of our release on top of it. Tagged with the same name.
-version = "0.8.0+brianmacy.6"
+version = "0.8.0+brianmacy.7"
 repository = "https://github.com/tailscale/tailscale-rs"
 
 # This disagrees with the README's stated MSRV. That's intentional: this field causes cargo to error
