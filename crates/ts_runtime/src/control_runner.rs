@@ -343,13 +343,17 @@ impl ControlRunner {
 
         let mut request = mrb.build();
         let host_info = request.host_info.get_or_insert_default();
-        host_info.app = &client_name;
-        host_info.ipn_version = ts_control::PKG_VERSION;
+        host_info.app = client_name.into();
+        host_info.ipn_version = ts_control::PKG_VERSION.into();
         let ssh_host_keys = &self.params.config.ssh_host_keys;
         if !ssh_host_keys.is_empty() {
-            host_info.ssh_host_keys = Some(ssh_host_keys.iter().map(String::as_str).collect());
+            host_info.ssh_host_keys = Some(ssh_host_keys.iter().map(Into::into).collect());
         }
-        host_info.request_tags = self.params.config.request_tags();
+        host_info.request_tags = self
+            .params
+            .config
+            .request_tags()
+            .map(|tags| tags.into_iter().map(Into::into).collect());
 
         f(request).await
     }

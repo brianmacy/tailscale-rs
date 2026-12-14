@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
 
@@ -53,7 +54,7 @@ pub struct Node<'a> {
     /// The fully-qualified domain name (FQDN) of this node, as well as the MagicDNS name for the
     /// node. Ends with a trailing dot, e.g. "host.tail-scale.ts.net."
     #[serde(borrow)]
-    pub name: &'a str,
+    pub name: Cow<'a, str>,
 
     /// Unique ID of the [`User`][crate::User] who created the node.
     ///
@@ -135,7 +136,7 @@ pub struct Node<'a> {
     /// - `tag:database`
     /// - `tag:lab-1`
     #[serde(borrow)]
-    pub tags: Option<Vec<&'a str>>,
+    pub tags: Option<Vec<Cow<'a, str>>>,
 
     /// The routes from [`Node::allowed_ips`] that this node is currently the primary subnet router
     /// for, as determined by the control plane. It does not include the self address values from
@@ -200,7 +201,7 @@ pub struct Node<'a> {
 
     /// The per-node logtail ID used for data plane audit logging.
     #[serde(rename = "DataPlaneAuditLogID", borrow)]
-    pub data_plane_audit_log_id: &'a str,
+    pub data_plane_audit_log_id: Cow<'a, str>,
 
     /// Whether or not this node's key has expired.
     ///
