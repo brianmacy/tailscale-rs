@@ -12,6 +12,9 @@
 //! `CallMeMaybe` endpoints). It just aggregates the netmon and stun discovered addresses to
 //! (combining the netmon addresses with the local port) to make this report.
 //!
+//! If a send fails because the system has closed the socket or blocks the way to a peer, the actor
+//! opens a new one on the same port, see [`DirectActor::rebind`].
+//!
 //! No disco concerns are directly handled by this actor; these are done in [`disco`][crate::disco]
 //! (incoming `CallMeMaybe` and `Ping`s from peers) and [`path_discoverer`][crate::path_discoverer]
 //! (PD for outgoing traffic). Other parts of the system can trigger underlay packets to be sent
@@ -25,17 +28,19 @@ use std::{
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
 use bytes::BytesMut;
 use futures::Stream;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream::BoxStream};
 use itertools::Itertools;
 use kameo::{
     actor::ActorRef,
+    error::SendError,
     message::{Context, Message, StreamMessage},
 };
-use tokio::net::UdpSocket;
+use tokio::{net::UdpSocket, task::JoinHandle, time::Instant};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
@@ -43,13 +48,23 @@ use ts_dataplane::async_tokio::{FromUnderlay, ToUnderlay, Tx};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
 
-use crate::{dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon, stunner::StunAddress};
+use crate::{
+    dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon, path_discoverer::BestPaths,
+    stunner::StunAddress,
+};
+
+/// The minimum time between rebinds. As in Go (`errRebindInterval`).
+const REBIND_INTERVAL: Duration = Duration::from_secs(5);
 
 pub struct DirectActor {
     transport_id: UnderlayTransportId,
 
-    sock4: Arc<UdpSocket>,
-    sock6: Option<Arc<UdpSocket>>,
+    sock4: Socket,
+    sock6: Option<Socket>,
+    /// When we last replaced a socket.
+    rebound: Option<Instant>,
+    /// Whether any peer is reached directly.
+    has_direct_path: bool,
 
     tx: Tx<FromUnderlay>,
 
@@ -64,6 +79,52 @@ pub struct DirectActor {
 
 #[derive(Clone, Debug)]
 pub struct NewEndpoints(pub Arc<[Endpoint]>);
+
+/// The task that passes received packets on to the actor.
+type Receiver =
+    JoinHandle<Result<BoxStream<'static, UdpRx>, SendError<StreamMessage<UdpRx, (), ()>>>>;
+
+struct Socket {
+    sock: Arc<UdpSocket>,
+    receiver: Receiver,
+}
+
+impl Socket {
+    /// Binds to a port that the system chooses.
+    async fn bind(ip: IpAddr, actor: &ActorRef<DirectActor>) -> io::Result<Self> {
+        let sock = Arc::new(UdpSocket::bind((ip, 0)).await?);
+        tracing::debug!(local_addr = ?sock.local_addr(), "direct udp socket bound");
+        let receiver = Self::receive(&sock, actor);
+        Ok(Self { sock, receiver })
+    }
+
+    fn receive(sock: &Arc<UdpSocket>, actor: &ActorRef<DirectActor>) -> Receiver {
+        actor.attach_stream(udp_rx(sock.clone()).boxed(), (), ())
+    }
+
+    /// Opens the socket again, if possible on the same port.
+    async fn reopen(&mut self, ip: IpAddr, actor: &ActorRef<DirectActor>) -> io::Result<()> {
+        let port = self.sock.local_addr().map_or(0, |addr| addr.port());
+        // In case that the port can't be had again.
+        let spare = UdpSocket::bind((ip, 0)).await?;
+
+        // The old one has to be closed first. It is once nobody has it any more.
+        self.receiver.abort();
+        if let Err(error) = (&mut self.receiver).await
+            && !error.is_cancelled()
+        {
+            tracing::error!(%error, "receiving from the old udp socket");
+        }
+        self.sock = Arc::new(spare);
+
+        match UdpSocket::bind((ip, port)).await {
+            Ok(sock) => self.sock = Arc::new(sock),
+            Err(error) => tracing::warn!(port, %error, "the new udp socket needs another port"),
+        }
+        self.receiver = Self::receive(&self.sock, actor);
+        Ok(())
+    }
+}
 
 struct UdpRx(io::Result<HashMap<SocketAddr, Vec<PacketMut>>>);
 struct UdpTx(ToUnderlay);
@@ -87,10 +148,86 @@ impl DirectActor {
 
     fn sock(&self, ipv4: bool) -> Option<&UdpSocket> {
         if ipv4 {
-            Some(self.sock4.as_ref())
+            Some(self.sock4.sock.as_ref())
         } else {
-            self.sock6.as_deref()
+            self.sock6.as_ref().map(|sock6| sock6.sock.as_ref())
         }
+    }
+
+    /// Sends a packet, if necessary from a new socket.
+    async fn send(
+        &mut self,
+        buf: &[u8],
+        addr: SocketAddr,
+        actor: &ActorRef<Self>,
+    ) -> io::Result<()> {
+        let Some(sock) = self.sock(addr.is_ipv4()) else {
+            return Err(ErrorKind::AddrNotAvailable.into());
+        };
+        let error = match sock.send_to(buf, addr).await {
+            Ok(_) => return Ok(()),
+            Err(error) => error,
+        };
+        if !self.should_rebind(&error) {
+            return Err(error);
+        }
+
+        tracing::info!(%addr, %error, "opening a new udp socket");
+        self.rebind(addr.is_ipv4(), actor).await?;
+        // At once, so that the system takes what the peer sends for an answer.
+        if let Some(sock) = self.sock(addr.is_ipv4()) {
+            sock.send_to(buf, addr).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether a new socket may help, and harms nobody.
+    ///
+    /// macOS reports a closed pipe in two cases. It may have closed the socket during sleep. Or it blocks
+    /// all incoming connections and has got a packet from that peer before we sent one. Then the socket
+    /// still works for other peers, so it stays as long as any of them is reached directly.
+    fn should_rebind(&self, error: &io::Error) -> bool {
+        let closed = matches!(
+            error.kind(),
+            ErrorKind::BrokenPipe | ErrorKind::NotConnected
+        );
+        closed
+            && !self.has_direct_path
+            && self
+                .rebound
+                .is_none_or(|rebound| rebound.elapsed() >= REBIND_INTERVAL)
+    }
+
+    /// Opens a socket again, as the Go client does.
+    ///
+    /// It keeps its port, so that peers and their firewalls still know it.
+    async fn rebind(&mut self, ipv4: bool, actor: &ActorRef<Self>) -> io::Result<()> {
+        self.rebound = Some(Instant::now());
+        let (sock, ip, addrs): (_, IpAddr, _) = if ipv4 {
+            let ip = Ipv4Addr::UNSPECIFIED.into();
+            (Some(&mut self.sock4), ip, &mut self.addrs_v4)
+        } else {
+            let ip = Ipv6Addr::UNSPECIFIED.into();
+            (self.sock6.as_mut(), ip, &mut self.addrs_v6)
+        };
+        let Some(sock) = sock else {
+            return Err(ErrorKind::AddrNotAvailable.into());
+        };
+        sock.reopen(ip, actor).await?;
+
+        let port = sock.sock.local_addr()?.port();
+        if addrs.iter().all(|addr| addr.endpoint.port() == port) {
+            return Ok(());
+        }
+        for addr in addrs {
+            addr.endpoint.set_port(port);
+        }
+        self.stun_addr
+            .take_if(|stun_addr| stun_addr.is_ipv4() == ipv4);
+        if let Err(error) = self.publish_endpoints().await {
+            tracing::error!(%error, "publishing the endpoints of a new socket");
+        }
+        Ok(())
     }
 }
 
@@ -103,17 +240,11 @@ impl kameo::Actor for DirectActor {
             .ask::<DataplaneActor, _>(None, crate::dataplane::NewUnderlayTransport, true)
             .await?;
 
-        let sock4 = UdpSocket::bind("0.0.0.0:0").await.unwrap();
-        let sock4 = Arc::new(sock4);
-        tracing::debug!(transport_id = ?id, local_addr = %sock4.local_addr().unwrap(), "direct udp4 socket bound");
-
-        slf.attach_stream(udp_rx(sock4.clone()).boxed(), (), ());
-
-        let sock6 = UdpSocket::bind("[::]:0").await.ok().map(Arc::new);
-        if let Some(sock6) = sock6.as_ref() {
-            tracing::debug!(transport_id = ?id, local_addr = %sock6.local_addr().unwrap(), "direct udp6 socket bound");
-            slf.attach_stream(udp_rx(sock6.clone()).boxed(), (), ());
-        } else {
+        let sock4 = Socket::bind(Ipv4Addr::UNSPECIFIED.into(), &slf)
+            .await
+            .unwrap();
+        let sock6 = Socket::bind(Ipv6Addr::UNSPECIFIED.into(), &slf).await.ok();
+        if sock6.is_none() {
             tracing::debug!("could not bind ipv6 direct");
         }
 
@@ -122,6 +253,7 @@ impl kameo::Actor for DirectActor {
         env.subscribe::<StunAddress>(&slf).await?;
         env.subscribe::<Arc<netmon::State>>(&slf).await?;
         env.subscribe::<SendDisco>(&slf).await?;
+        env.subscribe::<BestPaths>(&slf).await?;
 
         env.register(None, &slf).await?;
 
@@ -129,6 +261,8 @@ impl kameo::Actor for DirectActor {
             transport_id: id,
             sock4,
             sock6,
+            rebound: None,
+            has_direct_path: false,
             env,
             stun_addr: None,
             addrs_v4: vec![],
@@ -143,12 +277,8 @@ impl kameo::Actor for DirectActor {
 impl DirectActor {
     #[message]
     pub async fn send_stun(&self, buf: BytesMut, ep: SocketAddr) -> io::Result<()> {
-        let sock = match (ep.is_ipv4(), self.sock6.as_deref()) {
-            (true, _) => self.sock4.as_ref(),
-            (false, Some(x)) => x,
-            (false, None) => {
-                return Err(io::ErrorKind::AddrNotAvailable.into());
-            }
+        let Some(sock) = self.sock(ep.is_ipv4()) else {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
         };
 
         sock.send_to(&buf, ep).await.map(|_| ())
@@ -198,19 +328,19 @@ impl Message<SendDisco> for DirectActor {
     async fn handle(
         &mut self,
         SendDisco { ep, buf }: SendDisco,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
         let Some(ep) = ep.as_udp() else {
             return;
         };
 
-        let Some(sock) = self.sock(ep.is_ipv4()) else {
+        if self.sock(ep.is_ipv4()).is_none() {
             tracing::trace!(?ep, "can't send disco, no ipv6");
             return;
-        };
+        }
 
-        if let Err(e) = sock.send_to(&buf, ep).await {
-            tracing::warn!(?ep, error = %e, ?sock, "sending disco msg");
+        if let Err(e) = self.send(&buf, ep, ctx.actor_ref()).await {
+            tracing::warn!(?ep, error = %e, "sending disco msg");
         } else {
             tracing::trace!(?ep, "sent disco msg");
         }
@@ -308,6 +438,14 @@ impl Message<Arc<netmon::State>> for DirectActor {
     }
 }
 
+impl Message<BestPaths> for DirectActor {
+    type Reply = ();
+
+    async fn handle(&mut self, paths: BestPaths, _ctx: &mut Context<Self, Self::Reply>) {
+        self.has_direct_path = paths.0.values().any(|(_, ep)| ep.as_udp().is_some());
+    }
+}
+
 impl Message<StunAddress> for DirectActor {
     type Reply = ();
 
@@ -344,15 +482,15 @@ impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
             return;
         };
 
-        let Some(sock) = self.sock(addr.is_ipv4()) else {
+        if self.sock(addr.is_ipv4()).is_none() {
             tracing::debug!("trying to send ipv6 traffic without ipv6 connectivity");
             return;
-        };
+        }
 
         tracing::trace!(?ep_info, selected_addr = %addr, n_pkts = pkts.len(), "udp tx batch");
 
         for pkt in pkts {
-            if let Err(e) = sock.send_to(&pkt, addr).await {
+            if let Err(e) = self.send(&pkt, addr, ctx.actor_ref()).await {
                 tracing::error!(error = %e, "sending packet");
             }
         }
@@ -399,5 +537,130 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                 panic!()
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{
+        net::{Shutdown, TcpStream},
+        os::fd::AsFd,
+    };
+
+    use kameo::actor::Spawn;
+    use tokio::sync::mpsc;
+    use ts_keys::NodeState;
+    use ts_transport::PeerId;
+
+    use super::*;
+    use crate::dataplane::IncomingStunMsg;
+
+    /// Makes sends fail as if the system had closed the IPv4 socket.
+    struct Break;
+
+    impl Message<Break> for DirectActor {
+        type Reply = ();
+
+        async fn handle(&mut self, _: Break, _: &mut Context<Self, Self::Reply>) {
+            let sock = &self.sock4.sock;
+            // Only a connected socket can be shut down.
+            sock.connect((Ipv4Addr::LOCALHOST, 9)).await.unwrap();
+            let fd = sock.as_fd().try_clone_to_owned().unwrap();
+            TcpStream::from(fd).shutdown(Shutdown::Write).unwrap();
+        }
+    }
+
+    /// Reports what the actor receives.
+    #[derive(kameo::Actor)]
+    struct Reports(mpsc::UnboundedSender<IncomingStunMsg>);
+
+    impl Message<IncomingStunMsg> for Reports {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: IncomingStunMsg, _: &mut Context<Self, Self::Reply>) {
+            self.0.send(msg).unwrap();
+        }
+    }
+
+    struct Setup {
+        direct: ActorRef<DirectActor>,
+        received: mpsc::UnboundedReceiver<IncomingStunMsg>,
+        peer: UdpSocket,
+    }
+
+    impl Setup {
+        async fn new() -> Self {
+            let env = Env::new(NodeState::generate());
+            let (received_tx, received) = mpsc::unbounded_channel();
+            let reports = Reports::spawn(Reports(received_tx));
+            env.subscribe::<IncomingStunMsg>(&reports).await.unwrap();
+            DataplaneActor::spawn(env.clone()).wait_for_startup().await;
+            let direct = DirectActor::spawn(env.clone());
+            direct.wait_for_startup().await;
+
+            Self {
+                direct,
+                received,
+                peer: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
+            }
+        }
+
+        /// Sends a message to the peer and returns the port from which it arrived, if it did.
+        async fn send(&self) -> Option<u16> {
+            let ep = DynEndpoint::udp(self.peer.local_addr().unwrap());
+            let buf = bytes::Bytes::from_static(b"ping");
+            self.direct.ask(SendDisco { ep, buf }).await.unwrap();
+
+            let mut buf = [0; 8];
+            let arrival = self.peer.recv_from(&mut buf);
+            let (len, from) = tokio::time::timeout(Duration::from_millis(200), arrival)
+                .await
+                .ok()?
+                .unwrap();
+            assert_eq!(&buf[..len], b"ping");
+            Some(from.port())
+        }
+
+        async fn publish_path(&self, ep: Option<DynEndpoint>) {
+            let paths = ep.map(|ep| (PeerId(1), (UnderlayTransportId(1), ep)));
+            let paths = BestPaths(Arc::new(paths.into_iter().collect()));
+            self.direct.ask(paths).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_socket_is_replaced() {
+        let mut setup = Setup::new().await;
+        let port = setup.send().await.unwrap();
+
+        setup.direct.ask(Break).await.unwrap();
+        // The message itself arrives too, and from the same port.
+        assert_eq!(setup.send().await, Some(port));
+
+        // Answers are received.
+        let (_, answer) = ts_netcheck::stun::new_txn();
+        setup
+            .peer
+            .send_to(&answer, (Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(5), setup.received.recv());
+        assert!(received.await.unwrap().is_some());
+
+        // Not again and again, in case that it does not help.
+        setup.direct.ask(Break).await.unwrap();
+        assert_eq!(setup.send().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_socket_with_a_direct_path_stays() {
+        let setup = Setup::new().await;
+        let peer = DynEndpoint::udp((Ipv4Addr::new(192, 0, 2, 1), 1).into());
+        setup.publish_path(Some(peer)).await;
+        setup.direct.ask(Break).await.unwrap();
+        assert_eq!(setup.send().await, None);
+
+        setup.publish_path(None).await;
+        assert!(setup.send().await.is_some());
     }
 }
