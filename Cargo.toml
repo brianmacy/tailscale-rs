@@ -258,6 +258,10 @@ workspace = true
 # listener.
 axum = ["dep:axum"]
 ssh = ["dep:russh", "dep:bytes", "dep:ratatui"]
+# Leave the classical WireGuard handshake out, so that only the hybrid post-quantum one exists.
+# Peers with a client older than version 1.106, or for which the tailnet's policy turns hybrid
+# handshakes off, can't connect.
+post-quantum-only = ["ts_runtime/post-quantum-only"]
 
 [[example]]
 name = "axum"

@@ -10,6 +10,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Leave the classical WireGuard handshake out, so that only the hybrid post-quantum one exists.
+# Peers without it can't connect.
+post-quantum-only = ["ts_noise/post-quantum-only"]
+
 [dependencies]
 # Our crates.
 ts_keys.workspace = true

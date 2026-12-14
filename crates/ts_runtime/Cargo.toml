@@ -61,6 +61,9 @@ tokio-test = "0.4"
 [features]
 console = ["kameo/console"]
 otel = ["kameo/otel", "kameo/tracing"]
+# Leave the classical WireGuard handshake out, so that only the hybrid post-quantum one exists.
+# Peers without it can't connect.
+post-quantum-only = ["ts_tunnel/post-quantum-only"]
 
 [lints]
 workspace = true

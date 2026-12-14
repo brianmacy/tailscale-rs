@@ -14,6 +14,6 @@ mod time;
 pub use ts_keys::{NodeKeyPair, NodePrivateKey, NodePublicKey};
 
 pub use crate::{
-    config::{PeerConfig, PeerId, Psk},
+    config::{POST_QUANTUM_ONLY, PeerConfig, PeerId, Psk},
     endpoint::{Endpoint, Event, EventResult, RecvResult, SendResult},
 };

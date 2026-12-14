@@ -54,8 +54,6 @@ pub struct Config {
     pub auth_key: Option<String>,
     /// The keys to use.
     pub keys: ts_keys::NodeState,
-    /// Whether to refuse peers that don't support the hybrid post-quantum handshake.
-    pub require_post_quantum: bool,
 }
 
 impl kameo::Actor for Runtime {
@@ -63,7 +61,7 @@ impl kameo::Actor for Runtime {
     type Args = Config;
 
     async fn on_start(config: Config, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let env = Env::new(config.keys, config.require_post_quantum);
+        let env = Env::new(config.keys);
 
         env.bus.link(&slf).await;
         env.scheduler.link(&slf).await;

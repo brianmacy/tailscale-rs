@@ -206,7 +206,6 @@ impl Device {
             control_config: config.into(),
             auth_key,
             keys,
-            require_post_quantum: config.require_post_quantum,
         });
 
         rt.wait_for_startup_result()

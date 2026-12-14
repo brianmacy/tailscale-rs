@@ -5,5 +5,6 @@
 pub mod core;
 pub mod ik;
 pub mod ikhfs_psk2;
+#[cfg(not(feature = "post-quantum-only"))]
 pub mod ikpsk2;
 mod messages;
