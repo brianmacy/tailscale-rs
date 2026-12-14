@@ -19,11 +19,11 @@ ts_kv_store::store! {
         Peers(
             PeerId => Node;
             peer_tracker::KV_OWNER;
-            index(node_key: NodePublicKey; assert);
+            index(node_key: NodePublicKey; replace);
             index(stable_id: StableNodeId; assert);
             index(control_id: ts_control::NodeId = |node: &Node| Some(node.id); replace);
             index(hostname: String; replace);
-            index(fqdn: String = |node: &Node| node.fqdn_opt(false); assert);
+            index(fqdn: String = |node: &Node| node.fqdn_opt(false); replace);
             index(disco_key: DiscoPublicKey = |node: &Node| node.disco_key; multi);
             index(
                 tailnet_ip: IpNet = |node: &Node| [node.tailnet_address.ipv4.into(), node.tailnet_address.ipv6.into()];

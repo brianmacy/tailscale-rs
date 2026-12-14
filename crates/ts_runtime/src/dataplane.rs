@@ -344,6 +344,11 @@ impl Message<Arc<PeerState>> for DataplaneActor {
             let wg = &mut dp.wireguard;
             let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
 
+            // First, because a new peer may have the key of a deleted one.
+            for delete in &msg.deletions {
+                wg.remove_peer(ts_tunnel::PeerId(delete.0));
+            }
+
             for &upsert in &msg.upserts {
                 peers.with(&upsert, |node| {
                     if node.expired {
@@ -366,10 +371,6 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                     config.hybrid = hybrid;
                     wg.upsert_peer(config);
                 });
-            }
-
-            for delete in &msg.deletions {
-                wg.remove_peer(ts_tunnel::PeerId(delete.0));
             }
         }
 

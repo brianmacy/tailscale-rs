@@ -112,6 +112,9 @@ pub struct StateUpdate {
     pub control_time: Option<jiff::Timestamp>,
 }
 
+/// The largest map response that we accept. As in Go (`maxCompressedMapResponseSize`).
+const MAX_MAP_RESPONSE_SIZE: u32 = 256 << 20;
+
 /// Read a stream of netmap responses from `reader`, converting them into `StateUpdate`s.
 ///
 /// Ends if the connection fails or control goes silent.
@@ -127,6 +130,11 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                 tracing::error!(error = %e, "could not read netmap length");
             })
             .ok()?;
+
+        if msg_len > MAX_MAP_RESPONSE_SIZE {
+            tracing::error!(msg_len, "netmap is too large");
+            return None;
+        }
 
         let mut buf = PacketMut::new(msg_len as usize);
         tracing::trace!(?msg_len, "reading netmap");
@@ -399,5 +407,17 @@ mod test {
         let mut peer = peers[0].clone();
         peer.apply_update(&patch[0]);
         assert_eq!(peer.node_key_expiry, None);
+    }
+
+    #[tokio::test]
+    async fn large_messages_are_refused() {
+        // The rest never arrives, but we don't allocate memory for it or wait.
+        let (ours, mut control) = tokio::io::duplex(16);
+        let length = (256_u32 << 20) + 1;
+        control.write_u32_le(length).await.unwrap();
+
+        let mut updates = core::pin::pin!(map_stream(ours));
+        let next = tokio::time::timeout(core::time::Duration::from_secs(1), updates.next());
+        assert!(next.await.expect("waits for the message").is_none());
     }
 }

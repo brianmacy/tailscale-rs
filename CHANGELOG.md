@@ -40,6 +40,8 @@ Put changes for the upcoming release here!
   ignored. Control refuses tags that the user or auth key may not assign.
 - Fixed (ts_derp): frames from the DERP server that are too short, of an unknown type or about the
   server's health no longer cause a panic or a reconnect.
+- Fixed (ts_runtime, ts_control): no longer panic when control gives the node key or name of a peer to
+  another one, for example when a node is added again. Map responses over 256 MiB are refused.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

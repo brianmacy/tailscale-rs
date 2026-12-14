@@ -395,11 +395,16 @@ impl Endpoint {
     ///
     /// Returns the old [`PeerConfig`] if there was one.
     ///
-    /// # Panics
-    ///
-    /// If the [`NodePublicKey`] in the new [`PeerConfig`] collides with an existing key
-    /// for a different [`PeerId`].
+    /// A [`NodePublicKey`] identifies a peer, so if another one has the key in `cfg`, that one is
+    /// removed.
     pub fn upsert_peer(&mut self, mut cfg: PeerConfig) -> Option<PeerConfig> {
+        if let Some(other) = self.state.ids.get_by_nodekey(&cfg.key)
+            && other != cfg.id
+        {
+            tracing::debug!(peer_id = ?cfg.id, ?other, "another peer had this node key");
+            self.remove_peer(other);
+        }
+
         match self.peers.get_mut(&cfg.id) {
             Some(peer) => {
                 if peer.config.key != cfg.key {
@@ -411,10 +416,7 @@ impl Endpoint {
                 Some(cfg)
             }
             None => {
-                if !self.state.ids.add_peer(cfg.id, &cfg.key) {
-                    panic!("nodekey collision");
-                }
-
+                self.state.ids.add_peer(cfg.id, &cfg.key);
                 self.peers.insert(cfg.id, Peer::from(cfg));
                 None
             }
