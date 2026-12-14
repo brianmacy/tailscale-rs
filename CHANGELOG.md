@@ -13,6 +13,7 @@ Put changes for the upcoming release here!
 - Fixed (ts_runtime, ts_control, ts_derp): notice when control or a DERP server goes silent, and keep
   reconnecting to both after a network loss. Before, a lost DERP connection was never reopened, and a
   dead control connection was never noticed. Creating a device without a network now waits for one.
+- Security (ts_runtime): disco messages from peers whose key has expired are ignored.
 - Fixed (ts_tunnel): ignore repeated and older handshake initiations. Before, a duplicate broke the
   session being set up.
 - Security (ts_tls_util): no longer trust eMudhra's root certificates, whose authority leaked signing

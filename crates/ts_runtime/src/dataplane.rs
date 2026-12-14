@@ -63,8 +63,9 @@ impl DataplaneActor {
 }
 
 impl DataplaneActor {
-    /// Whether the sender of a disco message is a peer: its disco key must belong to one, and if
-    /// the message came through DERP, to the one that DERP reports as the sender.
+    /// Whether the sender of a disco message is a peer: its disco key must belong to one whose key
+    /// has not expired, and if the message came through DERP, to the one that DERP reports as the
+    /// sender.
     fn is_from_peer(&self, sender: &DiscoPublicKey, ep: &DynEndpoint) -> bool {
         let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
         let derp_sender = ep.as_derp();
@@ -74,7 +75,7 @@ impl DataplaneActor {
             .disco_key
             .with(sender, |mut peers| {
                 Iterator::any(&mut peers, |(_, node)| {
-                    derp_sender.is_none_or(|key| node.node_key == key)
+                    !node.expired && derp_sender.is_none_or(|key| node.node_key == key)
                 })
             })
             .unwrap_or(false)
@@ -450,5 +451,43 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         assert_eq!(String::from_utf8_lossy(&LOG.lock().unwrap()), "");
+    }
+
+    fn peer_with_disco_key(id: u8, expired: bool) -> (ts_control::Node, DiscoPublicKey) {
+        let disco = DiscoKeyPair::random().public;
+        let mut node = crate::test_util::node(id);
+        node.disco_key = Some(disco);
+        node.expired = expired;
+        (node, disco)
+    }
+
+    #[tokio::test]
+    async fn disco_is_not_accepted_from_expired_peers() {
+        let env = Env::new(NodeState::generate());
+        let (dataplane, ..) = ts_dataplane::async_tokio::DataPlane::new(env.keys.node_keys.clone());
+        let actor = DataplaneActor {
+            dataplane: Arc::new(dataplane),
+            env: env.clone(),
+        };
+
+        let (valid, valid_key) = peer_with_disco_key(1, false);
+        let (expired, expired_key) = peer_with_disco_key(2, true);
+        {
+            let mut txn = env
+                .kv_store()
+                .begin_transaction(crate::peer_tracker::KV_OWNER);
+            for (id, node) in [(1, &valid), (2, &expired)] {
+                txn.Peers
+                    .indexes()
+                    .stable_id()
+                    .upsert(&node.stable_id, node, || ts_transport::PeerId(id));
+            }
+            txn.commit().unwrap();
+        }
+
+        let ep = DynEndpoint::udp("192.0.2.1:1".parse().unwrap());
+        assert!(actor.is_from_peer(&valid_key, &ep));
+        assert!(!actor.is_from_peer(&expired_key, &ep));
+        assert!(!actor.is_from_peer(&DiscoKeyPair::random().public, &ep));
     }
 }
