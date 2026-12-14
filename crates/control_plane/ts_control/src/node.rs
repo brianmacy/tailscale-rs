@@ -202,6 +202,8 @@ pub struct Node {
     pub node_key: NodePublicKey,
     /// The node key's expiration.
     pub node_key_expiry: Option<Timestamp>,
+    /// Whether the node key has expired. There is no connection to such a node.
+    pub expired: bool,
 
     /// The node's [`MachinePublicKey`], if known.
     pub machine_key: Option<MachinePublicKey>,
@@ -276,7 +278,7 @@ impl Node {
 
         if let Some(node_key_expiry) = update.node_key_expiry {
             tracing::debug!(old=?self.node_key_expiry, new=?node_key_expiry, "updating node key expiry");
-            self.node_key_expiry = Some(node_key_expiry);
+            self.node_key_expiry = if_expires(node_key_expiry);
         }
 
         if let Some(tl_sig) = &update.tailnet_lock_key_signature {
@@ -344,6 +346,13 @@ impl Node {
     }
 }
 
+/// Control may send Go's zero time, the start of the year 1, for a key that doesn't expire.
+fn if_expires(expiry: Timestamp) -> Option<Timestamp> {
+    const GO_ZERO_TIME: Timestamp = Timestamp::constant(-62_135_596_800, 0);
+
+    (expiry != GO_ZERO_TIME).then_some(expiry)
+}
+
 /// Addresses for a node within a tailnet.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TailnetAddress {
@@ -399,7 +408,8 @@ impl From<&ts_control_serde::Node<'_>> for Node {
                 ipv6: value.addresses.1,
             },
             node_key: value.key,
-            node_key_expiry: value.key_expiry,
+            node_key_expiry: value.key_expiry.and_then(if_expires),
+            expired: value.expired,
             machine_key: value.machine,
             disco_key: value.disco_key,
             tailnet_lock_key_signature: value.key_signature.as_ref().map(|s| Vec::<u8>::from(*s)),

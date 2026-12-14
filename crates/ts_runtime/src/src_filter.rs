@@ -41,6 +41,10 @@ impl Message<Arc<PeerState>> for SourceFilterUpdater {
         let mut src_filter = Table::default();
 
         self.env.kv_store().Peers.for_each(KV_OWNER, |id, node| {
+            if node.expired {
+                return;
+            }
+
             for route in node.accepted_routes.iter() {
                 src_filter.insert(route.to_owned(), *id);
             }

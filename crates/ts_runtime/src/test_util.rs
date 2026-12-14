@@ -20,6 +20,7 @@ pub fn node(id: u8) -> Node {
         },
         node_key: ts_keys::NodeKeyPair::random().public,
         node_key_expiry: None,
+        expired: false,
         machine_key: None,
         disco_key: None,
         tailnet_lock_key_signature: None,

@@ -30,6 +30,8 @@ Put changes for the upcoming release here!
 - Security (ts_runtime): disco messages are only accepted from peers, and malformed ones no longer
   stop the answers to pings. Before, anyone who knew our disco key could make us send pings to any
   address.
+- Security (ts_runtime): peers whose key has expired are cut off, also when control doesn't tell us
+  that they expired. `Node::expired` says whether that is so.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

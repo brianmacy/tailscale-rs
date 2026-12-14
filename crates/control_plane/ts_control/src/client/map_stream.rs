@@ -108,6 +108,8 @@ pub struct StateUpdate {
     pub pop_browser_url: Option<Url>,
     /// New dial plan sent by control.
     pub dial_plan: Option<DialPlan>,
+    /// The time according to control.
+    pub control_time: Option<jiff::Timestamp>,
 }
 
 /// Read a stream of netmap responses from `reader`, converting them into `StateUpdate`s.
@@ -229,6 +231,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                         .ok()
                 }),
                 dial_plan: map_response.control_dial_plan.map(Into::into),
+                control_time: map_response.control_time,
             },
             reader,
         ))
@@ -344,5 +347,57 @@ mod test {
         assert_eq!(update.node.as_ref().unwrap().user_id, user.id);
         assert!(!upsert.is_empty());
         assert!(upsert.iter().all(|peer| peer.user_id == user.id));
+    }
+
+    /// A map response as control sends it.
+    fn framed(response: &serde_json::Value) -> Vec<u8> {
+        let json = response.to_string();
+        let len = u32::try_from(json.len()).unwrap();
+        [&len.to_le_bytes(), json.as_bytes()].concat()
+    }
+
+    fn peer(id: i64, expiry: &str, expired: bool) -> serde_json::Value {
+        let mut node: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../ts_control_serde/tests/data/node.json"
+        ))
+        .unwrap();
+        node["ID"] = id.into();
+        node["KeyExpiry"] = expiry.into();
+        node["Expired"] = expired.into();
+        node
+    }
+
+    #[tokio::test]
+    async fn key_expiry() {
+        let never = "0001-01-01T00:00:00Z";
+        let time = "2026-12-14T00:00:00Z";
+        let responses = [
+            serde_json::json!({
+                "ControlTime": time,
+                "Peers": [peer(1, time, false), peer(2, never, false), peer(3, time, true)],
+            }),
+            serde_json::json!({"PeersChangedPatch": [{"NodeID": 1, "KeyExpiry": never}]}),
+        ];
+        let stream = responses.iter().flat_map(framed).collect::<Vec<_>>();
+        let updates = map_stream(&stream[..]).collect::<Vec<_>>().await;
+
+        let time = Some(time.parse().unwrap());
+        assert_eq!(updates[0].control_time, time);
+        let Some(PeerUpdate::Full(peers)) = &updates[0].peer_update else {
+            panic!("no peers");
+        };
+        let expiry = |node: &crate::Node| (node.node_key_expiry, node.expired);
+        assert_eq!(
+            peers.iter().map(expiry).collect::<Vec<_>>(),
+            [(time, false), (None, false), (time, true)]
+        );
+
+        assert_eq!(updates[1].control_time, None);
+        let Some(PeerUpdate::Delta { patch, .. }) = &updates[1].peer_update else {
+            panic!("no patch");
+        };
+        let mut peer = peers[0].clone();
+        peer.apply_update(&patch[0]);
+        assert_eq!(peer.node_key_expiry, None);
     }
 }

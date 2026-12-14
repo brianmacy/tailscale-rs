@@ -41,6 +41,10 @@ impl RouteUpdater {
         let mut routes = PeerRoutesInner::default();
 
         for (id, peer) in peers {
+            if peer.expired {
+                continue;
+            }
+
             let span = tracing::trace_span!(
                 "peer_route_update",
                 peer_key = %peer.node_key,

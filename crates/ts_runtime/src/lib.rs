@@ -21,6 +21,7 @@ mod direct;
 mod disco;
 mod env;
 mod error;
+mod expiry;
 mod kv;
 mod multiderp;
 mod netmon;
