@@ -321,9 +321,9 @@ impl Device {
 
     /// Look up the user that the peer with the given ip acts as.
     ///
-    /// Returns `None` if there is no such peer, if it is tagged (it then acts as its tags, not as
-    /// a user), or if its user is unknown. Use this to decide who is on the other end of a
-    /// connection.
+    /// Returns `None` if there is no such peer, if its key has expired, if it is tagged (it then
+    /// acts as its tags, not as a user), or if its user is unknown. Use this to decide who
+    /// is on the other end of a connection.
     pub async fn user_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<UserProfile>, Error> {
         self.runtime
             .ask(ts_runtime::peer_tracker::UserByTailnetIp { ip })

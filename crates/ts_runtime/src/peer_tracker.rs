@@ -69,6 +69,10 @@ impl PeerTracker {
 
     fn user_by_tailnet_ip_opt(&self, ip: IpAddr) -> Option<&UserProfile> {
         let node = self.peer_by_tailnet_ip_opt(ip)?;
+        if node.expired {
+            return None;
+        }
+
         acting_user(node.user_id, &node.tags, &self.users)
     }
 }
@@ -215,7 +219,8 @@ mod msg_impl {
 
         /// Lookup the user that the peer with the given tailnet IP address acts as.
         ///
-        /// `None` if there is no such peer, if it is tagged, or if its user is unknown.
+        /// `None` if there is no such peer, if its key has expired, if it is tagged, or if its
+        /// user is unknown.
         #[message(ctx)]
         pub fn user_by_tailnet_ip(
             &mut self,
@@ -513,6 +518,7 @@ mod tests {
     struct Us {
         env: Env,
         dataplane: ActorRef<DataplaneActor>,
+        tracker: ActorRef<PeerTracker>,
         accepted: watch::Receiver<Vec<bool>>,
         sent: watch::Receiver<Vec<bool>>,
         keys: [NodePublicKey; 3],
@@ -544,11 +550,13 @@ mod tests {
             SourceFilterUpdater::spawn(env.clone())
                 .wait_for_startup()
                 .await;
-            PeerTracker::spawn(env.clone()).wait_for_startup().await;
+            let tracker = PeerTracker::spawn(env.clone());
+            tracker.wait_for_startup().await;
 
             Self {
                 env,
                 dataplane,
+                tracker,
                 accepted,
                 sent,
                 keys: [1, 2, 3].map(|_| NodeKeyPair::random().public),
@@ -575,7 +583,7 @@ mod tests {
                     pop_browser_url: None,
                     dial_plan: None,
                     control_time,
-                    user_profiles: vec![],
+                    user_profiles: vec![user(1)],
                 }))
                 .await
                 .unwrap();
@@ -586,6 +594,11 @@ mod tests {
             let wait = async {
                 self.accepted.wait_for(|x| x == &expected).await.unwrap();
                 self.sent.wait_for(|x| x == &expected).await.unwrap();
+                for (id, expected) in (1..).zip(expected) {
+                    let ip = address(id);
+                    let user = self.tracker.ask(UserByTailnetIp { ip }).await.unwrap();
+                    assert_eq!(user.is_some(), expected, "user of {ip}");
+                }
                 for (key, expected) in self.keys.into_iter().zip(expected) {
                     while self.dataplane.ask(HasWireguardPeer { key }).await.unwrap() != expected {
                         tokio::time::sleep(Duration::from_millis(1)).await;

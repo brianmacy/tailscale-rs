@@ -31,7 +31,8 @@ Put changes for the upcoming release here!
   stop the answers to pings. Before, anyone who knew our disco key could make us send pings to any
   address.
 - Security (ts_runtime): peers whose key has expired are cut off, also when control doesn't tell us
-  that they expired. `Node::expired` says whether that is so.
+  that they expired. `Node::expired` says whether that is so, and
+  `Device::user_by_tailnet_ip` returns no user for them.
 - Fixed (ts_runtime, ts_tunnel): packets that anyone can send, such as ones that can't be decrypted,
   are no longer logged as errors or with their content, which could fill up the log.
 - Fixed (ts_tunnel): accept packets that arrive up to 8128 packets late, as wireguard-go does, instead
