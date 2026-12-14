@@ -25,6 +25,8 @@ Put changes for the upcoming release here!
   address, as in wireguard-go.
 - Fixed (ts_runtime, ts_tunnel): repeated post-quantum handshakes are also sent through DERP, as in the
   Go client. They are larger than other packets, so that some direct paths can't deliver them.
+- Fixed (ts_runtime): a direct path to a peer that stops working is given up after 6.5 seconds, and
+  traffic goes through DERP again. Before, it was used until another direct path was found.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

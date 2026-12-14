@@ -20,11 +20,16 @@
 //! (`PROBE_PERIOD`). After each interval, the in-flight state is wiped and a new set of
 //! `CallMeMaybe` and `Ping` messages go out; hence, if pongs take more time than the interval to
 //! come back, the [`PeerPd`] will never record them.
+//!
+//! The best path is only trusted for a while after the last pong that arrived over it
+//! (`TRUST_DURATION`), and pinged more often than others to keep that up (`HEARTBEAT_INTERVAL`).
+//! When the trust runs out, the path is withdrawn, so that traffic goes through DERP again until
+//! another one is found.
 
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use kameo::{
@@ -33,9 +38,9 @@ use kameo::{
     message::{Context, Message},
     supervision::RestartPolicy,
 };
-use kameo_actors::scheduler::SetInterval;
+use kameo_actors::scheduler::{SetInterval, SetTimeout};
 use smol_str::SmolStr;
-use tokio::time::MissedTickBehavior;
+use tokio::time::{Instant, MissedTickBehavior};
 use ts_dataplane::async_tokio::ActivePeers;
 use ts_disco_protocol::{CallMeMaybe, Ping, Pong};
 use ts_keys::DiscoPublicKey;
@@ -165,6 +170,12 @@ type TxId = [u8; 12];
 
 const PROBE_PERIOD: Duration = Duration::from_millis(5_000);
 
+/// How often the best path is pinged, in addition to the probes. As in Go (`heartbeatInterval`).
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(3_000);
+
+/// How long the best path is used without a pong over it. As in Go (`trustUDPAddrDuration`).
+const TRUST_DURATION: Duration = Duration::from_millis(6_500);
+
 /// Duration after which peers' "seen endpoints" are cleaned up if they haven't sent traffic.
 const SEEN_ENDPOINTS_TIMEOUT: Duration = Duration::from_millis(30_000);
 
@@ -177,7 +188,16 @@ enum ProbeState {
         latency: Duration,
         /// The transport used to perform this probe.
         transport: UnderlayTransportId,
+        /// When the pong arrived.
+        at: Instant,
     },
+}
+
+/// The path that we have published for a peer.
+struct Best {
+    transport: UnderlayTransportId,
+    ep: DynEndpoint,
+    trusted_until: Instant,
 }
 
 /// Single-peer path discovery agent.
@@ -209,9 +229,10 @@ struct PeerPd {
     /// It is expected that we may get incoming pong traffic from endpoints not in this map, e.g.
     /// from timed out probes.
     tx_lookup: HashMap<TxId, DynEndpoint>,
-    /// Map holding the previous probe latencies for each endpoint (i.e. from the last probe
-    /// generation). This is used to decide a latency while the next probe is in-flight.
-    previous_probe_latencies: HashMap<(UnderlayTransportId, DynEndpoint), Duration>,
+    /// The path in use, if there is one.
+    best: Option<Best>,
+    /// Heartbeats that were sent over the best path, and when.
+    heartbeats: HashMap<TxId, Instant>,
 
     this_node_endpoints: Arc<[ts_control::Endpoint]>,
 
@@ -247,6 +268,72 @@ impl PeerPd {
         smol_str::format_smolstr!("peerpd_{}", peer_id.0)
     }
 
+    /// Publishes the fastest path that the last probes found. If they found none, the one before
+    /// stays until its trust runs out.
+    async fn choose_best(&mut self) {
+        let fastest = self
+            .current_probes
+            .drain()
+            .filter_map(|(ep, state)| {
+                let ProbeState::Success {
+                    latency,
+                    transport,
+                    at,
+                } = state
+                else {
+                    tracing::trace!(?ep, "probe did not succeed before next start_probe");
+                    return None;
+                };
+
+                tracing::trace!(?ep, ?latency, "valid latency");
+                Some((latency, transport, ep, at))
+            })
+            .min_by_key(|&(latency, ..)| latency);
+
+        let Some((_, transport, ep, at)) = fastest else {
+            return;
+        };
+
+        let mut trusted_until = at + TRUST_DURATION;
+        if let Some(old) = &self.best
+            && (old.transport, &old.ep) == (transport, &ep)
+        {
+            trusted_until = trusted_until.max(old.trusted_until);
+        } else {
+            self.heartbeats.clear();
+        }
+
+        self.best = Some(Best {
+            transport,
+            ep,
+            trusted_until,
+        });
+        self.publish_best().await;
+    }
+
+    async fn publish_best(&self) {
+        let best = self.best.as_ref();
+        self.env
+            .publish_noretain(PeerBestPath {
+                peer: self.peer_id,
+                ep: best.map(|best| (best.transport, best.ep.clone())),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Withdraws the best path if its trust has run out.
+    async fn check_trust(&mut self) {
+        let now = Instant::now();
+        let Some(best) = self.best.take_if(|best| now >= best.trusted_until) else {
+            return;
+        };
+
+        tracing::debug!(peer_id = ?self.peer_id, ep = ?best.ep, "no pongs over the best path, giving it up");
+        self.heartbeats.clear();
+        self.publish_best().await;
+    }
+
     async fn start_probes(&mut self) {
         let Some(disco_key) = self.disco_key else {
             tracing::trace!("no disco key known for peer, can't send pings");
@@ -266,35 +353,7 @@ impl PeerPd {
         self.started_probing = true;
 
         self.tx_lookup.clear();
-        self.previous_probe_latencies.clear();
-
-        let latencies_was_empty = self.previous_probe_latencies.is_empty();
-
-        for (ep, state) in self.current_probes.drain() {
-            let ProbeState::Success { latency, transport } = state else {
-                tracing::trace!(?ep, "probe did not succeed before next start_probe");
-                continue;
-            };
-
-            tracing::trace!(?ep, ?latency, "valid latency");
-            self.previous_probe_latencies
-                .insert((transport, ep), latency);
-        }
-
-        if latencies_was_empty != self.previous_probe_latencies.is_empty() {
-            let best = self
-                .previous_probe_latencies
-                .iter()
-                .min_by_key(|&(_, dur)| dur);
-
-            self.env
-                .publish_noretain(PeerBestPath {
-                    peer: self.peer_id,
-                    ep: best.map(|((transport, ep), _latency)| (*transport, ep.clone())),
-                })
-                .await
-                .unwrap();
-        }
+        self.choose_best().await;
 
         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
         // already filtered at reception-time by Endpoint::is_disco_coordinator.
@@ -335,26 +394,23 @@ impl PeerPd {
                 continue;
             }
 
-            Self::send_disco_ping(
-                &self.env,
+            let tx_id = Self::send_disco_ping(&self.env, ep.clone(), disco_key).await;
+
+            self.current_probes.insert(
                 ep.clone(),
-                disco_key,
-                &mut self.current_probes,
-                &mut self.tx_lookup,
-            )
-            .await;
+                ProbeState::InFlight {
+                    sent: Instant::now(),
+                    transaction: tx_id,
+                },
+            );
+            self.tx_lookup.insert(tx_id, ep.clone());
         }
     }
 
+    /// Sends a ping and returns its transaction id.
     // this is an associated fn because we need to do a partial reborrow through self
     #[tracing::instrument(skip_all, fields(?ep, %disco_key, tx_id = tracing::field::Empty))]
-    async fn send_disco_ping(
-        env: &Env,
-        ep: DynEndpoint,
-        disco_key: DiscoPublicKey,
-        probe_state: &mut HashMap<DynEndpoint, ProbeState>,
-        tx_lookup: &mut HashMap<TxId, DynEndpoint>,
-    ) {
+    async fn send_disco_ping(env: &Env, ep: DynEndpoint, disco_key: DiscoPublicKey) -> TxId {
         // TODO(npry): this currently makes the implicit, awkward, and not-generally-correct
         //   assumption that at most one underlay transport id can carry traffic of a given endpoint
         //   type. this isn't a problem currently because derp (the transport that can currently
@@ -380,23 +436,13 @@ impl PeerPd {
             },
         );
 
-        env.publish_noretain(SendDisco {
-            ep: ep.clone(),
-            buf: ping_buf,
-        })
-        .await
-        .unwrap();
-
-        probe_state.insert(
-            ep.clone(),
-            ProbeState::InFlight {
-                sent: Instant::now(),
-                transaction: tx_id,
-            },
-        );
-        tx_lookup.insert(tx_id, ep);
+        env.publish_noretain(SendDisco { ep, buf: ping_buf })
+            .await
+            .unwrap();
 
         tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&tx_id)), "sent disco ping");
+
+        tx_id
     }
 
     fn gc_seen_endpoints(&mut self) {
@@ -413,6 +459,13 @@ impl PeerPd {
 /// Periodic maintenance message triggering probes.
 #[derive(Clone, Copy)]
 struct ScheduleProbe;
+
+/// Periodic maintenance message that pings the best path.
+#[derive(Clone, Copy)]
+struct Heartbeat;
+
+/// The trust in the best path may have run out.
+struct CheckTrust;
 
 impl kameo::Actor for PeerPd {
     type Args = (Env, PeerId);
@@ -434,6 +487,13 @@ impl kameo::Actor for PeerPd {
             )
             .send()
             .await?;
+        env.scheduler
+            .ask(
+                SetInterval::new(slf.downgrade(), HEARTBEAT_INTERVAL, Heartbeat)
+                    .set_missed_tick_behaviour(MissedTickBehavior::Skip),
+            )
+            .send()
+            .await?;
 
         env.register(Some(Self::actor_name(peer_id)), &slf).await?;
 
@@ -441,7 +501,8 @@ impl kameo::Actor for PeerPd {
             env,
             peer_id,
             started_probing: false,
-            previous_probe_latencies: Default::default(),
+            best: None,
+            heartbeats: Default::default(),
             this_node_endpoints: Default::default(),
             disco_key: Default::default(),
             tx_lookup: Default::default(),
@@ -460,6 +521,48 @@ impl Message<ScheduleProbe> for PeerPd {
     async fn handle(&mut self, _: ScheduleProbe, _: &mut Context<Self, Self::Reply>) {
         self.gc_seen_endpoints();
         self.start_probes().await;
+    }
+}
+
+impl Message<Heartbeat> for PeerPd {
+    type Reply = ();
+
+    async fn handle(&mut self, _: Heartbeat, ctx: &mut Context<Self, Self::Reply>) {
+        self.check_trust().await;
+
+        let (Some(best), Some(disco_key)) = (&self.best, self.disco_key) else {
+            return;
+        };
+
+        let tx_id = Self::send_disco_ping(&self.env, best.ep.clone(), disco_key).await;
+        let now = Instant::now();
+        self.heartbeats
+            .retain(|_, &mut sent| now - sent < TRUST_DURATION);
+        self.heartbeats.insert(tx_id, now);
+
+        // Pongs are missing, so the trust may run out before the next heartbeat.
+        let left = best.trusted_until - now;
+        if left < HEARTBEAT_INTERVAL
+            && let Err(e) = self
+                .env
+                .scheduler
+                .tell(SetTimeout::new(
+                    ctx.actor_ref().downgrade(),
+                    left,
+                    CheckTrust,
+                ))
+                .await
+        {
+            tracing::error!(error = %e, "scheduling a check of the best path");
+        }
+    }
+}
+
+impl Message<CheckTrust> for PeerPd {
+    type Reply = ();
+
+    async fn handle(&mut self, _: CheckTrust, _: &mut Context<Self, Self::Reply>) {
+        self.check_trust().await;
     }
 }
 
@@ -567,6 +670,15 @@ impl Message<IncomingDiscoMsg> for PeerPd {
 
         tracing::trace!("got pong");
 
+        let now = Instant::now();
+
+        if self.heartbeats.remove(&pong.tx_id).is_some() {
+            if let Some(best) = &mut self.best {
+                best.trusted_until = now + TRUST_DURATION;
+            }
+            return;
+        }
+
         let Some(ep) = self.tx_lookup.remove(&pong.tx_id) else {
             tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&pong.tx_id)), "no pong known with this tx id");
             return;
@@ -583,12 +695,181 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             return;
         };
 
-        let elapsed = Instant::now() - *sent;
+        let elapsed = now - *sent;
         tracing::trace!(rtt = ?elapsed, endpoint = ?ep, peer_id = %self.peer_id, "measured latency");
 
         *entry = ProbeState::Success {
             latency: elapsed,
             transport: msg.transport,
+            at: now,
         };
+
+        if let Some(best) = &mut self.best
+            && (best.transport, &best.ep) == (msg.transport, &ep)
+        {
+            best.trusted_until = now + TRUST_DURATION;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use tokio::sync::watch;
+    use ts_control::{Endpoint, EndpointType};
+    use ts_disco_protocol::Packet;
+    use ts_keys::{DiscoKeyPair, NodeState};
+
+    use super::*;
+    use crate::test_util;
+
+    const PEER: PeerId = PeerId(1);
+    const TRANSPORT: UnderlayTransportId = UnderlayTransportId(7);
+
+    /// The peer, which only speaks disco, and what we think is the best path to it.
+    struct Peer {
+        env: Env,
+        keys: DiscoKeyPair,
+        /// Whether pings reach it, and its pongs us.
+        reachable: watch::Receiver<bool>,
+        path: watch::Sender<Option<DynEndpoint>>,
+    }
+
+    impl kameo::Actor for Peer {
+        type Args = Self;
+        type Error = Error;
+
+        async fn on_start(peer: Self, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+            peer.env.subscribe::<SendDisco>(&slf).await?;
+            peer.env.subscribe::<BestPaths>(&slf).await?;
+            Ok(peer)
+        }
+    }
+
+    impl Message<SendDisco> for Peer {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: SendDisco, _: &mut Context<Self, Self::Reply>) {
+            if !*self.reachable.borrow() {
+                return;
+            }
+
+            let mut ping = msg.buf.to_vec();
+            let ping = Packet::from_encrypted_bytes_mut(&mut ping).unwrap();
+            let ping = ping.decrypt_in_place(&self.keys.private).unwrap();
+            let Some(ping) = ping.as_msg::<Ping>() else {
+                return;
+            };
+
+            let us = &self.env.keys.disco_keys;
+            let pong = Disco::mk_pkt::<Pong>(Pong::size(), &self.keys, &us.public, |pong| {
+                pong.tx_id = ping.tx_id;
+            });
+            let mut pong = ts_packet::PacketMut::from(&pong[..]);
+            Packet::from_encrypted_bytes_mut(pong.as_mut())
+                .unwrap()
+                .decrypt_in_place(&us.private)
+                .unwrap();
+            let packet = yoke::Yoke::try_attach_to_cart(pong.freeze(), |buf| {
+                // SAFETY: it has just been decrypted.
+                unsafe { Packet::from_bytes_unchecked(buf) }
+            })
+            .unwrap();
+
+            self.env
+                .publish_noretain(IncomingDiscoMsg {
+                    transport: TRANSPORT,
+                    sender: msg.ep,
+                    packet,
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    impl Message<BestPaths> for Peer {
+        type Reply = ();
+
+        async fn handle(&mut self, paths: BestPaths, _: &mut Context<Self, Self::Reply>) {
+            self.path
+                .send_replace(paths.0.get(&PEER).map(|(_, ep)| ep.clone()));
+        }
+    }
+
+    /// Starts discovery of a path to one active peer.
+    async fn start() -> (watch::Sender<bool>, watch::Receiver<Option<DynEndpoint>>) {
+        let env = Env::new(NodeState::generate());
+        let keys = DiscoKeyPair::random();
+        let (reachable, reachable_rx) = watch::channel(true);
+        let (path_tx, path) = watch::channel(None);
+        Peer::spawn(Peer {
+            env: env.clone(),
+            keys: keys.clone(),
+            reachable: reachable_rx,
+            path: path_tx,
+        })
+        .wait_for_startup()
+        .await;
+        PathDiscoverer::spawn(env.clone()).wait_for_startup().await;
+
+        let address: SocketAddr = "192.0.2.1:41641".parse().unwrap();
+        let mut txn = env
+            .kv_store()
+            .begin_transaction(crate::peer_tracker::KV_OWNER);
+        let mut node = test_util::node(1);
+        node.disco_key = Some(keys.public);
+        node.underlay_addresses = vec![address];
+        txn.Peers.insert(PEER, node);
+        txn.commit().unwrap();
+
+        env.publish(Arc::new(PeerState::default())).await.unwrap();
+        env.publish(NewEndpoints(Arc::new([Endpoint {
+            endpoint: address,
+            ty: EndpointType::Local,
+        }])))
+        .await
+        .unwrap();
+        env.publish::<ActivePeers>(Arc::new([PEER].into()))
+            .await
+            .unwrap();
+
+        (reachable, path)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dead_path_is_given_up() {
+        let (reachable, mut path) = start().await;
+        let long = Duration::from_secs(60);
+
+        let found = tokio::time::timeout(long, path.wait_for(Option::is_some)).await;
+        assert!(found.expect("no path found").is_ok());
+
+        reachable.send_replace(false);
+        let dead = Instant::now();
+        let given_up = tokio::time::timeout(long, path.wait_for(Option::is_none)).await;
+        assert!(given_up.expect("still using the dead path").is_ok());
+        assert!(dead.elapsed() <= TRUST_DURATION, "{:?}", dead.elapsed());
+
+        reachable.send_replace(true);
+        let found = tokio::time::timeout(long, path.wait_for(Option::is_some)).await;
+        assert!(found.expect("path not found again").is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_loss_does_not_change_the_path() {
+        let (reachable, mut path) = start().await;
+        path.wait_for(Option::is_some).await.unwrap();
+        path.mark_unchanged();
+
+        for _ in 0..20 {
+            // Long enough to lose a heartbeat, and often a probe too.
+            reachable.send_replace(false);
+            tokio::time::sleep(HEARTBEAT_INTERVAL).await;
+            reachable.send_replace(true);
+            tokio::time::sleep(HEARTBEAT_INTERVAL * 2).await;
+            assert!(path.borrow().is_some());
+        }
+        assert!(!path.has_changed().unwrap(), "the path was given up");
     }
 }
