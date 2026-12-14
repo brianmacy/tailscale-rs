@@ -669,6 +669,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn early_questions_get_no_expired_user() {
+        let us = Us::start().await;
+        let hour = SignedDuration::from_hours(1);
+
+        // Asked before we know any peer.
+        let [valid, expired] = [1, 2].map(|id| {
+            let tracker = us.tracker.clone();
+            let ip = address(id);
+            tokio::spawn(async move { tracker.ask(UserByTailnetIp { ip }).await.unwrap() })
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let peers = vec![us.node(1, None), us.node(2, Some(Timestamp::now() - hour))];
+        us.update(None, Some(PeerUpdate::Full(peers))).await;
+        assert!(valid.await.unwrap().is_some());
+        assert!(expired.await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn a_peer_expires_without_an_update() {
         let mut us = Us::start().await;
         let soon = Timestamp::now() + SignedDuration::from_millis(500);
