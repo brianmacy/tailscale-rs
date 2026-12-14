@@ -1,3 +1,5 @@
+use alloc::borrow::Cow;
+
 use jiff::Timestamp;
 use serde::Deserialize;
 use url::Url;
@@ -20,15 +22,15 @@ pub struct Login<'a> {
     pub id: LoginId,
     /// A string representation of the IdP itself, e.g. "google", "github", "okta_foo", etc.
     #[serde(borrow)]
-    pub provider: &'a str,
+    pub provider: Cow<'a, str>,
     /// An email address or "email-ish" string (e.g. "alice@github") associated with this Tailscale
     /// user, according to the IdP.
     #[serde(borrow)]
-    pub login_name: &'a str,
+    pub login_name: Cow<'a, str>,
     /// If populated, the display name of this Tailscale user, according to the IdP. Can be
     /// overridden by a value in the [`User::display_name`] field.
     #[serde(borrow, default)]
-    pub display_name: Option<&'a str>,
+    pub display_name: Option<Cow<'a, str>>,
     /// If populated, a URL to a profile picture representing this Tailscale user, according to the
     /// IdP. Can be overridden by a value in the [`User::profile_pic_url`] field.
     #[serde(
@@ -55,7 +57,7 @@ pub struct User<'a> {
     /// If populated, the display name of this Tailscale user. Overrides the value in any IdP-
     /// provided [`Login::display_name`] field.
     #[serde(borrow, default)]
-    pub display_name: Option<&'a str>,
+    pub display_name: Option<Cow<'a, str>>,
     /// If populated, a URL to a profile picture representing this Tailscale user. Overrides the
     /// IdP-provided value in any [`Login::profile_pic_url`] field.
     #[serde(
