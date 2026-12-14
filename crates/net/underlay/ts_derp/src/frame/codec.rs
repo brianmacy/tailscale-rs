@@ -2,7 +2,7 @@ use bytes::{Buf, BufMut, BytesMut};
 use ts_util::fmt::{AsHexExt, HexCase};
 use zerocopy::{FromBytes, IntoBytes};
 
-use crate::frame::{Header, RawFrame, RawHeader};
+use crate::frame::{Error, Header, RawFrame, RawHeader};
 
 /// Implements [`tokio_util::codec::Encoder`] and [`tokio_util::codec::Decoder`] for
 /// the derp protocol.
@@ -56,44 +56,39 @@ impl tokio_util::codec::Decoder for Codec {
 
     #[tracing::instrument(skip_all, fields(src_len = src.len(), src_cap = src.capacity()), err, level = "trace")]
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        if src.len() < Header::LEN_BYTES {
-            return Ok(None);
+        loop {
+            let Ok((&header, rest)) = RawHeader::ref_from_prefix(src) else {
+                return Ok(None);
+            };
+            let header_len = src.len() - rest.len();
+
+            let parsed = match Header::try_from(&header) {
+                Ok(parsed) => Some(parsed),
+                // Like Go, skip it: newer servers may send types that we don't know.
+                Err(Error::InvalidFrameType(_)) => None,
+                Err(e) => return Err(std::io::Error::other(e)),
+            };
+
+            let full_packet_len = header_len + header.len();
+
+            tracing::trace!(header_len, full_packet_len, orig_len = src.len(), ?header);
+
+            if full_packet_len > src.len() {
+                tracing::trace!("incomplete packet, bail out");
+                return Ok(None);
+            }
+
+            src.advance(header_len);
+            let payload = src.split_to(header.len());
+
+            let Some(header) = parsed else {
+                continue;
+            };
+
+            return Ok(Some(yoke::Yoke::attach_to_cart(
+                payload.to_vec(),
+                move |raw_body| RawFrame { header, raw_body },
+            )));
         }
-
-        let (header, post_header_len) = {
-            let (header, rest) = RawHeader::ref_from_prefix(src).map_err(|e| {
-                tracing::error!(err = %e);
-                std::io::Error::other("invalid raw header")
-            })?;
-
-            let header: Header = header.try_into().map_err(std::io::Error::other)?;
-            (header, rest.len())
-        };
-
-        let header_len = src.len() - post_header_len;
-        let full_packet_len = header_len + header.len() as usize;
-
-        tracing::trace!(
-            header_len,
-            post_header_len,
-            full_packet_len,
-            orig_len = src.len(),
-            ?header
-        );
-
-        if full_packet_len > src.len() {
-            tracing::trace!("incomplete packet, bail out");
-            return Ok(None);
-        }
-
-        src.advance(header_len);
-        let payload = src.split_to(header.len() as _);
-
-        let ret = yoke::Yoke::attach_to_cart(payload.to_vec(), move |raw_body| RawFrame {
-            header,
-            raw_body,
-        });
-
-        Ok(Some(ret))
     }
 }

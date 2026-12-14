@@ -21,10 +21,6 @@ pub enum Error {
     #[error("unsupported DERP protocol version {0}, only supported version is {1}")]
     UnsupportedProtocolVersion(usize, usize),
 
-    /// Received an unknown frame type.
-    #[error("received unexpected DERP frame type '{0}'")]
-    UnexpectedRecvFrameType(crate::frame::FrameType),
-
     /// Error in HTTP connection.
     #[error("http error")]
     Http,
