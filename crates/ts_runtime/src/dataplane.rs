@@ -328,7 +328,15 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                         node.node_key,
                         [0u8; 32],
                     );
-                    config.hybrid = node.uses_hybrid_handshakes();
+                    let hybrid = node.uses_hybrid_handshakes();
+                    if self.env.require_post_quantum && !hybrid {
+                        tracing::warn!(
+                            peer = %node.hostname,
+                            "can't connect to this peer, it has no post-quantum handshakes"
+                        );
+                    }
+                    // The tunnel refuses the other handshake, so this can't be downgraded.
+                    config.hybrid = hybrid || self.env.require_post_quantum;
                     wg.upsert_peer(config);
                 });
             }

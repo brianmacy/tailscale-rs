@@ -12,6 +12,7 @@ Put changes for the upcoming release here!
   in a future release.
 - Added (all): the hybrid post-quantum WireGuard handshake, as in version 1.106 of the Go client. It
   is used with every peer that supports it.
+- Added (Rust API): `Config::require_post_quantum` refuses peers that don't support it.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

@@ -48,6 +48,15 @@ pub struct Config {
     ///
     /// [KB article on ephemeral nodes]: https://tailscale.com/docs/features/ephemeral-nodes
     pub ephemeral: bool,
+
+    /// Whether to refuse peers that don't support the hybrid post-quantum handshake.
+    ///
+    /// This node then neither sends nor accepts the classical WireGuard handshake, whatever the
+    /// control server says about a peer. Peers with a client older than version 1.106, or for which
+    /// the tailnet's policy turns hybrid handshakes off, can't connect.
+    ///
+    /// It doesn't cover the connections to the control and DERP servers.
+    pub require_post_quantum: bool,
 }
 
 impl Config {
@@ -182,6 +191,7 @@ impl Default for Config {
             requested_hostname: None,
             requested_tags: vec![],
             ephemeral: false,
+            require_post_quantum: false,
         }
     }
 }

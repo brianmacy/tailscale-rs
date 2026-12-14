@@ -27,18 +27,21 @@ pub struct Env {
     pub registry: ActorRef<Registry>,
 
     pub keys: Arc<ts_keys::NodeState>,
+    /// Whether to refuse peers that don't support the hybrid post-quantum handshake.
+    pub require_post_quantum: bool,
 
     notifier: ts_kv_store_kameo::Notifier<kv::KvStore>,
 }
 
 impl Env {
-    pub fn new(keys: ts_keys::NodeState) -> Self {
+    pub fn new(keys: ts_keys::NodeState, require_post_quantum: bool) -> Self {
         let notifier = ts_kv_store_kameo::Notifier::new();
         Self {
             bus: RetainedBus::spawn_default(),
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
+            require_post_quantum,
             notifier,
         }
     }
