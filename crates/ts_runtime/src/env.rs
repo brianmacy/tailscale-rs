@@ -194,14 +194,12 @@ impl Env {
 
             match result {
                 Ok(x) => return Ok(x),
-                Err(e) => match e.unwrap_err() {
-                    SendError::ActorNotRunning(m) if wait => {
-                        msg = m;
-                    }
-                    e => {
-                        return Err(e).with_actor_info(&self.registry);
-                    }
-                },
+                Err(SendError::HandlerError(SendError::ActorNotRunning(m))) if wait => msg = m,
+                Err(SendError::HandlerError(e)) => {
+                    return Err(e).with_actor_info(&self.registry);
+                }
+                // The registry itself has stopped, for example because the runtime shuts down.
+                Err(e) => return Err(e).with_actor_info(&self.registry),
             }
 
             tracing::trace!("in ask: actor not available, wait until register");
@@ -277,3 +275,31 @@ pub type RegForwarded<A, M> = ForwardedReply<
     Forward<A, M>,
     DelegatedReply<registry::ForwardResult<M, <A as Message<M>>::Reply>>,
 >;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(kameo::Actor)]
+    struct Target;
+
+    impl Message<u32> for Target {
+        type Reply = u32;
+
+        async fn handle(&mut self, number: u32, _: &mut Context<Self, u32>) -> u32 {
+            number
+        }
+    }
+
+    #[tokio::test]
+    async fn ask_reports_a_stopped_registry() {
+        let env = Env::new(ts_keys::NodeState::generate());
+        env.registry.kill();
+        env.registry.wait_for_shutdown().await;
+
+        for wait in [false, true] {
+            let error = env.ask::<Target, _>(None, 1_u32, wait).await.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::ActorGone);
+        }
+    }
+}
