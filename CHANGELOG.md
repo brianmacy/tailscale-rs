@@ -19,6 +19,8 @@ Put changes for the upcoming release here!
 - Fixed (ts_control, ts_runtime, tailscale): a registration that control refuses is reported with the
   message it gave (`Error::RegistrationRejected`), or as `Error::NodeKeyExpired`. Before, every
   failure showed as "auth key rejected". **Breaking** (Rust API): `Error` is no longer `Copy`.
+- Security (ts_control): the auth key is no longer written to the log (at trace level, in debug
+  builds) with the registration request.
 - Fixed (ts_tunnel): ignore repeated and older handshake initiations. Before, a duplicate broke the
   session being set up.
 - Security (ts_tls_util): no longer trust eMudhra's root certificates, whose authority leaked signing
