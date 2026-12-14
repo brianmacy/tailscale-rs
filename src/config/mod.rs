@@ -324,18 +324,56 @@ async fn read_file(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
     Ok(contents)
 }
 
+/// Write the file so that a crash leaves either the old or the new contents, never a torn file:
+/// write a temporary file in the same folder, sync it, and rename it over the target. This is what
+/// `atomicfile.WriteFile` in the Go client does.
 async fn try_write(
     path: impl AsRef<Path>,
     value: &impl serde::Serialize,
 ) -> Result<(), crate::Error> {
+    let path = path.as_ref();
+
+    let contents = serde_json::to_vec(value).map_err(|e| {
+        tracing::error!(error = %e, "serializing key state");
+        crate::Error::KeyFileWrite
+    })?;
+
+    let tmp_path = tmp_path_for(path).ok_or_else(|| {
+        tracing::error!("key file path has no file name");
+        crate::Error::KeyFileWrite
+    })?;
+
+    let result = write_and_rename(&tmp_path, path, &contents).await;
+    if let Err(e) = &result {
+        tracing::error!(error = %e, "saving key state");
+        // The temporary file may not exist yet, and the error that matters is the one above.
+        if let Err(e) = tokio::fs::remove_file(&tmp_path).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(error = %e, tmp_path = %tmp_path.display(), "removing temporary key file");
+        }
+    }
+
+    result.map_err(|_| crate::Error::KeyFileWrite)
+}
+
+/// A name for the temporary file next to `path`, which no other process is likely to use.
+fn tmp_path_for(path: &Path) -> Option<std::path::PathBuf> {
+    let mut name = path.file_name()?.to_os_string();
+    name.push(format!(".{:016x}.tmp", rand::random::<u64>()));
+    Some(path.with_file_name(name))
+}
+
+async fn write_and_rename(tmp_path: &Path, path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
 
     cfg_if::cfg_if! {
         if #[cfg(windows)] {
-            let f = windows::open_for_write(path);
+            let f = windows::open_for_write(tmp_path);
         } else {
             let mut opts = tokio::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            // The name is new, so there is no old file whose mode could be kept.
+            opts.write(true).create_new(true);
 
             #[cfg(unix)]
             {
@@ -349,26 +387,17 @@ async fn try_write(
                 );
             }
 
-            let f = opts.open(path.as_ref()).await;
+            let f = opts.open(tmp_path).await;
         }
     }
 
-    let mut f = f.map_err(|e| {
-        tracing::error!(error = %e, "opening key file for write");
-        crate::Error::KeyFileWrite
-    })?;
+    let mut f = f?;
+    f.write_all(contents).await?;
+    f.sync_all().await?;
+    // Windows can't rename a file that is still open.
+    drop(f);
 
-    let contents = serde_json::to_vec(value).map_err(|e| {
-        tracing::error!(error = %e, "serializing key state");
-        crate::Error::KeyFileWrite
-    })?;
-
-    f.write_all(&contents).await.map_err(|e| {
-        tracing::error!(error = %e, "saving key state");
-        crate::Error::KeyFileWrite
-    })?;
-
-    Ok(())
+    tokio::fs::rename(tmp_path, path).await
 }
 
 #[cfg(test)]
@@ -402,5 +431,81 @@ mod test {
             loaded.key_state.network_lock_key.as_bytes(),
             state.key_state.network_lock_key.as_bytes()
         );
+    }
+
+    fn dir_entries(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn write_replaces_the_file_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+
+        try_write(&path, &KeyFile::default()).await.unwrap();
+        let first = std::fs::read(&path).unwrap();
+        let second_state = KeyFile::default();
+        try_write(&path, &second_state).await.unwrap();
+
+        assert_eq!(dir_entries(dir.path()), ["keys.json"]);
+        assert_ne!(std::fs::read(&path).unwrap(), first);
+        let loaded = load_or_init::<KeyFile>(&path, BadFormatBehavior::Error)
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded.key_state.node_key.as_bytes(),
+            second_state.key_state.node_key.as_bytes()
+        );
+    }
+
+    /// Writing must not modify the old file in place: that is what leaves a torn file when the
+    /// process dies in the middle.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_does_not_touch_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+
+        try_write(&path, &KeyFile::default()).await.unwrap();
+        let old_contents = std::fs::read(&path).unwrap();
+        let mut old_file = std::fs::File::open(&path).unwrap();
+
+        try_write(&path, &KeyFile::default()).await.unwrap();
+
+        let mut still_read = vec![];
+        std::io::Read::read_to_end(&mut old_file, &mut still_read).unwrap();
+        assert_eq!(still_read, old_contents);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn written_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+        try_write(&path, &KeyFile::default()).await.unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn failed_write_keeps_the_old_file_and_removes_the_temporary_one() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory can't be replaced by a file, so the rename fails.
+        let path = dir.path().join("keys.json");
+        std::fs::create_dir(&path).unwrap();
+
+        let result = try_write(&path, &KeyFile::default()).await;
+
+        assert_eq!(result, Err(crate::Error::KeyFileWrite));
+        assert_eq!(dir_entries(dir.path()), ["keys.json"]);
+        assert!(path.is_dir());
     }
 }
