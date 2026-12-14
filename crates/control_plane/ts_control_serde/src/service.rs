@@ -1,11 +1,12 @@
 use alloc::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 /// The protocol that a running service uses to communicate. Most services use the
 /// [`ServiceProto::Tcp`] or [`ServiceProto::Udp`] values.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum ServiceProto {
+pub enum ServiceProto<'a> {
     /// Standard TCP over either IPv4 or IPv6.
     Tcp,
     /// Standard UDP over either IPv4 or IPv6.
@@ -20,6 +21,9 @@ pub enum ServiceProto {
     /// other nodes in the Tailnet.
     #[serde(rename = "peerapi-dns-proxy")]
     PeerApiDnsProxy,
+    /// A service kind that this version doesn't know.
+    #[serde(untagged, borrow)]
+    Other(Cow<'a, str>),
 }
 
 /// Represents a service running on a Tailscale node.
@@ -28,13 +32,14 @@ pub enum ServiceProto {
 pub struct Service<'a> {
     /// The protocol that a running service uses to communicate. It's usually [`ServiceProto::Tcp`]
     /// or [`ServiceProto::Udp`].
-    pub proto: ServiceProto,
+    #[serde(borrow)]
+    pub proto: ServiceProto<'a>,
     /// The transport-layer port number that the service is listening on.
     ///
     /// If [`Service::proto`] is [`ServiceProto::PeerApiDnsProxy`], this field must be set to `1`.
     pub port: u16,
     /// Free-form textual description of the running service. Typically this is the name of the
     /// running service process.
-    #[serde(borrow)]
+    #[serde(borrow, default, skip_serializing_if = "str::is_empty")]
     pub description: Cow<'a, str>,
 }

@@ -20,12 +20,16 @@ use crate::{
 #[serde(rename_all = "PascalCase")]
 pub struct HostInfo<'a> {
     /// Version of the Tailscale code running on this Tailscale node, in long format.
+    #[serde(rename = "IPNVersion")]
     pub ipn_version: Cow<'a, str>,
     /// Logtail ID of the Tailscale frontend (CLI) instance.
+    #[serde(rename = "FrontendLogID")]
     pub frontend_log_id: Cow<'a, str>,
     /// Logtail ID of the Tailscale frontend (daemon) instance.
+    #[serde(rename = "BackendLogID")]
     pub backend_log_id: Cow<'a, str>,
     /// A string indicating the operating system running on the Tailscale host.
+    #[serde(rename = "OS")]
     pub os: Cow<'a, str>,
     /// The version of the operating system, if available. The format is highly OS, version, and
     /// Tailscale version-specific.
@@ -37,6 +41,7 @@ pub struct HostInfo<'a> {
     /// - Linux (before Tailscale 1.32): "Debian 10.4; kernel=5.10.0-17-amd64; container; env=kn"
     /// - Linux (Tailscale 1.32+): "5.10.0-17-amd64" (kernel version only)
     /// - Windows: "10.0.19044.1889"
+    #[serde(rename = "OSVersion")]
     pub os_version: Cow<'a, str>,
 
     /// Indicates whether this Tailscale node is running inside a container. Detection is best-
@@ -101,11 +106,13 @@ pub struct HostInfo<'a> {
     pub go_version: Cow<'a, str>,
 
     /// The set of IP ranges this Tailscale node can route.
+    #[serde(rename = "RoutableIPs")]
     pub routable_ips: Option<Vec<ipnet::IpNet>>,
     /// The set of ACL tags this Tailscale node wants to claim.
     pub request_tags: Option<Vec<Cow<'a, str>>>,
     /// MAC address(es) to send Wake-on-LAN packets to wake this node. Each address is formatted as
     /// a lowercase hexadecimal string, with each byte of the address separated by colons.
+    #[serde(rename = "WoLMACs")]
     pub wol_macs: Option<Vec<Cow<'a, str>>>,
     /// Services running on the Tailscale node's host to advertise to the Tailnet.
     pub services: Option<Vec<Service<'a>>>,
@@ -116,6 +123,7 @@ pub struct HostInfo<'a> {
     pub net_info: Option<NetInfo<'a>>,
 
     /// The Tailscale node's SSH host public keys, if advertised.
+    #[serde(rename = "sshHostKeys")]
     pub ssh_host_keys: Option<Vec<Cow<'a, str>>>,
 
     /// If populated, the name of the cloud provider this Tailscale node is running in, such as
@@ -137,12 +145,14 @@ pub struct HostInfo<'a> {
     pub services_hash: Cow<'a, str>,
 
     /// The Tailscale node's selected exit node. Empty when unselected.
+    #[serde(rename = "ExitNodeID")]
     pub exit_node_id: Cow<'a, str>,
     /// Geographical location data about a Tailscale host. Location is optional and only set if
     /// explicitly declared by a node.
     pub location: Option<Location<'a>>,
 
     /// TPM device metadata, if available.
+    #[serde(rename = "TPM")]
     pub tpm: Option<TpmInfo<'a>>,
     /// Reports whether the node state is stored encrypted on-disk. The actual mechanism is
     /// platform-specific:

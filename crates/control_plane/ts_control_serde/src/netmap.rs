@@ -79,6 +79,7 @@ pub struct MapRequest<'a> {
     /// [`MapRequest`], a control server may choose to ignore it when [`MapRequest::stream`] is
     /// `true` and [`MapRequest::version`] >= 68.
     #[serde(borrow)]
+    #[serde(rename = "Hostinfo")]
     pub host_info: Option<HostInfo<'a>>,
 
     /// If non-empty, indicates a request to reattach to a previous map session after a previous
@@ -273,6 +274,7 @@ pub struct MapResponse<'a> {
     pub ping_request: Option<PingRequest>,
     /// If non-`None`, a URL for the client to open to complete an action. The client should
     /// debounce identical URLs and only open it once for the same URL.
+    #[serde(rename = "PopBrowserURL")]
     pub pop_browser_url: Option<Cow<'a, str>>,
 
     /// Describes the Tailscale node making the map request (ie, the "self" node). Starting with

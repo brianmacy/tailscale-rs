@@ -33,31 +33,39 @@ pub enum LinkType<'a> {
 #[serde(rename_all = "PascalCase")]
 pub struct NetInfo<'a> {
     /// Indicates whether the host's NAT mappings vary based on the destination IP address.
+    #[serde(rename = "MappingVariesByDestIP")]
     pub mapping_varies_by_dest_ip: Option<bool>,
     /// Indicates if the router between the Tailscale node and the internet does hairpinning. This
     /// value will be `true` even when there's no NAT involved.
     pub hair_pinning: Option<bool>,
     /// Indicates whether the Tailscale node's host has IPv6 internet connectivity.
+    #[serde(rename = "WorkingIPv6")]
     pub working_ipv6: Option<bool>,
     /// Indicates whether the Tailscale node's host operating system supports IPv6 at all,
     /// regardless of whether IPv6 internet connectivity is available.
+    #[serde(rename = "OSHasIPv6")]
     pub os_has_ipv6: Option<bool>,
     /// Indicates whether the Tailscale node's host has UDP internet connectivity.
+    #[serde(rename = "WorkingUDP")]
     pub working_udp: Option<bool>,
     /// Indicates whether the Tailscale node's host has working ICMPv4. `None` indicates this wasn't
     /// checked, and is unknown.
+    #[serde(rename = "WorkingICMPv4")]
     pub working_icmpv4: Option<bool>,
     /// Indicates whether the Tailscale node has an existing open port mapping, regardless of the
     /// mapping mechanism (e.g. UPnP, NAT-PMP, PCP, etc.).
     pub have_port_map: Option<bool>,
     /// Indicates whether UPnP is present on the Tailscale node's LAN. `None` indicates this wasn't
     /// checked, and is unknown.
+    #[serde(rename = "UPnP")]
     pub upnp: Option<bool>,
     /// Indicates whether NAT-PMP is present on the Tailscale node's LAN. `None` indicates this
     /// wasn't checked, and is unknown.
+    #[serde(rename = "PMP")]
     pub pmp: Option<bool>,
     /// Indicates whether PCP is present on the Tailscale node's LAN. `None` indicates this wasn't
     /// checked, and is unknown.
+    #[serde(rename = "PCP")]
     pub pcp: Option<bool>,
     /// The Tailscale node's preferred (home) DERP region ID. This is where the node expects to be
     /// contacted to begin a peer-to-peer connection.
@@ -66,6 +74,7 @@ pub struct NetInfo<'a> {
     /// Tailscale nodes located in different DERP regions); this field is the region ID that this
     /// node subscribes to traffic at. Zero means disconnected or unknown.
     #[serde(deserialize_with = "crate::util::derp_region_id")]
+    #[serde(rename = "PreferredDERP")]
     pub preferred_derp: Option<RegionId>,
     /// The current type of physical link connecting the Tailscale node to the network; `None`
     /// indicates unknown.
@@ -76,6 +85,7 @@ pub struct NetInfo<'a> {
     ///
     /// This should only be updated rarely, or when there's a material change, as any change here
     /// also gets uploaded to the control plane.
+    #[serde(rename = "DERPLatency")]
     pub derp_latency: Option<DerpLatencyMap>,
     /// Encodes both which firewall mode was selected and why, to help debug iptables-vs-nftables
     /// issues. The string is of the form "{nft,ift}-REASON", like "nft-forced" or "ipt-default".
