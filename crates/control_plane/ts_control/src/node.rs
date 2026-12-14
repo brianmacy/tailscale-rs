@@ -192,7 +192,21 @@ pub struct Node {
     pub derp_region: Option<ts_derp::RegionId>,
 }
 
+/// Node capability with which a tailnet's policy turns hybrid handshakes off for a node.
+const DISABLE_HYBRID_HANDSHAKES: &str = "https://tailscale.com/cap/disable-hybrid-handshakes";
+
 impl Node {
+    /// Whether this node uses the hybrid post-quantum WireGuard handshake.
+    ///
+    /// Both ends decide this from each other's capability version, so the answer must be the one
+    /// that the official client gives: there is no fallback if they disagree.
+    pub fn uses_hybrid_handshakes(&self) -> bool {
+        self.capability_version >= CapabilityVersion::V152
+            && !self
+                .node_capabilities
+                .contains_key(DISABLE_HYBRID_HANDSHAKES)
+    }
+
     /// Apply the given partial update to this `Node`.
     ///
     /// # Panics
@@ -445,5 +459,24 @@ impl From<&ts_control_serde::PeerChange<'_>> for NodeUpdate {
             tailnet_lock_key_signature: value.key_signature.map(|x| x.into()),
             underlay_addresses: value.endpoints.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_handshakes_depend_on_version_and_policy() {
+        let node = |json: &str| Node::from(&serde_json::from_str(json).unwrap());
+
+        assert!(!node(r#"{"Cap": 151}"#).uses_hybrid_handshakes());
+        assert!(node(r#"{"Cap": 152}"#).uses_hybrid_handshakes());
+        assert!(
+            !node(
+                r#"{"Cap": 153, "CapMap": {"https://tailscale.com/cap/disable-hybrid-handshakes": null}}"#
+            )
+            .uses_hybrid_handshakes()
+        );
     }
 }

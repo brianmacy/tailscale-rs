@@ -338,9 +338,18 @@ impl CapabilityVersion {
     pub const V147: Self = Self(147);
     /// 2026-09-15: client understands Node.StableTailnetID.
     pub const V148: Self = Self(148);
+    /// 2026-10-07: sentinel version to request the server send back NodeAttrCacheNetworkMaps set
+    /// to enabled.
+    pub const V149: Self = Self(149);
+    /// 2026-10-13: client handles app connectors with `"mode": "magicip"` as conn25.
+    pub const V150: Self = Self(150);
+    /// 2026-11-13: client understands nodecap.LogUploadAuth for authenticated log uploads.
+    pub const V151: Self = Self(151);
+    /// 2026-11-17: client supports hybrid post-quantum handshakes.
+    pub const V152: Self = Self(152);
 
     /// The current capability version of this Tailscale node.
-    pub const CURRENT: Self = Self::V130;
+    pub const CURRENT: Self = Self::V152;
 
     /// Create a new [`CapabilityVersion`] instance from a `u16`. Note that the versions 0, 1, 2,
     /// and 35 are undefined and will result in an error.

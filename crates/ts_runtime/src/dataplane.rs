@@ -323,11 +323,13 @@ impl Message<Arc<PeerState>> for DataplaneActor {
 
             for &upsert in &msg.upserts {
                 peers.with(&upsert, |node| {
-                    wg.upsert_peer(ts_tunnel::PeerConfig::new(
+                    let mut config = ts_tunnel::PeerConfig::new(
                         ts_tunnel::PeerId(upsert.0),
                         node.node_key,
                         [0u8; 32],
-                    ));
+                    );
+                    config.hybrid = node.uses_hybrid_handshakes();
+                    wg.upsert_peer(config);
                 });
             }
 
