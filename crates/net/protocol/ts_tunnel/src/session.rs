@@ -186,7 +186,7 @@ impl ReceiveSession {
     #[must_use]
     fn decrypt_one(&mut self, pkt: &mut PacketMut) -> bool {
         let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
-            tracing::warn!("decode as transport packet failed");
+            tracing::debug!("decode as transport packet failed");
             return false;
         };
 
@@ -226,7 +226,7 @@ impl ReceiveSession {
                 true
             }
             Err(e) => {
-                tracing::error!(err = %e, "decryption failed");
+                tracing::debug!(err = %e, "decryption failed");
                 false
             }
         }
@@ -504,6 +504,41 @@ mod tests {
 
     use super::*;
     use crate::{PeerId, Psk, ids::IdMap, messages::Message};
+
+    #[test]
+    fn invalid_packets_are_not_logged_loudly() {
+        use std::sync::Mutex;
+
+        use tracing_subscriber::fmt::MakeWriter;
+
+        static LOG: Mutex<Vec<u8>> = Mutex::new(vec![]);
+
+        let logs = tracing_subscriber::fmt()
+            .with_writer(|| LOG.make_writer())
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+
+        tracing::subscriber::with_default(logs, || {
+            let mut endpoint = EndpointState::from(NodeKeyPair::random());
+            let peer = PeerConfig::new(PeerId(1), NodePublicKey::default(), Psk::default());
+            let id = endpoint.ids.allocate_session(peer.id);
+            let key: [u8; 32] = rand::random();
+            let mut session =
+                ReceiveSession::new(&mut endpoint, &peer, key.into(), id, Instant::now());
+
+            let header = TransportDataHeader {
+                msg_type: crate::messages::MessageType::TransportData,
+                _reserved: Default::default(),
+                receiver_id: session.id(),
+                nonce: Default::default(),
+            };
+            let forged = [header.as_bytes(), &[0; 32]].concat();
+            assert!(!session.decrypt_one(&mut PacketMut::from(&forged[..])));
+            assert!(!session.decrypt_one(&mut PacketMut::from(&forged[..7])));
+        });
+
+        assert_eq!(String::from_utf8_lossy(&LOG.lock().unwrap()), "");
+    }
 
     #[test]
     fn test_session_parts() {

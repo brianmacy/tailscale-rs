@@ -132,7 +132,7 @@ impl Peer {
         out: &mut RecvResult,
     ) {
         let Some(session) = self.handshake.finish(packet, endpoint, &self.config, now) else {
-            tracing::error!("handshake failed to complete");
+            tracing::debug!("handshake failed to complete");
             return;
         };
 
@@ -440,7 +440,7 @@ impl Endpoint {
             let session_id = session_id.into();
 
             let Some(peer_id) = self.state.ids.get_by_session_id(&session_id) else {
-                tracing::warn!(?session_id, "session not found");
+                tracing::debug!(?session_id, "session not found");
                 continue;
             };
             let Some(peer) = self.peers.get_mut(&peer_id) else {
@@ -455,15 +455,16 @@ impl Endpoint {
     }
 
     fn process_one_handshake(&mut self, packet: PacketMut, now: Instant, out: &mut RecvResult) {
+        // These aren't errors on our side: anyone who can reach us can send such packets.
         let Some(handshake) =
             ReceivedHandshake::new(packet, &self.state.my_key, &self.state.my_cookie)
         else {
-            tracing::error!("parsing received handshake failed");
+            tracing::debug!("parsing received handshake failed");
             return;
         };
 
         let Some(peer_id) = self.state.ids.get_by_nodekey(&handshake.peer_static()) else {
-            tracing::error!(peer_key = %handshake.peer_static(), "no peer id stored for peer's key");
+            tracing::debug!(peer_key = %handshake.peer_static(), "no peer id stored for peer's key");
             return;
         };
         let Some(peer) = self.peers.get_mut(&peer_id) else {

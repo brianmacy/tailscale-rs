@@ -14,7 +14,6 @@ use ts_dataplane::async_tokio::{
 use ts_disco_protocol::{Packet, Plaintext};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, UnderlayTransportId};
-use ts_util::fmt::{AsHexExt, HexCase};
 
 use crate::{
     Error, Task,
@@ -167,9 +166,7 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                 let pkt = match Packet::from_encrypted_bytes_mut(buf.as_mut()) {
                     Ok(pkt) => pkt,
                     Err(e) => {
-                        tracing::error!(error = %e, "parsing disco message:\n{}",
-                            buf.iter().hexdump_string(HexCase::Lower)
-                        );
+                        tracing::debug!(error = %e, "parsing disco message");
                         return None;
                     }
                 };
@@ -178,7 +175,7 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                     .record("sender_disco", tracing::field::display(pkt.sender_pubkey()));
 
                 if let Err(e) = pkt.decrypt_in_place(&self.env.keys.disco_keys.private) {
-                    tracing::error!(error = %e, "decrypting disco message");
+                    tracing::debug!(error = %e, "decrypting disco message");
                     return None;
                 };
 
@@ -337,5 +334,64 @@ impl Message<Arc<PeerState>> for DataplaneActor {
         }
 
         tracing::trace!("applied new peer state");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use tracing_subscriber::fmt::MakeWriter;
+    use ts_disco_protocol::{Header, Ping};
+    use ts_keys::{DiscoKeyPair, NodeState};
+
+    use super::*;
+    use crate::disco::Disco;
+
+    /// Anyone can send us such packets, as many as they like.
+    #[tokio::test]
+    async fn invalid_packets_are_not_logged_loudly() {
+        static LOG: Mutex<Vec<u8>> = Mutex::new(vec![]);
+
+        let logs = tracing_subscriber::fmt()
+            .with_writer(|| LOG.make_writer())
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let _logs = tracing::subscriber::set_default(logs);
+
+        let env = Env::new(NodeState::generate());
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (id, _, tx) = dataplane.ask(NewUnderlayTransport).await.unwrap();
+
+        // Not for us, so that we can't decrypt it.
+        let disco = Disco::mk_pkt::<Ping>(
+            Ping::size_with_padding(0),
+            &DiscoKeyPair::random(),
+            &DiscoKeyPair::random().public,
+            |_| (),
+        );
+        let wireguard = |ty, len| {
+            let mut packet = vec![0; len];
+            packet[0] = ty;
+            packet
+        };
+        let packets = [
+            disco.to_vec(),
+            disco[..size_of::<Header>()].to_vec(),
+            wireguard(1, 148),
+            wireguard(1, 20),
+            wireguard(2, 92),
+            wireguard(4, 64),
+            wireguard(9, 64),
+        ];
+        for packet in &packets {
+            let ep = DynEndpoint::udp("192.0.2.1:1".parse().unwrap());
+            tx.send((id, ep, vec![PacketMut::from(&packet[..])]))
+                .unwrap();
+        }
+        // Everything runs in this thread, so that this lets it process the packets.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        assert_eq!(String::from_utf8_lossy(&LOG.lock().unwrap()), "");
     }
 }

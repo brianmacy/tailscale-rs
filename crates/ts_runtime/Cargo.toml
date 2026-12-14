@@ -57,6 +57,7 @@ zerocopy.workspace = true
 [dev-dependencies]
 itertools.workspace = true
 tokio-test = "0.4"
+tracing-subscriber = "0.3"
 
 [features]
 console = ["kameo/console"]
