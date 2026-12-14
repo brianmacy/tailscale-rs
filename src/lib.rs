@@ -175,6 +175,8 @@ impl TryFrom<AuthResponse> for AuthState {
             AuthResponse::InteractiveAuthRequired(url) => Ok(AuthState::NotAuthorized(url)),
             AuthResponse::Authorized => Ok(AuthState::Authorized),
             AuthResponse::KeyRejected => Err(Error::AuthKeyRejected),
+            AuthResponse::Rejected(message) => Err(Error::RegistrationRejected(message)),
+            AuthResponse::NodeKeyExpired => Err(Error::NodeKeyExpired),
         }
     }
 }
@@ -395,4 +397,26 @@ pub mod keys {
         MachinePublicKey, NetworkLockKeyPair, NetworkLockPrivateKey, NetworkLockPublicKey,
         NodeKeyPair, NodePrivateKey, NodePublicKey, NodeState, PersistState,
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_failures_say_what_control_said() {
+        let rejected = AuthResponse::Rejected("invalid key: expired".into());
+        assert!(matches!(
+            AuthState::try_from(rejected),
+            Err(Error::RegistrationRejected(message)) if message == "invalid key: expired"
+        ));
+        assert!(matches!(
+            AuthState::try_from(AuthResponse::NodeKeyExpired),
+            Err(Error::NodeKeyExpired)
+        ));
+        assert!(matches!(
+            AuthState::try_from(AuthResponse::KeyRejected),
+            Err(Error::AuthKeyRejected)
+        ));
+    }
 }

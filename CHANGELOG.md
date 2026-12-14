@@ -16,6 +16,9 @@ Put changes for the upcoming release here!
 - Security (ts_tunnel): a peer that comes with another node key is now replaced completely. Before, it
   stayed unreachable until a restart because our handshakes used the old key's MAC, and the old key's
   sessions kept working for up to 3 minutes.
+- Fixed (ts_control, ts_runtime, tailscale): a registration that control refuses is reported with the
+  message it gave (`Error::RegistrationRejected`), or as `Error::NodeKeyExpired`. Before, every
+  failure showed as "auth key rejected". **Breaking** (Rust API): `Error` is no longer `Copy`.
 - Fixed (ts_tunnel): ignore repeated and older handshake initiations. Before, a duplicate broke the
   session being set up.
 - Security (ts_tls_util): no longer trust eMudhra's root certificates, whose authority leaked signing
