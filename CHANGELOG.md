@@ -10,6 +10,8 @@ Put changes for the upcoming release here!
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
   in a future release.
+- Fixed (ts_tunnel): accept packets that arrive up to 8128 packets late, as wireguard-go does, instead
+  of 192. Links that reorder packets lost some of them.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
