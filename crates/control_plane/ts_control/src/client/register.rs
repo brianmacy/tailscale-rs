@@ -135,6 +135,18 @@ fn register_request<'a>(
     }
 }
 
+/// Log what is being registered, like `RegisterReq: ...` in `controlclient/direct.go`: the request
+/// itself holds the auth key, which must never be logged.
+fn trace_request(url: &Url, req: &RegisterRequest) {
+    tracing::trace!(
+        url = %url.as_str(),
+        node_key = %req.node_key,
+        has_auth_key = req.auth.is_some(),
+        followup = req.followup.is_some(),
+        "sending registration request"
+    );
+}
+
 /// Send a request to the control server to register this device.
 ///
 /// If the `followup` argument is present, the request blocks in a long-poll until the user
@@ -160,11 +172,7 @@ pub async fn register(
     };
 
     let register_url = control_url.join("machine/register")?;
-    tracing::trace!(
-        url = %register_url.as_str(),
-        %body,
-        "sending registration request"
-    );
+    trace_request(&register_url, &register_req);
 
     let response = http2_conn
         .post(
@@ -214,6 +222,55 @@ pub async fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn auth_key_is_not_logged() {
+        const AUTH_KEY: &str = "tskey-auth-kSECRETCNTRL-0123456789abcdef";
+
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(captured.clone())
+            .finish();
+
+        let keys = ts_keys::NodeState::generate();
+        let config = crate::Config::default();
+        let url: Url = "https://control.example.com/machine/register"
+            .parse()
+            .unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            let request = register_request(&config, "", Some(AUTH_KEY), None, &keys);
+            trace_request(&url, &request);
+            // Whatever else formats the request must not show the key either.
+            tracing::trace!(?request, "debug-formatted request");
+        });
+
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("sending registration request"), "{logged}");
+        assert!(!logged.contains("SECRET"), "{logged}");
+    }
 
     #[test]
     fn requests_tags() {
