@@ -27,6 +27,12 @@ pub struct Config {
     /// This is reported to control in the `Hostinfo.App` field.
     pub client_name: Option<String>,
 
+    /// Public keys of an SSH server that the application runs on this node, such as
+    /// `ssh-ed25519 AAAA...`.
+    ///
+    /// They are announced to the tailnet, so that `tailscale ssh` can verify the server.
+    pub ssh_host_keys: Vec<String>,
+
     /// The URL of the control server to connect to.
     pub control_server_url: url::Url,
 
@@ -48,6 +54,24 @@ pub struct Config {
     ///
     /// [KB article on ephemeral nodes]: https://tailscale.com/docs/features/ephemeral-nodes
     pub ephemeral: bool,
+
+    /// Bytes of buffer for each direction of each UDP socket.
+    ///
+    /// Datagrams that arrive while the buffer is full are dropped, so raise this and
+    /// [`udp_message_count`](Config::udp_message_count) together for high-bandwidth traffic.
+    pub udp_buffer_size: usize,
+
+    /// Datagrams each direction of each UDP socket can hold.
+    pub udp_message_count: usize,
+
+    /// Whether to refuse peers that don't support the hybrid post-quantum handshake.
+    ///
+    /// This node then neither sends nor accepts the classical WireGuard handshake, whatever the
+    /// control server says about a peer. Peers with a client older than version 1.106, or for which
+    /// the tailnet's policy turns hybrid handshakes off, can't connect.
+    ///
+    /// It doesn't cover the connections to the control and DERP servers.
+    pub require_post_quantum: bool,
 }
 
 impl Config {
@@ -156,6 +180,7 @@ impl From<&Config> for ts_control::Config {
     fn from(value: &Config) -> ts_control::Config {
         ts_control::Config {
             client_name: value.client_name.clone(),
+            ssh_host_keys: value.ssh_host_keys.clone(),
             hostname: value.requested_hostname.clone(),
             server_url: value.control_server_url.clone(),
             tags: value.requested_tags.clone(),
@@ -178,10 +203,14 @@ impl Default for Config {
         Self {
             key_state: Default::default(),
             client_name: None,
+            ssh_host_keys: vec![],
             control_server_url: ts_control::DEFAULT_CONTROL_SERVER.clone(),
             requested_hostname: None,
             requested_tags: vec![],
             ephemeral: false,
+            udp_buffer_size: 4 * 1024,
+            udp_message_count: 32,
+            require_post_quantum: false,
         }
     }
 }

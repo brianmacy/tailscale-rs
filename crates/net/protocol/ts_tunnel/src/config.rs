@@ -15,11 +15,21 @@ pub struct PeerConfig {
     pub key: NodePublicKey,
     /// The pre-shared key to use for the peer, for post-quantum resistance.
     pub psk: Psk,
+    /// Whether to use the hybrid post-quantum handshake with this peer.
+    ///
+    /// It keeps traffic that is recorded today safe from a future quantum computer. Both peers must
+    /// agree on this setting to communicate: there is no fallback between handshake types.
+    pub hybrid: bool,
 }
 
 impl PeerConfig {
-    /// Return a [`PeerConfig`] with the given configuration.
+    /// Return a [`PeerConfig`] with the given configuration, using the classical handshake.
     pub fn new(id: PeerId, key: NodePublicKey, psk: Psk) -> Self {
-        Self { id, key, psk }
+        Self {
+            id,
+            key,
+            psk,
+            hybrid: false,
+        }
     }
 }

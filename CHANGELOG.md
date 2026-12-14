@@ -10,6 +10,16 @@ Put changes for the upcoming release here!
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
   in a future release.
+- Fixed (ts_runtime, ts_control, ts_derp): notice when control or a DERP server goes silent, and keep
+  reconnecting to both after a network loss. Before, a lost DERP connection was never reopened, and a
+  dead control connection was never noticed. Creating a device without a network now waits for one.
+- Fixed (ts_tunnel): ignore repeated and older handshake initiations. Before, a duplicate broke the
+  session being set up.
+- Security (ts_tls_util): no longer trust eMudhra's root certificates, whose authority leaked signing
+  keys (TS-2026-013).
+- Added (all): the hybrid post-quantum WireGuard handshake, as in version 1.106 of the Go client. It
+  is used with every peer that supports it.
+- Added (Rust API): `Config::require_post_quantum` refuses peers that don't support it.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

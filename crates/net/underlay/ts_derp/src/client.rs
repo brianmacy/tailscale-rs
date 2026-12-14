@@ -1,10 +1,11 @@
-use core::fmt;
+use core::{fmt, time::Duration};
 
 use crypto_box::aead::{Aead, AeadCore, AeadMutInPlace, OsRng};
 use futures::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
     sync::Mutex,
+    time::{Instant, timeout_at},
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
 use ts_http_util::Client as _;
@@ -23,9 +24,17 @@ type DefaultIo = ts_http_util::Upgraded;
 /// Type alias for the default derp client over upgraded HTTP on a tokio executor.
 pub type DefaultClient = Client<DefaultIo>;
 
+/// The connection is considered dead if the server sends nothing for this long.
+const SERVER_SILENCE_LIMIT: Duration = Duration::from_secs(2 * frame::KEEP_ALIVE as u64);
+
+struct ReadConn<Io> {
+    frames: FramedRead<ReadHalf<Io>, frame::Codec>,
+    last_frame: Instant,
+}
+
 /// Single-region DERP client.
 pub struct Client<Io> {
-    read_conn: Mutex<FramedRead<ReadHalf<Io>, frame::Codec>>,
+    read_conn: Mutex<ReadConn<Io>>,
     write_conn: Mutex<FramedWrite<WriteHalf<Io>, frame::Codec>>,
 }
 
@@ -34,7 +43,7 @@ pub struct Client<Io> {
 pub async fn connect<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Result<Option<DefaultIo>, Error> {
-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
+    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await? else {
         return Ok(None);
     };
 
@@ -112,7 +121,10 @@ where
         tracing::trace!(server_info = ?info);
 
         Ok(Self {
-            read_conn: Mutex::new(fr),
+            read_conn: Mutex::new(ReadConn {
+                frames: fr,
+                last_frame: Instant::now(),
+            }),
             write_conn: Mutex::new(fw),
         })
     }
@@ -158,9 +170,16 @@ where
         loop {
             let frame = {
                 let mut r = self.read_conn.lock().await;
-                r.next().await.ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
-                })??
+                // Measured from the last frame, because callers may cancel and restart this future.
+                let deadline = r.last_frame + SERVER_SILENCE_LIMIT;
+                let frame = timeout_at(deadline, r.frames.next())
+                    .await
+                    .map_err(|_| Error::ServerSilent)?
+                    .ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
+                    })??;
+                r.last_frame = Instant::now();
+                frame
             };
             let frame = frame.get();
 
@@ -169,8 +188,6 @@ where
                 // TODO (dylan): handle other data message types (ForwardPacket, etc)
                 #[allow(deprecated)]
                 FrameType::KeepAlive => {
-                    // TODO (dylan): do we need to do anything on KeepAlive other than reset a timer?
-                    // TODO (dylan): handle KeepAlive timer
                     tracing::trace!("received KeepAlive frame");
                 }
                 FrameType::Ping => {
@@ -214,7 +231,7 @@ impl Client<DefaultIo> {
         region: impl IntoIterator<Item = &'c ServerConnInfo>,
         node_keypair: &NodeKeyPair,
     ) -> Result<Self, Error> {
-        let conn = connect(region).await?.unwrap();
+        let conn = connect(region).await?.ok_or(Error::NoServerReachable)?;
 
         Client::handshake(conn, node_keypair).await
     }
@@ -313,5 +330,40 @@ where
             .recv_one()
             .await
             .map(|(k, pkt)| (DynEndpoint::derp(k), [pkt]))]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client(conn: tokio::io::DuplexStream) -> Client<tokio::io::DuplexStream> {
+        let (read, write) = tokio::io::split(conn);
+        Client {
+            read_conn: Mutex::new(ReadConn {
+                frames: FramedRead::new(read, frame::Codec),
+                last_frame: Instant::now(),
+            }),
+            write_conn: Mutex::new(FramedWrite::new(write, frame::Codec)),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_server_is_noticed_even_if_recv_is_cancelled() {
+        let (ours, _server) = tokio::io::duplex(1024);
+        let client = client(ours);
+        let started = Instant::now();
+
+        let error = loop {
+            // Cancel often, as a caller does that also sends.
+            if let Ok(result) =
+                tokio::time::timeout(Duration::from_secs(7), client.recv_one()).await
+            {
+                break result.unwrap_err();
+            }
+        };
+
+        assert!(matches!(error, Error::ServerSilent), "{error}");
+        assert_eq!(started.elapsed(), SERVER_SILENCE_LIMIT);
     }
 }

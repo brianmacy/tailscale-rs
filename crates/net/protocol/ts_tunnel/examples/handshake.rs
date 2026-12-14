@@ -47,6 +47,10 @@ pub struct Args {
     /// Our private key. Can be hex or base64.
     #[clap(long, value_parser = parse_key)]
     pub private_key: NodeKeyPair,
+
+    /// Use Tailscale's hybrid post-quantum handshake, which plain WireGuard doesn't support.
+    #[clap(long)]
+    pub hybrid: bool,
 }
 
 type BoxResult<T> = Result<T, Box<dyn core::error::Error + Send + Sync>>;
@@ -84,10 +88,9 @@ async fn main() -> BoxResult<()> {
 
     let peer_id = ts_tunnel::PeerId(1);
 
-    assert!(
-        ep.upsert_peer(ts_tunnel::PeerConfig::new(peer_id, peer_key, [0; 32]))
-            .is_none()
-    );
+    let mut peer = ts_tunnel::PeerConfig::new(peer_id, peer_key, [0; 32]);
+    peer.hybrid = args.hybrid;
+    assert!(ep.upsert_peer(peer).is_none());
 
     let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
     eprintln!("socket bound to {}", sock.local_addr()?.port());
@@ -95,7 +98,7 @@ async fn main() -> BoxResult<()> {
     let mut pinger = interval_at(Instant::now().into(), Duration::from_secs(10));
 
     loop {
-        let mut buf = [0u8; 1024];
+        let mut buf = [0u8; 2048];
 
         select! {
             _ = pinger.tick() => {

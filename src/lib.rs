@@ -131,7 +131,7 @@ pub use config::Config;
 #[doc(inline)]
 pub use error::{Error, InternalErrorKind};
 #[doc(inline)]
-pub use ts_control::Node as NodeInfo;
+pub use ts_control::{Node as NodeInfo, UserProfile};
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 use ts_runtime::{Spawn, control_runner::AuthResponse};
 
@@ -206,6 +206,9 @@ impl Device {
             control_config: config.into(),
             auth_key,
             keys,
+            udp_buffer_size: config.udp_buffer_size,
+            udp_message_count: config.udp_message_count,
+            require_post_quantum: config.require_post_quantum,
         });
 
         rt.wait_for_startup_result()
@@ -312,6 +315,19 @@ impl Device {
     pub async fn peer_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<NodeInfo>, Error> {
         self.runtime
             .ask(ts_runtime::peer_tracker::PeerByTailnetIp { ip })
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// Look up the user that the peer with the given ip acts as.
+    ///
+    /// Returns `None` if there is no such peer, if it is tagged (it then acts as its tags, not as
+    /// a user), or if its user is unknown. Use this to decide who is on the other end of a
+    /// connection.
+    pub async fn user_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<UserProfile>, Error> {
+        self.runtime
+            .ask(ts_runtime::peer_tracker::UserByTailnetIp { ip })
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)

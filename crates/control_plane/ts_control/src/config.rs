@@ -21,6 +21,12 @@ pub struct Config {
     /// This will be reported to the control server in the `HostInfo.App` field.
     pub client_name: Option<String>,
 
+    /// Public keys of an SSH server on this node, as in `known_hosts` but without the host.
+    ///
+    /// These are reported in the `HostInfo.sshHostKeys` field, which `tailscale ssh` checks.
+    #[serde(default)]
+    pub ssh_host_keys: Vec<String>,
+
     /// Tags to request from the control server.
     pub tags: Vec<String>,
 
@@ -62,6 +68,7 @@ impl Default for Config {
             server_url: DEFAULT_CONTROL_SERVER.clone(),
             hostname: gethostname::gethostname().into_string().ok(),
             client_name: None,
+            ssh_host_keys: Vec::new(),
             tags: Default::default(),
             ephemeral: false,
         }

@@ -13,6 +13,30 @@ const LAST_SEEN_FORMAT: &str = "%F %T %Z";
 /// The unique id of a node.
 pub type Id = i64;
 
+/// The unique id of a Tailscale user.
+pub type UserId = i64;
+
+/// A Tailscale user.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UserProfile {
+    /// The user's id.
+    pub id: UserId,
+    /// The user's login name: an email address or "email-ish" string such as `alice@github`.
+    pub login_name: String,
+    /// The user's display name, if known.
+    pub display_name: Option<String>,
+}
+
+impl From<&ts_control_serde::UserProfile<'_>> for UserProfile {
+    fn from(value: &ts_control_serde::UserProfile<'_>) -> Self {
+        Self {
+            id: value.id,
+            login_name: value.login_name.to_owned(),
+            display_name: value.display_name.map(str::to_owned),
+        }
+    }
+}
+
 /// The stable ID of a node.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StableId(pub String);
@@ -164,6 +188,10 @@ pub struct Node {
     /// The node capabilities assigned to this node.
     pub node_capabilities: BTreeMap<String, Vec<String>>,
 
+    /// The user who created this node.
+    ///
+    /// If the node has [`tags`](Node::tags), it acts as those tags and _not_ as this user.
+    pub user_id: UserId,
     /// The tags assigned to this node.
     pub tags: Vec<String>,
 
@@ -192,7 +220,21 @@ pub struct Node {
     pub derp_region: Option<ts_derp::RegionId>,
 }
 
+/// Node capability with which a tailnet's policy turns hybrid handshakes off for a node.
+const DISABLE_HYBRID_HANDSHAKES: &str = "https://tailscale.com/cap/disable-hybrid-handshakes";
+
 impl Node {
+    /// Whether this node uses the hybrid post-quantum WireGuard handshake.
+    ///
+    /// Both ends decide this from each other's capability version, so the answer must be the one
+    /// that the official client gives: there is no fallback if they disagree.
+    pub fn uses_hybrid_handshakes(&self) -> bool {
+        self.capability_version >= CapabilityVersion::V152
+            && !self
+                .node_capabilities
+                .contains_key(DISABLE_HYBRID_HANDSHAKES)
+    }
+
     /// Apply the given partial update to this `Node`.
     ///
     /// # Panics
@@ -345,6 +387,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.into()))
                 .collect(),
+            user_id: value.user,
             tags: value
                 .tags
                 .as_ref()
@@ -445,5 +488,24 @@ impl From<&ts_control_serde::PeerChange<'_>> for NodeUpdate {
             tailnet_lock_key_signature: value.key_signature.map(|x| x.into()),
             underlay_addresses: value.endpoints.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_handshakes_depend_on_version_and_policy() {
+        let node = |json: &str| Node::from(&serde_json::from_str(json).unwrap());
+
+        assert!(!node(r#"{"Cap": 151}"#).uses_hybrid_handshakes());
+        assert!(node(r#"{"Cap": 152}"#).uses_hybrid_handshakes());
+        assert!(
+            !node(
+                r#"{"Cap": 153, "CapMap": {"https://tailscale.com/cap/disable-hybrid-handshakes": null}}"#
+            )
+            .uses_hybrid_handshakes()
+        );
     }
 }

@@ -11,7 +11,7 @@ use crate::{
     handshake::{Handshake, ReceivedHandshake, TimeoutError},
     ids::IdMap,
     macs::MACReceiver,
-    messages::{HandshakeResponse, Message, MessageMut, SessionId},
+    messages::{Message, MessageMut, ResponseMut, SessionId},
     queue::Queue,
     session::Session,
     time::TAI64NClock,
@@ -127,7 +127,7 @@ impl Peer {
     fn recv_handshake_response(
         &mut self,
         endpoint: &mut EndpointState,
-        packet: &mut HandshakeResponse,
+        packet: ResponseMut<'_>,
         now: Instant,
         out: &mut RecvResult,
     ) {
@@ -601,7 +601,10 @@ mod tests {
     use crate::{
         config::PeerConfig,
         handshake::{HANDSHAKE_FAILURE_TIMEOUT, HANDSHAKE_RETRY_TIMEOUT},
-        messages::{HandshakeInitiation, TransportDataHeader},
+        messages::{
+            HandshakeInitiation, HandshakeResponse, HybridInitiation, HybridResponse,
+            TransportDataHeader,
+        },
         session::SESSION_LIFETIME,
     };
 
@@ -614,6 +617,12 @@ mod tests {
         HandshakeInitiation,
         /// Packet must have the right size for a handshake response message.
         HandshakeResponse,
+        /// Packet must have the right size for a hybrid handshake initiation message, and be marked
+        /// as a repeated attempt or not.
+        HybridInitiation { is_retry: bool },
+        /// Packet must have the right size for a hybrid handshake response message, and be marked as
+        /// the answer to a repeated attempt or not.
+        HybridResponse { is_retry: bool },
         /// Packet must be large enough to potentially be an encrypted transport data message.
         TransportData,
     }
@@ -623,10 +632,18 @@ mod tests {
             match self {
                 PacketMatcher::Exact(want) => assert_eq!(want, packet),
                 PacketMatcher::HandshakeInitiation => {
-                    HandshakeInitiation::try_ref_from_bytes(packet.as_ref()).unwrap();
+                    <HandshakeInitiation>::try_ref_from_bytes(packet.as_ref()).unwrap();
                 }
                 PacketMatcher::HandshakeResponse => {
-                    HandshakeResponse::try_ref_from_bytes(packet.as_ref()).unwrap();
+                    <HandshakeResponse>::try_ref_from_bytes(packet.as_ref()).unwrap();
+                }
+                PacketMatcher::HybridInitiation { is_retry } => {
+                    let init = HybridInitiation::try_ref_from_bytes(packet.as_ref()).unwrap();
+                    assert_eq!(init.flags.is_retry(), *is_retry);
+                }
+                PacketMatcher::HybridResponse { is_retry } => {
+                    let resp = HybridResponse::try_ref_from_bytes(packet.as_ref()).unwrap();
+                    assert_eq!(resp.flags.is_retry(), *is_retry);
                 }
                 PacketMatcher::TransportData => {
                     TransportDataHeader::try_ref_from_prefix(packet.as_ref()).unwrap();
@@ -706,6 +723,16 @@ mod tests {
                 b_to_a: Vec::new(),
                 received_at_a: Vec::new(),
                 received_at_b: Vec::new(),
+            }
+        }
+
+        /// Set the type of handshake that A and B use with each other.
+        pub fn set_hybrid(&mut self, a: bool, b: bool) {
+            for (endpoint, hybrid) in [(&mut self.a, a), (&mut self.b, b)] {
+                let peer = &endpoint.peers[&PeerId(1)].config;
+                let mut config = PeerConfig::new(peer.id, peer.key, peer.psk);
+                config.hybrid = hybrid;
+                endpoint.upsert_peer(config);
             }
         }
 
@@ -894,6 +921,66 @@ mod tests {
     /// Assert that the given packet slice is empty.
     pub fn assert_no_packets(packets: &[PacketMut]) {
         assert_eq!(packets.len(), 0);
+    }
+
+    #[test]
+    fn test_hybrid_handshake() {
+        use PacketMatcher::*;
+
+        let mut p = EndpointPair::new();
+        p.set_hybrid(true, true);
+        let t = TestClock::new();
+
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.assert_a_to_b([HybridInitiation { is_retry: false }]);
+        p.recv_at_b(t.at(1));
+        p.assert_b_to_a([HybridResponse { is_retry: false }]);
+        p.recv_at_a(t.at(2));
+        p.recv_at_b(t.at(3));
+        p.assert_received_at_b([packet(1)]);
+        p.send_from_b(t.at(4), [packet(2)]);
+        p.recv_at_a(t.at(5));
+        p.assert_received_at_a([packet(2)]);
+    }
+
+    #[test]
+    fn test_hybrid_retry_is_marked() {
+        use PacketMatcher::*;
+
+        let mut p = EndpointPair::new();
+        p.set_hybrid(true, true);
+        let t = TestClock::new();
+
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.a_to_b.clear();
+        p.event_a(t.at(10));
+        p.assert_a_to_b([HybridInitiation { is_retry: true }]);
+        p.recv_at_b(t.at(11));
+        p.assert_b_to_a([HybridResponse { is_retry: true }]);
+        p.recv_at_a(t.at(12));
+        p.recv_at_b(t.at(13));
+        p.assert_received_at_b([packet(1)]);
+    }
+
+    /// There is no fallback to the other handshake, and the peers can connect as soon as both agree.
+    #[test]
+    fn test_handshake_type_must_match() {
+        for a_is_hybrid in [false, true] {
+            let mut p = EndpointPair::new();
+            p.set_hybrid(a_is_hybrid, !a_is_hybrid);
+            let t = TestClock::new();
+
+            p.send_from_a(t.at(0), [packet(1)]);
+            p.recv_at_b(t.at(1));
+            assert_no_packets(&p.b_to_a);
+
+            p.set_hybrid(true, true);
+            p.event_a(t.at(10));
+            p.recv_at_b(t.at(11));
+            p.recv_at_a(t.at(12));
+            p.recv_at_b(t.at(13));
+            p.assert_received_at_b([packet(1)]);
+        }
     }
 
     #[test]

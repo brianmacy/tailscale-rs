@@ -2,7 +2,7 @@
 
 extern crate ts_netstack_smoltcp as netstack;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use kameo::message::Context;
 use tokio::sync::Mutex;
@@ -12,6 +12,7 @@ use crate::{
     multiderp::Multiderp, netstack_actor::NetstackActor, peer_tracker::PeerTracker,
 };
 
+mod backoff;
 /// Control runner.
 pub mod control_runner;
 mod dataplane;
@@ -54,6 +55,12 @@ pub struct Config {
     pub auth_key: Option<String>,
     /// The keys to use.
     pub keys: ts_keys::NodeState,
+    /// Bytes of buffer for each direction of each UDP socket.
+    pub udp_buffer_size: usize,
+    /// Datagrams each direction of each UDP socket can hold.
+    pub udp_message_count: usize,
+    /// Whether to refuse peers that don't support the hybrid post-quantum handshake.
+    pub require_post_quantum: bool,
 }
 
 impl kameo::Actor for Runtime {
@@ -61,7 +68,7 @@ impl kameo::Actor for Runtime {
     type Args = Config;
 
     async fn on_start(config: Config, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let env = Env::new(config.keys);
+        let env = Env::new(config.keys, config.require_post_quantum);
 
         env.bus.link(&slf).await;
         env.scheduler.link(&slf).await;
@@ -118,6 +125,8 @@ impl kameo::Actor for Runtime {
                 env.clone(),
                 netstack::netcore::Config {
                     tcp_buffer_size: 64 * 1024,
+                    udp_buffer_size: config.udp_buffer_size,
+                    udp_message_count: config.udp_message_count,
                     command_channel_capacity: Some(128),
                     ..Default::default()
                 },
@@ -141,6 +150,8 @@ impl kameo::Actor for Runtime {
                 env: env.clone(),
             },
         )
+        // It stops whenever the connection to control is lost, however often that happens.
+        .restart_limit(u32::MAX, Duration::ZERO)
         .spawn()
         .await;
 
@@ -185,5 +196,6 @@ forward!(
     PeerTracker,
     peer_tracker::PeerByName,
     peer_tracker::PeerByTailnetIp,
-    peer_tracker::PeerByAcceptedRoute
+    peer_tracker::PeerByAcceptedRoute,
+    peer_tracker::UserByTailnetIp,
 );
