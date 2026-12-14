@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use kameo::{
     Reply,
     actor::{ActorRef, Spawn, WeakActorRef},
-    error::{BoxSendError, Infallible, SendError},
+    error::{Infallible, SendError},
     message::{Context, Message},
-    reply::{BoxReplySender, DelegatedReply, ForwardedReply, ReplyError},
+    reply::{BoxReplySender, DelegatedReply},
 };
 use smol_str::SmolStr;
 
@@ -319,84 +319,15 @@ where
     }
 }
 
-/// Wrapper around [`ForwardedReply`] that handles forwards into the registry.
-///
-/// This is needed because [`ForwardedReply`] doesn't let you construct a [`SendError`] variant
-/// directly.
-pub enum RegistryForward<M, R>
-where
-    M: Send + 'static,
-    R: Reply,
-{
-    /// The message was successfully forwarded or failed to be forwarded
-    Forwarded(ForwardedReply<M, R>),
-    ActorDead(M),
-    NotFound(M),
-}
-
-impl<M, R> Reply for RegistryForward<M, R>
-where
-    M: Send + 'static,
-    R: Reply,
-{
-    type Ok = R::Ok;
-    type Error = SendError<M, R::Error>;
-    type Value = Result<Self::Ok, Self::Error>;
-
-    fn to_result(self) -> Result<Self::Ok, Self::Error> {
-        match self {
-            Self::Forwarded(res) => res.to_result(),
-            Self::NotFound(m) => Err(SendError::ActorNotRunning(m)),
-            Self::ActorDead(m) => Err(SendError::ActorNotRunning(m)),
-        }
-        .inspect_err(|e| {
-            tracing::trace!(error = ?e, "forward error");
-        })
-    }
-
-    fn into_any_err(self) -> Option<Box<dyn ReplyError>> {
-        match self {
-            Self::Forwarded(res) => res.into_any_err(),
-            Self::ActorDead(m) => {
-                Some(Box::new(SendError::<M, R::Error>::ActorNotRunning(m)) as Box<dyn ReplyError>)
-            }
-            Self::NotFound(m) => {
-                Some(Box::new(SendError::<M, R::Error>::ActorNotRunning(m)) as Box<dyn ReplyError>)
-            }
-        }
-    }
-
-    fn into_value(self) -> Self::Value {
-        self.to_result()
-    }
-
-    /// If the forwarded reply succeeded, then we can safely assume
-    /// the `Box<dyn Any>` we have here is the ok value of the inner `R`.
-    fn downcast_ok(ok: Box<dyn Any>) -> Self::Ok {
-        *ok.downcast().unwrap()
-    }
-
-    /// The error is either from the inner `R`, or our outer `SendError`.
-    /// We'll try both.
-    fn downcast_err<N: 'static>(err: BoxSendError) -> SendError<N, Self::Error> {
-        err.try_downcast::<N, R::Error>()
-            .map(|err| err.map_err(SendError::HandlerError))
-            .unwrap_or_else(|err| {
-                err.downcast::<M, SendError<M, R::Error>>().map_msg(|_| {
-                    unreachable!(
-                        "forwarded reply is only an error if it failed to forward the message"
-                    )
-                })
-            })
-    }
-}
+/// Result of handling an `M` with the reply type `R`, or why it couldn't be delivered.
+pub type ForwardResult<M, R> = Result<<R as Reply>::Ok, SendError<M, <R as Reply>::Error>>;
 
 impl<A, M> Message<Forward<A, M>> for Registry
 where
     A: Message<M>,
     M: Send + 'static,
 {
-    type Reply = RegistryForward<M, A::Reply>;
+    type Reply = DelegatedReply<ForwardResult<M, A::Reply>>;
 
     #[tracing::instrument(skip_all, fields(msgty = type_name::<M>(), actor = type_name::<A>(), name = %msg.id.name
     ))]
@@ -405,18 +336,124 @@ where
         msg: Forward<A, M>,
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let Some(aref) = self.actors.get(&msg.id) else {
-            tracing::trace!("actor not found");
-            return RegistryForward::NotFound(msg.message);
+        let (delegated, reply) = ctx.reply_sender();
+
+        let aref = self
+            .actors
+            .get(&msg.id)
+            .and_then(|aref| aref.downcast_ref::<WeakActorRef<A>>().unwrap().upgrade());
+        let Some(aref) = aref else {
+            tracing::trace!("actor not found or dead");
+            if let Some(reply) = reply {
+                reply.send(Err(SendError::ActorNotRunning(msg.message)));
+            }
+            return delegated;
         };
 
-        let Some(aref) = aref.downcast_ref::<WeakActorRef<A>>().unwrap().upgrade() else {
-            tracing::trace!("actor dead");
-            return RegistryForward::ActorDead(msg.message);
-        };
+        // Don't use kameo's `forward` or `try_forward`: they panic if the actor has stopped or its
+        // mailbox is full (tqwewe/kameo#307), which would take the whole runtime down.
+        let mut deliver = Box::pin(tokio::task::unconstrained(async move {
+            match reply {
+                Some(reply) => {
+                    let result = aref.ask(msg.message).await;
+                    reply.send(result);
+                }
+                None => {
+                    if let Err(e) = aref.tell(msg.message).await {
+                        tracing::trace!(error = ?e, "forward error");
+                    }
+                }
+            }
+        }));
 
-        let result = ctx.try_forward(&aref, msg.message);
+        // The first poll puts the message into the mailbox, or in line for a place there. This keeps
+        // the messages in order without blocking the registry. It only does so reliably if tokio
+        // can't interrupt it for using up its budget, hence `unconstrained`.
+        if futures::poll!(&mut deliver).is_pending() {
+            tokio::spawn(deliver);
+        }
 
-        RegistryForward::Forwarded(result)
+        delegated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kameo::mailbox;
+    use tokio::sync::{mpsc, oneshot};
+
+    use super::*;
+
+    /// Passes on the numbers that it gets, after it was told to begin.
+    struct Slow(mpsc::UnboundedSender<u32>);
+
+    impl kameo::Actor for Slow {
+        type Args = (mpsc::UnboundedSender<u32>, oneshot::Receiver<()>);
+        type Error = Infallible;
+
+        async fn on_start(
+            (numbers, begin): Self::Args,
+            _: ActorRef<Self>,
+        ) -> Result<Self, Infallible> {
+            begin.await.unwrap();
+            Ok(Self(numbers))
+        }
+    }
+
+    impl Message<u32> for Slow {
+        type Reply = u32;
+
+        async fn handle(&mut self, number: u32, _: &mut Context<Self, u32>) -> u32 {
+            self.0.send(number).unwrap();
+            number * 2
+        }
+    }
+
+    #[tokio::test]
+    async fn full_queue_delays_messages() {
+        let (numbers, mut arrived) = mpsc::unbounded_channel();
+        let (begin, begun) = oneshot::channel();
+        let slow = Slow::spawn_with_mailbox((numbers, begun), mailbox::bounded(2));
+        let registry = Registry::spawn(());
+        registry.ask(Register::new(None, &slow)).await.unwrap();
+
+        for number in 0..10 {
+            let message = Forward::<Slow, _>::new(None, number);
+            registry.tell(message).await.unwrap();
+        }
+        let answer = tokio::spawn({
+            let registry = registry.clone();
+            async move { registry.ask(Forward::<Slow, _>::new(None, 10_u32)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(registry.is_alive());
+
+        begin.send(()).unwrap();
+        for number in 0..=10 {
+            assert_eq!(arrived.recv().await, Some(number));
+        }
+        assert_eq!(answer.await.unwrap().unwrap(), 20);
+    }
+
+    #[tokio::test]
+    async fn stopped_actor_returns_the_message() {
+        let (numbers, _arrived) = mpsc::unbounded_channel();
+        let (begin, begun) = oneshot::channel();
+        let slow = Slow::spawn((numbers, begun));
+        let registry = Registry::spawn(());
+        registry.ask(Register::new(None, &slow)).await.unwrap();
+        begin.send(()).unwrap();
+        slow.stop_gracefully().await.unwrap();
+        slow.wait_for_shutdown().await;
+
+        // `slow` is still referenced here, so the registry finds it.
+        let result = registry.ask(Forward::<Slow, _>::new(None, 1_u32)).await;
+        assert!(matches!(
+            result,
+            Err(SendError::HandlerError(SendError::ActorNotRunning(1)))
+        ));
+        assert!(registry.is_alive());
     }
 }
