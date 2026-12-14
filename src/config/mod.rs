@@ -27,6 +27,12 @@ pub struct Config {
     /// This is reported to control in the `Hostinfo.App` field.
     pub client_name: Option<String>,
 
+    /// Public keys of an SSH server that the application runs on this node, such as
+    /// `ssh-ed25519 AAAA...`.
+    ///
+    /// They are announced to the tailnet, so that `tailscale ssh` can verify the server.
+    pub ssh_host_keys: Vec<String>,
+
     /// The URL of the control server to connect to.
     pub control_server_url: url::Url,
 
@@ -156,6 +162,7 @@ impl From<&Config> for ts_control::Config {
     fn from(value: &Config) -> ts_control::Config {
         ts_control::Config {
             client_name: value.client_name.clone(),
+            ssh_host_keys: value.ssh_host_keys.clone(),
             hostname: value.requested_hostname.clone(),
             server_url: value.control_server_url.clone(),
             tags: value.requested_tags.clone(),
@@ -178,6 +185,7 @@ impl Default for Config {
         Self {
             key_state: Default::default(),
             client_name: None,
+            ssh_host_keys: vec![],
             control_server_url: ts_control::DEFAULT_CONTROL_SERVER.clone(),
             requested_hostname: None,
             requested_tags: vec![],

@@ -328,6 +328,10 @@ impl ControlRunner {
         let host_info = request.host_info.get_or_insert_default();
         host_info.app = &client_name;
         host_info.ipn_version = ts_control::PKG_VERSION;
+        let ssh_host_keys = &self.params.config.ssh_host_keys;
+        if !ssh_host_keys.is_empty() {
+            host_info.ssh_host_keys = Some(ssh_host_keys.iter().map(String::as_str).collect());
+        }
 
         f(request).await
     }
