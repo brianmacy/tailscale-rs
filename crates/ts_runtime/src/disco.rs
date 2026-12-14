@@ -46,7 +46,7 @@ impl Message<IncomingDiscoMsg> for Disco {
         match pkt.ty() {
             Some(MessageType::CallMeMaybe) => {
                 if !msg.sender.is_disco_coordinator() {
-                    tracing::warn!("call me maybe received but from non-derp endpoint");
+                    tracing::debug!("call me maybe received but from non-derp endpoint");
                     return;
                 };
 
@@ -99,7 +99,7 @@ impl Message<IncomingDiscoMsg> for Disco {
                 tracing::debug!(?ping, "got ping");
 
                 let Some(sender) = msg.sender.as_udp() else {
-                    tracing::warn!(?ping, "ping is from non-udp peer, bail");
+                    tracing::debug!(?ping, "ping is from non-udp peer, bail");
                     return;
                 };
 
@@ -128,7 +128,7 @@ impl Message<IncomingDiscoMsg> for Disco {
                 tracing::trace!("unhandled disco type");
             }
             None => {
-                tracing::warn!("unknown disco type");
+                tracing::debug!("unknown disco type");
             }
         }
     }

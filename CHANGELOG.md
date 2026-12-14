@@ -32,6 +32,8 @@ Put changes for the upcoming release here!
   address.
 - Security (ts_runtime): peers whose key has expired are cut off, also when control doesn't tell us
   that they expired. `Node::expired` says whether that is so.
+- Fixed (ts_runtime, ts_tunnel): packets that anyone can send, such as ones that can't be decrypted,
+  are no longer logged as errors or with their content, which could fill up the log.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
