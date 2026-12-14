@@ -304,6 +304,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
 
                     for node in new_nodes {
                         let peer_id = upsert_peer(&mut txn, node);
+                        self.expiry.on_upsert(&peer_id);
                         upserts.insert(peer_id);
                     }
                 }
@@ -326,6 +327,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                     for peer in upsert {
                         let id = upsert_peer(&mut txn, peer);
 
+                        self.expiry.on_upsert(&id);
                         upserts.insert(id);
                     }
 
@@ -367,10 +369,11 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
             }
         }
 
-        self.service_pending_requests();
-
         let changes = PeerState { upserts, deletions };
         self.check_expiry(ctx.actor_ref(), Some(changes)).await;
+
+        // Only now, because the answers depend on who has expired.
+        self.service_pending_requests();
     }
 }
 
@@ -643,6 +646,26 @@ mod tests {
         // Somebody corrected our clock.
         us.update(Some(now), None).await;
         us.expect([true, true, false]).await;
+    }
+
+    #[tokio::test]
+    async fn control_decides_that_a_peer_has_expired() {
+        let mut us = Us::start().await;
+        let now = Timestamp::now();
+        let hour = SignedDuration::from_hours(1);
+
+        // We notice first that the second one has expired.
+        let peers = vec![us.node(1, None), us.node(2, Some(now - hour))];
+        us.update(None, Some(PeerUpdate::Full(peers))).await;
+        us.expect([true, false, false]).await;
+
+        // Control says so as well, although with a later time.
+        let mut peers = [us.node(1, None), us.node(2, Some(now + hour))];
+        for peer in &mut peers {
+            peer.expired = true;
+        }
+        us.update(None, Some(PeerUpdate::Full(peers.into()))).await;
+        us.expect([false, false, false]).await;
     }
 
     #[tokio::test]

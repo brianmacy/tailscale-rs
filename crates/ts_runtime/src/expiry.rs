@@ -34,6 +34,11 @@ impl ExpiryManager {
         };
     }
 
+    /// Control has sent this peer, and with it whether it has expired.
+    pub fn on_upsert(&mut self, id: &PeerId) {
+        self.marked.remove(id);
+    }
+
     /// Updates [`Node::expired`][ts_control::Node::expired] of all peers. Returns those that
     /// changed, and how long it takes until the next one expires.
     pub fn mark_expired(
