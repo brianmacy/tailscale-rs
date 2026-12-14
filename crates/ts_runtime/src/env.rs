@@ -6,7 +6,7 @@ use kameo::{
     actor::{ActorRef, Spawn, WeakActorRef},
     error::SendError,
     message::{Context, Message},
-    reply::ForwardedReply,
+    reply::{DelegatedReply, ForwardedReply},
 };
 use kameo_actors::scheduler::Scheduler;
 use smol_str::SmolStr;
@@ -273,5 +273,7 @@ impl Env {
     }
 }
 
-pub type RegForwarded<A, M> =
-    ForwardedReply<Forward<A, M>, registry::RegistryForward<M, <A as Message<M>>::Reply>>;
+pub type RegForwarded<A, M> = ForwardedReply<
+    Forward<A, M>,
+    DelegatedReply<registry::ForwardResult<M, <A as Message<M>>::Reply>>,
+>;
