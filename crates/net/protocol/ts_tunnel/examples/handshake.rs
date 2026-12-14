@@ -123,7 +123,11 @@ async fn main() -> BoxResult<()> {
                 eprintln!("receive resp (len {n}, from {from})");
                 let buf = &buf[..n];
 
-                let ts_tunnel::RecvResult { to_peers, to_local } = ep.recv(Instant::now(), vec![PacketMut::from(buf)]);
+                let ts_tunnel::RecvResult { to_peers, to_local, to_source } = ep.recv(Instant::now(), ts_tunnel::Source::Udp(from), vec![PacketMut::from(buf)]);
+
+                for packet in to_source {
+                    sock.send_to(packet.as_ref(), from).await?;
+                }
 
                 eprintln!(
                     "resp: {} packets to peers, {} to local",

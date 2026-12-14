@@ -16,7 +16,7 @@ use crate::{
     PeerConfig, Psk,
     endpoint::{EndpointState, Event},
     ids::SessionHandle,
-    macs::{MACReceiver, MACSender, Mac},
+    macs::MACSender,
     messages::*,
     session::BidiSession,
     time::TAI64N,
@@ -82,11 +82,8 @@ pub struct ReceivedHandshake {
 }
 
 impl ReceivedHandshake {
-    pub fn new(mut pkt: PacketMut, my_static: &NodeKeyPair, macs: &MACReceiver) -> Option<Self> {
-        if !macs.verify_macs(pkt.as_ref()) {
-            return None;
-        }
-
+    /// Decrypt a handshake initiation, which [`EndpointState::admit`] must have accepted.
+    pub fn new(mut pkt: PacketMut, my_static: &NodeKeyPair) -> Option<Self> {
         let Ok(MessageMut::HandshakeInitiation(init)) = MessageMut::try_from(pkt.as_mut()) else {
             tracing::debug!("invalid handshake initiation message");
             return None;
@@ -151,8 +148,6 @@ struct SentHandshake {
     // but is otherwise unused.
     #[allow(dead_code)]
     timeout: Handle<Event>,
-    // The mac1 of the transmitted handshake, required to process CookieReply messages.
-    mac1: Mac,
     // The final deadline for this handshake attempt, including all retries.
     deadline: Instant,
 }
@@ -191,14 +186,6 @@ impl State {
                 *self = other;
                 None
             }
-        }
-    }
-
-    fn as_initiated_mut(&mut self) -> Option<&mut SentHandshake> {
-        if let State::Initiated(sent) = self {
-            Some(sent)
-        } else {
-            None
         }
     }
 
@@ -355,7 +342,7 @@ impl Handshake {
         };
         #[cfg(feature = "post-quantum-only")]
         let (noise, mut pkt) = hybrid();
-        let mac1 = self.cookie_sender.write_macs(pkt.as_mut());
+        self.cookie_sender.write_macs(pkt.as_mut());
 
         let tr = TimeRange::new_around(now + HANDSHAKE_RETRY_TIMEOUT, Duration::from_millis(500));
         let timeout = endpoint.scheduler.add(tr, Event::HandshakeTimeout(peer.id));
@@ -364,7 +351,6 @@ impl Handshake {
             responder_to_initiator_handle: session_handle,
             noise,
             timeout,
-            mac1,
             deadline,
         });
 
@@ -372,6 +358,8 @@ impl Handshake {
     }
 
     /// Finish a handshake as the initiator, returning the newly established sessions.
+    ///
+    /// [`EndpointState::admit`] must have accepted the packet.
     ///
     /// The handshake state is unchanged if the handshake cannot complete, either because
     /// it's not in an appropriate state or because the handshake response isn't a valid
@@ -392,11 +380,6 @@ impl Handshake {
         }
 
         let mut sent_handshake = self.state.take_if_initiated()?;
-
-        if !endpoint.my_cookie.verify_macs(packet.as_bytes()) {
-            self.state = State::Initiated(sent_handshake);
-            return None;
-        };
 
         let session_keys =
             match sent_handshake
@@ -536,11 +519,7 @@ impl Handshake {
     /// If present, the handshake that caused the cookie reply is not changed: processing a cookie
     /// reply merely updates the state that will be used in future handshakes.
     pub fn cookie_reply(&mut self, packet: &CookieReply) {
-        let Some(handshake) = self.state.as_initiated_mut() else {
-            tracing::trace!("got cookie reply outside of handshake initiation");
-            return;
-        };
-        self.cookie_sender.receive_cookie(packet, &handshake.mac1);
+        self.cookie_sender.receive_cookie(packet);
     }
 
     /// clean up expired responded handshake state, if any.
@@ -576,8 +555,7 @@ mod tests {
         let a_peer = PeerConfig::new(PeerId(1), b_static.public, psk);
         let init_pkt = a_handshake.initiate(&mut a_state, &a_peer, Instant::now());
         // Peer B receives it and responds
-        let b_mac_recv = MACReceiver::new(&b_static.public);
-        let init_pkt = ReceivedHandshake::new(init_pkt, &b_static, &b_mac_recv)
+        let init_pkt = ReceivedHandshake::new(init_pkt, &b_static)
             .expect("B should parse the initiation message");
 
         let mut b_handshake = Handshake::new(&a_state.my_key.public);
@@ -622,12 +600,11 @@ mod tests {
         let older = a_handshake.initiate(&mut a_state, &a_peer, Instant::now());
         let newer = a_handshake.initiate(&mut a_state, &a_peer, Instant::now());
 
-        let b_mac_recv = MACReceiver::new(&b_static.public);
         let mut b_handshake = Handshake::new(&a_static.public);
         let mut b_state = EndpointState::from(b_static.clone());
         let b_peer = PeerConfig::new(PeerId(2), a_static.public, psk);
         let mut responds_to = |packet: &PacketMut| {
-            let received = ReceivedHandshake::new(packet.clone(), &b_static, &b_mac_recv)
+            let received = ReceivedHandshake::new(packet.clone(), &b_static)
                 .expect("B should parse the initiation message");
             b_handshake
                 .respond(received, &mut b_state, &b_peer, Instant::now())
@@ -657,8 +634,7 @@ mod tests {
         let init_pkt = a_handshake.initiate(&mut a_state, &a_peer, Instant::now());
 
         // B receives and responds
-        let b_mac_recv = MACReceiver::new(&b_static.public);
-        let init_pkt = ReceivedHandshake::new(init_pkt, &b_static, &b_mac_recv)
+        let init_pkt = ReceivedHandshake::new(init_pkt, &b_static)
             .expect("B should parse the initiation message");
         let mut b_handshake = Handshake::new(&a_static.public);
         let mut b_state = EndpointState::from(b_static);
@@ -668,7 +644,7 @@ mod tests {
             .respond(init_pkt, &mut b_state, &b_peer, Instant::now())
             .expect("B responds to handshake");
 
-        // A receives several invalid responses: one with bad MACs, one with a bad Noise handshake
+        // A receives several invalid responses: one that is empty, one with a bad Noise handshake
         let mut unsigned_pkt = PacketMut::from(TestResponse::default().as_bytes());
         assert!(
             a_handshake

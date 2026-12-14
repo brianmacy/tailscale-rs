@@ -92,6 +92,15 @@ pub type HybridInitiation = HandshakeInitiation<{ ikhfs_psk2::SentHandshake::<TA
 /// A handshake response with the hybrid post-quantum handshake.
 pub type HybridResponse = HandshakeResponse<{ ikhfs_psk2::ReceivedHandshake::RESP_SIZE }>;
 
+/// The fields that all handshake messages start with.
+#[repr(C)]
+#[derive(TryFromBytes, Immutable, KnownLayout, Unaligned)]
+pub struct HandshakeHeader {
+    pub msg_type: MessageType,
+    pub _reserved: [u8; 3],
+    pub sender_id: SessionId,
+}
+
 #[repr(C)]
 #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 pub struct HandshakeInitiation<const NOISE_SIZE: usize> {

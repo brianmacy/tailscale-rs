@@ -21,6 +21,8 @@ Put changes for the upcoming release here!
   is used with every peer that supports it.
 - Added (all): the `post-quantum-only` feature, which leaves the classical handshake out. Peers
   without the hybrid one can't connect.
+- Added (ts_tunnel): floods of WireGuard handshakes are now answered with cookies and limited per
+  address, as in wireguard-go.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

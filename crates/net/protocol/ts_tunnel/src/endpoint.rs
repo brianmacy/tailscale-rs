@@ -5,13 +5,15 @@ use itertools::Itertools;
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_packet::PacketMut;
 use ts_time::{Handle, Scheduler, TimeRange};
+use zerocopy::{IntoBytes, TryFromBytes};
 
 use crate::{
     config::{PeerConfig, PeerId},
     handshake::{Handshake, ReceivedHandshake, TimeoutError},
     ids::IdMap,
+    load::{LoadDetector, RateLimiter, Source},
     macs::MACReceiver,
-    messages::{Message, MessageMut, ResponseMut, SessionId},
+    messages::{HandshakeHeader, Message, MessageMut, ResponseMut, SessionId},
     queue::Queue,
     session::Session,
     time::TAI64NClock,
@@ -86,6 +88,7 @@ impl Peer {
         endpoint: &mut EndpointState,
         session_id: SessionId,
         mut packets: Vec<PacketMut>,
+        from: Source,
         now: Instant,
         out: &mut RecvResult,
     ) {
@@ -100,6 +103,9 @@ impl Peer {
             }
             Ok(MessageMut::TransportDataHeader(_)) => true,
             Ok(MessageMut::HandshakeResponse(resp)) => {
+                if !endpoint.admit(resp.as_bytes(), from, now, out) {
+                    return false;
+                }
                 self.recv_handshake_response(endpoint, resp, now, out);
                 false
             }
@@ -132,7 +138,7 @@ impl Peer {
         out: &mut RecvResult,
     ) {
         let Some(session) = self.handshake.finish(packet, endpoint, &self.config, now) else {
-            tracing::error!("handshake failed to complete");
+            tracing::debug!("handshake failed to complete");
             return;
         };
 
@@ -312,6 +318,8 @@ pub struct EndpointState {
     pub my_key: NodeKeyPair,
 
     pub my_cookie: MACReceiver,
+    pub load: LoadDetector,
+    pub limiter: RateLimiter,
     pub ids: IdMap,
     pub timestamps: TAI64NClock,
     pub scheduler: Scheduler<Event>,
@@ -323,10 +331,53 @@ impl From<NodeKeyPair> for EndpointState {
         Self {
             my_key,
             my_cookie,
+            load: LoadDetector::default(),
+            limiter: RateLimiter::default(),
             ids: IdMap::default(),
             timestamps: TAI64NClock::default(),
             scheduler: Scheduler::default(),
         }
+    }
+}
+
+impl EndpointState {
+    /// Decide whether to process a handshake message, which is expensive.
+    ///
+    /// If we're under load, the sender may get a cookie instead. It proves the sender's address if
+    /// the next attempt comes with it.
+    #[must_use]
+    fn admit(&mut self, packet: &[u8], from: Source, now: Instant, out: &mut RecvResult) -> bool {
+        if !self.my_cookie.verify_mac1(packet) {
+            tracing::debug!(?from, "dropping handshake message with invalid mac1");
+            return false;
+        }
+
+        if !self.load.is_under_load(now) {
+            return true;
+        }
+
+        if self.my_cookie.verify_mac2(packet, from, now) {
+            let allowed = self.limiter.allow(from, now);
+            tracing::debug!(
+                ?from,
+                allowed,
+                "under load, got handshake message with a cookie"
+            );
+            return allowed;
+        }
+
+        if let Ok((header, _)) = HandshakeHeader::try_ref_from_prefix(packet)
+            && let Some(reply) = self
+                .my_cookie
+                .create_reply(packet, header.sender_id, from, now)
+        {
+            tracing::debug!(
+                ?from,
+                "under load, replying to handshake message with a cookie"
+            );
+            out.to_source.push(PacketMut::from(reply.as_bytes()));
+        }
+        false
     }
 }
 
@@ -408,10 +459,11 @@ impl Endpoint {
         ret
     }
 
-    /// Receive packets from peers.
+    /// Receive packets from peers, which all came from the given address.
     pub fn recv(
         &mut self,
         now: Instant,
+        from: Source,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> RecvResult {
         let mut ret = RecvResult::default();
@@ -431,7 +483,7 @@ impl Endpoint {
         }
 
         for packet in handshakes {
-            self.process_one_handshake(packet, now, &mut ret);
+            self.process_one_handshake(packet, from, now, &mut ret);
         }
 
         tracing::trace!(n = packets.len(), "processing packets");
@@ -440,7 +492,7 @@ impl Endpoint {
             let session_id = session_id.into();
 
             let Some(peer_id) = self.state.ids.get_by_session_id(&session_id) else {
-                tracing::warn!(?session_id, "session not found");
+                tracing::debug!(?session_id, "session not found");
                 continue;
             };
             let Some(peer) = self.peers.get_mut(&peer_id) else {
@@ -448,22 +500,39 @@ impl Endpoint {
                 continue;
             };
 
-            peer.recv(&mut self.state, session_id, packets, now, &mut ret);
+            peer.recv(&mut self.state, session_id, packets, from, now, &mut ret);
         }
 
         ret
     }
 
-    fn process_one_handshake(&mut self, packet: PacketMut, now: Instant, out: &mut RecvResult) {
-        let Some(handshake) =
-            ReceivedHandshake::new(packet, &self.state.my_key, &self.state.my_cookie)
-        else {
-            tracing::error!("parsing received handshake failed");
+    fn process_one_handshake(
+        &mut self,
+        packet: PacketMut,
+        from: Source,
+        now: Instant,
+        out: &mut RecvResult,
+    ) {
+        if !matches!(
+            Message::try_from(packet.as_ref()),
+            Ok(Message::HandshakeInitiation)
+        ) {
+            tracing::debug!("dropping invalid packet");
+            return;
+        }
+
+        if !self.state.admit(packet.as_ref(), from, now, out) {
+            return;
+        }
+
+        // These aren't errors on our side: anyone who can reach us can send such packets.
+        let Some(handshake) = ReceivedHandshake::new(packet, &self.state.my_key) else {
+            tracing::debug!("parsing received handshake failed");
             return;
         };
 
         let Some(peer_id) = self.state.ids.get_by_nodekey(&handshake.peer_static()) else {
-            tracing::error!(peer_key = %handshake.peer_static(), "no peer id stored for peer's key");
+            tracing::debug!(peer_key = %handshake.peer_static(), "no peer id stored for peer's key");
             return;
         };
         let Some(peer) = self.peers.get_mut(&peer_id) else {
@@ -552,6 +621,10 @@ pub struct RecvResult {
     pub to_local: HashMap<PeerId, Vec<PacketMut>>,
     /// Packets to be sent to remote peers.
     pub to_peers: HashMap<PeerId, Vec<PacketMut>>,
+    /// Packets to be sent back to the address that the received packets came from.
+    ///
+    /// Their sender isn't known to be a peer.
+    pub to_source: Vec<PacketMut>,
 }
 
 impl RecvResult {
@@ -608,6 +681,7 @@ mod tests {
     use crate::{
         config::PeerConfig,
         handshake::{HANDSHAKE_FAILURE_TIMEOUT, HANDSHAKE_RETRY_TIMEOUT},
+        load::MAX_WAITING_HANDSHAKES,
         messages::{HybridInitiation, HybridResponse, TransportDataHeader},
         session::SESSION_LIFETIME,
     };
@@ -628,6 +702,8 @@ mod tests {
         /// Packet must have the right size for a hybrid handshake response message, and be marked as
         /// the answer to a repeated attempt or not.
         HybridResponse { is_retry: bool },
+        /// Packet must have the right size for a cookie reply message.
+        CookieReply,
         /// Packet must be large enough to potentially be an encrypted transport data message.
         TransportData,
     }
@@ -649,6 +725,9 @@ mod tests {
                 PacketMatcher::HybridResponse { is_retry } => {
                     let resp = HybridResponse::try_ref_from_bytes(packet.as_ref()).unwrap();
                     assert_eq!(resp.flags.is_retry(), *is_retry);
+                }
+                PacketMatcher::CookieReply => {
+                    crate::messages::CookieReply::try_ref_from_bytes(packet.as_ref()).unwrap();
                 }
                 PacketMatcher::TransportData => {
                     TransportDataHeader::try_ref_from_prefix(packet.as_ref()).unwrap();
@@ -769,7 +848,8 @@ mod tests {
             to_peer: &mut Vec<PacketMut>,
         ) {
             let id = PeerId(1);
-            let mut acts = receiver.recv(now, std::mem::take(packets));
+            let mut acts = receiver.recv(now, Source::Other, std::mem::take(packets));
+            to_peer.extend(acts.to_source);
             match acts.to_peers.len() {
                 0 => (),
                 1 => to_peer.extend(acts.to_peers.remove(&id).unwrap()),
@@ -926,6 +1006,100 @@ mod tests {
     /// Assert that the given packet slice is empty.
     pub fn assert_no_packets(packets: &[PacketMut]) {
         assert_eq!(packets.len(), 0);
+    }
+
+    /// Put an endpoint under load, with handshakes from nodes that it doesn't know.
+    fn flood(now: Instant, endpoint: &mut Endpoint, from: Source) -> RecvResult {
+        let mut attacker = Endpoint::new(NodeKeyPair::random());
+        let id = PeerId(1);
+        attacker.upsert_peer(PeerConfig::new(id, endpoint.state.my_key.public, [0; 32]));
+        let init = attacker
+            .send(now, [(id, vec![packet(0)])])
+            .to_peers
+            .remove(&id)
+            .unwrap()
+            .remove(0);
+
+        endpoint.recv(now, from, vec![init; MAX_WAITING_HANDSHAKES as usize * 2])
+    }
+
+    #[test]
+    fn test_peers_can_connect_under_load() {
+        use PacketMatcher::*;
+
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+        let attacker = Source::Udp("192.0.2.1:1".parse().unwrap());
+
+        // Once B is under load, it stops processing the attacker's handshakes, and answers them
+        // with cookies instead.
+        let result = flood(t.at(0), &mut p.b, attacker);
+        assert!(result.to_peers.is_empty());
+        assert_eq!(result.to_source.len(), MAX_WAITING_HANDSHAKES as usize);
+
+        // A gets a cookie as well, and only uses it in its next attempt.
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.assert_a_to_b([HandshakeInitiation]);
+        p.recv_at_b(t.at(0));
+        p.assert_b_to_a([CookieReply]);
+        p.recv_at_a(t.at(0));
+        assert_no_packets(&p.a_to_b);
+
+        flood(t.at(6), &mut p.b, attacker);
+        p.event_a(t.at(6));
+        p.recv_at_b(t.at(6));
+        p.assert_b_to_a([HandshakeResponse]);
+        p.recv_at_a(t.at(6));
+        p.recv_at_b(t.at(6));
+        p.assert_received_at_b([packet(1)]);
+
+        // Established sessions don't notice the load.
+        p.send_from_b(t.at(6), [packet(2)]);
+        p.recv_at_a(t.at(6));
+        p.assert_received_at_a([packet(2)]);
+    }
+
+    /// The side that started the handshake can be the one under load.
+    #[test]
+    fn test_responses_need_cookies_under_load() {
+        use PacketMatcher::*;
+
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(0));
+        p.assert_b_to_a([HandshakeResponse]);
+        flood(t.at(0), &mut p.a, Source::Other);
+        p.recv_at_a(t.at(0));
+        p.assert_a_to_b([CookieReply]);
+        p.recv_at_b(t.at(0));
+        assert_no_packets(&p.b_to_a);
+
+        flood(t.at(6), &mut p.a, Source::Other);
+        p.event_a(t.at(6));
+        p.recv_at_b(t.at(6));
+        p.recv_at_a(t.at(6));
+        p.recv_at_b(t.at(6));
+        p.assert_received_at_b([packet(1)]);
+    }
+
+    /// Cookies outlast the load that they were needed for.
+    #[test]
+    fn test_cookies_are_accepted_without_load() {
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+
+        flood(t.at(0), &mut p.b, Source::Other);
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(0));
+        p.recv_at_a(t.at(0));
+
+        p.event_a(t.at(6));
+        p.recv_at_b(t.at(6));
+        p.recv_at_a(t.at(6));
+        p.recv_at_b(t.at(6));
+        p.assert_received_at_b([packet(1)]);
     }
 
     #[test]
