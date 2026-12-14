@@ -5,7 +5,9 @@ use std::{
 };
 
 use ts_keys::{NodeKeyPair, NodePublicKey};
-use ts_noise::{core::Session as SessionKeys, ikhfs_psk2, ikpsk2};
+#[cfg(not(feature = "post-quantum-only"))]
+use ts_noise::ikpsk2;
+use ts_noise::{core::Session as SessionKeys, ikhfs_psk2};
 use ts_packet::PacketMut;
 use ts_time::{Handle, TimeRange};
 use zerocopy::IntoBytes;
@@ -24,12 +26,14 @@ const PROLOGUE: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
 
 /// The Noise part of a received handshake, of either type.
 enum ReceivedNoise {
+    #[cfg(not(feature = "post-quantum-only"))]
     Classical(ikpsk2::ReceivedHandshake),
     Hybrid(ikhfs_psk2::ReceivedHandshake),
 }
 
 /// The Noise part of a sent handshake, of either type.
 enum SentNoise {
+    #[cfg(not(feature = "post-quantum-only"))]
     Classical(ikpsk2::SentHandshake<TAI64N>),
     Hybrid(ikhfs_psk2::SentHandshake<TAI64N>),
 }
@@ -44,12 +48,14 @@ impl SentNoise {
     ) -> Result<SessionKeys, Self> {
         let my_key = my_key.to_x25519_dalek();
         match (self, response) {
+            #[cfg(not(feature = "post-quantum-only"))]
             (Self::Classical(noise), ResponseMut::Classical(resp)) => noise
                 .try_finish(&mut resp.noise, my_key, psk)
                 .map_err(Self::Classical),
             (Self::Hybrid(noise), ResponseMut::Hybrid(resp)) => noise
                 .try_finish(&mut resp.noise, my_key, psk)
                 .map_err(Self::Hybrid),
+            #[cfg(not(feature = "post-quantum-only"))]
             (noise, _) => {
                 tracing::debug!("handshake response has the wrong type");
                 Err(noise)
@@ -68,9 +74,9 @@ pub struct ReceivedHandshake {
     responder_to_initiator_id: SessionId,
     /// The half-completed Noise handshake with the peer. It is far enough along to provide the
     /// peer's static public key.
+    noise: ReceivedNoise,
     /// Whether the initiator marked this as a repeated attempt.
     is_retry: bool,
-    noise: ReceivedNoise,
     /// The packet's anti-replay timestamp.
     timestamp: TAI64N,
 }
@@ -88,6 +94,7 @@ impl ReceivedHandshake {
 
         let my_static = my_static.to_x25519_dalek();
         let (sender_id, is_retry, noise, timestamp) = match init {
+            #[cfg(not(feature = "post-quantum-only"))]
             InitiationMut::Classical(init) => {
                 let (noise, timestamp) =
                     ikpsk2::ReceivedHandshake::new::<TAI64N>(&mut init.noise, PROLOGUE, my_static)?;
@@ -124,6 +131,7 @@ impl ReceivedHandshake {
     /// Return the peer's static public key.
     pub fn peer_static(&self) -> NodePublicKey {
         let key = match &self.noise {
+            #[cfg(not(feature = "post-quantum-only"))]
             ReceivedNoise::Classical(noise) => &noise.peer_static_pub,
             ReceivedNoise::Hybrid(noise) => &noise.peer_static_pub,
         };
@@ -309,29 +317,44 @@ impl Handshake {
         let my_key = endpoint.my_key.to_x25519_dalek();
         let peer_key = peer.key.to_x25519_dalek();
         let timestamp = endpoint.timestamps.now();
-        let (noise, mut pkt) = if peer.hybrid {
+        let hybrid = || {
             let mut pkt = HybridInitiation {
                 flags: HandshakeFlags::new(is_retry),
                 sender_id: session_handle.id(),
                 ..Default::default()
             };
             let noise = ikhfs_psk2::SentHandshake::new(
-                my_key,
+                my_key.clone(),
                 peer_key,
                 PROLOGUE,
                 timestamp,
                 &mut pkt.noise,
             );
             (SentNoise::Hybrid(noise), PacketMut::from(pkt.as_bytes()))
-        } else {
-            let mut pkt: HandshakeInitiation = HandshakeInitiation {
+        };
+        #[cfg(not(feature = "post-quantum-only"))]
+        let classical = || {
+            let mut pkt = ClassicalInitiation {
                 sender_id: session_handle.id(),
                 ..Default::default()
             };
-            let noise =
-                ikpsk2::SentHandshake::new(my_key, peer_key, PROLOGUE, timestamp, &mut pkt.noise);
+            let noise = ikpsk2::SentHandshake::new(
+                my_key.clone(),
+                peer_key,
+                PROLOGUE,
+                timestamp,
+                &mut pkt.noise,
+            );
             (SentNoise::Classical(noise), PacketMut::from(pkt.as_bytes()))
         };
+        #[cfg(not(feature = "post-quantum-only"))]
+        let (noise, mut pkt) = if peer.is_hybrid() {
+            hybrid()
+        } else {
+            classical()
+        };
+        #[cfg(feature = "post-quantum-only")]
+        let (noise, mut pkt) = hybrid();
         let mac1 = self.cookie_sender.write_macs(pkt.as_mut());
 
         let tr = TimeRange::new_around(now + HANDSHAKE_RETRY_TIMEOUT, Duration::from_millis(500));
@@ -360,9 +383,9 @@ impl Handshake {
         peer: &PeerConfig,
         now: Instant,
     ) -> Option<BidiSession> {
-        if matches!(packet, ResponseMut::Hybrid(_)) != peer.hybrid {
+        if matches!(packet, ResponseMut::Hybrid(_)) != peer.is_hybrid() {
             tracing::debug!(
-                expected_hybrid = peer.hybrid,
+                expected_hybrid = peer.is_hybrid(),
                 "handshake response has the wrong type, ignoring it"
             );
             return None;
@@ -415,9 +438,9 @@ impl Handshake {
         now: Instant,
     ) -> Option<PacketMut> {
         // Accepting the other type would let an attacker choose the weaker one.
-        if handshake.is_hybrid() != peer.hybrid {
+        if handshake.is_hybrid() != peer.is_hybrid() {
             tracing::debug!(
-                expected_hybrid = peer.hybrid,
+                expected_hybrid = peer.is_hybrid(),
                 "handshake initiation has the wrong type, ignoring it"
             );
             return None;
@@ -433,8 +456,9 @@ impl Handshake {
 
         let session_handle = endpoint.ids.allocate_session(peer.id);
         let (session_keys, mut pkt) = match handshake.noise {
+            #[cfg(not(feature = "post-quantum-only"))]
             ReceivedNoise::Classical(noise) => {
-                let mut response: HandshakeResponse = HandshakeResponse {
+                let mut response = ClassicalResponse {
                     sender_id: session_handle.id(),
                     receiver_id: handshake.responder_to_initiator_id,
                     ..Default::default()
@@ -534,6 +558,10 @@ impl Handshake {
 mod tests {
     use ts_keys::NodeKeyPair;
 
+    #[cfg(not(feature = "post-quantum-only"))]
+    use super::ClassicalResponse as TestResponse;
+    #[cfg(feature = "post-quantum-only")]
+    use super::HybridResponse as TestResponse;
     use super::*;
     use crate::PeerId;
 
@@ -641,10 +669,11 @@ mod tests {
             .expect("B responds to handshake");
 
         // A receives several invalid responses: one with bad MACs, one with a bad Noise handshake
+        let mut unsigned_pkt = PacketMut::from(TestResponse::default().as_bytes());
         assert!(
             a_handshake
                 .finish(
-                    ResponseMut::Classical(&mut HandshakeResponse::default()),
+                    ResponseMut::parse(unsigned_pkt.as_mut()).unwrap(),
                     &mut a_state,
                     &a_peer,
                     Instant::now()

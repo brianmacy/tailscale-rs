@@ -597,14 +597,18 @@ pub enum Event {
 mod tests {
     use zerocopy::TryFromBytes;
 
+    #[cfg(not(feature = "post-quantum-only"))]
+    use crate::messages::{
+        ClassicalInitiation as TestInitiation, ClassicalResponse as TestResponse,
+    };
+    #[cfg(feature = "post-quantum-only")]
+    use crate::messages::{HybridInitiation as TestInitiation, HybridResponse as TestResponse};
+
     use super::*;
     use crate::{
         config::PeerConfig,
         handshake::{HANDSHAKE_FAILURE_TIMEOUT, HANDSHAKE_RETRY_TIMEOUT},
-        messages::{
-            HandshakeInitiation, HandshakeResponse, HybridInitiation, HybridResponse,
-            TransportDataHeader,
-        },
+        messages::{HybridInitiation, HybridResponse, TransportDataHeader},
         session::SESSION_LIFETIME,
     };
 
@@ -613,7 +617,8 @@ mod tests {
     enum PacketMatcher {
         /// Packet must be byte for byte identical to an expected packet.
         Exact(PacketMut),
-        /// Packet must have the right size for a handshake initiation message.
+        /// Packet must have the right size for a handshake initiation message, of the type that
+        /// [`PeerConfig::new`] asks for.
         HandshakeInitiation,
         /// Packet must have the right size for a handshake response message.
         HandshakeResponse,
@@ -632,10 +637,10 @@ mod tests {
             match self {
                 PacketMatcher::Exact(want) => assert_eq!(want, packet),
                 PacketMatcher::HandshakeInitiation => {
-                    <HandshakeInitiation>::try_ref_from_bytes(packet.as_ref()).unwrap();
+                    TestInitiation::try_ref_from_bytes(packet.as_ref()).unwrap();
                 }
                 PacketMatcher::HandshakeResponse => {
-                    <HandshakeResponse>::try_ref_from_bytes(packet.as_ref()).unwrap();
+                    TestResponse::try_ref_from_bytes(packet.as_ref()).unwrap();
                 }
                 PacketMatcher::HybridInitiation { is_retry } => {
                     let init = HybridInitiation::try_ref_from_bytes(packet.as_ref()).unwrap();
@@ -963,6 +968,7 @@ mod tests {
     }
 
     /// There is no fallback to the other handshake, and the peers can connect as soon as both agree.
+    #[cfg(not(feature = "post-quantum-only"))]
     #[test]
     fn test_handshake_type_must_match() {
         for a_is_hybrid in [false, true] {

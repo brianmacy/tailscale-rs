@@ -1,6 +1,8 @@
 use core::fmt::{Debug, Formatter};
 
-use ts_noise::{ikhfs_psk2, ikpsk2};
+use ts_noise::ikhfs_psk2;
+#[cfg(not(feature = "post-quantum-only"))]
+use ts_noise::ikpsk2;
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned,
     byteorder::little_endian::{U32, U64},
@@ -77,8 +79,12 @@ impl HandshakeFlags {
     }
 }
 
-const CLASSICAL_INIT_SIZE: usize = ikpsk2::SentHandshake::<TAI64N>::INIT_SIZE;
-const CLASSICAL_RESP_SIZE: usize = ikpsk2::ReceivedHandshake::RESP_SIZE;
+/// A handshake initiation with WireGuard's original handshake.
+#[cfg(not(feature = "post-quantum-only"))]
+pub type ClassicalInitiation = HandshakeInitiation<{ ikpsk2::SentHandshake::<TAI64N>::INIT_SIZE }>;
+/// A handshake response with WireGuard's original handshake.
+#[cfg(not(feature = "post-quantum-only"))]
+pub type ClassicalResponse = HandshakeResponse<{ ikpsk2::ReceivedHandshake::RESP_SIZE }>;
 
 /// A handshake initiation with the hybrid post-quantum handshake. It has the same message type as
 /// the classical one, and differs in its size.
@@ -88,7 +94,7 @@ pub type HybridResponse = HandshakeResponse<{ ikhfs_psk2::ReceivedHandshake::RES
 
 #[repr(C)]
 #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-pub struct HandshakeInitiation<const NOISE_SIZE: usize = CLASSICAL_INIT_SIZE> {
+pub struct HandshakeInitiation<const NOISE_SIZE: usize> {
     pub msg_type: MessageType,
     pub flags: HandshakeFlags,
     pub sender_id: SessionId,
@@ -112,7 +118,7 @@ impl<const NOISE_SIZE: usize> Default for HandshakeInitiation<NOISE_SIZE> {
 
 #[repr(C)]
 #[derive(TryFromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-pub struct HandshakeResponse<const NOISE_SIZE: usize = CLASSICAL_RESP_SIZE> {
+pub struct HandshakeResponse<const NOISE_SIZE: usize> {
     pub msg_type: MessageType,
     pub flags: HandshakeFlags,
     pub sender_id: SessionId,
@@ -199,45 +205,50 @@ impl Default for CookieReply {
 
 /// A received handshake initiation of either type.
 pub enum InitiationMut<'packet> {
-    Classical(&'packet mut HandshakeInitiation),
+    #[cfg(not(feature = "post-quantum-only"))]
+    Classical(&'packet mut ClassicalInitiation),
     Hybrid(&'packet mut HybridInitiation),
 }
 
 impl<'packet> InitiationMut<'packet> {
     fn parse(raw: &'packet mut [u8]) -> Result<Self, ()> {
-        if raw.len() == size_of::<HybridInitiation>() {
-            HybridInitiation::try_mut_from_bytes(raw)
-                .map(Self::Hybrid)
-                .map_err(|_| ())
-        } else {
-            HandshakeInitiation::try_mut_from_bytes(raw)
+        #[cfg(not(feature = "post-quantum-only"))]
+        if raw.len() == size_of::<ClassicalInitiation>() {
+            return ClassicalInitiation::try_mut_from_bytes(raw)
                 .map(Self::Classical)
-                .map_err(|_| ())
+                .map_err(|_| ());
         }
+
+        HybridInitiation::try_mut_from_bytes(raw)
+            .map(Self::Hybrid)
+            .map_err(|_| ())
     }
 }
 
 /// A received handshake response of either type.
 pub enum ResponseMut<'packet> {
-    Classical(&'packet mut HandshakeResponse),
+    #[cfg(not(feature = "post-quantum-only"))]
+    Classical(&'packet mut ClassicalResponse),
     Hybrid(&'packet mut HybridResponse),
 }
 
 impl<'packet> ResponseMut<'packet> {
     pub fn parse(raw: &'packet mut [u8]) -> Result<Self, ()> {
-        if raw.len() == size_of::<HybridResponse>() {
-            HybridResponse::try_mut_from_bytes(raw)
-                .map(Self::Hybrid)
-                .map_err(|_| ())
-        } else {
-            HandshakeResponse::try_mut_from_bytes(raw)
+        #[cfg(not(feature = "post-quantum-only"))]
+        if raw.len() == size_of::<ClassicalResponse>() {
+            return ClassicalResponse::try_mut_from_bytes(raw)
                 .map(Self::Classical)
-                .map_err(|_| ())
+                .map_err(|_| ());
         }
+
+        HybridResponse::try_mut_from_bytes(raw)
+            .map(Self::Hybrid)
+            .map_err(|_| ())
     }
 
     pub fn as_bytes(&self) -> &[u8] {
         match self {
+            #[cfg(not(feature = "post-quantum-only"))]
             Self::Classical(resp) => resp.as_bytes(),
             Self::Hybrid(resp) => resp.as_bytes(),
         }
@@ -245,6 +256,7 @@ impl<'packet> ResponseMut<'packet> {
 
     pub fn sender_id(&self) -> SessionId {
         match self {
+            #[cfg(not(feature = "post-quantum-only"))]
             Self::Classical(resp) => resp.sender_id,
             Self::Hybrid(resp) => resp.sender_id,
         }
@@ -268,23 +280,28 @@ impl<'packet> TryFrom<&'packet [u8]> for Message<'packet> {
 
         match msg_type {
             MessageType::HandshakeInitiation => {
-                if HandshakeInitiation::<CLASSICAL_INIT_SIZE>::try_ref_from_bytes(raw).is_ok()
-                    || HybridInitiation::try_ref_from_bytes(raw).is_ok()
-                {
-                    Ok(Message::HandshakeInitiation)
-                } else {
-                    Err(())
+                #[cfg(not(feature = "post-quantum-only"))]
+                if ClassicalInitiation::try_ref_from_bytes(raw).is_ok() {
+                    return Ok(Message::HandshakeInitiation);
                 }
+
+                HybridInitiation::try_ref_from_bytes(raw)
+                    .map(|_| Message::HandshakeInitiation)
+                    .map_err(|_| ())
             }
             MessageType::HandshakeResponse => {
-                let receiver_id = if let Ok(resp) = HybridResponse::try_ref_from_bytes(raw) {
-                    resp.receiver_id
-                } else {
-                    HandshakeResponse::<CLASSICAL_RESP_SIZE>::try_ref_from_bytes(raw)
-                        .map_err(|_| ())?
-                        .receiver_id
-                };
-                Ok(Message::HandshakeResponse { receiver_id })
+                #[cfg(not(feature = "post-quantum-only"))]
+                if let Ok(resp) = ClassicalResponse::try_ref_from_bytes(raw) {
+                    return Ok(Message::HandshakeResponse {
+                        receiver_id: resp.receiver_id,
+                    });
+                }
+
+                HybridResponse::try_ref_from_bytes(raw)
+                    .map(|resp| Message::HandshakeResponse {
+                        receiver_id: resp.receiver_id,
+                    })
+                    .map_err(|_| ())
             }
             MessageType::TransportData => TransportDataHeader::try_ref_from_prefix(raw)
                 .map(|(header, _)| Message::TransportDataHeader(header))
@@ -335,6 +352,22 @@ impl<'packet> TryFrom<&'packet mut [u8]> for MessageMut<'packet> {
             MessageType::CookieReply => CookieReply::try_mut_from_bytes(raw)
                 .map(MessageMut::CookieReply)
                 .map_err(|_| ()),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "post-quantum-only"))]
+mod tests {
+    use super::*;
+
+    /// The sizes are those of WireGuard's original handshake messages.
+    #[test]
+    fn classical_handshakes_are_not_even_parsed() {
+        for (msg_type, size) in [(1, 148), (2, 92)] {
+            let mut packet = vec![0; size];
+            packet[0] = msg_type;
+            assert!(Message::try_from(&packet[..]).is_err());
+            assert!(MessageMut::try_from(&mut packet[..]).is_err());
         }
     }
 }

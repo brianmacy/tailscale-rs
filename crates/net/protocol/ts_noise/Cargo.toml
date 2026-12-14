@@ -11,6 +11,10 @@ version.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# Leave the classical WireGuard handshake out, so that only the hybrid post-quantum one exists.
+post-quantum-only = []
+
 [dependencies]
 aead.workspace = true
 blake2.workspace = true

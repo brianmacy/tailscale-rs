@@ -7,6 +7,9 @@ pub struct PeerId(pub u32);
 /// A wireguard symmetric pre-shared key.
 pub type Psk = ts_noise::core::Psk;
 
+/// Whether the classical handshake was left out, with the `post-quantum-only` feature.
+pub const POST_QUANTUM_ONLY: bool = cfg!(feature = "post-quantum-only");
+
 /// The cryptographic configuration for a wireguard peer.
 pub struct PeerConfig {
     /// The ID used to refer to this peer in [`crate::Endpoint`] APIs.
@@ -19,6 +22,8 @@ pub struct PeerConfig {
     ///
     /// It keeps traffic that is recorded today safe from a future quantum computer. Both peers must
     /// agree on this setting to communicate: there is no fallback between handshake types.
+    ///
+    /// It is always used if [`POST_QUANTUM_ONLY`].
     pub hybrid: bool,
 }
 
@@ -31,5 +36,10 @@ impl PeerConfig {
             psk,
             hybrid: false,
         }
+    }
+
+    /// Whether the handshake with this peer is the hybrid post-quantum one.
+    pub(crate) fn is_hybrid(&self) -> bool {
+        self.hybrid || POST_QUANTUM_ONLY
     }
 }

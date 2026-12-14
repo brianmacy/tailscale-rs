@@ -208,7 +208,6 @@ impl Device {
             keys,
             udp_buffer_size: config.udp_buffer_size,
             udp_message_count: config.udp_message_count,
-            require_post_quantum: config.require_post_quantum,
         });
 
         rt.wait_for_startup_result()
