@@ -270,6 +270,7 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
         dp.or_out.swap(msg.inner.overlay_out_routes.clone());
 
         dp.ur_out.table = msg.inner.underlay_routes.clone();
+        dp.ur_out.handshake_retries = msg.inner.handshake_retry_routes.clone();
     }
 }
 

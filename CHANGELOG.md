@@ -23,6 +23,8 @@ Put changes for the upcoming release here!
   without the hybrid one can't connect.
 - Added (ts_tunnel): floods of WireGuard handshakes are now answered with cookies and limited per
   address, as in wireguard-go.
+- Fixed (ts_runtime, ts_tunnel): repeated post-quantum handshakes are also sent through DERP, as in the
+  Go client. They are larger than other packets, so that some direct paths can't deliver them.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
