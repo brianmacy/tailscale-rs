@@ -3,7 +3,7 @@ use std::fmt;
 use crate::netstack::Error as NetstackError;
 
 /// Errors that may occur while interacting with a device.
-#[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
 pub enum Error {
     /// An operation timed-out.
     ///
@@ -36,6 +36,18 @@ pub enum Error {
     ///   URL).
     #[error("auth key rejected")]
     AuthKeyRejected,
+
+    /// The control server refused the registration and said why.
+    ///
+    /// The contained message is the one from the control server, meant to be shown to the user,
+    /// for example because the auth key is invalid, expired or already used. Retrying with the
+    /// same input will fail again.
+    #[error("control rejected the registration: {0}")]
+    RegistrationRejected(String),
+
+    /// The control server says the node key has expired, so the node needs a new one.
+    #[error("the node key has expired")]
+    NodeKeyExpired,
 
     /// An error occurred which can not be anticipated or handled by a library user.
     ///

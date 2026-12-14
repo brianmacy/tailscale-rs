@@ -13,6 +13,9 @@ Put changes for the upcoming release here!
 - Fixed (ts_runtime, ts_control, ts_derp): notice when control or a DERP server goes silent, and keep
   reconnecting to both after a network loss. Before, a lost DERP connection was never reopened, and a
   dead control connection was never noticed. Creating a device without a network now waits for one.
+- Fixed (ts_control, ts_runtime, tailscale): a registration that control refuses is reported with the
+  message it gave (`Error::RegistrationRejected`), or as `Error::NodeKeyExpired`. Before, every
+  failure showed as "auth key rejected". **Breaking** (Rust API): `Error` is no longer `Copy`.
 - Fixed (ts_tunnel): ignore repeated and older handshake initiations. Before, a duplicate broke the
   session being set up.
 - Security (ts_tls_util): no longer trust eMudhra's root certificates, whose authority leaked signing

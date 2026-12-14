@@ -18,6 +18,16 @@ pub enum RegistrationError {
     #[error("machine was not authorized by control to join tailnet")]
     MachineNotAuthorized(Option<Url>),
 
+    /// Control refused the registration, and said why.
+    ///
+    /// The message is written by the control server for the user to read.
+    #[error("control rejected the registration: {0}")]
+    Rejected(String),
+
+    /// Control says the node key has expired, so the node needs a new one.
+    #[error("control says the node key has expired")]
+    NodeKeyExpired,
+
     /// A network error occurred. Retrying later may resolve the problem.
     #[error("Network error")]
     NetworkError,
@@ -89,6 +99,8 @@ impl From<RegistrationError> for crate::Error {
                 crate::InternalErrorKind::MachineAuthorization,
                 crate::Operation::Registration,
             ),
+            RegistrationError::Rejected(msg) => crate::Error::RegistrationRejected(msg),
+            RegistrationError::NodeKeyExpired => crate::Error::NodeKeyExpired,
             RegistrationError::Internal(k) => {
                 crate::Error::Internal(k.into(), crate::Operation::Registration)
             }
@@ -198,16 +210,30 @@ pub async fn register(
 
     let register_resp: RegisterResponse = serde_json::from_str(body)?;
 
-    if !register_resp.machine_authorized {
-        if !register_resp.auth_url.is_empty() {
-            Err(RegistrationError::MachineNotAuthorized(Some(
-                register_resp.auth_url.parse()?,
-            )))
-        } else {
-            Err(RegistrationError::MachineNotAuthorized(None))
-        }
+    check_register_response(&register_resp)
+}
+
+/// Turn what control said into a result, checking the fields in the order that
+/// `controlclient/direct.go` (`doLogin`) does.
+fn check_register_response(resp: &RegisterResponse) -> Result<(), RegistrationError> {
+    if !resp.error.is_empty() {
+        return Err(RegistrationError::Rejected(resp.error.to_string()));
+    }
+
+    if resp.node_key_expired {
+        return Err(RegistrationError::NodeKeyExpired);
+    }
+
+    if resp.machine_authorized {
+        return Ok(());
+    }
+
+    if resp.auth_url.is_empty() {
+        Err(RegistrationError::MachineNotAuthorized(None))
     } else {
-        Ok(())
+        Err(RegistrationError::MachineNotAuthorized(Some(
+            resp.auth_url.parse()?,
+        )))
     }
 }
 
@@ -229,6 +255,63 @@ mod tests {
         assert_eq!(
             hostinfo(&config)["RequestTags"],
             serde_json::json!(["tag:db", "tag:web"])
+        );
+    }
+
+    /// Check a response in the shape control sends: Go writes every field of `RegisterResponse`,
+    /// so `fields` only says which ones differ from the zero value.
+    fn check(fields: serde_json::Value) -> Result<(), RegistrationError> {
+        let mut resp = serde_json::json!({
+            "User": {"ID": 0},
+            "Login": {"ID": 0, "Provider": "", "LoginName": ""},
+            "NodeKeyExpired": false,
+            "MachineAuthorized": false,
+            "AuthURL": "",
+            "NodeKeySignature": null,
+            "Error": "",
+        });
+        resp.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let resp = resp.to_string();
+        check_register_response(&serde_json::from_str(&resp).unwrap())
+    }
+
+    #[test]
+    fn reports_what_control_said() {
+        use serde_json::json;
+
+        assert_eq!(
+            check(json!({"Error": "invalid key: unable to validate API key"})),
+            Err(RegistrationError::Rejected(
+                "invalid key: unable to validate API key".into()
+            ))
+        );
+        // The error wins over everything else, as in Go.
+        assert_eq!(
+            check(json!({"Error": "nope", "MachineAuthorized": true, "NodeKeyExpired": true})),
+            Err(RegistrationError::Rejected("nope".into()))
+        );
+        assert_eq!(
+            check(json!({"NodeKeyExpired": true, "MachineAuthorized": true})),
+            Err(RegistrationError::NodeKeyExpired)
+        );
+    }
+
+    #[test]
+    fn keeps_the_other_outcomes() {
+        use serde_json::json;
+
+        assert_eq!(check(json!({"MachineAuthorized": true})), Ok(()));
+        assert_eq!(
+            check(json!({})),
+            Err(RegistrationError::MachineNotAuthorized(None))
+        );
+        assert_eq!(
+            check(json!({"AuthURL": "https://login.example.com/a/1"})),
+            Err(RegistrationError::MachineNotAuthorized(Some(
+                "https://login.example.com/a/1".parse().unwrap()
+            )))
         );
     }
 }

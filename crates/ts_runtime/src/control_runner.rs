@@ -53,6 +53,10 @@ pub enum AuthResponse {
     ///
     /// Interactive auth is impossible (control server doesn't supply a URL in this case).
     KeyRejected,
+    /// Control refused the registration, and said why. Retrying won't change that.
+    Rejected(String),
+    /// Control says the node key has expired.
+    NodeKeyExpired,
 }
 
 enum RegState {
@@ -62,6 +66,8 @@ enum RegState {
     AuthRequired(url::Url),
     Registered(HttpConn),
     AuthKeyRejected,
+    /// Registration failed for a reason that control gave. Always an [`AuthResponse`] error.
+    Failed(AuthResponse),
 }
 
 impl RegState {
@@ -289,6 +295,7 @@ impl ControlRunner {
                 deleg
             }
             RegState::AuthKeyRejected => ctx.reply(AuthResponse::KeyRejected),
+            RegState::Failed(response) => ctx.reply(response.clone()),
         }
     }
 }
@@ -417,6 +424,23 @@ impl Message<RegisterResult> for ControlRunner {
                 tracing::error!("auth key rejected");
                 self.state
                     .update(RegState::AuthKeyRejected, AuthResponse::KeyRejected);
+
+                return;
+            }
+            Err(RegistrationError::Rejected(message)) => {
+                tracing::error!(%message, "control rejected the registration");
+                let response = AuthResponse::Rejected(message);
+                self.state
+                    .update(RegState::Failed(response.clone()), response);
+
+                return;
+            }
+            Err(RegistrationError::NodeKeyExpired) => {
+                tracing::error!("control says the node key has expired");
+                self.state.update(
+                    RegState::Failed(AuthResponse::NodeKeyExpired),
+                    AuthResponse::NodeKeyExpired,
+                );
 
                 return;
             }

@@ -41,6 +41,14 @@ pub enum Error {
     #[error("machine was not authorized by control to join tailnet, authorize at {0}")]
     MachineNotAuthorized(url::Url),
 
+    /// Control refused the registration, and said why.
+    #[error("control rejected the registration: {0}")]
+    RegistrationRejected(String),
+
+    /// Control says the node key has expired, so the node needs a new one.
+    #[error("control says the node key has expired")]
+    NodeKeyExpired,
+
     /// The user supplied an invalid URL.
     #[error("invalid URL: {0}")]
     InvalidUrl(url::Url),
