@@ -48,6 +48,8 @@ Put changes for the upcoming release here!
   another one, for example when a node is added again. Map responses over 256 MiB are refused.
 - Fixed (ts_runtime): a UDP socket that the system has closed is opened again, as in the Go client.
   Direct paths also come back if macOS blocks incoming connections.
+- Fixed (ts_runtime): pings that arrive through DERP are answered, as in the Go client. `tailscale ping`
+  got no answer without a direct path.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
