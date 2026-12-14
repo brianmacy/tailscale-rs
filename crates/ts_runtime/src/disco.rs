@@ -1,4 +1,7 @@
+use std::net::{IpAddr, SocketAddr};
+
 use bytes::{Bytes, BytesMut};
+use itertools::Itertools;
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
@@ -47,11 +50,18 @@ impl Message<IncomingDiscoMsg> for Disco {
                     return;
                 };
 
-                let cmm = pkt.as_msg::<ts_disco_protocol::CallMeMaybe>().unwrap();
+                let Some(cmm) = pkt.as_msg::<ts_disco_protocol::CallMeMaybe>() else {
+                    tracing::debug!("malformed call me maybe");
+                    return;
+                };
 
-                for ep in &cmm.endpoints {
-                    let addr = ep.socket_addr();
-                    let ep = DynEndpoint::udp(ep.socket_addr());
+                let addrs = cmm.endpoints.iter().copied().map(SocketAddr::from);
+                for addr in addrs.unique() {
+                    // Like Go, ignore these: we don't know on which interface to ping them.
+                    if matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local()) {
+                        continue;
+                    }
+                    let ep = DynEndpoint::udp(addr);
 
                     let tx_id = rand::random();
 
@@ -82,7 +92,10 @@ impl Message<IncomingDiscoMsg> for Disco {
                 }
             }
             Some(MessageType::Ping) => {
-                let ping = pkt.as_msg::<Ping>().unwrap();
+                let Some(ping) = pkt.as_msg::<Ping>() else {
+                    tracing::debug!("malformed ping");
+                    return;
+                };
                 tracing::debug!(?ping, "got ping");
 
                 let Some(sender) = msg.sender.as_udp() else {
@@ -145,5 +158,192 @@ impl Disco {
             .unwrap();
 
         buf.freeze()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kameo::actor::Spawn;
+    use tokio::sync::mpsc;
+    use ts_dataplane::async_tokio::{FromUnderlay, Tx};
+    use ts_disco_protocol::{CallMeMaybe, Packet};
+    use ts_keys::NodeState;
+    use ts_packet::PacketMut;
+    use ts_transport::{PeerId, UnderlayTransportId};
+
+    use super::*;
+    use crate::{
+        dataplane::{DataplaneActor, NewUnderlayTransport},
+        peer_tracker, test_util,
+    };
+
+    const ADDRESS: &str = "192.0.2.1:41641";
+
+    /// Reports what we answer.
+    #[derive(kameo::Actor)]
+    struct Answers(mpsc::UnboundedSender<SendDisco>);
+
+    impl Message<SendDisco> for Answers {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: SendDisco, _: &mut Context<Self, Self::Reply>) {
+            self.0.send(msg).unwrap();
+        }
+    }
+
+    /// Us, with two peers. A third node shares the disco key of the first one.
+    struct Us {
+        env: Env,
+        id: UnderlayTransportId,
+        tx: Tx<FromUnderlay>,
+        answers: mpsc::UnboundedReceiver<SendDisco>,
+        peers: [NodeState; 2],
+    }
+
+    impl Us {
+        async fn start() -> Self {
+            let env = Env::new(NodeState::generate());
+            let peers = [NodeState::generate(), NodeState::generate()];
+            let mut txn = env.kv_store().begin_transaction(peer_tracker::KV_OWNER);
+            for (i, keys) in (1..).zip([&peers[0], &peers[1], &peers[0]]) {
+                let mut node = test_util::node(i);
+                if i < 3 {
+                    node.node_key = keys.node_keys.public;
+                }
+                node.disco_key = Some(keys.disco_keys.public);
+                txn.Peers.insert(PeerId(i.into()), node);
+            }
+            txn.commit().unwrap();
+
+            let (answers_tx, answers) = mpsc::unbounded_channel();
+            let recorder = Answers::spawn(Answers(answers_tx));
+            env.subscribe::<SendDisco>(&recorder).await.unwrap();
+            Disco::spawn(env.clone()).wait_for_startup().await;
+            let dataplane = DataplaneActor::spawn(env.clone());
+            let (id, _, tx) = dataplane.ask(NewUnderlayTransport).await.unwrap();
+
+            Self {
+                env,
+                id,
+                tx,
+                answers,
+                peers,
+            }
+        }
+
+        /// Receives a disco message with any content.
+        fn receive(&self, from: &DynEndpoint, keys: &DiscoKeyPair, ty: MessageType, msg: &[u8]) {
+            let mut buf = vec![0; Packet::size_for_message(msg.len())];
+            let start = buf.len() - msg.len();
+            buf[start - 2] = ty as u8;
+            buf[start..].copy_from_slice(msg);
+            // SAFETY: the type has just been set.
+            unsafe { Packet::from_bytes_unchecked_mut(&mut buf) }
+                .unwrap()
+                .encrypt_in_place(
+                    &keys.private,
+                    &self.env.keys.disco_keys.public,
+                    rand::random(),
+                )
+                .unwrap();
+            self.tx
+                .send((self.id, from.clone(), vec![PacketMut::from(&buf[..])]))
+                .unwrap();
+        }
+
+        /// Whether a message is answered with one to each of these addresses, and no other.
+        async fn answers(&mut self, expected: &[&str]) {
+            // A ping whose answer shows that all before it has been processed.
+            let last = DynEndpoint::udp("192.0.2.99:1".parse().unwrap());
+            self.receive(
+                &last,
+                &self.peers[0].disco_keys,
+                MessageType::Ping,
+                &[9; 44],
+            );
+
+            let mut to = vec![];
+            loop {
+                let answer = tokio::time::timeout(Duration::from_secs(10), self.answers.recv());
+                let answer = answer.await.expect("disco stopped").unwrap();
+                if answer.ep == last {
+                    break;
+                }
+                to.push(answer.ep.as_udp().unwrap().to_string());
+            }
+            assert_eq!(to, expected);
+        }
+    }
+
+    fn call_me_maybe(endpoints: &[&str]) -> Vec<u8> {
+        endpoints
+            .iter()
+            .flat_map(|ep| {
+                let ep = ts_disco_protocol::Endpoint::from_socket_addr(ep.parse().unwrap());
+                ep.as_bytes().to_vec()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn malformed_messages_are_ignored() {
+        let mut us = Us::start().await;
+        let peer = us.peers[0].clone();
+        let udp = DynEndpoint::udp(ADDRESS.parse().unwrap());
+        let derp = DynEndpoint::derp(peer.node_keys.public);
+
+        for len in [0, 1, 11, 12, 43] {
+            us.receive(&udp, &peer.disco_keys, MessageType::Ping, &vec![0; len]);
+            us.answers(&[]).await;
+        }
+        for len in [0, 1, 17, 19] {
+            let msg = vec![0; len];
+            us.receive(&derp, &peer.disco_keys, MessageType::CallMeMaybe, &msg);
+            us.answers(&[]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn only_peers_get_answers() {
+        let mut us = Us::start().await;
+        let [peer, other] = us.peers.clone();
+        let stranger = NodeState::generate();
+        let udp = DynEndpoint::udp(ADDRESS.parse().unwrap());
+
+        us.receive(&udp, &peer.disco_keys, MessageType::Ping, &[0; 44]);
+        us.answers(&[ADDRESS]).await;
+        us.receive(&udp, &stranger.disco_keys, MessageType::Ping, &[0; 44]);
+        us.answers(&[]).await;
+
+        // The sender that DERP reports has to be the one with the disco key.
+        let cmm = call_me_maybe(&["192.0.2.2:1", "[2001:db8::2]:2"]);
+        for (node, keys, expected) in [
+            (&peer, &peer, &["192.0.2.2:1", "[2001:db8::2]:2"][..]),
+            (&other, &peer, &[]),
+            (&stranger, &peer, &[]),
+            (&peer, &stranger, &[]),
+            (&stranger, &stranger, &[]),
+        ] {
+            let derp = DynEndpoint::derp(node.node_keys.public);
+            us.receive(&derp, &keys.disco_keys, MessageType::CallMeMaybe, &cmm);
+            us.answers(expected).await;
+        }
+
+        us.receive(&udp, &peer.disco_keys, MessageType::CallMeMaybe, &cmm);
+        us.answers(&[]).await;
+    }
+
+    #[tokio::test]
+    async fn each_address_is_pinged_once() {
+        let mut us = Us::start().await;
+        let peer = us.peers[0].clone();
+        let derp = DynEndpoint::derp(peer.node_keys.public);
+
+        let cmm = call_me_maybe(&["192.0.2.2:1", "[fe80::1]:1", "192.0.2.3:1", "192.0.2.2:1"]);
+        us.receive(&derp, &peer.disco_keys, MessageType::CallMeMaybe, &cmm);
+        us.answers(&["192.0.2.2:1", "192.0.2.3:1"]).await;
+        assert_eq!(cmm.len(), CallMeMaybe::size_for_endpoint_count(4));
     }
 }

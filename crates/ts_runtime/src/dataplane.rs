@@ -12,6 +12,7 @@ use ts_dataplane::async_tokio::{
     ActivePeers, DiscoBatch, FromOverlay, FromUnderlay, Rx, StunBatch, ToOverlay, ToUnderlay, Tx,
 };
 use ts_disco_protocol::{Packet, Plaintext};
+use ts_keys::DiscoPublicKey;
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, UnderlayTransportId};
 use ts_util::fmt::{AsHexExt, HexCase};
@@ -59,6 +60,25 @@ impl DataplaneActor {
         self.dataplane
             .send_underlay(underlay_id, endpoint, bufs)
             .await
+    }
+}
+
+impl DataplaneActor {
+    /// Whether the sender of a disco message is a peer: its disco key must belong to one, and if
+    /// the message came through DERP, to the one that DERP reports as the sender.
+    fn is_from_peer(&self, sender: &DiscoPublicKey, ep: &DynEndpoint) -> bool {
+        let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
+        let derp_sender = ep.as_derp();
+
+        peers
+            .indexes()
+            .disco_key
+            .with(sender, |mut peers| {
+                Iterator::any(&mut peers, |(_, node)| {
+                    derp_sender.is_none_or(|key| node.node_key == key)
+                })
+            })
+            .unwrap_or(false)
     }
 }
 
@@ -176,6 +196,11 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
 
                 tracing::Span::current()
                     .record("sender_disco", tracing::field::display(pkt.sender_pubkey()));
+
+                if !self.is_from_peer(pkt.sender_pubkey(), &ep) {
+                    tracing::debug!("ignoring disco message that isn't from a peer");
+                    return None;
+                }
 
                 if let Err(e) = pkt.decrypt_in_place(&self.env.keys.disco_keys.private) {
                     tracing::error!(error = %e, "decrypting disco message");
