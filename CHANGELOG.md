@@ -34,6 +34,8 @@ Put changes for the upcoming release here!
   that they expired. `Node::expired` says whether that is so.
 - Fixed (ts_runtime, ts_tunnel): packets that anyone can send, such as ones that can't be decrypted,
   are no longer logged as errors or with their content, which could fill up the log.
+- Fixed (ts_tunnel): accept packets that arrive up to 8128 packets late, as wireguard-go does, instead
+  of 192. Links that reorder packets lost some of them.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

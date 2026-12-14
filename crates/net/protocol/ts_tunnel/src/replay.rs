@@ -76,11 +76,19 @@ use std::fmt::Debug;
 /// so far are unconditionally accepted (and advance the tracker's sliding window); values that
 /// fall within the window are tracked explicitly with a bitset, to ensure they are accepted once
 /// only.
-#[derive(Default)]
 pub struct ReplayWindow {
     // nonce counter value of the end of the sliding window
     last: u64,
     blocks: [u64; ReplayWindow::N_BLOCKS as usize],
+}
+
+impl Default for ReplayWindow {
+    fn default() -> Self {
+        Self {
+            last: 0,
+            blocks: [0; Self::N_BLOCKS as usize],
+        }
+    }
 }
 
 impl Debug for ReplayWindow {
@@ -105,7 +113,8 @@ impl Debug for ReplayWindow {
 }
 
 impl ReplayWindow {
-    const TOTAL_BITS: u64 = 256;
+    /// The same size as in wireguard-go.
+    const TOTAL_BITS: u64 = 8192;
     const N_BLOCKS: u64 = Self::TOTAL_BITS / u64::BITS as u64;
     const BIT_IDX_BITMASK: u64 = (u64::BITS - 1) as u64;
     const BIT_IDX_SHIFT: u32 = u64::BITS.ilog2();
@@ -211,7 +220,7 @@ mod tests {
     fn just_advance() {
         let mut window = ReplayWindow::default();
 
-        for counter in 0..600 {
+        for counter in 0..ReplayWindow::WINDOW_SIZE + 200 {
             assert!(window.check_and_set(counter));
             assert_eq!(
                 window.received_in_window(),
@@ -224,23 +233,39 @@ mod tests {
     fn out_of_order() {
         let mut window = ReplayWindow::default();
 
-        assert!(window.check_and_set(500));
-        assert!(!window.check(500));
-        assert!(!window.check(100));
+        let last = 2 * ReplayWindow::WINDOW_SIZE;
+        assert!(window.check_and_set(last));
+        assert!(!window.check(last));
+        assert!(!window.check(last - ReplayWindow::WINDOW_SIZE));
         assert_eq!(window.received_in_window(), 1);
-        for (i, counter) in (400..450).rev().enumerate() {
+        for (i, counter) in (last - 100..last - 50).rev().enumerate() {
             assert!(window.check_and_set(counter));
             assert_eq!(window.received_in_window(), (i + 2) as u64);
         }
-        for (i, counter) in (451..500).enumerate() {
+        for (i, counter) in (last - 49..last).enumerate() {
             assert!(window.check_and_set(counter));
             assert_eq!(window.received_in_window(), (i + 52) as u64);
         }
     }
 
+    /// Fast links reorder packets by far more than a few hundred.
+    #[test]
+    fn far_out_of_order() {
+        let mut window = ReplayWindow::default();
+        let last = 20_000;
+        let oldest = last - 8_127;
+
+        assert!(window.check_and_set(last));
+        assert!(!window.check(oldest - 1));
+        for counter in oldest..last {
+            assert!(window.check_and_set(counter));
+            assert!(!window.check(counter));
+        }
+    }
+
     proptest::proptest! {
         #[test]
-        fn any_order(counters in proptest::collection::vec(0u64..1000, 0..2000)) {
+        fn any_order(counters in proptest::collection::vec(0u64..5 * ReplayWindow::WINDOW_SIZE, 0..2000)) {
             let mut seen = HashSet::new();
             let mut latest = None;
             let mut window = ReplayWindow::default();
