@@ -204,21 +204,39 @@ where
                     tracing::trace!(payload = ?pong.payload, "pong");
                 }
                 FrameType::PeerGone => {
-                    let (gone, _rest) = frame.as_type::<PeerGone>().unwrap();
+                    let Some((gone, _rest)) = frame.as_type::<PeerGone>() else {
+                        tracing::debug!("dropping short PeerGone frame");
+                        continue;
+                    };
 
                     tracing::debug!(
                         peer = %gone.key,
-                        reason = %gone.reason()?,
+                        reason = ?gone.reason(),
                         "peer gone from derp server"
                     );
                 }
                 FrameType::RecvPacket => {
-                    let (recv, payload) = frame.as_type::<frame::RecvPacket>().unwrap();
+                    let Some((recv, payload)) = frame.as_type::<frame::RecvPacket>() else {
+                        tracing::debug!("dropping short RecvPacket frame");
+                        continue;
+                    };
 
                     return Ok((recv.src, payload.into()));
                 }
+                FrameType::Health => {
+                    let problem = String::from_utf8_lossy(frame.raw_body);
+                    if problem.is_empty() {
+                        tracing::info!("derp server says that the connection is healthy again");
+                    } else {
+                        tracing::warn!(%problem, "derp server says that the connection is unhealthy");
+                    }
+                }
+                FrameType::Restarting => {
+                    // The server closes the connection, and we reconnect then.
+                    tracing::info!("derp server is restarting");
+                }
                 t => {
-                    return Err(Error::UnexpectedRecvFrameType(t));
+                    tracing::trace!(typ = %t, "ignoring frame");
                 }
             }
         }
@@ -335,6 +353,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::AsyncWriteExt;
+
     use super::*;
 
     fn client(conn: tokio::io::DuplexStream) -> Client<tokio::io::DuplexStream> {
@@ -365,5 +385,37 @@ mod tests {
 
         assert!(matches!(error, Error::ServerSilent), "{error}");
         assert_eq!(started.elapsed(), SERVER_SILENCE_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn other_and_short_frames_are_skipped() {
+        let (ours, mut server) = tokio::io::duplex(1 << 20);
+        let client = client(ours);
+        let raw_frame = |typ: u8, body: &[u8]| {
+            let len = u32::try_from(body.len()).unwrap().to_be_bytes();
+            [&[typ], &len[..], body].concat()
+        };
+        let types = 0..=u8::MAX;
+        let recv_packet = u8::from(FrameType::RecvPacket);
+
+        for typ in types {
+            for len in [0, 1, 7, 8, 31, 32, 33, 60] {
+                if typ != recv_packet || len < 32 {
+                    let frame = raw_frame(typ, &vec![0xff; len]);
+                    server.write_all(&frame).await.unwrap();
+                }
+            }
+            let packet = [&[typ; 32][..], b"hello"].concat();
+            let packet = raw_frame(recv_packet, &packet);
+            server.write_all(&packet).await.unwrap();
+
+            let (from, packet) = client.recv_one().await.unwrap();
+            assert_eq!(
+                from,
+                NodePublicKey::from_bytes([typ; 32]),
+                "after type {typ}"
+            );
+            assert_eq!(packet.as_ref(), b"hello");
+        }
     }
 }
