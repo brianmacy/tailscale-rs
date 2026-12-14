@@ -20,6 +20,7 @@ mod direct;
 mod disco;
 mod env;
 mod error;
+mod expiry;
 mod kv;
 mod multiderp;
 mod netmon;
@@ -33,6 +34,8 @@ mod route_updater;
 mod src_filter;
 mod stunner;
 mod task;
+#[cfg(test)]
+mod test_util;
 
 pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};

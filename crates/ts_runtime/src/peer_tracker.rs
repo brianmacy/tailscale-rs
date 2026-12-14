@@ -9,22 +9,28 @@ use std::{
     },
 };
 
+use jiff::Timestamp;
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
     reply::ReplySender,
 };
+use kameo_actors::scheduler::SetTimeout;
+use tokio::task::AbortHandle;
 use ts_bart::RoutingTable;
 use ts_control::Node;
 use ts_transport::PeerId;
 
-use crate::{Error, env::Env, kv};
+use crate::{Error, env::Env, expiry::ExpiryManager, kv};
 
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
     seen_state_update: bool,
     pending_requests: Vec<Pending>,
     env: Env,
+    expiry: ExpiryManager,
+    /// Checks for expired peers when the next one expires.
+    expiry_timer: Option<AbortHandle>,
 }
 
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("peer tracker");
@@ -73,6 +79,8 @@ impl kameo::Actor for PeerTracker {
             pending_requests: Default::default(),
             seen_state_update: false,
             env,
+            expiry: Default::default(),
+            expiry_timer: None,
         })
     }
 }
@@ -199,9 +207,16 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
     async fn handle(
         &mut self,
         msg: Arc<ts_control::StateUpdate>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
+        if let Some(control_now) = msg.control_time {
+            self.expiry.on_control_time(control_now, Timestamp::now());
+        }
+
         let Some(peer_update) = &msg.peer_update else {
+            if msg.control_time.is_some() {
+                self.check_expiry(ctx.actor_ref(), None).await;
+            }
             return;
         };
 
@@ -297,13 +312,19 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
 
         self.service_pending_requests();
 
-        if let Err(e) = self
-            .env
-            .publish(Arc::new(PeerState { upserts, deletions }))
-            .await
-        {
-            tracing::error!(error = %e, "publishing peer state update");
-        }
+        let changes = PeerState { upserts, deletions };
+        self.check_expiry(ctx.actor_ref(), Some(changes)).await;
+    }
+}
+
+/// The key of a peer has expired.
+struct CheckExpiry;
+
+impl Message<CheckExpiry> for PeerTracker {
+    type Reply = ();
+
+    async fn handle(&mut self, _: CheckExpiry, ctx: &mut Context<Self, Self::Reply>) {
+        self.check_expiry(ctx.actor_ref(), None).await;
     }
 }
 
@@ -319,6 +340,38 @@ fn upsert_peer(txn: &mut kv::Transaction, peer: &Node) -> PeerId {
 }
 
 impl PeerTracker {
+    /// Updates which peers have expired, and publishes that together with the other `changes`.
+    async fn check_expiry(&mut self, slf: &ActorRef<Self>, mut changes: Option<PeerState>) {
+        let next = {
+            let mut txn = self.env.kv_store().begin_transaction(KV_OWNER);
+            let (changed, next) = self.expiry.mark_expired(&mut txn, Timestamp::now());
+            if !changed.is_empty() {
+                changes.get_or_insert_default().upserts.extend(changed);
+            }
+            txn.commit().expect("no index depends on the expiry");
+            next
+        };
+
+        if let Some(timer) = self.expiry_timer.take() {
+            timer.abort();
+        }
+        if let Some(next) = next {
+            let timer = SetTimeout::new(slf.downgrade(), next, CheckExpiry);
+            match self.env.scheduler.ask(timer).await {
+                Ok(timer) => self.expiry_timer = Some(timer),
+                Err(e) => {
+                    tracing::error!(error = %e, "scheduling the next check for expired peers")
+                }
+            }
+        }
+
+        if let Some(changes) = changes
+            && let Err(e) = self.env.publish(Arc::new(changes)).await
+        {
+            tracing::error!(error = %e, "publishing peer state update");
+        }
+    }
+
     fn service_pending_requests(&mut self) {
         if self.seen_state_update {
             return;
@@ -346,5 +399,192 @@ impl PeerTracker {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use jiff::{SignedDuration, Timestamp};
+    use kameo::actor::Spawn;
+    use tokio::sync::watch;
+    use ts_control::{NodeUpdate, PeerUpdate, StateUpdate};
+    use ts_dataplane::overlay_router::outbound::RouteAction;
+    use ts_keys::{NodePublicKey, NodeState};
+
+    use super::*;
+    use crate::{
+        dataplane::{DataplaneActor, HasWireguardPeer},
+        route_updater::{PeerRouteUpdate, RouteUpdater},
+        src_filter::{SourceFilterState, SourceFilterUpdater},
+        test_util,
+    };
+
+    /// Reports for which peers packets are accepted and sent.
+    #[derive(kameo::Actor)]
+    struct Recorder {
+        accepted: watch::Sender<Vec<bool>>,
+        sent: watch::Sender<Vec<bool>>,
+    }
+
+    fn address(id: u8) -> IpAddr {
+        [100, 64, 0, id].into()
+    }
+
+    impl Message<SourceFilterState> for Recorder {
+        type Reply = ();
+
+        async fn handle(&mut self, filter: SourceFilterState, _: &mut Context<Self, Self::Reply>) {
+            self.accepted.send_replace(
+                [1, 2, 3]
+                    .map(|id| filter.0.lookup(address(id)).is_some())
+                    .into(),
+            );
+        }
+    }
+
+    impl Message<PeerRouteUpdate> for Recorder {
+        type Reply = ();
+
+        async fn handle(&mut self, routes: PeerRouteUpdate, _: &mut Context<Self, Self::Reply>) {
+            let routes = &routes.inner.overlay_out_routes;
+            let sent = [1, 2, 3]
+                .map(|id| matches!(routes.lookup(address(id)), Some(RouteAction::Wireguard(_))));
+            self.sent.send_replace(sent.into());
+        }
+    }
+
+    struct Us {
+        env: Env,
+        dataplane: ActorRef<DataplaneActor>,
+        accepted: watch::Receiver<Vec<bool>>,
+        sent: watch::Receiver<Vec<bool>>,
+        keys: [NodePublicKey; 3],
+    }
+
+    impl Us {
+        async fn start() -> Self {
+            let env = Env::new(NodeState::generate());
+            let (accepted_tx, accepted) = watch::channel(vec![]);
+            let (sent_tx, sent) = watch::channel(vec![]);
+            let recorder = Recorder::spawn(Recorder {
+                accepted: accepted_tx,
+                sent: sent_tx,
+            });
+            env.subscribe::<SourceFilterState>(&recorder).await.unwrap();
+            env.subscribe::<PeerRouteUpdate>(&recorder).await.unwrap();
+
+            let dataplane = DataplaneActor::spawn(env.clone());
+            dataplane.wait_for_startup().await;
+            let region = ts_derp::RegionId(1.try_into().unwrap());
+            env.publish(crate::multiderp::DerpTransportMap(Arc::new(
+                [(region, ts_transport::UnderlayTransportId(1))].into(),
+            )))
+            .await
+            .unwrap();
+            RouteUpdater::spawn((env.clone(), ts_transport::OverlayTransportId(1)))
+                .wait_for_startup()
+                .await;
+            SourceFilterUpdater::spawn(env.clone())
+                .wait_for_startup()
+                .await;
+            PeerTracker::spawn(env.clone()).wait_for_startup().await;
+
+            Self {
+                env,
+                dataplane,
+                accepted,
+                sent,
+                keys: [1, 2, 3].map(|_| ts_keys::NodeKeyPair::random().public),
+            }
+        }
+
+        fn node(&self, id: u8, expiry: Option<Timestamp>) -> Node {
+            let mut node = test_util::node(id);
+            node.node_key = self.keys[usize::from(id) - 1];
+            node.node_key_expiry = expiry;
+            node.accepted_routes = vec![ipnet::IpNet::from(address(id))];
+            node.derp_region = Some(ts_derp::RegionId(1.try_into().unwrap()));
+            node
+        }
+
+        async fn update(&self, control_time: Option<Timestamp>, peers: Option<PeerUpdate>) {
+            self.env
+                .publish(Arc::new(StateUpdate {
+                    derp: None,
+                    node: None,
+                    peer_update: peers,
+                    ping: None,
+                    packetfilter: None,
+                    pop_browser_url: None,
+                    dial_plan: None,
+                    control_time,
+                }))
+                .await
+                .unwrap();
+        }
+
+        /// Waits until we are connected to these peers only.
+        async fn expect(&mut self, expected: [bool; 3]) {
+            let wait = async {
+                self.accepted.wait_for(|x| x == &expected).await.unwrap();
+                self.sent.wait_for(|x| x == &expected).await.unwrap();
+                for (key, expected) in self.keys.into_iter().zip(expected) {
+                    while self.dataplane.ask(HasWireguardPeer { key }).await.unwrap() != expected {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .unwrap_or_else(|_| panic!("expected {expected:?}, is {:?}", self.accepted));
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_peers_are_left_out() {
+        let mut us = Us::start().await;
+        let now = Timestamp::now();
+        let hour = SignedDuration::from_hours(1);
+
+        let mut expired = us.node(3, None);
+        expired.expired = true;
+        let peers = vec![us.node(1, None), us.node(2, Some(now - hour)), expired];
+        us.update(None, Some(PeerUpdate::Full(peers))).await;
+        us.expect([true, false, false]).await;
+
+        // The key of the second one is extended.
+        let patch = PeerUpdate::Delta {
+            patch: vec![NodeUpdate {
+                id: 2,
+                node_key_expiry: Some(now + hour),
+                ..Default::default()
+            }],
+            upsert: vec![],
+            remove: vec![],
+        };
+        us.update(None, Some(patch)).await;
+        us.expect([true, true, false]).await;
+
+        // It's two hours later than we think.
+        us.update(Some(now + hour * 2), None).await;
+        us.expect([true, false, false]).await;
+
+        // Somebody corrected our clock.
+        us.update(Some(now), None).await;
+        us.expect([true, true, false]).await;
+    }
+
+    #[tokio::test]
+    async fn a_peer_expires_without_an_update() {
+        let mut us = Us::start().await;
+        let soon = Timestamp::now() + SignedDuration::from_millis(500);
+
+        let peers = vec![us.node(1, None), us.node(2, Some(soon))];
+        us.update(None, Some(PeerUpdate::Full(peers))).await;
+        us.expect([true, true, false]).await;
+        us.expect([true, false, false]).await;
+        assert!(Timestamp::now() >= soon);
     }
 }
