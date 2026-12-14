@@ -43,6 +43,15 @@ impl Config {
 
         full_name
     }
+
+    /// Get the tags as `HostInfo.RequestTags` has them: sorted, each once, `None` without any.
+    pub fn request_tags(&self) -> Option<Vec<&str>> {
+        let mut tags = self.tags.iter().map(String::as_str).collect::<Vec<_>>();
+        tags.sort_unstable();
+        tags.dedup();
+
+        (!tags.is_empty()).then_some(tags)
+    }
 }
 
 impl Debug for Config {

@@ -110,6 +110,31 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
     }
 }
 
+fn register_request<'a>(
+    config: &'a crate::Config,
+    client_name: &'a str,
+    auth_key: Option<&'a str>,
+    followup: Option<Url>,
+    node_keystate: &ts_keys::NodeState,
+) -> RegisterRequest<'a> {
+    RegisterRequest {
+        version: CapabilityVersion::CURRENT,
+        node_key: node_keystate.node_keys.public,
+        hostinfo: HostInfo {
+            hostname: config.hostname.as_deref(),
+            app: client_name,
+            ipn_version: crate::PKG_VERSION,
+            request_tags: config.request_tags(),
+            ..Default::default()
+        },
+        nl_key: Some(node_keystate.network_lock_keys.public),
+        auth: auth_key.map(RegisterAuth::from),
+        followup,
+        ephemeral: config.ephemeral,
+        ..Default::default()
+    }
+}
+
 /// Send a request to the control server to register this device.
 ///
 /// If the `followup` argument is present, the request blocks in a long-poll until the user
@@ -125,23 +150,8 @@ pub async fn register(
     http2_conn: &Http2<BytesBody>,
 ) -> Result<(), RegistrationError> {
     let node_public_key = node_keystate.node_keys.public;
-    let network_lock_public_key = node_keystate.network_lock_keys.public;
-
-    let register_req = RegisterRequest {
-        version: CapabilityVersion::CURRENT,
-        node_key: node_public_key,
-        hostinfo: HostInfo {
-            hostname: config.hostname.as_deref(),
-            app: &config.format_client_name(),
-            ipn_version: crate::PKG_VERSION,
-            ..Default::default()
-        },
-        nl_key: Some(network_lock_public_key),
-        auth: auth_key.map(RegisterAuth::from),
-        followup,
-        ephemeral: config.ephemeral,
-        ..Default::default()
-    };
+    let client_name = config.format_client_name();
+    let register_req = register_request(config, &client_name, auth_key, followup, node_keystate);
 
     let body = if cfg!(debug_assertions) {
         serde_json::to_string_pretty(&register_req)?
@@ -198,5 +208,27 @@ pub async fn register(
         }
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_tags() {
+        let keys = ts_keys::NodeState::generate();
+        let mut config = crate::Config::default();
+        let hostinfo = |config: &crate::Config| {
+            let request = register_request(config, "", None, None, &keys);
+            serde_json::to_value(&request).unwrap()["Hostinfo"].clone()
+        };
+
+        assert_eq!(hostinfo(&config).get("RequestTags"), None);
+        config.tags = ["tag:web", "tag:db", "tag:web"].map(String::from).into();
+        assert_eq!(
+            hostinfo(&config)["RequestTags"],
+            serde_json::json!(["tag:db", "tag:web"])
+        );
     }
 }

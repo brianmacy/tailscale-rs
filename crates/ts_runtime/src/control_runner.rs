@@ -328,6 +328,7 @@ impl ControlRunner {
         let host_info = request.host_info.get_or_insert_default();
         host_info.app = &client_name;
         host_info.ipn_version = ts_control::PKG_VERSION;
+        host_info.request_tags = self.params.config.request_tags();
 
         f(request).await
     }
@@ -572,5 +573,40 @@ impl DialerActor {
     #[message]
     fn update_dial_plan(&mut self, dial_plan: DialPlan) -> bool {
         self.dialer.update_dial_plan(&dial_plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn map_requests_have_the_tags() {
+        let runner = ControlRunner {
+            state: RegState::NotRegistered {
+                pending_auth_requests: Default::default(),
+            },
+            params: Params {
+                config: ts_control::Config {
+                    tags: ["tag:web", "tag:db"].map(String::from).into(),
+                    ..Default::default()
+                },
+                auth_key: None,
+                env: Env::new(ts_keys::NodeState::generate()),
+            },
+            endpoints: vec![],
+            self_node: None,
+            pending_node_requests: vec![],
+        };
+
+        for stream in [false, true] {
+            let tags = runner
+                .with_map_request(stream, async |request| {
+                    let host_info = request.host_info.unwrap();
+                    host_info.request_tags.map(|tags| tags.join(" "))
+                })
+                .await;
+            assert_eq!(tags.as_deref(), Some("tag:db tag:web"));
+        }
     }
 }
