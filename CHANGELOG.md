@@ -27,6 +27,9 @@ Put changes for the upcoming release here!
   Go client. They are larger than other packets, so that some direct paths can't deliver them.
 - Fixed (ts_runtime): a direct path to a peer that stops working is given up after 6.5 seconds, and
   traffic goes through DERP again. Before, it was used until another direct path was found.
+- Security (ts_runtime): disco messages are only accepted from peers, and malformed ones no longer
+  stop the answers to pings. Before, anyone who knew our disco key could make us send pings to any
+  address.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
