@@ -348,3 +348,76 @@ impl PeerTracker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kameo::actor::Spawn;
+    use ts_control::{PeerUpdate, StateUpdate};
+    use ts_keys::{NodeKeyPair, NodeState};
+
+    use super::*;
+    use crate::{
+        dataplane::{DataplaneActor, HasWireguardPeer},
+        test_util,
+    };
+
+    /// Control may move a key or a name to another node.
+    #[tokio::test]
+    async fn keys_and_names_can_move_between_peers() {
+        let env = Env::new(NodeState::generate());
+        let dataplane = DataplaneActor::spawn(env.clone());
+        dataplane.wait_for_startup().await;
+        let tracker = PeerTracker::spawn(env.clone());
+        tracker.wait_for_startup().await;
+
+        let keys = [1, 2, 3].map(|_| NodeKeyPair::random().public);
+        let node = |id: u8, name: &str, key: usize| {
+            let mut node = test_util::node(id);
+            node.hostname = name.into();
+            node.tailnet = Some("example.ts.net".into());
+            node.node_key = keys[key];
+            node
+        };
+        let delta = |upsert, remove| PeerUpdate::Delta {
+            patch: vec![],
+            upsert,
+            remove,
+        };
+
+        let updates = [
+            // Two peers, then one of them is added again as a new node.
+            PeerUpdate::Full(vec![node(1, "a", 0), node(2, "b", 1)]),
+            delta(vec![node(3, "a", 0)], vec![1]),
+            // They swap keys and names.
+            delta(vec![node(2, "a", 0), node(3, "b", 1)], vec![]),
+            // The old node is only removed after the new one has appeared.
+            delta(vec![node(4, "a", 0)], vec![]),
+            delta(vec![node(5, "c", 2)], vec![2]),
+        ];
+        for (i, update) in updates.into_iter().enumerate() {
+            env.publish(Arc::new(StateUpdate {
+                derp: None,
+                node: None,
+                peer_update: Some(update),
+                ping: None,
+                packetfilter: None,
+                pop_browser_url: None,
+                dial_plan: None,
+            }))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            for (key, expected) in keys.into_iter().zip([true, true, i == 4]) {
+                let has = dataplane.ask(HasWireguardPeer { key }).await;
+                assert_eq!(has.ok(), Some(expected), "after update {i}");
+            }
+        }
+
+        let name = "a.example.ts.net".into();
+        let peer = tracker.ask(PeerByName { name }).await.unwrap().unwrap();
+        assert_eq!((peer.id, peer.node_key), (4, keys[0]));
+    }
+}

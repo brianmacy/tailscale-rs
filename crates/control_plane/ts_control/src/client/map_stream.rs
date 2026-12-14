@@ -102,6 +102,9 @@ pub struct StateUpdate {
     pub dial_plan: Option<DialPlan>,
 }
 
+/// The largest map response that we accept. As in Go (`maxCompressedMapResponseSize`).
+const MAX_MAP_RESPONSE_SIZE: u32 = 256 << 20;
+
 /// Read a stream of netmap responses from `reader`, converting them into `StateUpdate`s.
 pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
     futures_util::stream::unfold(reader, async |mut reader| {
@@ -112,6 +115,11 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                 tracing::error!(error = %e, "could not read netmap length");
             })
             .ok()?;
+
+        if msg_len > MAX_MAP_RESPONSE_SIZE {
+            tracing::error!(msg_len, "netmap is too large");
+            return None;
+        }
 
         let mut buf = PacketMut::new(msg_len as usize);
         tracing::trace!(?msg_len, "reading netmap");
@@ -280,4 +288,25 @@ pub async fn send_map_request(
     }
 
     Ok(resp.into_read())
+}
+
+#[cfg(test)]
+mod test {
+    use futures_util::StreamExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn large_messages_are_refused() {
+        // The rest never arrives, but we don't allocate memory for it or wait.
+        let (ours, mut control) = tokio::io::duplex(16);
+        let length = (256_u32 << 20) + 1;
+        tokio::io::AsyncWriteExt::write_u32_le(&mut control, length)
+            .await
+            .unwrap();
+
+        let mut updates = core::pin::pin!(map_stream(ours));
+        let next = tokio::time::timeout(core::time::Duration::from_secs(1), updates.next());
+        assert!(next.await.expect("waits for the message").is_none());
+    }
 }

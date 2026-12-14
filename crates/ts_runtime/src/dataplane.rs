@@ -321,6 +321,11 @@ impl Message<Arc<PeerState>> for DataplaneActor {
             let wg = &mut dp.wireguard;
             let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
 
+            // First, because a new peer may have the key of a deleted one.
+            for delete in &msg.deletions {
+                wg.remove_peer(ts_tunnel::PeerId(delete.0));
+            }
+
             for &upsert in &msg.upserts {
                 peers.with(&upsert, |node| {
                     wg.upsert_peer(ts_tunnel::PeerConfig::new(
@@ -330,12 +335,24 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                     ));
                 });
             }
-
-            for delete in &msg.deletions {
-                wg.remove_peer(ts_tunnel::PeerId(delete.0));
-            }
         }
 
         tracing::trace!("applied new peer state");
+    }
+}
+
+/// Asks whether WireGuard has a peer with this key.
+#[cfg(test)]
+pub struct HasWireguardPeer {
+    pub key: ts_keys::NodePublicKey,
+}
+
+#[cfg(test)]
+impl Message<HasWireguardPeer> for DataplaneActor {
+    type Reply = bool;
+
+    async fn handle(&mut self, msg: HasWireguardPeer, _: &mut Context<Self, Self::Reply>) -> bool {
+        let dp = self.dataplane.inner().await;
+        dp.wireguard.peer_id(msg.key).is_some()
     }
 }
