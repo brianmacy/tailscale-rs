@@ -51,12 +51,19 @@ impl RouteUpdater {
             )
             .entered();
 
+            let derp = peer
+                .derp_region
+                .and_then(|region| self.derp_transport_map.0.get(&region))
+                .map(|transport_id| (*transport_id, DynEndpoint::derp(peer.node_key)));
+
             let (transport_id, ep) = if let Some((transport_id, ep)) = self.best_paths.get(id) {
+                if let Some(derp) = derp {
+                    routes.handshake_retry_routes.insert(*id, derp);
+                }
+
                 (*transport_id, ep.clone())
-            } else if let Some(region) = peer.derp_region
-                && let Some(transport_id) = self.derp_transport_map.0.get(&region)
-            {
-                (*transport_id, DynEndpoint::derp(peer.node_key))
+            } else if let Some(derp) = derp {
+                derp
             } else {
                 // If we would log this error because we don't have a derp map or the peer just
                 // doesn't have a home region set in control, skip doing so because it'll be spammy.
@@ -138,6 +145,8 @@ pub struct PeerRouteUpdate {
 #[derive(Default)]
 pub struct PeerRoutesInner {
     pub underlay_routes: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,
+    /// Where to send repeated handshakes in addition: DERP, for peers with a direct path.
+    pub handshake_retry_routes: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,
     pub overlay_out_routes: ts_bart::Table<OutboundRouteAction>,
 }
 
@@ -225,5 +234,74 @@ impl Message<BestPaths> for RouteUpdater {
         self.best_paths = new_bps;
 
         self.publish_peer_routes().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use kameo::actor::Spawn;
+    use tokio::sync::watch;
+    use ts_derp::RegionId;
+    use ts_keys::NodeState;
+
+    use super::*;
+    use crate::test_util;
+
+    #[derive(kameo::Actor)]
+    struct Routes(watch::Sender<Arc<PeerRoutesInner>>);
+
+    impl Message<PeerRouteUpdate> for Routes {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: PeerRouteUpdate, _: &mut Context<Self, Self::Reply>) {
+            self.0.send_replace(msg.inner);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handshake_retries_also_go_through_derp() {
+        let env = Env::new(NodeState::generate());
+        let (routes_tx, mut routes) = watch::channel(Default::default());
+        let recorder = Routes::spawn(Routes(routes_tx));
+        env.subscribe::<PeerRouteUpdate>(&recorder).await.unwrap();
+        RouteUpdater::spawn((env.clone(), OverlayTransportId(1)))
+            .wait_for_startup()
+            .await;
+
+        let region = RegionId(1.try_into().unwrap());
+        let mut node = test_util::node(1);
+        node.derp_region = Some(region);
+        let derp = (UnderlayTransportId(1), DynEndpoint::derp(node.node_key));
+        let address = "192.0.2.1:41641".parse().unwrap();
+        let direct = (UnderlayTransportId(2), DynEndpoint::udp(address));
+        let peer = PeerId(1);
+        let mut txn = env
+            .kv_store()
+            .begin_transaction(crate::peer_tracker::KV_OWNER);
+        txn.Peers.insert(peer, node);
+        txn.commit().unwrap();
+
+        let mut expect = async |used, retries| {
+            let matches = |routes: &Arc<PeerRoutesInner>| {
+                routes.underlay_routes.get(&peer) == used
+                    && routes.handshake_retry_routes.get(&peer) == retries
+            };
+            let wait = tokio::time::timeout(Duration::from_secs(1), routes.wait_for(matches));
+            assert!(wait.await.is_ok(), "expected {used:?} and {retries:?}");
+        };
+
+        env.publish(DerpTransportMap(Arc::new([(region, derp.0)].into())))
+            .await
+            .unwrap();
+        expect(Some(&derp), None).await;
+
+        let paths = [(peer, direct.clone())].into_iter().collect();
+        env.publish(BestPaths(Arc::new(paths))).await.unwrap();
+        expect(Some(&direct), Some(&derp)).await;
+
+        env.publish(BestPaths(Default::default())).await.unwrap();
+        expect(Some(&derp), None).await;
     }
 }

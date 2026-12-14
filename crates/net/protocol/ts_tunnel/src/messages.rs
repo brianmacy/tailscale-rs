@@ -79,6 +79,14 @@ impl HandshakeFlags {
     }
 }
 
+/// Report whether a packet looks like a repeated attempt at a hybrid handshake, which should be sent
+/// along a more reliable path than others.
+///
+/// This is only a hint: anyone can mark packets that way.
+pub fn is_handshake_retry(packet: &[u8]) -> bool {
+    matches!(packet, &[_, a, b, c, ..] if HandshakeFlags([a, b, c]).is_retry())
+}
+
 /// A handshake initiation with WireGuard's original handshake.
 #[cfg(not(feature = "post-quantum-only"))]
 pub type ClassicalInitiation = HandshakeInitiation<{ ikpsk2::SentHandshake::<TAI64N>::INIT_SIZE }>;

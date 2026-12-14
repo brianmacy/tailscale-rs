@@ -10,6 +10,12 @@ use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
 pub struct Router {
     /// The transport to use for sending to each wireguard peer.
     pub table: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,
+
+    /// The transport to also send repeated handshakes to, if it isn't the one in `table`.
+    ///
+    /// As in Go's magicsock, this is DERP for peers with a direct path. Hybrid post-quantum
+    /// handshakes are larger than other packets, and the path may not be able to deliver them.
+    pub handshake_retries: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,
 }
 
 /// The outcome of routing packets.
@@ -23,6 +29,16 @@ impl Router {
         let mut ret = Result::default();
 
         for (peer_id, packets) in batches {
+            if let Some((transport, ep)) = self.handshake_retries.get(&peer_id) {
+                for packet in &packets {
+                    if ts_tunnel::is_handshake_retry(packet.as_ref()) {
+                        ret.entry((*transport, ep.clone()))
+                            .or_default()
+                            .push(packet.clone());
+                    }
+                }
+            }
+
             if let Some((transport, ep)) = self.table.get(&peer_id) {
                 ret.entry((*transport, ep.clone()))
                     .or_default()
@@ -114,5 +130,39 @@ mod tests {
         want.sort();
 
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn handshake_retries_are_mirrored() {
+        let direct = (5.into(), DummyEndpoint("direct").into());
+        let derp = (6.into(), DummyEndpoint("derp").into());
+        let first: &[u8] = &[1, 0, 0, 0, 42];
+        let retry: &[u8] = &[1, 0, 0, 0x80, 42];
+        let data: &[u8] = &[4, 0, 0, 0, 42];
+
+        let mut router = Router::default();
+        router.table.insert(PeerId(1), direct.clone());
+        router.handshake_retries.insert(PeerId(1), derp.clone());
+        router.table.insert(PeerId(2), derp.clone());
+
+        let route = |peer, packets: &[&[u8]]| {
+            let packets = packets.iter().map(|&packet| packet.into()).collect();
+            router.route([(PeerId(peer), packets)])
+        };
+        assert_eq!(
+            route(1, &[first, data]),
+            Result::from([(direct.clone(), vec![first.into(), data.into()])])
+        );
+        assert_eq!(
+            route(1, &[data, retry]),
+            Result::from([
+                (direct, vec![data.into(), retry.into()]),
+                (derp.clone(), vec![retry.into()]),
+            ])
+        );
+        assert_eq!(
+            route(2, &[retry]),
+            Result::from([(derp, vec![retry.into()])])
+        );
     }
 }
