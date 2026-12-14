@@ -36,6 +36,8 @@ Put changes for the upcoming release here!
   are no longer logged as errors or with their content, which could fill up the log.
 - Fixed (ts_tunnel): accept packets that arrive up to 8128 packets late, as wireguard-go does, instead
   of 192. Links that reorder packets lost some of them.
+- Fixed (all): request the configured tags (`requested_tags`) from control. Until now they were
+  ignored. Control refuses tags that the user or auth key may not assign.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
