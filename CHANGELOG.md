@@ -27,6 +27,7 @@ Put changes for the upcoming release here!
   Go client. They are larger than other packets, so that some direct paths can't deliver them.
 - Fixed (ts_runtime): a busy or stopped actor no longer ends the actor registry, which left the device
   without any connection until the program was restarted.
+- Fixed (ts_runtime): shutting down while reconnecting no longer panics.
 - Fixed (ts_runtime): a direct path to a peer that stops working is given up after 6.5 seconds, and
   traffic goes through DERP again. Before, it was used until another direct path was found.
 - Security (ts_runtime): disco messages are only accepted from peers, and malformed ones no longer
