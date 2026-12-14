@@ -396,7 +396,8 @@ impl Endpoint {
     /// Returns the old [`PeerConfig`] if there was one.
     ///
     /// A [`NodePublicKey`] identifies a peer, so if another one has the key in `cfg`, that one is
-    /// removed.
+    /// removed. If the peer with `cfg.id` has another key, it is removed and added again, so that
+    /// it keeps no state of the old key. Otherwise its session is kept.
     pub fn upsert_peer(&mut self, mut cfg: PeerConfig) -> Option<PeerConfig> {
         if let Some(other) = self.state.ids.get_by_nodekey(&cfg.key)
             && other != cfg.id
@@ -406,14 +407,21 @@ impl Endpoint {
         }
 
         match self.peers.get_mut(&cfg.id) {
-            Some(peer) => {
-                if peer.config.key != cfg.key {
-                    self.state.ids.remove_peer(&peer.config.key);
-                    self.state.ids.add_peer(cfg.id, &cfg.key);
-                }
-
+            Some(peer) if peer.config.key == cfg.key => {
                 core::mem::swap(&mut peer.config, &mut cfg);
                 Some(cfg)
+            }
+            Some(_) => {
+                // A new key is a different remote: nothing negotiated with the old key may survive
+                // (MAC keys, sessions, cookies, timers, queued packets), so start from scratch.
+                let old = self.peers.remove(&cfg.id).map(|mut old| {
+                    old.shutdown();
+                    self.state.ids.remove_peer(&old.config.key);
+                    old.config
+                });
+                self.state.ids.add_peer(cfg.id, &cfg.key);
+                self.peers.insert(cfg.id, Peer::from(cfg));
+                old
             }
             None => {
                 self.state.ids.add_peer(cfg.id, &cfg.key);
@@ -1384,5 +1392,105 @@ mod tests {
         // Only the latest sent packet survives, packet(1) and packet(2) are lost.
         assert_no_packets(&p.received_at_b);
         p.assert_received_at_a([packet(3)]);
+    }
+
+    /// Replace B with a new endpoint that has another key, and tell A about the new key.
+    fn change_key_of_b(p: &mut EndpointPair) {
+        let key_a = p.a.state.my_key.clone();
+        let psk = p.a.peers[&PeerId(1)].config.psk;
+        let key_b = NodeKeyPair::random();
+        let mut b = Endpoint::new(key_b.clone());
+        b.upsert_peer(PeerConfig::new(PeerId(1), key_a.public, psk));
+        let old =
+            p.a.upsert_peer(PeerConfig::new(PeerId(1), key_b.public, psk))
+                .expect("peer existed");
+        assert_ne!(old.key, key_b.public);
+        assert_eq!(p.a.peer_id(old.key), None);
+        assert_eq!(p.a.peer_id(key_b.public), Some(PeerId(1)));
+        p.b = b;
+    }
+
+    #[test]
+    fn test_peer_key_change() {
+        use PacketMatcher::*;
+
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+
+        // Connect, then keep a packet of the session with the old key.
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(1));
+        p.recv_at_a(t.at(2));
+        p.recv_at_b(t.at(3));
+        p.assert_received_at_b([packet(1)]);
+        p.send_from_a(t.at(4), [packet(2)]);
+        p.assert_a_to_b([TransportData]);
+        let old_session_packet = p.a_to_b.clone();
+        p.drop_a_to_b();
+
+        change_key_of_b(&mut p);
+
+        // A is not sending to B under the old session, nor accepting packets from it.
+        p.send_from_a(t.at(5), [packet(3)]);
+        p.assert_a_to_b([HandshakeInitiation]);
+        p.recv_at_b(t.at(6));
+        p.assert_b_to_a([HandshakeResponse]);
+        p.recv_at_a(t.at(7));
+        p.recv_at_b(t.at(8));
+        p.assert_received_at_b([packet(3)]);
+
+        p.send_from_b(t.at(9), [packet(4)]);
+        p.recv_at_a(t.at(10));
+        p.assert_received_at_a([packet(4)]);
+
+        // Packets of the old session are refused by the new B.
+        p.a_to_b = old_session_packet;
+        p.recv_at_b(t.at(11));
+        assert_no_packets(&p.received_at_b);
+        assert_no_packets(&p.b_to_a);
+    }
+
+    #[test]
+    fn test_peer_key_change_drops_old_sessions() {
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+
+        p.send_from_b(t.at(0), [packet(1)]);
+        p.recv_at_a(t.at(1));
+        p.recv_at_b(t.at(2));
+        p.recv_at_a(t.at(3));
+        p.assert_received_at_a([packet(1)]);
+        p.send_from_b(t.at(4), [packet(2)]);
+        let old_session_packet = p.b_to_a.clone();
+        p.drop_b_to_a();
+
+        // The old key must not get to use its session at A any more.
+        let key = NodeKeyPair::random();
+        p.a.upsert_peer(PeerConfig::new(PeerId(1), key.public, [0; 32]));
+        p.b_to_a = old_session_packet;
+        p.recv_at_a(t.at(5));
+        assert_no_packets(&p.received_at_a);
+    }
+
+    #[test]
+    fn test_same_key_keeps_session() {
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(1));
+        p.recv_at_a(t.at(2));
+        p.recv_at_b(t.at(3));
+        p.assert_received_at_b([packet(1)]);
+
+        let cfg = &p.a.peers[&PeerId(1)].config;
+        let same = PeerConfig::new(cfg.id, cfg.key, cfg.psk);
+        assert!(p.a.upsert_peer(same).is_some());
+
+        // No new handshake is needed.
+        p.send_from_a(t.at(4), [packet(2)]);
+        p.recv_at_b(t.at(5));
+        p.assert_received_at_b([packet(2)]);
+        assert_no_packets(&p.b_to_a);
     }
 }
