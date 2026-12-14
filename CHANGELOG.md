@@ -13,6 +13,9 @@ Put changes for the upcoming release here!
 - Fixed (ts_runtime, ts_control, ts_derp): notice when control or a DERP server goes silent, and keep
   reconnecting to both after a network loss. Before, a lost DERP connection was never reopened, and a
   dead control connection was never noticed. Creating a device without a network now waits for one.
+- **Breaking** (ts_derp): `TlsValidationConfig::SelfSigned::sha256` is 32 bytes, the size of a SHA-256
+  hash. Before, `sha256-raw:` names of DERP servers never parsed, because 128 hex digits were
+  expected instead of 64.
 - Fixed (ts_tunnel): ignore repeated and older handshake initiations. Before, a duplicate broke the
   session being set up.
 - Security (ts_tls_util): no longer trust eMudhra's root certificates, whose authority leaked signing
