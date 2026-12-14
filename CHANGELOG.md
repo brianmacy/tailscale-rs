@@ -26,6 +26,9 @@ Put changes for the upcoming release here!
 - Fixed (ts_control_serde): a registration response with JSON escapes in a string, such as `\u0026`
   in the auth URL or a quote in an error message, no longer fails to parse.
 - Security (ts_runtime): disco messages from peers whose key has expired are ignored.
+- **Breaking** (ts_derp): `TlsValidationConfig::SelfSigned::sha256` is 32 bytes, the size of a SHA-256
+  hash. Before, `sha256-raw:` names of DERP servers never parsed, because 128 hex digits were
+  expected instead of 64.
 - Fixed (ts_tunnel): ignore repeated and older handshake initiations. Before, a duplicate broke the
   session being set up.
 - Security (ts_tls_util): no longer trust eMudhra's root certificates, whose authority leaked signing

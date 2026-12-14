@@ -187,7 +187,7 @@ pub enum TlsValidationConfig {
     /// The certificate is self-signed and has this SHA256 signature.
     SelfSigned {
         /// The signature of the self-signed cert.
-        sha256: [u8; 64],
+        sha256: [u8; 32],
     },
     /// The certificate has the given common name.
     CommonName {
@@ -211,7 +211,7 @@ impl TlsValidationConfig {
                 common_name: hostname.to_owned(),
             },
             x if x.starts_with(Self::TLS_SELFSIGNED_PREFIX) => {
-                let mut buf = [0u8; 64];
+                let mut buf = [0u8; 32];
                 let bs = x.strip_prefix(Self::TLS_SELFSIGNED_PREFIX).unwrap().trim();
 
                 match hex::decode_to_slice(bs, &mut buf) {
@@ -228,6 +228,44 @@ impl TlsValidationConfig {
             x => TlsValidationConfig::CommonName {
                 common_name: x.to_owned(),
             },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selfsigned_cert_name() {
+        // As in `DERPNode.CertName`: "sha256-raw:" and the 64 hex digits of a SHA-256 hash.
+        let hash = "0123456789abcdef".repeat(4);
+        let want: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+
+        let config =
+            TlsValidationConfig::from_str(&format!("sha256-raw:{hash}"), "derp.example.com");
+        assert_eq!(
+            config,
+            TlsValidationConfig::SelfSigned {
+                sha256: want.try_into().unwrap()
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_selfsigned_cert_name_uses_hostname() {
+        let common_name = TlsValidationConfig::CommonName {
+            common_name: "derp.example.com".to_owned(),
+        };
+
+        for hash in ["0123".to_owned(), "01".repeat(33), "zz".repeat(32)] {
+            assert_eq!(
+                TlsValidationConfig::from_str(&format!("sha256-raw:{hash}"), "derp.example.com"),
+                common_name,
+                "{hash}"
+            );
         }
     }
 }
