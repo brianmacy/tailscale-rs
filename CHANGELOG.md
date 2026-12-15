@@ -11,7 +11,8 @@ Put changes for the upcoming release here!
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
   in a future release.
 - Fixed (ts_runtime): a UDP socket that the system has closed is opened again, as in the Go client.
-  Direct paths also come back if macOS blocks incoming connections.
+  If macOS blocks all incoming connections and a peer's packet came before ours, the way to this peer
+  gets a socket of its own on the same port, and the other peers keep theirs.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

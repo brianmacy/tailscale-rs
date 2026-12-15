@@ -33,6 +33,7 @@ mod route_updater;
 mod src_filter;
 mod stunner;
 mod task;
+mod udp;
 
 pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};

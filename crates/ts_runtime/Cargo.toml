@@ -54,6 +54,10 @@ bytes.workspace = true
 itertools.workspace = true
 zerocopy.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+socket2 = { version = "0.6", features = ["all"] }
+
 [dev-dependencies]
 itertools.workspace = true
 tokio-test = "0.4"
