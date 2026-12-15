@@ -206,6 +206,7 @@ impl Device {
             control_config: config.into(),
             auth_key,
             keys,
+            udp_port: config.udp_port,
         });
 
         rt.wait_for_startup_result()

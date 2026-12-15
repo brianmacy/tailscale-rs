@@ -37,8 +37,8 @@ use futures::Stream;
 use futures_util::{StreamExt, stream::BoxStream};
 use itertools::Itertools;
 use kameo::{
-    actor::ActorRef,
-    error::SendError,
+    actor::{ActorRef, WeakActorRef},
+    error::{ActorStopReason, SendError},
     message::{Context, Message, StreamMessage},
 };
 use kameo_actors::scheduler::SetInterval;
@@ -74,6 +74,9 @@ const REPAIR_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 pub struct DirectActor {
     transport_id: UnderlayTransportId,
 
+    /// The port to use if it is free, or 0 for any.
+    port: u16,
+
     sock4: Socket,
     sock6: Option<Socket>,
     /// When we last replaced a socket.
@@ -108,12 +111,22 @@ struct Socket {
 }
 
 impl Socket {
-    /// Binds to a port that the system chooses.
-    async fn bind(ip: IpAddr, actor: &ActorRef<DirectActor>) -> io::Result<Self> {
-        let sock = Arc::new(UdpSocket::bind((ip, 0)).await?);
+    /// Binds to the first of the ports that is free, otherwise to one that the system chooses.
+    async fn bind(ip: IpAddr, ports: &[u16], actor: &ActorRef<DirectActor>) -> io::Result<Self> {
+        let sock = Arc::new(Self::open(ip, ports).await?);
         tracing::debug!(local_addr = ?sock.local_addr(), "direct udp socket bound");
         let receiver = Self::receive(&sock, actor);
         Ok(Self { sock, receiver })
+    }
+
+    async fn open(ip: IpAddr, ports: &[u16]) -> io::Result<UdpSocket> {
+        for &port in ports.iter().filter(|&&port| port != 0) {
+            match udp::bind_again(ip, port).await {
+                Ok(sock) => return Ok(sock),
+                Err(error) => tracing::warn!(%ip, port, %error, "can't use this udp port"),
+            }
+        }
+        udp::bind(ip, 0)
     }
 
     /// Opens a socket for a single address on the port of this one.
@@ -139,19 +152,25 @@ impl Socket {
         }
     }
 
-    /// Opens the socket again, if possible on the same port.
-    async fn reopen(&mut self, ip: IpAddr, actor: &ActorRef<DirectActor>) -> io::Result<()> {
-        let port = self.sock.local_addr().map_or(0, |addr| addr.port());
-        // In case that the port can't be had again.
-        let spare = UdpSocket::bind((ip, 0)).await?;
+    /// Opens the socket again, if possible on the preferred port or the one it has.
+    async fn reopen(
+        &mut self,
+        ip: IpAddr,
+        preferred: u16,
+        actor: &ActorRef<DirectActor>,
+    ) -> io::Result<()> {
+        let current = self.sock.local_addr().map_or(0, |addr| addr.port());
+        let mut ports = vec![preferred, current];
+        ports.dedup();
 
-        // The old one has to be closed first.
+        // The old one has to be closed first. In case that no new one can be had, there is one to keep.
+        let spare = udp::bind(ip, 0)?;
         self.stop().await;
         self.sock = Arc::new(spare);
 
-        match udp::bind_again(SocketAddr::new(ip, port)).await {
+        match Self::open(ip, &ports).await {
             Ok(sock) => self.sock = Arc::new(sock),
-            Err(error) => tracing::warn!(port, %error, "the new udp socket needs another port"),
+            Err(error) => tracing::error!(%ip, %error, "opening a udp socket"),
         }
         self.receiver = Self::receive(&self.sock, actor);
         Ok(())
@@ -351,7 +370,7 @@ impl DirectActor {
         let Some(sock) = sock else {
             return Err(ErrorKind::AddrNotAvailable.into());
         };
-        sock.reopen(ip, actor).await?;
+        sock.reopen(ip, self.port, actor).await?;
 
         let port = sock.sock.local_addr()?.port();
         if addrs.iter().all(|addr| addr.endpoint.port() == port) {
@@ -370,18 +389,21 @@ impl DirectActor {
 }
 
 impl kameo::Actor for DirectActor {
-    type Args = Env;
+    /// The port is the one for traffic with peers, or 0 for any.
+    type Args = (Env, u16);
     type Error = crate::Error;
 
-    async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+    async fn on_start((env, port): Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         let (id, rx, tx) = env
             .ask::<DataplaneActor, _>(None, crate::dataplane::NewUnderlayTransport, true)
             .await?;
 
-        let sock4 = Socket::bind(Ipv4Addr::UNSPECIFIED.into(), &slf)
+        let sock4 = Socket::bind(Ipv4Addr::UNSPECIFIED.into(), &[port], &slf)
             .await
             .unwrap();
-        let sock6 = Socket::bind(Ipv6Addr::UNSPECIFIED.into(), &slf).await.ok();
+        let sock6 = Socket::bind(Ipv6Addr::UNSPECIFIED.into(), &[port], &slf)
+            .await
+            .ok();
         if sock6.is_none() {
             tracing::debug!("could not bind ipv6 direct");
         }
@@ -403,6 +425,7 @@ impl kameo::Actor for DirectActor {
 
         Ok(Self {
             transport_id: id,
+            port,
             sock4,
             sock6,
             rebound: None,
@@ -416,6 +439,20 @@ impl kameo::Actor for DirectActor {
             reachable: Default::default(),
             tx,
         })
+    }
+
+    /// Closes the sockets, so that the actor gets the same port when it is started again.
+    async fn on_stop(
+        &mut self,
+        _: WeakActorRef<Self>,
+        _: ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        self.close_repairs(|_, _| true).await;
+        self.sock4.stop().await;
+        if let Some(sock6) = &mut self.sock6 {
+            sock6.stop().await;
+        }
+        Ok(())
     }
 }
 
@@ -770,12 +807,16 @@ mod tests {
 
     impl Setup {
         async fn new() -> Self {
+            Self::with_port(0).await
+        }
+
+        async fn with_port(port: u16) -> Self {
             let env = Env::new(NodeState::generate());
             let (received_tx, received) = mpsc::unbounded_channel();
             let reports = Reports::spawn(Reports(received_tx));
             env.subscribe::<IncomingStunMsg>(&reports).await.unwrap();
             DataplaneActor::spawn(env.clone()).wait_for_startup().await;
-            let direct = DirectActor::spawn(env.clone());
+            let direct = DirectActor::spawn((env.clone(), port));
             direct.wait_for_startup().await;
 
             Self {
@@ -853,6 +894,92 @@ mod tests {
 
         setup.direct.ask(Break { defunct: true }).await.unwrap();
         assert_eq!(setup.send().await, Some(port));
+    }
+
+    /// A socket on a port that no other test gets by chance, because systems choose higher ones.
+    async fn peer_on_low_port() -> (UdpSocket, u16) {
+        loop {
+            let port = rand::random_range(20_000..30_000);
+            if let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await {
+                return (sock, port);
+            }
+        }
+    }
+
+    async fn free_port() -> u16 {
+        peer_on_low_port().await.1
+    }
+
+    #[tokio::test]
+    async fn the_preferred_port_is_used() {
+        let port = free_port().await;
+        let setup = Setup::with_port(port).await;
+        assert_eq!(setup.send().await, Some(port));
+
+        // IPv6 has the same one.
+        let peer = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        assert_eq!(setup.send_to(&peer).await, Some(port));
+
+        setup.direct.ask(Break { defunct: true }).await.unwrap();
+        assert_eq!(setup.send().await, Some(port));
+    }
+
+    #[tokio::test]
+    async fn a_taken_port_is_used_later() {
+        let (other, port) = peer_on_low_port().await;
+        let setup = Setup::with_port(port).await;
+        let instead = setup.send().await.unwrap();
+        assert_ne!(instead, port);
+
+        drop(other);
+        setup.direct.ask(Break { defunct: true }).await.unwrap();
+        assert_eq!(setup.send().await, Some(port));
+    }
+
+    /// Stands in for the runtime, which starts the actor again after a crash.
+    #[derive(kameo::Actor)]
+    struct Supervisor;
+
+    struct Crash;
+
+    impl Message<Crash> for DirectActor {
+        type Reply = ();
+
+        async fn handle(&mut self, _: Crash, _: &mut Context<Self, Self::Reply>) {
+            panic!("crash on purpose");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_port_survives_a_crash() {
+        let env = Env::new(NodeState::generate());
+        DataplaneActor::spawn(env.clone()).wait_for_startup().await;
+        let supervisor = Supervisor::spawn(Supervisor);
+        let port = free_port().await;
+        let direct = DirectActor::supervise(&supervisor, (env, port))
+            .spawn()
+            .await;
+        direct.wait_for_startup().await;
+        assert!(direct.ask(Crash).await.is_err());
+
+        let peer = local_peer().await;
+        let ep = DynEndpoint::udp(peer.local_addr().unwrap());
+        let mut answer = None;
+        for _ in 0..20 {
+            let buf = Bytes::from_static(b"ping");
+            // Fails until the new one has started.
+            let _sent = direct
+                .ask(SendDisco {
+                    ep: ep.clone(),
+                    buf,
+                })
+                .await;
+            answer = receive(&peer).await;
+            if answer.is_some() {
+                break;
+            }
+        }
+        assert_eq!(answer.unwrap().1.port(), port);
     }
 
     #[cfg(target_os = "macos")]

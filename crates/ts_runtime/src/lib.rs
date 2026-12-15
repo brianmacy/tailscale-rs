@@ -55,6 +55,8 @@ pub struct Config {
     pub auth_key: Option<String>,
     /// The keys to use.
     pub keys: ts_keys::NodeState,
+    /// The UDP port for traffic with peers, or 0 for any.
+    pub udp_port: u16,
 }
 
 impl kameo::Actor for Runtime {
@@ -87,7 +89,7 @@ impl kameo::Actor for Runtime {
         disco::Disco::supervise(&slf, env.clone()).spawn().await;
 
         Multiderp::supervise(&slf, env.clone()).spawn().await;
-        direct::DirectActor::supervise(&slf, env.clone())
+        direct::DirectActor::supervise(&slf, (env.clone(), config.udp_port))
             .spawn()
             .await;
 

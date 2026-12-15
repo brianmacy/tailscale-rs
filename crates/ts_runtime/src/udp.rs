@@ -1,27 +1,50 @@
-//! What UDP sockets need from macOS beyond tokio's API.
+//! What our UDP sockets need beyond tokio's API.
 //!
 //! If macOS blocks all incoming connections, a packet from an address to which a socket has not sent yet
 //! blocks this one address for the socket, in both directions: sending there fails with `EPIPE`. The
 //! socket still works for all others. A second socket on the same port gets through, if it sends first.
 
-use std::{io, net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
     net::UdpSocket,
     time::{Instant, sleep},
 };
 
+/// Opens a socket on a port, or on any free one if it is 0. One for IPv6 is only for that, so that IPv4 can
+/// have the same port.
+pub fn bind(ip: IpAddr, port: u16) -> io::Result<UdpSocket> {
+    let sock = new_socket(ip.is_ipv6())?;
+    sock.bind(&SocketAddr::new(ip, port).into())?;
+    UdpSocket::from_std(sock.into())
+}
+
+fn new_socket(ipv6: bool) -> io::Result<Socket> {
+    let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
+    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_nonblocking(true)?;
+    if ipv6 {
+        sock.set_only_v6(true)?;
+    }
+    Ok(sock)
+}
+
 /// How long a port may stay taken after we have closed it.
 const PORT_CLOSES_WITHIN: Duration = Duration::from_millis(100);
 
-/// Opens a port that we have just closed.
+/// Like [`bind`], for a port that we may just have closed.
 ///
 /// It can stay taken for a moment: a process that is being started has copies of our sockets until it runs
 /// its own program.
-pub async fn bind_again(addr: SocketAddr) -> io::Result<UdpSocket> {
+pub async fn bind_again(ip: IpAddr, port: u16) -> io::Result<UdpSocket> {
     let deadline = Instant::now() + PORT_CLOSES_WITHIN;
     loop {
-        match UdpSocket::bind(addr).await {
+        match bind(ip, port) {
             Err(error) if error.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline => {
                 sleep(Duration::from_millis(5)).await;
             }
@@ -66,14 +89,10 @@ pub fn is_defunct(_: &UdpSocket) -> bool {
 /// the shared one all others.
 #[cfg(target_os = "macos")]
 pub fn connect_from(shared: &UdpSocket, peer: SocketAddr) -> io::Result<UdpSocket> {
-    use socket2::{Domain, Protocol, SockRef, Socket, Type};
+    use socket2::SockRef;
 
     let local = shared.local_addr()?;
-    let sock = Socket::new(Domain::for_address(peer), Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_nonblocking(true)?;
-    if peer.is_ipv6() {
-        sock.set_only_v6(true)?;
-    }
+    let sock = new_socket(peer.is_ipv6())?;
 
     // Both sockets have to allow it. The shared one does only now, so that no other program gets the port.
     sock.set_reuse_port(true)?;
@@ -88,7 +107,7 @@ pub fn connect_from(shared: &UdpSocket, peer: SocketAddr) -> io::Result<UdpSocke
 }
 
 #[cfg(target_os = "macos")]
-fn unspecified(addr: SocketAddr) -> std::net::IpAddr {
+fn unspecified(addr: SocketAddr) -> IpAddr {
     if addr.is_ipv4() {
         std::net::Ipv4Addr::UNSPECIFIED.into()
     } else {

@@ -48,6 +48,11 @@ pub struct Config {
     ///
     /// [KB article on ephemeral nodes]: https://tailscale.com/docs/features/ephemeral-nodes
     pub ephemeral: bool,
+
+    /// The UDP port for traffic with peers, for example for a rule in a router.
+    ///
+    /// 0, the default, means any. If the port is taken, the node uses another one.
+    pub udp_port: u16,
 }
 
 impl Config {
@@ -182,6 +187,7 @@ impl Default for Config {
             requested_hostname: None,
             requested_tags: vec![],
             ephemeral: false,
+            udp_port: 0,
         }
     }
 }

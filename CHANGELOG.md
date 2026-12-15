@@ -10,6 +10,8 @@ Put changes for the upcoming release here!
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
   in a future release.
+- Added (tailscale): `Config::udp_port` sets the UDP port for traffic with peers, for example for a
+  rule in a router. If it is taken, the node uses another one.
 - Fixed (ts_runtime): a UDP socket that the system has closed is opened again, as in the Go client.
   If macOS blocks all incoming connections and a peer's packet came before ours, the way to this peer
   gets a socket of its own on the same port, and the other peers keep theirs.
