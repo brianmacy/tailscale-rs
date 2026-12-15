@@ -6173,6 +6173,7 @@ dependencies = [
  "tokio-test",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "ts_bart",
  "ts_bart_packetfilter",
  "ts_control",

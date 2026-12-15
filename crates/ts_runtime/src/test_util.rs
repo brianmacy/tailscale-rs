@@ -1,6 +1,51 @@
 //! Helpers for tests.
 
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
+
+use tracing::subscriber::DefaultGuard;
+use tracing_subscriber::{filter::Targets, layer::SubscriberExt, util::SubscriberInitExt};
 use ts_control::{Node, StableNodeId, TailnetAddress};
+
+/// What has been logged.
+#[derive(Clone, Default)]
+pub struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    /// The lines since the last call.
+    pub fn take(&self) -> Vec<String> {
+        let log = std::mem::take(&mut *self.0.lock().unwrap());
+        let log = String::from_utf8(log).unwrap();
+        log.lines().map(str::to_owned).collect()
+    }
+}
+
+impl io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Collects what this thread logs under a target at the level INFO, until the guard is dropped.
+pub fn capture_log(target: &str) -> (Log, DefaultGuard) {
+    let log = Log::default();
+    let writer = log.clone();
+    let layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(move || writer.clone());
+    let filter = Targets::new().with_target(target, tracing::Level::INFO);
+    let guard = tracing_subscriber::registry()
+        .with(layer)
+        .with(filter)
+        .set_default();
+    (log, guard)
+}
 
 /// A peer with the given id, and addresses and names that follow from it.
 pub fn node(id: u8) -> Node {

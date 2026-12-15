@@ -12,6 +12,8 @@ Put changes for the upcoming release here!
   in a future release.
 - Fixed (ts_runtime): a direct path to a peer that stops working is given up after 6.5 seconds, and
   traffic goes through DERP again. Before, it was used until another direct path was found.
+- Added (ts_runtime): one log line, with the target `ts_runtime::path`, when the way to a peer changes
+  between a direct path and DERP, and when our home region changes.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
