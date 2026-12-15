@@ -25,7 +25,7 @@ pub struct HostInfo<'a> {
     /// Logtail ID of the Tailscale frontend (CLI) instance.
     #[serde(rename = "FrontendLogID")]
     pub frontend_log_id: Cow<'a, str>,
-    /// Logtail ID of the Tailscale frontend (daemon) instance.
+    /// Logtail ID of the Tailscale backend (daemon) instance.
     #[serde(rename = "BackendLogID")]
     pub backend_log_id: Cow<'a, str>,
     /// A string indicating the operating system running on the Tailscale host.
