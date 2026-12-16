@@ -10,6 +10,8 @@ Put changes for the upcoming release here!
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
   in a future release.
+- Fixed (ts_netmon): on Linux, all addresses and routes are known from the start. Before, the kernel
+  refused to list them while it was still listing others, so that some were missing until they changed.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

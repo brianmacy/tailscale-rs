@@ -1,8 +1,8 @@
 //! Linux network monitor implementation.
 
-use std::{io, net::IpAddr};
+use std::{future, io, net::IpAddr};
 
-use futures_util::{Stream, StreamExt, TryStreamExt};
+use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use rtnetlink::{
     Handle, MulticastGroup, RouteMessageBuilder,
     packet_core::NetlinkPayload,
@@ -70,12 +70,16 @@ fn route_state(handle: Handle) -> impl Stream<Item = Result<Event, rtnetlink::Er
         .try_filter_map(async |route| Ok(route_added_event(route)))
 }
 
+/// The links, the addresses and the routes, one after the other: while the kernel sends one list, it
+/// refuses requests for another one on the same socket (`EBUSY`).
 fn init_state(handle: Handle) -> impl Stream<Item = io::Result<Event>> {
-    use tokio_stream::StreamExt;
+    // Each request is sent when its stream is made, so that has to wait, too.
+    let addrs = stream::once(future::ready(handle.clone())).flat_map(addr_state);
+    let routes = stream::once(future::ready(handle.clone())).flat_map(route_state);
 
-    link_state(handle.clone())
-        .merge(addr_state(handle.clone()))
-        .merge(route_state(handle))
+    link_state(handle)
+        .chain(addrs)
+        .chain(routes)
         .map_err(io::Error::other)
 }
 
@@ -294,4 +298,30 @@ fn routeaddr_ip(addr: &RouteAddress) -> Option<IpAddr> {
 fn routeaddr_pfx(addr: &RouteAddress, pfx_len: u8) -> Option<ipnet::IpNet> {
     let ip = routeaddr_ip(addr)?;
     ipnet::IpNet::new(ip, pfx_len).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// The kernel refuses a list while it still sends another one on the same socket.
+    #[tokio::test]
+    async fn the_first_state_is_complete() {
+        for _ in 0..50 {
+            let mut events = RtNetlinkMon.event_stream().unwrap();
+            let (mut link, mut addr, mut route) = (false, false, false);
+            while !(link && addr && route) {
+                let event = tokio::time::timeout(Duration::from_secs(5), events.next());
+                let event = event.await.expect("something is missing").unwrap();
+                match event.unwrap() {
+                    Event::InterfaceUpsert(interface) => link |= interface.name == "lo",
+                    Event::AddrUpsert(_, ip) => addr |= ip.addr().is_loopback(),
+                    Event::RouteUpsert(_, rt) => route |= rt.dst.addr().is_loopback(),
+                    _ => {}
+                }
+            }
+        }
+    }
 }
