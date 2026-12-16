@@ -5659,6 +5659,7 @@ dependencies = [
  "bitrs",
  "bytes",
  "etherparse",
+ "ipnet",
  "itertools 0.15.0",
  "proptest",
  "tokio",
