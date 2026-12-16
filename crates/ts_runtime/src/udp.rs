@@ -24,12 +24,25 @@ pub fn bind(ip: IpAddr, port: u16) -> io::Result<UdpSocket> {
     UdpSocket::from_std(sock.into())
 }
 
+/// The size asked for each socket's receive and send buffers, as Go's `socketBufferSize`. The system's
+/// defaults are smaller (786 kB to receive, on macOS), and a burst that arrives while we are busy is lost.
+const BUFFER_SIZE: usize = 7 << 20;
+
 fn new_socket(ipv6: bool) -> io::Result<Socket> {
     let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_nonblocking(true)?;
     if ipv6 {
         sock.set_only_v6(true)?;
+    }
+    // As Go does, a smaller buffer is only slower: say so and go on.
+    for (direction, set) in [
+        ("receive", sock.set_recv_buffer_size(BUFFER_SIZE)),
+        ("send", sock.set_send_buffer_size(BUFFER_SIZE)),
+    ] {
+        if let Err(error) = set {
+            tracing::warn!(direction, size = BUFFER_SIZE, %error, "the UDP buffer keeps the system's size, which is slower");
+        }
     }
     Ok(sock)
 }
@@ -119,4 +132,24 @@ fn unspecified(addr: SocketAddr) -> IpAddr {
 #[cfg(not(target_os = "macos"))]
 pub fn connect_from(_: &UdpSocket, _: SocketAddr) -> io::Result<UdpSocket> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// macOS allows sockets up to 8 MB (`kern.ipc.maxsockbuf`); Linux caps them lower, at `rmem_max`.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn sockets_get_large_buffers() {
+        for ip in [
+            IpAddr::from([127, 0, 0, 1]),
+            IpAddr::from(std::net::Ipv6Addr::LOCALHOST),
+        ] {
+            let sock = bind(ip, 0).unwrap();
+            let sock = socket2::SockRef::from(&sock);
+            assert!(sock.recv_buffer_size().unwrap() >= BUFFER_SIZE, "{ip}");
+            assert!(sock.send_buffer_size().unwrap() >= BUFFER_SIZE, "{ip}");
+        }
+    }
 }

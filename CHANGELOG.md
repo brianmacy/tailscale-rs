@@ -63,6 +63,8 @@ Put changes for the upcoming release here!
 - Added (Rust API): `Device::packet_tunnel` carries the device's tailnet traffic as raw IP packets,
   for a TUN device or a platform's packet tunnel, instead of through the netstack.
   Its `PacketSender::send` waits while the tailnet's side is full; `send_or_drop` drops the batch.
+- Changed (ts_runtime): UDP sockets ask for 7 MB receive and send buffers, as Go does. The system's
+  defaults are smaller (786 kB to receive on macOS), so a burst that arrives while we are busy was lost.
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
