@@ -35,8 +35,9 @@ itertools.workspace = true
 tokio = { workspace = true, optional = true, features = ["time", "sync"] }
 
 [dev-dependencies]
+ipnet.workspace = true
 proptest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "sync"] }
 
 [lints]
 workspace = true

@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (ts_dataplane): replies from beyond the tailnet, such as through an exit node or a subnet
+  router, get in again. The packet filter's rules name only tailnet sources, so every reply was
+  dropped; now, as in Go, ICMP echo replies and errors, TCP other than a connection's first SYN, and UDP
+  to a flow this node sent (the last 512) get in before the rules.
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error

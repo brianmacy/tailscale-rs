@@ -16,6 +16,7 @@ use ts_transport::{DynEndpoint, PeerId};
 use ts_tunnel::{Endpoint, NodeKeyPair, Source};
 
 pub mod async_tokio;
+mod flows;
 pub mod overlay_router;
 mod packet_ident;
 #[cfg(feature = "async_tokio")]
@@ -54,6 +55,9 @@ pub struct DataPlane {
     /// The packet filter.
     pub packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
 
+    /// The UDP flows this node sent, whose replies the packet filter lets in.
+    flows: flows::Flows,
+
     /// Per-peer timestamps of last outgoing data packets.
     ///
     /// Used to determine whether we should be running path discovery for this peer.
@@ -80,6 +84,7 @@ impl DataPlane {
             or_in: Default::default(),
             events: Default::default(),
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
+            flows: Default::default(),
             active_peers: Default::default(),
             wg_next: None,
             peer_gc_next: None,
@@ -115,6 +120,9 @@ impl DataPlane {
     /// Processes packets originating from the local device.
     #[tracing::instrument(skip_all, fields(n_packets = packets.len()))]
     pub fn process_outbound(&mut self, packets: Vec<PacketMut>) -> OutboundResult {
+        for packet in &packets {
+            self.flows.sent(packet.as_ref());
+        }
         let overlay_router::outbound::Result {
             to_wireguard,
             loopback,
@@ -181,6 +189,7 @@ impl DataPlane {
             to_source,
         } = self.wireguard.recv(Instant::now(), from, wireguard);
 
+        let flows = &mut self.flows;
         let to_local = to_local
             .into_iter()
             .filter_map(
@@ -223,6 +232,11 @@ impl DataPlane {
                     tracing::trace_span!("packet_filter_inbound", n_packet = v.len()).entered();
 
                 v.retain(|pkt| {
+                    // Replies to what this node sent get in whatever the rules say, as in Go.
+                    if flows.is_reply(pkt.as_ref()) {
+                        tracing::trace!("a reply to what this node sent");
+                        return true;
+                    }
                     let Ok(pkt) = etherparse::SlicedPacket::from_ip(pkt.as_ref()) else {
                         tracing::trace!("does not look like ip packet");
                         return false;
