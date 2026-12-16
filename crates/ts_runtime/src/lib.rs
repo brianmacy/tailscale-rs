@@ -344,3 +344,37 @@ impl kameo::message::Message<SetRoutePrefs> for Runtime {
         self.env.publish(msg.0).await
     }
 }
+
+/// Create an overlay transport for raw IP packets, and send the packets for this node's own
+/// addresses to it from now on instead of to the netstack. Meant for an embedder with a TUN
+/// device or a platform packet tunnel. A second request replaces the first.
+#[derive(Debug, Copy, Clone)]
+pub struct NewPacketTunnel;
+
+/// The reply to [`NewPacketTunnel`]: the transport's id, where to send packets from the
+/// embedder, and where packets for it arrive.
+pub type PacketTunnelChannels = (
+    ts_transport::OverlayTransportId,
+    ts_dataplane::async_tokio::Tx<ts_dataplane::async_tokio::FromOverlay>,
+    ts_dataplane::async_tokio::Rx<ts_dataplane::async_tokio::ToOverlay>,
+);
+
+impl kameo::message::Message<NewPacketTunnel> for Runtime {
+    type Reply = Result<PacketTunnelChannels, Error>;
+
+    async fn handle(
+        &mut self,
+        _msg: NewPacketTunnel,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let (id, up, down) = self
+            .env
+            .ask::<DataplaneActor, _>(None, dataplane::NewOverlayTransport, true)
+            .await?;
+        self.env
+            .ask::<route_updater::RouteUpdater, _>(None, route_updater::SetSelfOverlay(id), true)
+            .await?;
+
+        Ok((id, up, down))
+    }
+}
