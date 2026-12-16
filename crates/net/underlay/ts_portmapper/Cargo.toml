@@ -1,0 +1,33 @@
+[package]
+name = "ts_portmapper"
+version.workspace = true
+description = "asks the router to map a port"
+categories = ["network-programming"]
+keywords = ["tailscale", "network", "nat-pmp", "pcp", "upnp"]
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+httparse.workspace = true
+rand.workspace = true
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+socket2 = "0.6"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "time"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+ts_test_util.workspace = true
+
+[features]
+# A router for the tests of other crates.
+test-router = []
+
+[lints]
+workspace = true

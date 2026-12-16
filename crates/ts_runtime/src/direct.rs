@@ -61,6 +61,7 @@ use crate::{
     env::Env,
     netmon::{self, Network, is_tailscale},
     outbox::{BusMessage, Waiting},
+    port_mapper::PortMapped,
     udp,
 };
 
@@ -104,6 +105,8 @@ pub struct DirectActor {
     /// Our addresses as others see them, and those before that may still be good.
     outside: Vec<Endpoint>,
     tracker: EndpointTracker,
+    /// The outside address that the router has given us.
+    mapped: Option<Endpoint>,
     /// What we have told the others last.
     published: Option<Arc<[Endpoint]>>,
     addrs_v4: Vec<Endpoint>,
@@ -112,6 +115,14 @@ pub struct DirectActor {
     reachable: ts_bart::Table<()>,
 
     env: Env,
+}
+
+/// The port of the IPv4 socket.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalPort(pub u16);
+
+impl BusMessage for LocalPort {
+    const WAITING: Waiting = Waiting::Merge;
 }
 
 #[derive(Clone, Debug)]
@@ -220,7 +231,7 @@ struct UdpTx((ToUnderlay, Space));
 impl DirectActor {
     /// Tells the others our addresses, if they are other ones than before.
     async fn publish_endpoints(&mut self) -> Result<(), crate::Error> {
-        let outside = self.outside.iter();
+        let outside = self.mapped.iter().chain(&self.outside);
         let local = self.addrs_v4.iter().chain(&self.addrs_v6);
         let endpoints: Arc<[_]> = outside
             .chain(local)
@@ -389,6 +400,9 @@ impl DirectActor {
         sock.reopen(ip, self.port, actor).await?;
 
         let port = sock.sock.local_addr()?.port();
+        if ipv4 && let Err(error) = self.env.publish(LocalPort(port)).await {
+            tracing::error!(%error, "publishing the port of a new socket");
+        }
         if addrs.iter().all(|addr| addr.endpoint.port() == port) {
             return Ok(());
         }
@@ -429,6 +443,9 @@ impl kameo::Actor for DirectActor {
         env.subscribe::<Arc<Report>>(&slf).await?;
         env.subscribe::<Arc<netmon::State>>(&slf).await?;
         env.subscribe::<SendDisco>(&slf).await?;
+        env.subscribe::<PortMapped>(&slf).await?;
+        env.publish(LocalPort(sock4.sock.local_addr().unwrap().port()))
+            .await?;
 
         env.scheduler
             .tell(
@@ -451,6 +468,7 @@ impl kameo::Actor for DirectActor {
             env,
             outside: vec![],
             tracker: Default::default(),
+            mapped: None,
             published: None,
             addrs_v4: vec![],
             addrs_v6: vec![],
@@ -650,6 +668,18 @@ impl Message<Arc<netmon::State>> for DirectActor {
     }
 }
 
+impl Message<PortMapped> for DirectActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: PortMapped, _: &mut Context<Self, Self::Reply>) {
+        self.mapped = msg.external.map(|addr| Endpoint {
+            endpoint: addr.into(),
+            ty: EndpointType::PortMapped,
+        });
+        self.publish_endpoints().await.unwrap()
+    }
+}
+
 /// Closes the sockets of addresses to which we no longer send.
 #[derive(Clone, Copy)]
 struct CloseIdle;
@@ -783,7 +813,7 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
 #[cfg(all(test, unix))]
 mod tests {
     use std::{
-        net::{Shutdown, TcpStream},
+        net::{Shutdown, SocketAddrV4, TcpStream},
         os::fd::AsFd,
     };
 
@@ -793,7 +823,7 @@ mod tests {
     use ts_keys::NodeState;
 
     use super::*;
-    use crate::dataplane::IncomingStunMsg;
+    use crate::{dataplane::IncomingStunMsg, test_util};
 
     /// Makes all sends from the IPv4 socket fail, as if the system had closed it, or only blocked the addresses.
     struct Break {
@@ -836,7 +866,31 @@ mod tests {
         }
     }
 
+    /// Reports what the actor says about itself.
+    #[derive(kameo::Actor)]
+    struct News(
+        mpsc::UnboundedSender<u16>,
+        mpsc::UnboundedSender<Arc<[Endpoint]>>,
+    );
+
+    impl Message<LocalPort> for News {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: LocalPort, _: &mut Context<Self, Self::Reply>) {
+            self.0.send(msg.0).unwrap();
+        }
+    }
+
+    impl Message<NewEndpoints> for News {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: NewEndpoints, _: &mut Context<Self, Self::Reply>) {
+            self.1.send(msg.0).unwrap();
+        }
+    }
+
     struct Setup {
+        env: Env,
         direct: ActorRef<DirectActor>,
         received: mpsc::UnboundedReceiver<IncomingStunMsg>,
         peer: UdpSocket,
@@ -857,6 +911,7 @@ mod tests {
             direct.wait_for_startup().await;
 
             Self {
+                env,
                 direct,
                 received,
                 peer: local_peer().await,
@@ -988,6 +1043,51 @@ mod tests {
         drop(other);
         setup.direct.ask(Break { defunct: true }).await.unwrap();
         assert_eq!(setup.send().await, Some(port));
+    }
+
+    async fn next<T>(news: &mut mpsc::UnboundedReceiver<T>) -> Option<T> {
+        let next = tokio::time::timeout(Duration::from_secs(5), news.recv());
+        next.await.expect("no news")
+    }
+
+    #[tokio::test]
+    async fn others_hear_the_port_and_the_mapped_address() {
+        let (other, port) = peer_on_low_port().await;
+        let setup = Setup::with_port(port).await;
+        let (ports_tx, mut ports) = mpsc::unbounded_channel();
+        let (endpoints_tx, mut endpoints) = mpsc::unbounded_channel();
+        let news = News::spawn(News(ports_tx, endpoints_tx));
+        setup.env.subscribe::<LocalPort>(&news).await.unwrap();
+        setup.env.subscribe::<NewEndpoints>(&news).await.unwrap();
+        assert_eq!(next(&mut ports).await, setup.send().await);
+        drop(other);
+        setup.direct.ask(Break { defunct: true }).await.unwrap();
+        assert_eq!(setup.send().await, Some(port));
+        assert_eq!(next(&mut ports).await, Some(port));
+
+        // Our own address can be the same.
+        let network = Arc::new(test_util::network(&["1.2.3.4/24"]));
+        setup.direct.ask(network).await.unwrap();
+        let external = SocketAddrV4::new([1, 2, 3, 4].into(), port);
+        let endpoint = |ty| Endpoint {
+            endpoint: external.into(),
+            ty,
+        };
+        assert_eq!(
+            *next(&mut endpoints).await.unwrap(),
+            [endpoint(EndpointType::Unknown)]
+        );
+        for (external, ty) in [
+            (Some(external), EndpointType::PortMapped),
+            (None, EndpointType::Unknown),
+        ] {
+            let mapped = PortMapped {
+                external,
+                ..Default::default()
+            };
+            setup.direct.ask(mapped).await.unwrap();
+            assert_eq!(*next(&mut endpoints).await.unwrap(), [endpoint(ty)]);
+        }
     }
 
     /// Stands in for the runtime, which starts the actor again after a crash.

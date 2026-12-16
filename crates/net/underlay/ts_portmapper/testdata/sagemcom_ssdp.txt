@@ -1,0 +1,12 @@
+HTTP/1.1 200 OK
+CACHE-CONTROL: max-age=1800
+DATE: Tue, 14 Dec 2021 07:51:29 GMT
+EXT:
+LOCATION: http://192.168.0.1:49153/69692b70/gatedesc0b.xml
+OPT: "http://schemas.upnp.org/upnp/1/0/"; ns=01
+01-NLS: cabd6488-1dd1-11b2-9e52-a7461e1f098e
+SERVER: 
+User-Agent: redsonic
+ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1
+USN: uuid:75802409-bccb-40e7-8e6c-fa095ecce13e::urn:schemas-upnp-org:device:InternetGatewayDevice:1
+

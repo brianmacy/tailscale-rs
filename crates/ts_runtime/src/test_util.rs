@@ -84,6 +84,15 @@ pub fn network(addrs: &[&str]) -> netmon::State {
     }
 }
 
+/// Adds a default route through a router to a [`network`].
+pub fn add_default_route(state: &mut netmon::State, router: &str) {
+    let id = state.interfaces.keys().next().unwrap().clone();
+    let gateway = [router.parse().unwrap()].into();
+    let route = ("0.0.0.0/0".parse().unwrap(), gateway);
+    state.routes.insert(id.clone(), [(route, 0)].into());
+    state.default_route_interface_v4 = Some(id);
+}
+
 /// A peer with the given id, and addresses and names that follow from it.
 pub fn node(id: u8) -> Node {
     Node {

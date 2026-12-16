@@ -7,6 +7,7 @@ use std::{
 };
 
 use futures::StreamExt;
+use ipnet::IpNet;
 use kameo::{
     Actor,
     actor::ActorRef,
@@ -139,6 +140,33 @@ impl State {
                 }))
             })
             .flatten()
+    }
+}
+
+/// The router of a private network, and our address there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HomeRouter {
+    pub ip: Ipv4Addr,
+    pub own_ip: Ipv4Addr,
+}
+
+impl State {
+    /// The router through which IPv4 packets go to the internet, if it has a private address. As Go's
+    /// `LikelyHomeRouterIP`.
+    pub fn home_router(&self) -> Option<HomeRouter> {
+        let id = self.default_route_interface_v4.as_ref()?;
+        let gateways = self.routes.get(id)?.iter().filter_map(|(route, metric)| {
+            let (IpNet::V4(dst), [IpAddr::V4(gateway), ..]) = (route.0, route.1.as_slice()) else {
+                return None;
+            };
+            (dst.prefix_len() == 0 && gateway.is_private()).then_some((metric, *gateway))
+        });
+        let (_, ip) = gateways.min()?;
+        let own_ip = self.up_addrs().find_map(|(of, addr)| match addr {
+            IpNet::V4(addr) if of == *id && addr.contains(&ip) => Some(addr.addr()),
+            _ => None,
+        })?;
+        Some(HomeRouter { ip, own_ip })
     }
 }
 
@@ -425,5 +453,52 @@ mod tests {
         check(&["100.64.0.1/32", "fd7a:115c:a1e0::1/128"], false, false);
         check(&["192.0.2.1/24", "fe80::1/64"], true, false);
         check(&["192.0.2.1/24", "2001:db8::1/64"], true, true);
+    }
+
+    #[test]
+    fn the_home_router_has_a_private_address() {
+        let check = |addr: &str, router: &str, expected: bool| {
+            let mut state = test_util::network(&[addr, "fe80::1/64", "10.9.9.9/32"]);
+            assert_eq!(state.home_router(), None);
+            test_util::add_default_route(&mut state, router);
+            let home = HomeRouter {
+                ip: router.parse().unwrap_or(Ipv4Addr::UNSPECIFIED),
+                own_ip: addr.parse::<ipnet::Ipv4Net>().unwrap().addr(),
+            };
+            assert_eq!(state.home_router(), expected.then_some(home), "{addr}");
+
+            let id = state.default_route_interface_v4.clone().unwrap();
+            state.interfaces.get_mut(&id).unwrap().up = false;
+            assert_eq!(state.home_router(), None);
+        };
+        check("192.168.1.2/24", "192.168.1.1", true);
+        check("172.20.10.2/28", "172.20.10.1", true);
+        check("192.168.1.2/24", "192.168.2.1", false);
+        check("203.0.113.2/24", "203.0.113.1", false);
+        // That is no home's, but a provider's or Tailscale.
+        check("100.64.0.2/10", "100.64.0.1", false);
+        check("192.168.1.2/24", "fe80::1", false);
+    }
+
+    #[test]
+    fn the_best_default_route_counts() {
+        let mut state = test_util::network(&["192.168.1.2/24"]);
+        test_util::add_default_route(&mut state, "192.168.1.5");
+        let id = state.default_route_interface_v4.clone().unwrap();
+        let routes = state.routes.get_mut(&id).unwrap();
+        for (dst, gateway, metric) in [
+            ("0.0.0.0/0", "192.168.1.9", 5),
+            ("0.0.0.0/0", "192.168.1.8", 10),
+            ("10.0.0.0/8", "192.168.1.4", 0),
+        ] {
+            let gateway = [gateway.parse().unwrap()].into();
+            routes.insert((dst.parse().unwrap(), gateway), metric);
+        }
+        let first = |state: &State| state.home_router().unwrap().ip.octets()[3];
+        assert_eq!(first(&state), 5);
+        for metric in state.routes.get_mut(&id).unwrap().values_mut() {
+            *metric = if *metric == 0 { 20 } else { *metric };
+        }
+        assert_eq!(first(&state), 9);
     }
 }

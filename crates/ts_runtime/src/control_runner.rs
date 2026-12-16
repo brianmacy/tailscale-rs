@@ -26,6 +26,7 @@ use crate::{
     home_region::home_region,
     kv,
     outbox::{BusMessage, Waiting},
+    port_mapper::PortMapped,
 };
 
 /// Pause before reconnecting when control was reached but a request failed.
@@ -236,6 +237,7 @@ impl kameo::Actor for ControlRunner {
 
         params.env.subscribe::<direct::NewEndpoints>(&slf).await?;
         params.env.subscribe::<Arc<Report>>(&slf).await?;
+        params.env.subscribe::<PortMapped>(&slf).await?;
         params.env.subscribe_store::<kv::HomeRegion>(&slf, KV_OWNER);
 
         params.env.register(None, &slf).await?;
@@ -394,6 +396,14 @@ impl ControlRunner {
             .map(|tags| tags.into_iter().map(Into::into).collect());
 
         f(request).await
+    }
+
+    /// Tells control about the network if that is news.
+    async fn update_net_info(&mut self, new: NetInfo<'static>, ctx: &mut Context<Self, ()>) {
+        if self.net_info != new {
+            self.net_info = new;
+            self.update_map_request(ctx).await;
+        }
     }
 
     /// Tell control about a change to this node. Stops the actor, so that it reconnects, if that
@@ -636,14 +646,26 @@ impl Message<Arc<Report>> for ControlRunner {
             working_ipv6: Some(report.ipv6()),
             os_has_ipv6: Some(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()),
             working_udp: Some(report.udp()),
-            ..Default::default()
+            ..self.net_info.clone()
         };
         // This alone is not worth an update, as each report has other ones.
         self.derp_latency = report.latency_map().collect();
-        if self.net_info != net_info {
-            self.net_info = net_info;
-            self.update_map_request(ctx).await;
-        }
+        self.update_net_info(net_info, ctx).await;
+    }
+}
+
+impl Message<PortMapped> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, mapped: PortMapped, ctx: &mut Context<Self, Self::Reply>) {
+        let net_info = NetInfo {
+            have_port_map: Some(mapped.external.is_some()),
+            upnp: Some(mapped.protocols.upnp),
+            pmp: Some(mapped.protocols.nat_pmp),
+            pcp: Some(mapped.protocols.pcp),
+            ..self.net_info.clone()
+        };
+        self.update_net_info(net_info, ctx).await;
     }
 }
 
@@ -902,6 +924,49 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(control.requests().updates, updates);
         }
+    }
+
+    #[tokio::test]
+    async fn control_hears_of_the_port_mapping() {
+        let (_node, env, control) = start().await;
+        let updates = control.requests().updates;
+        assert!(control.net_info()["HavePortMap"].is_null());
+
+        let mut mapped = PortMapped {
+            external: Some("1.2.3.4:5".parse().unwrap()),
+            ..Default::default()
+        };
+        mapped.protocols.upnp = true;
+        env.publish(mapped).await.unwrap();
+        control
+            .wait_for(|requests| requests.updates == updates + 1)
+            .await;
+        env.publish(mapped).await.unwrap();
+
+        // Neither of the two forgets what the other one says.
+        let mut report = Report::default();
+        report.mapping_varies_by_dest_ip = Some(true);
+        env.publish(Arc::new(report)).await.unwrap();
+        control
+            .wait_for(|requests| requests.updates == updates + 2)
+            .await;
+        let net_info = control.net_info();
+        for (name, expected) in [
+            ("HavePortMap", true),
+            ("UPnP", true),
+            ("PMP", false),
+            ("PCP", false),
+            ("MappingVariesByDestIP", true),
+        ] {
+            assert_eq!(net_info[name], expected, "{name}");
+        }
+        env.publish(PortMapped::default()).await.unwrap();
+        control
+            .wait_for(|requests| requests.updates == updates + 3)
+            .await;
+        let net_info = control.net_info();
+        assert_eq!(net_info["HavePortMap"], false);
+        assert_eq!(net_info["MappingVariesByDestIP"], true);
     }
 
     #[tokio::test]

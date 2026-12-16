@@ -211,6 +211,7 @@ impl Device {
             udp_buffer_size: config.udp_buffer_size,
             udp_message_count: config.udp_message_count,
             udp_port: config.udp_port,
+            port_mapping: config.port_mapping,
         });
 
         rt.wait_for_startup_result()
@@ -350,16 +351,14 @@ impl Device {
     /// down if it timed out, just more violently and with potential resource leaks.
     ///
     /// If `timeout` is `None`, then shutdown will never time-out.
-    pub async fn shutdown(self, timeout: Option<Duration>) -> bool {
+    ///
+    /// This also ends the device for everybody who shares it, for example in an [`Arc`](std::sync::Arc). Whatever
+    /// they ask of it afterwards fails.
+    pub async fn shutdown(&self, timeout: Option<Duration>) -> bool {
         match timeout {
             Some(timeout) => {
-                if tokio::time::timeout(timeout, async {
-                    let _ = self.runtime.stop_gracefully().await;
-                    self.runtime.wait_for_shutdown().await;
-                })
-                .await
-                .is_err()
-                {
+                let stopped = ts_runtime::Runtime::stop(&self.runtime);
+                if tokio::time::timeout(timeout, stopped).await.is_err() {
                     self.runtime.kill();
 
                     return false;
@@ -368,8 +367,7 @@ impl Device {
                 true
             }
             None => {
-                let _ = self.runtime.stop_gracefully().await;
-                self.runtime.wait_for_shutdown().await;
+                ts_runtime::Runtime::stop(&self.runtime).await;
 
                 true
             }

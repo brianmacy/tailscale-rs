@@ -68,6 +68,13 @@ pub struct Config {
     ///
     /// 0, the default, means any. If the port is taken, the node uses another one.
     pub udp_port: u16,
+
+    /// Whether to ask the router for a port through which peers can reach this node directly, by
+    /// NAT-PMP, PCP or UPnP. The default is not to.
+    ///
+    /// Only packets that peers have encrypted for this node are accepted there. The port is closed again by
+    /// [`Device::shutdown`](crate::Device::shutdown), or otherwise by the router within two hours.
+    pub port_mapping: bool,
 }
 
 impl Config {
@@ -207,6 +214,7 @@ impl Default for Config {
             udp_buffer_size: 4 * 1024,
             udp_message_count: 32,
             udp_port: 0,
+            port_mapping: false,
         }
     }
 }

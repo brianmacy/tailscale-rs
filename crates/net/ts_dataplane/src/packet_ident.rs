@@ -218,3 +218,40 @@ impl GeneveHeader {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        /// Anybody can send us anything. The headers are there so that the rest is looked at, too.
+        #[test]
+        fn anything_is_identified(
+            geneve: Option<(bool, u32, u64)>,
+            start in prop::sample::select(vec![
+                vec![],
+                "TS💬".as_bytes().to_vec(),
+                vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42],
+                vec![1, 0, 0, 0],
+                vec![4, 0, 0, 0],
+            ]),
+            rest: Vec<u8>,
+        ) {
+            let mut packet = vec![];
+            if let Some((valid, vni, other)) = geneve {
+                let header = if valid {
+                    (u64::from(GeneveHeader::PROTO_DISCO) << 32) | (u64::from(vni >> 8) << 8)
+                } else {
+                    other
+                };
+                packet.extend(header.to_be_bytes());
+            }
+            packet.extend(start);
+            packet.extend(rest);
+            let ident = PacketIdent::identify(&packet);
+            prop_assert!(ident.encapsulation.payload_offset() <= packet.len());
+        }
+    }
+}

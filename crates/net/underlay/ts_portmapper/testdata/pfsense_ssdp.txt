@@ -1,0 +1,12 @@
+HTTP/1.1 200 OK
+CACHE-CONTROL: max-age=120
+ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1
+USN: uuid:bee7052b-49e8-3597-b545-55a1e38ac11::urn:schemas-upnp-org:device:InternetGatewayDevice:1
+EXT:
+SERVER: FreeBSD/12.2-STABLE UPnP/1.1 MiniUPnPd/2.2.1
+LOCATION: http://192.168.1.1:2189/rootDesc.xml
+OPT: "http://schemas.upnp.org/upnp/1/0/"; ns=01
+01-NLS: 1627958564
+BOOTID.UPNP.ORG: 1627958564
+CONFIGID.UPNP.ORG: 1337
+

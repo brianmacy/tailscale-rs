@@ -1493,4 +1493,75 @@ mod tests {
         p.assert_received_at_b([packet(2)]);
         assert_no_packets(&p.b_to_a);
     }
+
+    proptest::proptest! {
+        /// Anybody can send us anything.
+        #[test]
+        fn anything_can_be_received(
+            ty in 0u8..6,
+            // The sizes of real handshake messages, and any.
+            len in proptest::prop_oneof![
+                proptest::prelude::Just(148 - 4),
+                proptest::prelude::Just(92 - 4),
+                proptest::prelude::Just(64 - 4),
+                0usize..3000,
+            ],
+            seed: [u8; 32],
+        ) {
+            let mut pair = EndpointPair::new();
+            let mut packet = vec![0; len];
+            rand::Rng::fill_bytes(
+                &mut <rand::rngs::StdRng as rand::SeedableRng>::from_seed(seed),
+                &mut packet,
+            );
+            packet.splice(0..0, [ty, 0, 0, 0]);
+            let clock = TestClock::new();
+            pair.a_to_b = vec![PacketMut::from(packet)];
+            pair.recv_at_b(clock.at(0));
+            assert!(pair.b_to_a.is_empty() && pair.received_at_b.is_empty());
+        }
+
+        /// Changed messages of a real peer, to both sides and in each phase.
+        #[test]
+        fn damaged_messages_get_no_answer(
+            hybrid: bool,
+            phase in 0usize..3,
+            change: (proptest::sample::Index, core::num::NonZeroU8),
+            len: Option<proptest::sample::Index>,
+        ) {
+            let mut pair = EndpointPair::new();
+            pair.set_hybrid(hybrid, hybrid);
+            let clock = TestClock::new();
+            pair.send_from_a(clock.at(0), [packet(1)]);
+            for step in 0..3 {
+                let wire = if step == 1 { &mut pair.b_to_a } else { &mut pair.a_to_b };
+                assert!(!wire.is_empty());
+                if step == phase {
+                    let mut damaged = wire[0].as_ref().to_vec();
+                    // The last 16 bytes of a handshake message count only under load. The three after the type
+                    // are zero, which the caller checks.
+                    let end = damaged.len() - if step < 2 { 16 } else { 0 };
+                    let at = match change.0.index(end) {
+                        1..=3 => 0,
+                        at => at,
+                    };
+                    damaged[at] ^= change.1.get();
+                    if let Some(len) = &len {
+                        damaged.truncate(len.index(damaged.len()));
+                    }
+                    *wire = vec![PacketMut::from(damaged)];
+                }
+                match step {
+                    1 => pair.recv_at_a(clock.at(0)),
+                    _ => pair.recv_at_b(clock.at(0)),
+                }
+                if step == phase {
+                    let answers = if step == 1 { &pair.a_to_b } else { &pair.b_to_a };
+                    assert!(answers.is_empty());
+                    assert!(pair.received_at_a.is_empty() && pair.received_at_b.is_empty());
+                    break;
+                }
+            }
+        }
+    }
 }

@@ -133,4 +133,55 @@ mod test {
             cmm.endpoints[2] = "[c:d::]:1234".parse::<SocketAddrV6>().unwrap().into();
         });
     }
+
+    proptest::proptest! {
+        /// Anybody can send us anything.
+        #[test]
+        fn anything_can_be_received(
+            is_disco: bool,
+            rest: alloc::vec::Vec<u8>,
+        ) {
+            let mut packet = alloc::vec::Vec::new();
+            if is_disco {
+                packet.extend_from_slice("TS💬".as_bytes());
+            }
+            packet.extend(rest);
+            let is_disco = is_disco_message(&packet);
+            if let Ok(packet) = Packet::from_encrypted_bytes_mut(&mut packet) {
+                assert!(is_disco);
+                let key = DiscoPrivateKey::random();
+                assert!(packet.decrypt_in_place(&key).is_err());
+            }
+        }
+
+        /// A peer can encrypt anything for us.
+        #[test]
+        fn any_message_can_be_read(ty: u8, version: u8, message: alloc::vec::Vec<u8>) {
+            let (sender, receiver) = (DiscoPrivateKey::random(), DiscoPrivateKey::random());
+            let mut buf = Packet::vec_for_message(message.len());
+            let start = buf.len() - message.len();
+            buf[start..].copy_from_slice(&message);
+            buf[start - 2] = ty;
+            buf[start - 1] = version;
+            // SAFETY: the type and the version have just been set.
+            let packet = unsafe { Packet::from_bytes_unchecked_mut(&mut buf) }.unwrap();
+            packet
+                .encrypt_in_place(&sender, &receiver.public_key(), rand::random())
+                .unwrap();
+
+            let packet = Packet::from_encrypted_bytes_mut(&mut buf).unwrap();
+            if let Ok(packet) = packet.decrypt_in_place(&receiver) {
+                assert_eq!(version, 0);
+                if let Some(ping) = packet.as_msg::<Ping>() {
+                    assert!(!alloc::format!("{ping:?}").is_empty());
+                }
+                if let Some(pong) = packet.as_msg::<Pong>() {
+                    assert!(!alloc::format!("{pong:?}").is_empty());
+                }
+                if let Some(call) = packet.as_msg::<CallMeMaybe>() {
+                    assert!(!alloc::format!("{call:?}").is_empty());
+                }
+            }
+        }
+    }
 }
