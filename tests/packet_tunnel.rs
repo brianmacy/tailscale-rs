@@ -43,10 +43,11 @@ async fn packet_tunnel_to_netstack_and_back() {
     // Netstack to tunnel: resend until the peers have found each other.
     let packet = timeout(PATIENCE, async {
         loop {
-            socket.send_to((tunnel_ip, 5353).into(), b"ping").await.unwrap();
-            if let Ok(Some(batch)) =
-                timeout(Duration::from_secs(1), tunnel.receiver.recv()).await
-            {
+            socket
+                .send_to((tunnel_ip, 5353).into(), b"ping")
+                .await
+                .unwrap();
+            if let Ok(Some(batch)) = timeout(Duration::from_secs(1), tunnel.receiver.recv()).await {
                 return batch.into_iter().next().unwrap();
             }
         }

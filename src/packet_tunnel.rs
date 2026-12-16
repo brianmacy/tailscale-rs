@@ -61,6 +61,11 @@ impl PacketReceiver {
     /// packet tunnel has replaced this one.
     pub async fn recv(&mut self) -> Option<Vec<Vec<u8>>> {
         let batch = self.rx.recv().await?;
-        Some(batch.iter().map(|packet| packet.as_ref().to_vec()).collect())
+        Some(
+            batch
+                .iter()
+                .map(|packet| packet.as_ref().to_vec())
+                .collect(),
+        )
     }
 }

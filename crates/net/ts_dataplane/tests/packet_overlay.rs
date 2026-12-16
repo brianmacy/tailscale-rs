@@ -115,12 +115,22 @@ async fn raw_packets_cross_wireguard_between_overlays() {
     let b_pub = b_key.public;
     tokio::spawn(async move {
         while let Some((_, packets)) = a_sent.recv().await {
-            let _ = b_received.send((b_under, DynEndpoint::derp(a_pub), packets));
+            if b_received
+                .send((b_under, DynEndpoint::derp(a_pub), packets))
+                .is_err()
+            {
+                break;
+            }
         }
     });
     tokio::spawn(async move {
         while let Some((_, packets)) = b_sent.recv().await {
-            let _ = a_received.send((a_under, DynEndpoint::derp(b_pub), packets));
+            if a_received
+                .send((a_under, DynEndpoint::derp(b_pub), packets))
+                .is_err()
+            {
+                break;
+            }
         }
     });
 
@@ -137,7 +147,11 @@ async fn raw_packets_cross_wireguard_between_overlays() {
         ("100.64.0.1", "100.64.0.2"),
         ("fd7a:115c:a1e0::1", "fd7a:115c:a1e0::2"),
     ] {
-        let sent = udp(src.parse().unwrap(), dst.parse().unwrap(), b"hello over the tunnel");
+        let sent = udp(
+            src.parse().unwrap(),
+            dst.parse().unwrap(),
+            b"hello over the tunnel",
+        );
         // The first packet starts the handshake; send until one arrives.
         let arrived = tokio::time::timeout(PATIENCE, async {
             loop {
