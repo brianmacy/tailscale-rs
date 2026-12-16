@@ -77,6 +77,14 @@ impl Report {
         latency
     }
 
+    /// The latencies in seconds, with the keys that control expects.
+    pub fn latency_map(&self) -> impl Iterator<Item = (String, f64)> {
+        let v4 = self.latency_v4.iter().map(|entry| (entry, "v4"));
+        let v6 = self.latency_v6.iter().map(|entry| (entry, "v6"));
+        v4.chain(v6)
+            .map(|((region, rtt), version)| (format!("{region}-{version}"), rtt.as_secs_f64()))
+    }
+
     /// The addresses at which we can probably be reached: for each IP version the one in the first
     /// answer, and all that were seen more than once. With a router that has another port for each
     /// destination, the others are of no use to anybody.

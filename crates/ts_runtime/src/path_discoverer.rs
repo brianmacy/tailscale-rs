@@ -52,10 +52,10 @@ use ts_util::fmt::IterFmt;
 use crate::{
     Error,
     dataplane::IncomingDiscoMsg,
-    derp_latency,
     direct::NewEndpoints,
     disco::{Disco, SendDisco},
     env::Env,
+    home_region::region_code,
     outbox::{BusMessage, Waiting},
     peer_tracker::PeerState,
 };
@@ -161,7 +161,7 @@ impl PathDiscoverer {
                 tracing::info!(target: LOG_TARGET, peer = %name, rtt = ?path.latency.unwrap_or_default(), "direct path");
             }
             Way::Derp => {
-                let region = region.map(|id| derp_latency::region_code(store, KV_OWNER_LOG, id));
+                let region = region.map(|id| region_code(store, KV_OWNER_LOG, id));
                 let region = region.unwrap_or_else(|| "none".to_owned());
                 tracing::info!(target: LOG_TARGET, peer = %name, %region, "no direct path, going through DERP");
             }

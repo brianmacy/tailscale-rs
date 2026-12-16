@@ -17,12 +17,14 @@ use ts_derp::RegionId;
 use ts_packet::PacketMut;
 use ts_transport::UnderlayTransportId;
 
+#[cfg(test)]
+pub use self::uniderp::Heard;
+pub use self::uniderp::{LastHeard, Uniderp};
 use crate::{
     Env, Error,
     dataplane::{DataplaneActor, SendUnderlay},
     disco::SendDisco,
     kv,
-    multiderp::uniderp::Uniderp,
     outbox::{BusMessage, Waiting},
 };
 

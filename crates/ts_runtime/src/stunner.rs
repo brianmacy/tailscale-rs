@@ -13,9 +13,9 @@ use ts_netcheck::{
 
 use crate::{
     dataplane::IncomingStunMsg,
-    derp_latency,
     direct::{DirectActor, SendStun},
     env::Env,
+    home_region::home_region,
     kv,
     netmon::{self, Network},
     outbox::{BusMessage, Waiting},
@@ -96,7 +96,7 @@ impl Stunner {
             tracing::debug!("skipping stun, servers not populated yet");
             return;
         }
-        let home = derp_latency::preferred_region(store, KV_OWNER);
+        let home = home_region(store, KV_OWNER);
         let versions = self.network.as_ref().map(Network::ip_versions);
         let versions = versions.unwrap_or(IpVersions {
             ipv4: true,

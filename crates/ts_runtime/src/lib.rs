@@ -16,7 +16,6 @@ mod backoff;
 /// Control runner.
 pub mod control_runner;
 mod dataplane;
-mod derp_latency;
 mod direct;
 mod disco;
 mod endpoint_tracker;
@@ -25,6 +24,7 @@ mod error;
 mod expiry;
 #[cfg(test)]
 mod flood_test;
+mod home_region;
 mod kv;
 mod multiderp;
 mod netmon;
@@ -114,6 +114,9 @@ impl kameo::Actor for Runtime {
             .spawn()
             .await;
         src_filter::SourceFilterUpdater::supervise(&slf, env.clone())
+            .spawn()
+            .await;
+        home_region::HomeRegion::supervise(&slf, env.clone())
             .spawn()
             .await;
         stunner::Stunner::supervise(&slf, env.clone()).spawn().await;

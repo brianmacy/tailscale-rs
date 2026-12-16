@@ -21,9 +21,9 @@ use ts_netcheck::Report;
 use crate::{
     Task,
     backoff::Backoff,
-    derp_latency::{self, DerpLatencyMeasurer},
     direct,
     env::Env,
+    home_region::home_region,
     kv,
     outbox::{BusMessage, Waiting},
 };
@@ -51,6 +51,8 @@ pub struct ControlRunner {
 
     /// What we know about the network, without the DERP regions.
     net_info: NetInfo<'static>,
+    /// The latency to DERP regions, with the keys that control expects.
+    derp_latency: Vec<(String, f64)>,
 }
 
 /// The number of a stream of updates. It tells whether the end of a stream that is reported is that of
@@ -72,6 +74,14 @@ impl BusMessage for Arc<StateUpdate> {
 struct Updates {
     id: UpdatesId,
     _forwarder: AbortOnDropHandle<Result<BoxedUpdates, SendError<UpdateMessage>>>,
+}
+
+/// Whether control sends us netmaps, so that it can tell peers about us.
+#[derive(Clone, Copy)]
+pub struct ControlConnected(pub bool);
+
+impl BusMessage for ControlConnected {
+    const WAITING: Waiting = Waiting::Merge;
 }
 
 /// The response to [`AuthUrl`]: what the state of control server auth is.
@@ -154,6 +164,7 @@ impl kameo::Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+        params.env.publish(ControlConnected(false)).await?;
         let mut backoff = Backoff::default();
         let client = loop {
             let dial = DialNext {
@@ -225,13 +236,7 @@ impl kameo::Actor for ControlRunner {
 
         params.env.subscribe::<direct::NewEndpoints>(&slf).await?;
         params.env.subscribe::<Arc<Report>>(&slf).await?;
-        params
-            .env
-            .subscribe_store::<kv::DerpLatency>(&slf, KV_OWNER);
-
-        DerpLatencyMeasurer::supervise(&slf, params.env.clone())
-            .spawn()
-            .await;
+        params.env.subscribe_store::<kv::HomeRegion>(&slf, KV_OWNER);
 
         params.env.register(None, &slf).await?;
 
@@ -245,6 +250,7 @@ impl kameo::Actor for ControlRunner {
             pending_node_requests: Default::default(),
             updates: None,
             net_info: Default::default(),
+            derp_latency: vec![],
         })
     }
 }
@@ -363,16 +369,12 @@ impl ControlRunner {
         }
 
         let store = self.params.env.kv_store();
-        if let Some(id) = derp_latency::preferred_region(store, KV_OWNER) {
+        if let Some(id) = home_region(store, KV_OWNER) {
             mrb = mrb.preferred_derp(id);
         }
 
-        if !store.DerpLatency.is_empty() {
-            mrb = store.DerpLatency.with_iter(KV_OWNER, |latencies| {
-                mrb.derp_latencies(
-                    latencies.map(|(id, latency)| (ts_netcheck::latency_map_key(*id), *latency)),
-                )
-            });
+        if !self.derp_latency.is_empty() {
+            mrb = mrb.derp_latencies(self.derp_latency.clone());
         }
 
         let client_name = self.params.config.format_client_name();
@@ -520,6 +522,10 @@ impl Message<RegisterResult> for ControlRunner {
             id,
             _forwarder: AbortOnDropHandle::new(forwarder),
         });
+        let connected = self.params.env.publish(ControlConnected(true)).await;
+        if let Err(error) = connected {
+            tracing::error!(%error, "could not tell that control is connected");
+        }
     }
 }
 
@@ -632,6 +638,8 @@ impl Message<Arc<Report>> for ControlRunner {
             working_udp: Some(report.udp()),
             ..Default::default()
         };
+        // This alone is not worth an update, as each report has other ones.
+        self.derp_latency = report.latency_map().collect();
         if self.net_info != net_info {
             self.net_info = net_info;
             self.update_map_request(ctx).await;
@@ -649,7 +657,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for ControlRunner {
     ) {
         match msg {
             StreamMessage::Next(notifications) => {
-                if kv::has_derp_latency(&notifications) {
+                if kv::has_home_region(&notifications) {
                     self.update_map_request(ctx).await;
                 }
             }
@@ -657,7 +665,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for ControlRunner {
                 tracing::error!("kv store subscription ended, resubscribing");
                 self.params
                     .env
-                    .subscribe_store::<kv::DerpLatency>(ctx.actor_ref(), KV_OWNER);
+                    .subscribe_store::<kv::HomeRegion>(ctx.actor_ref(), KV_OWNER);
             }
             _ => {}
         }
@@ -701,12 +709,17 @@ impl DialerActor {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use kameo::error::Infallible;
     use ts_control::{Endpoint, EndpointType};
     use ts_keys::NodeState;
 
     use super::*;
-    use crate::test_control::{Requests, TestControl};
+    use crate::{
+        home_region,
+        test_control::{Requests, TestControl},
+    };
 
     /// The parent of the actors, which starts them again when they stop.
     struct Node;
@@ -750,12 +763,51 @@ mod tests {
         }]))
     }
 
-    /// Puts another latency to a DERP region into the store, as [`DerpLatencyMeasurer`] does.
-    fn measured(env: &Env, latency: f64) {
-        let mut txn = env.kv_store().begin_transaction(derp_latency::KV_OWNER);
-        txn.DerpLatency
-            .insert(ts_derp::RegionId(1.try_into().unwrap()), latency);
+    /// Puts another home region into the store.
+    fn move_home(env: &Env, region: u32) {
+        let mut txn = env.kv_store().begin_transaction(home_region::KV_OWNER);
+        txn.HomeRegion
+            .insert((), ts_derp::RegionId(region.try_into().unwrap()));
         txn.commit().unwrap();
+    }
+
+    /// Writes down whether control was connected.
+    struct Recorder(Arc<Mutex<Vec<bool>>>);
+
+    impl kameo::Actor for Recorder {
+        type Args = (Env, Arc<Mutex<Vec<bool>>>);
+        type Error = crate::Error;
+
+        async fn on_start(
+            (env, seen): Self::Args,
+            slf: ActorRef<Self>,
+        ) -> Result<Self, Self::Error> {
+            env.subscribe::<ControlConnected>(&slf).await?;
+            Ok(Self(seen))
+        }
+    }
+
+    impl Message<ControlConnected> for Recorder {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: ControlConnected, _: &mut Context<Self, Self::Reply>) {
+            self.0.lock().unwrap().push(msg.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn others_hear_whether_control_is_connected() {
+        let (_node, env, control) = start().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // It hears of the last one at once.
+        let seen = Arc::new(Mutex::new(vec![]));
+        let recorder = Recorder::spawn((env, seen.clone()));
+        recorder.wait_for_startup().await;
+        control.end_stream();
+        control.wait_for(|requests| requests.streams == 2).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*seen.lock().unwrap(), [true, false, true]);
     }
 
     /// The old connection must not live on, as control ends its stream in favor of the new one.
@@ -782,7 +834,7 @@ mod tests {
         }
 
         let Requests { updates, .. } = control.requests();
-        measured(&env, 0.1);
+        move_home(&env, 2);
         control
             .wait_for(|requests| requests.updates > updates)
             .await;
@@ -840,6 +892,8 @@ mod tests {
             let net_info = control.net_info();
             assert_eq!(net_info["MappingVariesByDestIP"], varies);
             assert_eq!(net_info["WorkingUDP"], true);
+            let rtt = report.latency_v4[&region].as_secs_f64();
+            assert_eq!(net_info["DERPLatency"], serde_json::json!({"1-v4": rtt}));
             assert_eq!(net_info["WorkingIPv6"], false);
 
             // Each report has another latency. That is no news.
@@ -869,6 +923,7 @@ mod tests {
             pending_node_requests: vec![],
             updates: None,
             net_info: Default::default(),
+            derp_latency: vec![],
         };
 
         for stream in [false, true] {
