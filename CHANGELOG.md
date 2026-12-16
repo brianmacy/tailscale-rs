@@ -63,6 +63,7 @@ Put changes for the upcoming release here!
 - Added (Rust API): `Device::packet_tunnel` carries the device's tailnet traffic as raw IP packets,
   for a TUN device or a platform's packet tunnel, instead of through the netstack.
   Its `PacketSender::send` waits while the tailnet's side is full; `send_or_drop` drops the batch.
+- Added (Rust API): `Device::peers` lists every peer with its status, addresses and routes.
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error

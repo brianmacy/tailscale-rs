@@ -396,6 +396,18 @@ impl Device {
             .ok_or(Error::Internal(InternalErrorKind::Actor))
     }
 
+    /// All peers in the tailnet that this device can see, sorted by name, with their status
+    /// (online, last seen), addresses and routes.
+    ///
+    /// Waits until the control server has sent the first list of peers.
+    pub async fn peers(&self) -> Result<Vec<NodeInfo>, Error> {
+        Ok(self
+            .runtime
+            .ask(ts_runtime::AllPeers)
+            .await
+            .map_err(ts_runtime::Error::from)?)
+    }
+
     /// Look up a peer by name.
     pub async fn peer_by_name(&self, name: &str) -> Result<Option<NodeInfo>, Error> {
         self.runtime

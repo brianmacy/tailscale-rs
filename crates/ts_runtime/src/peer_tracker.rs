@@ -62,6 +62,17 @@ impl PeerTracker {
         txn.Peers.get(&id)
     }
 
+    /// All peers, sorted by name, then by stable id.
+    fn all_peers_now(&self) -> Vec<Node> {
+        let mut peers = Vec::new();
+        self.env
+            .kv_store()
+            .Peers
+            .for_each(KV_OWNER, |_, node| peers.push(node.clone()));
+        peers.sort_by(|a, b| (&a.hostname, &a.stable_id).cmp(&(&b.hostname, &b.stable_id)));
+        peers
+    }
+
     /// Get the nodes with the closest matching route.
     fn get_route(&self, route: ipnet::IpNet) -> Vec<Node> {
         let txn = self.env.kv_store().begin_ro_transaction(KV_OWNER);
@@ -121,6 +132,7 @@ enum Pending {
     AcceptedRoute(PeerByAcceptedRoute, ReplySender<Vec<Node>>),
     TailnetIp(PeerByTailnetIp, ReplySender<Option<Node>>),
     UserByTailnetIp(UserByTailnetIp, ReplySender<Option<UserProfile>>),
+    All(ReplySender<Vec<Node>>),
 }
 
 // For messages with arguments, a struct is generated with the args as fields. They aren't
@@ -195,6 +207,30 @@ mod msg_impl {
             }
 
             sender.send(self.get_route(ip.into()));
+
+            deleg
+        }
+
+        /// All peers in the netmap, sorted by name.
+        ///
+        /// Waits until we've received at least one peer update from control.
+        #[message(ctx)]
+        pub fn all_peers(
+            &mut self,
+            ctx: &mut Context<Self, DelegatedReply<Vec<Node>>>,
+        ) -> DelegatedReply<Vec<Node>> {
+            let (deleg, sender) = ctx.reply_sender();
+            let Some(sender) = sender else { return deleg };
+
+            if !self.seen_state_update {
+                tracing::debug!("no peer state seen yet, queueing request for all peers");
+
+                self.pending_requests.push(Pending::All(sender));
+
+                return deleg;
+            }
+
+            sender.send(self.all_peers_now());
 
             deleg
         }
@@ -477,6 +513,9 @@ impl PeerTracker {
                 }
                 Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, reply) => {
                     reply.send(self.get_route(ip.into()));
+                }
+                Pending::All(reply) => {
+                    reply.send(self.all_peers_now());
                 }
             }
         }
