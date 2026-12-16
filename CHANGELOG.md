@@ -107,6 +107,12 @@ Put changes for the upcoming release here!
   STUN server answers. Control hears only of a new region, not of each measurement.
 - Fixed (ts_netmon): on Linux, all addresses and routes are known from the start. Before, the kernel
   refused to list them while it was still listing others, so that some were missing until they changed.
+- Added (tailscale, ts_runtime, ts_portmapper): `Config::port_mapping` asks the router for a port through which
+  peers can reach the node directly, by NAT-PMP, PCP or UPnP. It is off by default. Control is told about it, and
+  `Device::shutdown` closes the port again.
+- Fixed (tailscale): `Device::shutdown` returns when the runtime has cleaned up. Before, it returned while that was
+  still going on, so that a program that ended then could cut it off. It takes `&self`, so that a shared
+  device can be shut down too.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

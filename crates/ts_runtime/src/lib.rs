@@ -4,12 +4,17 @@ extern crate ts_netstack_smoltcp as netstack;
 
 use std::{sync::Arc, time::Duration};
 
-use kameo::message::Context;
+use kameo::{actor::WeakActorRef, error::ActorStopReason, message::Context};
 use tokio::sync::Mutex;
 
 use crate::{
-    control_runner::ControlRunner, dataplane::DataplaneActor, env::RegForwarded,
-    multiderp::Multiderp, netstack_actor::NetstackActor, peer_tracker::PeerTracker,
+    control_runner::ControlRunner,
+    dataplane::DataplaneActor,
+    env::RegForwarded,
+    multiderp::Multiderp,
+    netstack_actor::NetstackActor,
+    peer_tracker::PeerTracker,
+    port_mapper::{Mappings, PortMapper},
 };
 
 mod backoff;
@@ -33,10 +38,13 @@ mod outbox;
 mod packetfilter;
 mod path_discoverer;
 pub mod peer_tracker;
+mod port_mapper;
 mod registry;
 mod retained_bus;
 mod route_updater;
 mod src_filter;
+#[cfg(test)]
+mod stranger_test;
 mod stunner;
 mod task;
 #[cfg(test)]
@@ -54,6 +62,7 @@ pub use task::{ErasedTask, Task};
 /// The runtime for a tailscale device.
 pub struct Runtime {
     env: Env,
+    mappings: Mappings,
 }
 
 /// Configuration for starting a [`Runtime`].
@@ -71,6 +80,8 @@ pub struct Config {
     pub udp_message_count: usize,
     /// The UDP port for traffic with peers, or 0 for any.
     pub udp_port: u16,
+    /// Whether to ask the router for a port through which peers can reach us.
+    pub port_mapping: bool,
 }
 
 impl kameo::Actor for Runtime {
@@ -106,6 +117,12 @@ impl kameo::Actor for Runtime {
         direct::DirectActor::supervise(&slf, (env.clone(), config.udp_port))
             .spawn()
             .await;
+
+        let mappings = Mappings::default();
+        if config.port_mapping {
+            let args = PortMapper::args(env.clone(), mappings.clone());
+            PortMapper::supervise(&slf, args).spawn().await;
+        }
 
         route_updater::RouteUpdater::supervise(&slf, (env.clone(), netstack_id))
             .spawn()
@@ -173,7 +190,32 @@ impl kameo::Actor for Runtime {
         env.wait::<NetstackActor>(None).await?;
         env.wait::<PeerTracker>(None).await?;
 
-        Ok(Self { env })
+        Ok(Self { env, mappings })
+    }
+
+    async fn on_stop(
+        &mut self,
+        _: WeakActorRef<Self>,
+        _: ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        self.mappings.ended().await;
+        Ok(())
+    }
+}
+
+impl Runtime {
+    /// Stops the runtime and returns when it has cleaned up. [`ActorRef::wait_for_shutdown`] returns before that.
+    pub async fn stop(runtime: &ActorRef<Self>) {
+        if let Err(error) = runtime.stop_gracefully().await {
+            tracing::debug!(%error, "the runtime has already stopped");
+        }
+        runtime
+            .wait_for_shutdown_with_result(|result| {
+                if let Err(error) = result {
+                    tracing::error!(%error, "stopping the runtime");
+                }
+            })
+            .await;
     }
 }
 

@@ -1,0 +1,12 @@
+HTTP/1.1 200 OK
+CACHE-CONTROL: max-age=1800
+DATE: Fri, 25 Nov 2022 07:04:37 GMT
+EXT:
+LOCATION: http://192.168.1.1:49652/49652gatedesc.xml
+OPT: "http://schemas.upnp.org/upnp/1/0/"; ns=01
+01-NLS: ce8dd8b0-732d-11be-a4a1-a2b26c8915fb
+SERVER: Linux/4.4.240, UPnP/1.0, Portable SDK for UPnP devices/1.12.1
+X-User-Agent: UPnP/1.0 DLNADOC/1.50
+ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1
+USN: uuid:00e0fc37-2525-2828-2500-0C31DCD93368::urn:schemas-upnp-org:device:InternetGatewayDevice:1
+

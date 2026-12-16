@@ -25,6 +25,7 @@ ts_util.workspace = true
 [dev-dependencies]
 zerocopy = { workspace = true, features = ["std"] }
 
+proptest.workspace = true
 rand.workspace = true
 
 [lints]

@@ -29,6 +29,7 @@ ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
 ts_packet.workspace = true
 ts_packetfilter = { workspace = true, features = ["checking-filter"] }
 ts_packetfilter_state.workspace = true
+ts_portmapper.workspace = true
 ts_transport.workspace = true
 ts_derp.workspace = true
 ts_tunnel.workspace = true
@@ -64,6 +65,7 @@ ts_capabilityversion.workspace = true
 ts_control = { workspace = true, features = ["insecure-keyfetch"] }
 ts_control_noise.workspace = true
 ts_noise.workspace = true
+ts_portmapper = { workspace = true, features = ["test-router"] }
 
 base64.workspace = true
 http-body-util.workspace = true

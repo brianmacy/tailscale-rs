@@ -24,6 +24,7 @@ members = [
     "crates/net/underlay/ts_derp",
     "crates/net/underlay/ts_netcheck",
     "crates/net/underlay/ts_netmon",
+    "crates/net/underlay/ts_portmapper",
     "crates/net/protocol/ts_disco_protocol",
     "crates/net/protocol/ts_noise",
     "crates/net/protocol/ts_tunnel",
@@ -137,6 +138,7 @@ ts_disco_protocol = { path = "crates/net/protocol/ts_disco_protocol", version = 
 ts_dynbitset = { path = "crates/data_structures/ts_dynbitset", version = "0.8.0" }
 ts_netcheck = { path = "crates/net/underlay/ts_netcheck", version = "0.8.0" }
 ts_netmon = { path = "crates/net/underlay/ts_netmon", version = "0.8.0" }
+ts_portmapper = { path = "crates/net/underlay/ts_portmapper", version = "0.8.0" }
 ts_netstack_smoltcp = { path = "crates/net/overlay/ts_netstack_smoltcp", version = "0.8.0" }
 ts_noise = { path = "crates/net/protocol/ts_noise", version = "0.8.0" }
 ts_packetfilter = { path = "crates/net/overlay/ts_packetfilter", version = "0.8.0" }

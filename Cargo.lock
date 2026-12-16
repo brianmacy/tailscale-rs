@@ -3980,6 +3980,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rtnetlink"
 version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5651,6 +5660,7 @@ dependencies = [
  "bytes",
  "etherparse",
  "itertools 0.15.0",
+ "proptest",
  "tokio",
  "tracing",
  "ts_bart",
@@ -5716,6 +5726,7 @@ dependencies = [
  "crypto_box",
  "num-derive",
  "num-traits",
+ "proptest",
  "rand 0.10.4",
  "thiserror 2.0.21",
  "ts_keys",
@@ -5977,6 +5988,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ts_portmapper"
+version = "0.8.0+brianmacy.9"
+dependencies = [
+ "httparse",
+ "proptest",
+ "rand 0.10.4",
+ "roxmltree",
+ "socket2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "ts_test_util",
+ "url",
+]
+
+[[package]]
 name = "ts_python"
 version = "0.8.0+brianmacy.12"
 dependencies = [
@@ -6035,6 +6062,7 @@ dependencies = [
  "ts_packet",
  "ts_packetfilter",
  "ts_packetfilter_state",
+ "ts_portmapper",
  "ts_transport",
  "ts_tunnel",
  "ts_util",
