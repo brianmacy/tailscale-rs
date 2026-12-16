@@ -195,6 +195,16 @@ pub struct Node {
     /// The tags assigned to this node.
     pub tags: Vec<String>,
 
+    /// The operating system the node says it runs, such as `macOS` or `linux`; empty if unknown.
+    pub os: String,
+
+    /// The version of that operating system, as the node gives it.
+    pub os_version: String,
+
+    /// The app the node says it is, such as `tailscale-rs (example/1.0)`; empty for Tailscale's own
+    /// clients. Any node can claim anything here.
+    pub app: String,
+
     /// The address of the node in the tailnet.
     pub tailnet_address: TailnetAddress,
 
@@ -410,6 +420,9 @@ impl From<&ts_control_serde::Node<'_>> for Node {
                 .as_ref()
                 .map(|x| x.iter().map(|x| x.to_string()).collect())
                 .unwrap_or_default(),
+            os: value.host_info.os.to_string(),
+            os_version: value.host_info.os_version.to_string(),
+            app: value.host_info.app.to_string(),
 
             tailnet_address: TailnetAddress {
                 ipv4: value.addresses.0,
@@ -643,6 +656,22 @@ mod tests {
             .uses_hybrid_handshakes()
         );
     }
+
+    #[test]
+    fn hostinfo_says_the_os_and_the_app() {
+        let mut netmap_node = ts_control_serde::Node::default();
+        netmap_node.host_info.os = "linux".into();
+        netmap_node.host_info.os_version = "6.8".into();
+        netmap_node.host_info.app = "tailscale-rs (example/1.0 port/4500)".into();
+        let node = Node::from(&netmap_node);
+        assert_eq!(node.os, "linux");
+        assert_eq!(node.os_version, "6.8");
+        assert_eq!(node.app, "tailscale-rs (example/1.0 port/4500)");
+
+        // A node that says nothing has empty fields.
+        let quiet = Node::from(&ts_control_serde::Node::default());
+        assert_eq!((quiet.os.as_str(), quiet.app.as_str()), ("", ""));
+    }
 }
 
 #[cfg(test)]
@@ -684,6 +713,9 @@ mod route_tests {
             derp_region: None,
             peerapi_port: None,
             unsigned_peer_api_only: false,
+            os: String::new(),
+            os_version: String::new(),
+            app: String::new(),
         }
     }
 
