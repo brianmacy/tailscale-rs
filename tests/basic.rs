@@ -199,3 +199,12 @@ async fn test_udp_unidir(tx: &UdpSocket, rx: &UdpSocket) {
 async fn make_ts_device() -> Result<Device, Error> {
     Device::new(&Config::default(), Some(ts_test_util::auth_key().unwrap())).await
 }
+
+/// The flag says whether the classical handshake was left out.
+#[test]
+fn post_quantum_only_follows_the_feature() {
+    assert_eq!(
+        tailscale::POST_QUANTUM_ONLY,
+        cfg!(feature = "post-quantum-only")
+    );
+}

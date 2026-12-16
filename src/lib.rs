@@ -140,6 +140,10 @@ pub use ts_control::{Node as NodeInfo, UserProfile};
 #[doc(inline)]
 pub use ts_control::{RoutePrefs, StableNodeId};
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
+/// Whether the classical WireGuard handshake was left out, with the `post-quantum-only` feature: then
+/// only peers with hybrid post-quantum handshakes can connect. An embedder that must never use the
+/// classical handshake can check it at compile time: `const _: () = assert!(tailscale::POST_QUANTUM_ONLY);`
+pub use ts_runtime::POST_QUANTUM_ONLY;
 use ts_runtime::{Spawn, control_runner::AuthResponse};
 
 /// A control server and whole nodes, for tests of programs built on this crate (feature `test-util`).
