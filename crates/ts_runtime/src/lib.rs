@@ -76,12 +76,12 @@ mod test_util;
 mod udp;
 
 pub(crate) use env::Env;
-/// Whether the classical WireGuard handshake was left out, with the `post-quantum-only` feature.
-pub use ts_tunnel::POST_QUANTUM_ONLY;
 pub use error::{Error, ErrorKind};
 pub use kameo::actor::{ActorRef, Spawn};
 pub use registry::Registry;
 pub use task::{ErasedTask, Task};
+/// Whether the classical WireGuard handshake was left out, as it is unless `classical-fallback` is on.
+pub use ts_tunnel::POST_QUANTUM_ONLY;
 
 /// The runtime for a tailscale device.
 pub struct Runtime {

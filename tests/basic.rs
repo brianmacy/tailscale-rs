@@ -205,6 +205,6 @@ async fn make_ts_device() -> Result<Device, Error> {
 fn post_quantum_only_follows_the_feature() {
     assert_eq!(
         tailscale::POST_QUANTUM_ONLY,
-        cfg!(feature = "post-quantum-only")
+        !cfg!(feature = "classical-fallback")
     );
 }

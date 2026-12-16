@@ -65,6 +65,8 @@ Put changes for the upcoming release here!
   Its `PacketSender::send` waits while the tailnet's side is full; `send_or_drop` drops the batch.
 - Added (Rust API): `tailscale::POST_QUANTUM_ONLY` says whether the build has the `post-quantum-only`
   feature, so that an embedder can refuse to build without it.
+- Added (Rust API): `tailscale::POST_QUANTUM_ONLY` says whether the classical handshake was left out
+  (it is, unless `classical-fallback` is on), so that an embedder can refuse to build with it.
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
