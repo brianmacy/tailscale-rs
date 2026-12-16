@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fmt::{Debug, Formatter},
     sync::Arc,
 };
@@ -15,7 +16,7 @@ use ts_dataplane::async_tokio::{
 use ts_disco_protocol::{Packet, Plaintext};
 use ts_keys::DiscoPublicKey;
 use ts_packet::PacketMut;
-use ts_transport::{DynEndpoint, OverlayTransportId, UnderlayTransportId};
+use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
 
 use crate::{
     Error, Task,
@@ -32,6 +33,8 @@ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
 pub struct DataplaneActor {
     dataplane: Arc<ts_dataplane::async_tokio::DataPlane>,
     env: Env,
+    /// The disco keys that WireGuard's peers had last.
+    disco_keys: HashMap<PeerId, Option<DiscoPublicKey>>,
 }
 
 #[kameo::messages]
@@ -170,7 +173,11 @@ impl kameo::Actor for DataplaneActor {
         tracing::trace!("dataplane running");
         env.register(None, &slf).await?;
 
-        Ok(Self { dataplane, env })
+        Ok(Self {
+            dataplane,
+            env,
+            disco_keys: HashMap::new(),
+        })
     }
 }
 
@@ -359,12 +366,14 @@ impl Message<Arc<PeerState>> for DataplaneActor {
             // First, because a new peer may have the key of a deleted one.
             for delete in &msg.deletions {
                 wg.remove_peer(ts_tunnel::PeerId(delete.0));
+                self.disco_keys.remove(delete);
             }
 
             for &upsert in &msg.upserts {
                 peers.with(&upsert, |node| {
                     if node.expired {
                         wg.remove_peer(ts_tunnel::PeerId(upsert.0));
+                        self.disco_keys.remove(&upsert);
                         return;
                     }
 
@@ -382,6 +391,14 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                     );
                     config.hybrid = hybrid;
                     wg.upsert_peer(config);
+
+                    // Every start of a node has a new disco key, so the peer has lost its sessions. As in Go
+                    // (`discoChanged`).
+                    let before = self.disco_keys.insert(upsert, node.disco_key);
+                    if node.disco_key.is_some() && before.is_some_and(|key| key != node.disco_key) {
+                        tracing::debug!(peer = %node.hostname, "the disco key changed");
+                        wg.handshake_on_next_send(ts_tunnel::PeerId(upsert.0));
+                    }
                 });
             }
         }
@@ -481,6 +498,7 @@ mod tests {
         let actor = DataplaneActor {
             dataplane: Arc::new(dataplane),
             env: env.clone(),
+            disco_keys: HashMap::new(),
         };
 
         let (valid, valid_key) = peer_with_disco_key(1, false);

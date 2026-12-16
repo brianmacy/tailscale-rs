@@ -403,6 +403,21 @@ impl PeerPd {
         self.publish_best().await;
     }
 
+    /// Goes back to DERP and lets a new search begin, because the peer has restarted, as its new disco key shows.
+    ///
+    /// In Go (`changedActiveDiscoLocked`), packets then go both over the old path and over DERP until there is a
+    /// confirmed one. We have one path at a time, and only DERP is sure to reach the peer.
+    async fn forget_path(&mut self) {
+        self.probing_since = None;
+        self.current_probes.clear();
+        self.tx_lookup.clear();
+        self.heartbeats.clear();
+        if self.best.take().is_some() {
+            tracing::debug!(peer_id = ?self.peer_id, "the disco key changed, giving the path up");
+            self.publish_best().await;
+        }
+    }
+
     async fn start_probes(&mut self) {
         let Some(disco_key) = self.disco_key else {
             tracing::trace!("no disco key known for peer, can't send pings");
@@ -695,12 +710,17 @@ impl Message<Arc<PeerState>> for PeerPd {
             return;
         };
 
+        let restarted =
+            disco_key.is_some() && self.disco_key.is_some_and(|key| Some(key) != disco_key);
         self.disco_key = disco_key;
         self.coord_endpoints_ctrl = coord_endpoints;
         self.endpoints_ctrl = endpoints;
 
         tracing::trace!(peer_id = ?self.peer_id, endpoints_ctrl = ?self.endpoints_ctrl, disco_endpoints_ctrl = ?self.coord_endpoints_ctrl, "endpoint state updated");
 
+        if restarted {
+            self.forget_path().await;
+        }
         if self.probing_since.is_none() {
             self.start_probes().await;
         }
@@ -819,7 +839,7 @@ mod tests {
     /// The peer, which only speaks disco, and what we think is the best path to it.
     struct Peer {
         env: Env,
-        keys: DiscoKeyPair,
+        keys: watch::Receiver<DiscoKeyPair>,
         /// Where it can be reached.
         address: DynEndpoint,
         /// What we have sent: whether each one was a ping.
@@ -868,7 +888,8 @@ mod tests {
         async fn handle(&mut self, msg: SendDisco, _: &mut Context<Self, Self::Reply>) {
             let mut ping = msg.buf.to_vec();
             let ping = Packet::from_encrypted_bytes_mut(&mut ping).unwrap();
-            let ping = ping.decrypt_in_place(&self.keys.private).unwrap();
+            let keys = self.keys.borrow().clone();
+            let ping = ping.decrypt_in_place(&keys.private).unwrap();
             let ping = ping.as_msg::<Ping>();
             // Not every test looks at them.
             let _unused = self.pings.send(ping.is_some());
@@ -880,7 +901,7 @@ mod tests {
             }
 
             let us = &self.env.keys.disco_keys;
-            let pong = Disco::mk_pkt::<Pong>(Pong::size(), &self.keys, &us.public, |pong| {
+            let pong = Disco::mk_pkt::<Pong>(Pong::size(), &keys, &us.public, |pong| {
                 pong.tx_id = ping.tx_id;
             });
             send_us(&self.env, msg.ep, pong).await;
@@ -898,7 +919,7 @@ mod tests {
 
     struct Setup {
         env: Env,
-        keys: DiscoKeyPair,
+        keys: watch::Sender<DiscoKeyPair>,
         reachable: watch::Sender<bool>,
         path: watch::Receiver<Option<DynEndpoint>>,
         pings: mpsc::UnboundedReceiver<bool>,
@@ -919,13 +940,13 @@ mod tests {
     /// The same for a peer with that address, which may be another one than control knows.
     async fn start_at(address: &str, is_reachable: bool) -> Setup {
         let env = Env::new(NodeState::generate());
-        let keys = DiscoKeyPair::random();
+        let (keys, keys_rx) = watch::channel(DiscoKeyPair::random());
         let (reachable, reachable_rx) = watch::channel(is_reachable);
         let (path_tx, path) = watch::channel(None);
         let (pings_tx, pings) = mpsc::unbounded_channel();
         Peer::spawn(Peer {
             env: env.clone(),
-            keys: keys.clone(),
+            keys: keys_rx,
             address: udp(address),
             pings: pings_tx,
             reachable: reachable_rx,
@@ -940,7 +961,7 @@ mod tests {
             .kv_store()
             .begin_transaction(crate::peer_tracker::KV_OWNER);
         let mut node = test_util::node(1);
-        node.disco_key = Some(keys.public);
+        node.disco_key = Some(keys.borrow().public);
         node.underlay_addresses = vec![address];
         node.derp_region = Some(RegionId(1.try_into().unwrap()));
         txn.Peers.insert(PEER, node);
@@ -972,7 +993,8 @@ mod tests {
         tokio::time::sleep(PROBE_PERIOD / 2).await;
         let us = setup.env.keys.disco_keys.public;
         let size = CallMeMaybe::size_for_endpoint_count(1);
-        let packet = Disco::mk_pkt::<CallMeMaybe>(size, &setup.keys, &us, |cmm| {
+        let keys = setup.keys.borrow().clone();
+        let packet = Disco::mk_pkt::<CallMeMaybe>(size, &keys, &us, |cmm| {
             cmm.endpoints[0] = address.parse::<SocketAddr>().unwrap().into();
         });
         let start = Instant::now();
@@ -1026,6 +1048,43 @@ mod tests {
         reachable.send_replace(true);
         let found = tokio::time::timeout(long, path.wait_for(Option::is_some)).await;
         assert!(found.expect("path not found again").is_ok());
+    }
+
+    /// It may have another port now, and it is always reachable over DERP.
+    #[tokio::test(start_paused = true)]
+    async fn a_restarted_peer_gets_a_new_path_at_once() {
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.path.wait_for(Option::is_some).await.unwrap();
+
+        setup.reachable.send_replace(false);
+        setup.keys.send_replace(DiscoKeyPair::random());
+        let mut txn = setup
+            .env
+            .kv_store()
+            .begin_transaction(crate::peer_tracker::KV_OWNER);
+        let mut node = test_util::node(1);
+        node.disco_key = Some(setup.keys.borrow().public);
+        node.underlay_addresses = vec![ADDRESS.parse().unwrap()];
+        node.derp_region = Some(RegionId(1.try_into().unwrap()));
+        txn.Peers.insert(PEER, node);
+        txn.commit().unwrap();
+        while setup.pings.try_recv().is_ok() {}
+        let change = PeerState {
+            upserts: [PEER].into(),
+            ..Default::default()
+        };
+        setup.env.publish(Arc::new(change)).await.unwrap();
+
+        let soon = Duration::from_millis(100);
+        let given_up = tokio::time::timeout(soon, setup.path.wait_for(Option::is_none)).await;
+        assert!(given_up.expect("still using the old path").is_ok());
+        let ping = tokio::time::timeout(soon, setup.pings.recv()).await;
+        assert_eq!(ping.expect("no new search"), Some(true));
+
+        setup.reachable.send_replace(true);
+        let found = setup.path.wait_for(Option::is_some);
+        let found = tokio::time::timeout(PROBE_PERIOD * 4, found).await;
+        assert!(found.expect("no new path").is_ok());
     }
 
     #[tokio::test(start_paused = true)]

@@ -115,6 +115,12 @@ Put changes for the upcoming release here!
 - Fixed (tailscale): `Device::shutdown` returns when the runtime has cleaned up. Before, it returned while that was
   still going on, so that a program that ended then could cut it off. It takes `&self`, so that a shared
   device can be shut down too.
+- Fixed (ts_tunnel, ts_runtime): a peer that restarts is reachable again at once, as in Go. Before, packets
+  went into the session that it no longer had, for up to 3 minutes. Now a new disco key starts a new
+  handshake and a new search for a path, and 15 seconds without any answer start a new handshake.
+  Added `Endpoint::handshake_on_next_send`.
+- Fixed (ts_tunnel): a keepalive that came due after its session had expired stopped all later ones to that
+  peer.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
