@@ -261,6 +261,11 @@ forward!(
 #[derive(Debug, Clone)]
 pub struct SetRoutePrefs(pub ts_control::RoutePrefs);
 
+/// Only the newest preferences count.
+impl outbox::BusMessage for ts_control::RoutePrefs {
+    const WAITING: outbox::Waiting = outbox::Waiting::Merge;
+}
+
 impl kameo::message::Message<SetRoutePrefs> for Runtime {
     type Reply = Result<(), Error>;
 

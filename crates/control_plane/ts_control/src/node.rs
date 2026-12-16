@@ -616,6 +616,8 @@ mod route_tests {
             },
             node_key: ts_keys::NodePublicKey::from_bytes([last_octet; 32]),
             node_key_expiry: None,
+            expired: false,
+            user_id: Default::default(),
             machine_key: None,
             disco_key: None,
             tailnet_lock_key_signature: None,
