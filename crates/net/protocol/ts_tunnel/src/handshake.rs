@@ -5,7 +5,7 @@ use std::{
 };
 
 use ts_keys::{NodeKeyPair, NodePublicKey};
-#[cfg(not(feature = "post-quantum-only"))]
+#[cfg(feature = "classical-fallback")]
 use ts_noise::ikpsk2;
 use ts_noise::{core::Session as SessionKeys, ikhfs_psk2};
 use ts_packet::PacketMut;
@@ -26,14 +26,14 @@ const PROLOGUE: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
 
 /// The Noise part of a received handshake, of either type.
 enum ReceivedNoise {
-    #[cfg(not(feature = "post-quantum-only"))]
+    #[cfg(feature = "classical-fallback")]
     Classical(ikpsk2::ReceivedHandshake),
     Hybrid(ikhfs_psk2::ReceivedHandshake),
 }
 
 /// The Noise part of a sent handshake, of either type.
 enum SentNoise {
-    #[cfg(not(feature = "post-quantum-only"))]
+    #[cfg(feature = "classical-fallback")]
     Classical(ikpsk2::SentHandshake<TAI64N>),
     Hybrid(ikhfs_psk2::SentHandshake<TAI64N>),
 }
@@ -48,14 +48,14 @@ impl SentNoise {
     ) -> Result<SessionKeys, Self> {
         let my_key = my_key.to_x25519_dalek();
         match (self, response) {
-            #[cfg(not(feature = "post-quantum-only"))]
+            #[cfg(feature = "classical-fallback")]
             (Self::Classical(noise), ResponseMut::Classical(resp)) => noise
                 .try_finish(&mut resp.noise, my_key, psk)
                 .map_err(Self::Classical),
             (Self::Hybrid(noise), ResponseMut::Hybrid(resp)) => noise
                 .try_finish(&mut resp.noise, my_key, psk)
                 .map_err(Self::Hybrid),
-            #[cfg(not(feature = "post-quantum-only"))]
+            #[cfg(feature = "classical-fallback")]
             (noise, _) => {
                 tracing::debug!("handshake response has the wrong type");
                 Err(noise)
@@ -91,7 +91,7 @@ impl ReceivedHandshake {
 
         let my_static = my_static.to_x25519_dalek();
         let (sender_id, is_retry, noise, timestamp) = match init {
-            #[cfg(not(feature = "post-quantum-only"))]
+            #[cfg(feature = "classical-fallback")]
             InitiationMut::Classical(init) => {
                 let (noise, timestamp) =
                     ikpsk2::ReceivedHandshake::new::<TAI64N>(&mut init.noise, PROLOGUE, my_static)?;
@@ -128,7 +128,7 @@ impl ReceivedHandshake {
     /// Return the peer's static public key.
     pub fn peer_static(&self) -> NodePublicKey {
         let key = match &self.noise {
-            #[cfg(not(feature = "post-quantum-only"))]
+            #[cfg(feature = "classical-fallback")]
             ReceivedNoise::Classical(noise) => &noise.peer_static_pub,
             ReceivedNoise::Hybrid(noise) => &noise.peer_static_pub,
         };
@@ -319,7 +319,7 @@ impl Handshake {
             );
             (SentNoise::Hybrid(noise), PacketMut::from(pkt.as_bytes()))
         };
-        #[cfg(not(feature = "post-quantum-only"))]
+        #[cfg(feature = "classical-fallback")]
         let classical = || {
             let mut pkt = ClassicalInitiation {
                 sender_id: session_handle.id(),
@@ -334,13 +334,13 @@ impl Handshake {
             );
             (SentNoise::Classical(noise), PacketMut::from(pkt.as_bytes()))
         };
-        #[cfg(not(feature = "post-quantum-only"))]
+        #[cfg(feature = "classical-fallback")]
         let (noise, mut pkt) = if peer.is_hybrid() {
             hybrid()
         } else {
             classical()
         };
-        #[cfg(feature = "post-quantum-only")]
+        #[cfg(not(feature = "classical-fallback"))]
         let (noise, mut pkt) = hybrid();
         self.cookie_sender.write_macs(pkt.as_mut());
 
@@ -439,7 +439,7 @@ impl Handshake {
 
         let session_handle = endpoint.ids.allocate_session(peer.id);
         let (session_keys, mut pkt) = match handshake.noise {
-            #[cfg(not(feature = "post-quantum-only"))]
+            #[cfg(feature = "classical-fallback")]
             ReceivedNoise::Classical(noise) => {
                 let mut response = ClassicalResponse {
                     sender_id: session_handle.id(),
@@ -537,9 +537,9 @@ impl Handshake {
 mod tests {
     use ts_keys::NodeKeyPair;
 
-    #[cfg(not(feature = "post-quantum-only"))]
+    #[cfg(feature = "classical-fallback")]
     use super::ClassicalResponse as TestResponse;
-    #[cfg(feature = "post-quantum-only")]
+    #[cfg(not(feature = "classical-fallback"))]
     use super::HybridResponse as TestResponse;
     use super::*;
     use crate::PeerId;

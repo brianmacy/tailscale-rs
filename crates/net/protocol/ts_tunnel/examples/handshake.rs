@@ -48,7 +48,8 @@ pub struct Args {
     #[clap(long, value_parser = parse_key)]
     pub private_key: NodeKeyPair,
 
-    /// Use Tailscale's hybrid post-quantum handshake, which plain WireGuard doesn't support.
+    /// Use Tailscale's hybrid post-quantum handshake, which plain WireGuard doesn't support. Without the
+    /// `classical-fallback` feature there is no other.
     #[clap(long)]
     pub hybrid: bool,
 }
@@ -75,6 +76,9 @@ async fn main() -> BoxResult<()> {
     ts_cli_util::init_tracing();
 
     let args = Args::parse();
+    if ts_tunnel::POST_QUANTUM_ONLY && !args.hybrid {
+        return Err("plain WireGuard needs `--features classical-fallback`".into());
+    }
 
     eprintln!(
         "my pubkey: {}",

@@ -12,7 +12,10 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-# Leave the classical WireGuard handshake out, so that only the hybrid post-quantum one exists.
+# Also build WireGuard's classical handshake.
+classical-fallback = []
+# Does nothing. Leaving the classical handshake out is the default now. For one release, so that
+# crates that ask for it still build.
 post-quantum-only = []
 
 [dependencies]

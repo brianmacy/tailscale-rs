@@ -372,7 +372,7 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                     if ts_tunnel::POST_QUANTUM_ONLY && !hybrid {
                         tracing::warn!(
                             peer = %node.hostname,
-                            "can't connect to this peer, it has no post-quantum handshakes"
+                            "can't connect to this peer, it has no post-quantum handshakes and the `classical-fallback` feature is off"
                         );
                     }
                     let mut config = ts_tunnel::PeerConfig::new(
@@ -411,8 +411,9 @@ mod tests {
     use std::sync::Mutex;
 
     use tracing_subscriber::fmt::MakeWriter;
+    use ts_capabilityversion::CapabilityVersion;
     use ts_disco_protocol::{Header, Ping};
-    use ts_keys::{DiscoKeyPair, NodeState};
+    use ts_keys::{DiscoKeyPair, Export, NodeKeyPair, NodeState};
 
     use super::*;
     use crate::disco::Disco;
@@ -501,5 +502,77 @@ mod tests {
         assert!(actor.is_from_peer(&valid_key, &ep));
         assert!(!actor.is_from_peer(&expired_key, &ep));
         assert!(!actor.is_from_peer(&DiscoKeyPair::random().public, &ep));
+    }
+
+    /// The beginning of a classical handshake, from the node with the private key `[2; 32]` to the one with `[1; 32]`.
+    /// Recorded, because not every build can make one.
+    #[rustfmt::skip]
+    const CLASSICAL: [u8; 148] = [
+        0x01, 0x00, 0x00, 0x00, 0x67, 0x48, 0xb8, 0x99, 0xb0, 0xaf, 0xb8, 0x19, 0x19, 0xc0, 0x72, 0x7f,
+        0x37, 0xf9, 0x81, 0xa2, 0x42, 0xa3, 0x0d, 0x5d, 0xd9, 0x71, 0xc3, 0x9b, 0x7a, 0xaa, 0x08, 0x74,
+        0x7e, 0x70, 0xef, 0xe7, 0x3e, 0x73, 0x4d, 0x54, 0x32, 0x3d, 0x1d, 0xea, 0x4f, 0x21, 0x09, 0x1d,
+        0x44, 0x24, 0x29, 0xb6, 0xea, 0x61, 0x31, 0xf2, 0xa6, 0xce, 0x53, 0x6b, 0x8f, 0xf6, 0x0d, 0xe9,
+        0x77, 0x0c, 0x49, 0x69, 0x9a, 0x34, 0x60, 0xb3, 0xdf, 0xc3, 0x09, 0xef, 0xa3, 0x8e, 0x4d, 0x7e,
+        0x77, 0x48, 0x73, 0xa3, 0x38, 0xb4, 0xa9, 0x0b, 0x12, 0x30, 0xde, 0x0a, 0x5f, 0xde, 0xa9, 0xa7,
+        0xb5, 0xa3, 0xf4, 0x8b, 0xfe, 0x22, 0xd8, 0x22, 0x8c, 0x5b, 0x26, 0x5e, 0xfe, 0xb7, 0xd1, 0xef,
+        0x4f, 0xcc, 0xe6, 0xcf, 0x58, 0x5d, 0x9d, 0xa7, 0xe9, 0x5a, 0xc4, 0xc0, 0xe9, 0x81, 0xdf, 0xc0,
+        0x9d, 0x51, 0x18, 0x26, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ];
+
+    /// The classical handshake needs the `classical-fallback` feature, and then it is only for peers that can't do
+    /// better.
+    #[tokio::test]
+    async fn only_old_peers_fall_back_to_the_classical_handshake() {
+        let key = |byte| Export::<NodeKeyPair>::from_bytes([byte; 32]).import();
+        let cases = [
+            (
+                CapabilityVersion::V151,
+                cfg!(feature = "classical-fallback"),
+            ),
+            (CapabilityVersion::V152, false),
+        ];
+        for (version, expected) in cases {
+            let keys = NodeState {
+                node_keys: key(1),
+                ..NodeState::generate()
+            };
+            let env = Env::new(keys);
+            let dataplane = DataplaneActor::spawn(env.clone());
+            let mut node = crate::test_util::node(1);
+            node.node_key = key(2).public;
+            node.capability_version = version;
+            let mut txn = env
+                .kv_store()
+                .begin_transaction(crate::peer_tracker::KV_OWNER);
+            txn.Peers.insert(ts_transport::PeerId(1), node);
+            txn.commit().unwrap();
+            let change = PeerState {
+                upserts: [ts_transport::PeerId(1)].into(),
+                ..Default::default()
+            };
+            dataplane.ask(Arc::new(change)).await.unwrap();
+
+            let packet = PacketMut::from(&CLASSICAL[..]);
+            let answered = dataplane.ask(Answers(packet)).await.unwrap();
+            assert_eq!(answered, expected, "{version:?}");
+        }
+    }
+
+    /// Asks whether WireGuard answers a packet.
+    struct Answers(PacketMut);
+
+    impl Message<Answers> for DataplaneActor {
+        type Reply = bool;
+
+        async fn handle(&mut self, msg: Answers, _: &mut Context<Self, Self::Reply>) -> bool {
+            let mut dp = self.dataplane.inner().await;
+            let result = dp.wireguard.recv(
+                std::time::Instant::now(),
+                ts_tunnel::Source::Other,
+                vec![msg.0],
+            );
+            !result.to_peers.is_empty()
+        }
     }
 }

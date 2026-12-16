@@ -80,9 +80,11 @@ tracing-subscriber = "0.3"
 [features]
 console = ["kameo/console"]
 otel = ["kameo/otel", "kameo/tracing"]
-# Leave the classical WireGuard handshake out, so that only the hybrid post-quantum one exists.
-# Peers without it can't connect.
-post-quantum-only = ["ts_tunnel/post-quantum-only"]
+# Also build WireGuard's classical handshake, for peers without the hybrid post-quantum one.
+classical-fallback = ["ts_tunnel/classical-fallback"]
+# Does nothing. Leaving the classical handshake out is the default now. For one release, so that
+# crates that ask for it still build.
+post-quantum-only = []
 
 [lints]
 workspace = true

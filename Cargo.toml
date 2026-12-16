@@ -261,10 +261,14 @@ workspace = true
 # listener.
 axum = ["dep:axum"]
 ssh = ["dep:russh", "dep:bytes", "dep:ratatui"]
-# Leave the classical WireGuard handshake out, so that only the hybrid post-quantum one exists.
-# Peers with a client older than version 1.106, or for which the tailnet's policy turns hybrid
-# handshakes off, can't connect.
-post-quantum-only = ["ts_runtime/post-quantum-only"]
+# Also build WireGuard's classical handshake, for peers without the hybrid post-quantum one: those with
+# a client older than version 1.106, or for which the tailnet's policy turns hybrid handshakes off.
+# Without this feature they can't connect. Traffic with them can be recorded now and decrypted once
+# there are large quantum computers. All other peers still use the hybrid handshake only.
+classical-fallback = ["ts_runtime/classical-fallback"]
+# Does nothing. Leaving the classical handshake out is the default now. For one release, so that
+# crates that ask for it still build.
+post-quantum-only = []
 
 [[example]]
 name = "axum"

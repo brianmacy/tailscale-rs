@@ -32,6 +32,8 @@ $ cargo vet
 # Run all the tests in the codebase, including in doc comments:
 # NOTE: cargo nextest doesn't support doc tests at time of writing
 $ cargo nextest run --locked --workspace --all-features && cargo test --locked --workspace --doc --all-features
+# The same without features, because `classical-fallback` changes which handshakes there are:
+$ cargo nextest run --locked --workspace
 ```
 
 Or you can run `bin/check`, which runs all of the above.

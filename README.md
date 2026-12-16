@@ -26,6 +26,13 @@ Add this dependency line to your `Cargo.toml`:
 tailscale = { version = "0.7" }
 ```
 
+Connections to peers use the hybrid post-quantum WireGuard handshake, which the Tailscale clients have since version
+1.106. Peers without it can't connect, unless you turn on the `classical-fallback` feature:
+
+```toml
+tailscale = { version = "0.7", features = ["classical-fallback"] }
+```
+
 Examples of using the `tailscale` crate can be found in [`examples/`](examples/README.md).
 
 For instructions on how to run tests, lints, etc., see [CONTRIBUTING.md](CONTRIBUTING.md). For the high-level
@@ -114,6 +121,7 @@ These are features that we currently implement:
     - Create TCP and UDP sockets on the tailnet
     - Communicate with peers via public DERP relays
     - Communicate with peers via direct connections in many cases
+    - Hybrid post-quantum handshakes with peers, and no others by default
     - Communicate with the Tailscale Go client, `tsnet`, and `libtailscale`
 - Language support
     - Rust API

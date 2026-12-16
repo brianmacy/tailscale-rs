@@ -40,8 +40,10 @@ Put changes for the upcoming release here!
   keys (TS-2026-013).
 - Added (all): the hybrid post-quantum WireGuard handshake, as in version 1.106 of the Go client. It
   is used with every peer that supports it.
-- Added (all): the `post-quantum-only` feature, which leaves the classical handshake out. Peers
-  without the hybrid one can't connect.
+- **Breaking** (all): by default, there is only the hybrid handshake, and peers without it can't connect. The
+  new `classical-fallback` feature brings the classical one back, for those peers only. The
+  `post-quantum-only` feature, which left it out before, does nothing any more and will be removed
+  after the next release.
 - Added (ts_tunnel): floods of WireGuard handshakes are now answered with cookies and limited per
   address, as in wireguard-go.
 - Fixed (ts_runtime, ts_tunnel): repeated post-quantum handshakes are also sent through DERP, as in the
