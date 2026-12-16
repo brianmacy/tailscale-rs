@@ -11,6 +11,9 @@ use tracing::{
 };
 use tracing_subscriber::{filter::Targets, layer::SubscriberExt, util::SubscriberInitExt};
 use ts_control::{Node, StableNodeId, TailnetAddress};
+use ts_netmon::{Interface, InterfaceId, MonType};
+
+use crate::netmon;
 
 /// What has been logged.
 #[derive(Clone, Default)]
@@ -52,6 +55,33 @@ pub fn capture_log(target: &str) -> (Log, DefaultGuard) {
         .with(filter)
         .set_default();
     (log, guard)
+}
+
+/// What the network monitor says if we have one interface with these addresses.
+pub fn network(addrs: &[&str]) -> netmon::State {
+    let ty = MonType::new("test".into());
+    let id = InterfaceId::new(ty.clone(), 1);
+    let interface = Interface {
+        id: id.clone(),
+        up: true,
+        name: "test0".to_owned(),
+        mtu: None,
+        hardware_addr: None,
+        metric_v4: 0,
+        metric_v6: 0,
+    };
+    let addrs = addrs.iter().map(|addr| {
+        let addr: ipnet::IpNet = addr.parse().unwrap();
+        (addr.addr().into(), addr.prefix_len())
+    });
+    netmon::State {
+        id: netmon::Id { ty, id: 0 },
+        interfaces: [(id.clone(), interface)].into(),
+        routes: Default::default(),
+        addrs: [(id, addrs.collect())].into(),
+        default_route_interface_v4: None,
+        default_route_interface_v6: None,
+    }
 }
 
 /// A peer with the given id, and addresses and names that follow from it.

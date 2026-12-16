@@ -19,6 +19,7 @@ mod dataplane;
 mod derp_latency;
 mod direct;
 mod disco;
+mod endpoint_tracker;
 mod env;
 mod error;
 mod expiry;

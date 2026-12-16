@@ -84,6 +84,12 @@ impl<'a> MapRequestBuilder<'a> {
         self
     }
 
+    /// Set the [`HostInfo::net_info`] field. Call this before the methods that set one of its fields.
+    pub fn net_info(mut self, net_info: NetInfo<'a>) -> Self {
+        self.host_info_mut().net_info = Some(net_info);
+        self
+    }
+
     /// Set the [`NetInfo::preferred_derp`] field (inside [`MapRequest::host_info`] ->
     /// [`HostInfo::net_info`]).
     pub fn preferred_derp(mut self, value: ts_derp::RegionId) -> Self {

@@ -24,7 +24,7 @@
 
 use std::{
     borrow::Borrow,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future, io,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -50,16 +50,17 @@ use tokio::{
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
 use ts_dataplane::async_tokio::{FromUnderlay, Space, ToUnderlay, Tx};
+use ts_netcheck::Report;
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
 
 use crate::{
     dataplane::{self, DataplaneActor},
     disco::SendDisco,
+    endpoint_tracker::EndpointTracker,
     env::Env,
-    netmon,
+    netmon::{self, Network, is_tailscale},
     outbox::{BusMessage, Waiting},
-    stunner::StunAddress,
     udp,
 };
 
@@ -100,7 +101,11 @@ pub struct DirectActor {
 
     tx: Tx<FromUnderlay>,
 
-    stun_addr: Option<SocketAddr>,
+    /// Our addresses as others see them, and those before that may still be good.
+    outside: Vec<Endpoint>,
+    tracker: EndpointTracker,
+    /// What we have told the others last.
+    published: Option<Arc<[Endpoint]>>,
     addrs_v4: Vec<Endpoint>,
     addrs_v6: Vec<Endpoint>,
 
@@ -209,32 +214,28 @@ impl Repair {
     }
 }
 
-/// What decides from which of our addresses a packet leaves.
-#[derive(Default, PartialEq, Eq)]
-struct Network {
-    addrs: HashSet<IpAddr>,
-    default_v4: Option<ts_netmon::InterfaceId>,
-    default_v6: Option<ts_netmon::InterfaceId>,
-}
-
 struct UdpRx(io::Result<HashMap<SocketAddr, Vec<PacketMut>>>);
 struct UdpTx((ToUnderlay, Space));
 
 impl DirectActor {
-    async fn publish_endpoints(&self) -> Result<(), crate::Error> {
-        self.env
-            .publish(NewEndpoints(
-                self.addrs_v4
-                    .iter()
-                    .copied()
-                    .chain(self.addrs_v6.iter().copied())
-                    .chain(self.stun_addr.into_iter().map(|addr| Endpoint {
-                        endpoint: addr,
-                        ty: EndpointType::Stun,
-                    }))
-                    .collect(),
-            ))
-            .await
+    /// Tells the others our addresses, if they are other ones than before.
+    async fn publish_endpoints(&mut self) -> Result<(), crate::Error> {
+        let outside = self.outside.iter();
+        let local = self.addrs_v4.iter().chain(&self.addrs_v6);
+        let endpoints: Arc<[_]> = outside
+            .chain(local)
+            .copied()
+            .unique_by(|ep| ep.endpoint)
+            .collect();
+
+        let same = self.published.as_ref().is_some_and(|old| {
+            old.len() == endpoints.len() && endpoints.iter().all(|ep| old.contains(ep))
+        });
+        if same {
+            return Ok(());
+        }
+        self.published = Some(endpoints.clone());
+        self.env.publish(NewEndpoints(endpoints)).await
     }
 
     fn socket(&self, ipv4: bool) -> Option<&Socket> {
@@ -394,8 +395,8 @@ impl DirectActor {
         for addr in addrs {
             addr.endpoint.set_port(port);
         }
-        self.stun_addr
-            .take_if(|stun_addr| stun_addr.is_ipv4() == ipv4);
+        self.outside.retain(|ep| ep.endpoint.is_ipv4() != ipv4);
+        self.tracker.retain(|addr| addr.is_ipv4() != ipv4);
         if let Err(error) = self.publish_endpoints().await {
             tracing::error!(%error, "publishing the endpoints of a new socket");
         }
@@ -425,7 +426,7 @@ impl kameo::Actor for DirectActor {
 
         slf.attach_stream(dataplane::stream(rx).map(UdpTx).boxed(), (), ());
 
-        env.subscribe::<StunAddress>(&slf).await?;
+        env.subscribe::<Arc<Report>>(&slf).await?;
         env.subscribe::<Arc<netmon::State>>(&slf).await?;
         env.subscribe::<SendDisco>(&slf).await?;
 
@@ -448,7 +449,9 @@ impl kameo::Actor for DirectActor {
             is_defunct: udp::is_defunct,
             network: Network::default(),
             env,
-            stun_addr: None,
+            outside: vec![],
+            tracker: Default::default(),
+            published: None,
             addrs_v4: vec![],
             addrs_v6: vec![],
             reachable: Default::default(),
@@ -560,26 +563,11 @@ impl Message<SendDisco> for DirectActor {
     }
 }
 
-const CGNAT_RANGE: ipnet::Ipv4Net = ipnet::Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10);
-const TS_IP6_ULA: ipnet::Ipv6Net =
-    ipnet::Ipv6Net::new_assert(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48);
-
-fn is_tailscale(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => CGNAT_RANGE.contains(v4),
-        IpAddr::V6(v6) => TS_IP6_ULA.contains(v6),
-    }
-}
-
 impl Message<Arc<netmon::State>> for DirectActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: Arc<netmon::State>, _ctx: &mut Context<Self, Self::Reply>) {
-        let network = Network {
-            addrs: msg.up_addrs().map(|(_, addr)| addr.addr()).collect(),
-            default_v4: msg.default_route_interface_v4.clone(),
-            default_v6: msg.default_route_interface_v6.clone(),
-        };
+        let network = Network::from(&*msg);
         if self.network != network {
             self.network = network;
             // A connected socket keeps the address from which it sends.
@@ -675,11 +663,32 @@ impl Message<CloseIdle> for DirectActor {
     }
 }
 
-impl Message<StunAddress> for DirectActor {
+impl Message<Arc<Report>> for DirectActor {
     type Reply = ();
 
-    async fn handle(&mut self, msg: StunAddress, _ctx: &mut Context<Self, Self::Reply>) {
-        self.stun_addr = Some(msg.addr);
+    /// As Go's `determineEndpoints`.
+    async fn handle(&mut self, report: Arc<Report>, _ctx: &mut Context<Self, Self::Reply>) {
+        let endpoint = |endpoint, ty| Endpoint { endpoint, ty };
+        let mut found: Vec<_> = report
+            .global_addrs()
+            .map(|addr| endpoint(addr, EndpointType::Stun))
+            .collect();
+
+        // If the router uses another port for each destination, somebody with a fixed port may have
+        // made a rule for it in the router.
+        let local_port = self.sock4.sock.local_addr().map(|addr| addr.port());
+        let is_fixed = self.port != 0 && local_port.is_ok_and(|port| port == self.port);
+        if is_fixed
+            && report.mapping_varies_by_dest_ip == Some(true)
+            && let Some(first) = found.iter().find(|ep| ep.endpoint.is_ipv4())
+        {
+            let addr = (first.endpoint.ip(), self.port).into();
+            if found.iter().all(|ep| ep.endpoint != addr) {
+                found.push(endpoint(addr, EndpointType::Stun4LocalPort));
+            }
+        }
+
+        self.outside = self.tracker.update(&found);
         self.publish_endpoints().await.unwrap()
     }
 }
@@ -1031,10 +1040,8 @@ mod tests {
     mod macos {
         use std::process::Command;
 
-        use ts_netmon::Netmon as _;
-
         use super::*;
-        use crate::netmon;
+        use crate::test_util;
 
         /// The addresses that have a socket of their own.
         struct Repaired;
@@ -1142,18 +1149,7 @@ mod tests {
         #[tokio::test]
         async fn a_change_of_network_closes_them() {
             let setup = Setup::new().await;
-            let ty = ts_netmon::platform_mon().unwrap().ty();
-            let mut state = netmon::State {
-                id: netmon::Id {
-                    ty: ty.clone(),
-                    id: 0,
-                },
-                interfaces: Default::default(),
-                routes: Default::default(),
-                addrs: Default::default(),
-                default_route_interface_v4: None,
-                default_route_interface_v6: None,
-            };
+            let mut state = test_util::network(&[]);
             setup.direct.ask(Arc::new(state.clone())).await.unwrap();
             setup.direct.ask(Break { defunct: false }).await.unwrap();
             assert!(setup.send().await.is_some());
@@ -1162,7 +1158,8 @@ mod tests {
             setup.direct.ask(Arc::new(state.clone())).await.unwrap();
             assert_eq!(setup.direct.ask(Repaired).await.unwrap().len(), 1);
 
-            state.default_route_interface_v4 = Some(ts_netmon::InterfaceId::new(ty, 1));
+            let interface = state.interfaces.keys().next().cloned();
+            state.default_route_interface_v4 = interface;
             setup.direct.ask(Arc::new(state)).await.unwrap();
             assert!(setup.direct.ask(Repaired).await.unwrap().is_empty());
         }

@@ -131,7 +131,7 @@ pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResul
 }
 
 #[cfg(test)]
-mod test {
+pub mod test {
     use super::*;
 
     #[tracing_test::traced_test]
@@ -147,7 +147,7 @@ mod test {
         tracing::info!("measured latencies:\n{result:#?}");
     }
 
-    async fn load_derp_map() -> DerpMap {
+    pub async fn load_derp_map() -> DerpMap {
         const DERP_MAP_URL: &str = "https://login.tailscale.com/derpmap/default";
 
         let result = reqwest::get(DERP_MAP_URL).await.unwrap();

@@ -1,88 +1,147 @@
-use std::{
-    net::SocketAddr,
-    time::{Duration, Instant},
-};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
 use kameo::{
-    actor::{ActorRef, Spawn},
+    actor::{ActorRef, WeakActorRef},
     message::{Context, Message, StreamMessage},
 };
-use tokio::{sync::oneshot, time::MissedTickBehavior};
-use ts_derp::IpUsage;
-use ts_netcheck::stun::TransactionId;
-use zerocopy::IntoBytes;
+use tokio::{sync::mpsc, time::Instant};
+use tokio_util::task::AbortOnDropHandle;
+use ts_netcheck::{
+    IpVersions, Report,
+    stun::{self, TransactionId},
+};
 
 use crate::{
     dataplane::IncomingStunMsg,
-    direct::DirectActor,
+    derp_latency,
+    direct::{DirectActor, SendStun},
     env::Env,
     kv,
+    netmon::{self, Network},
     outbox::{BusMessage, Waiting},
 };
 
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("stunner");
 
-/// Actor that sends STUN requests to DERP servers to get this node's public IPv4.
+/// How often all regions are asked, and not only the nearest ones. As in Go (`fullReportInterval`).
+const ALL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// The time from one report to the next. As in Go: at random, and always below the 30 seconds after
+/// which many routers forget a connection.
+fn interval() -> Duration {
+    Duration::from_millis(rand::random_range(20_000..26_000))
+}
+
+/// Actor that asks STUN servers again and again how they see this node, and publishes what they say
+/// as an [`Arc<Report>`].
 pub struct Stunner {
     env: Env,
-    servers: Vec<SocketAddr>,
+    network: Option<Network>,
+    last: Option<Arc<Report>>,
+    /// When all regions were asked.
+    asked_all: Option<Instant>,
+    running: Option<Running>,
+    /// Whether something has changed since the running report began.
+    again: bool,
+    timer: Option<AbortOnDropHandle<()>>,
+}
+
+/// A report that is being made. It has a task of its own, so that this actor always takes messages.
+struct Running {
+    responses: mpsc::UnboundedSender<(TransactionId, SocketAddr)>,
+    task: AbortOnDropHandle<()>,
+}
+
+/// It is time for the next report.
+struct Tick;
+
+struct Finished(Report);
+
+/// Sends a message unless the actor has stopped.
+async fn tell<M: Send + 'static>(actor: &WeakActorRef<Stunner>, msg: M)
+where
+    Stunner: Message<M>,
+{
+    if let Some(actor) = actor.upgrade()
+        && let Err(error) = actor.tell(msg).await
+    {
+        tracing::debug!(%error, "the stun actor has stopped");
+    }
 }
 
 impl Stunner {
-    #[tracing::instrument(skip_all, fields(n_server = self.servers.len()), level = "trace")]
-    async fn try_stun(&self) {
-        if self.servers.is_empty() {
+    fn start(&mut self, slf: &ActorRef<Self>) {
+        if let Some(running) = &self.running
+            && !running.task.is_finished()
+        {
+            self.again = true;
+            return;
+        }
+        self.again = false;
+
+        // Set here and not at the end, so that there is a next report whatever happens to this one.
+        self.timer = Some(AbortOnDropHandle::new(tokio::spawn({
+            let actor = slf.downgrade();
+            async move {
+                tokio::time::sleep(interval()).await;
+                tell(&actor, Tick).await;
+            }
+        })));
+
+        let store = self.env.kv_store();
+        let map: ts_control::DerpMap = store.DerpMap.with_iter(KV_OWNER, |regions| {
+            regions.map(|(&id, region)| (id, region.clone())).collect()
+        });
+        if map.is_empty() {
             tracing::debug!("skipping stun, servers not populated yet");
             return;
         }
+        let home = derp_latency::preferred_region(store, KV_OWNER);
+        let versions = self.network.as_ref().map(Network::ip_versions);
+        let versions = versions.unwrap_or(IpVersions {
+            ipv4: true,
+            ipv6: true,
+        });
 
-        for &server in &self.servers {
-            if let Ok(Some(x)) =
-                tokio::time::timeout(Duration::from_secs(3), self.stun_once(server)).await
-            {
-                tracing::debug!(stun_addr = %x);
-
-                self.env
-                    .publish(StunAddress {
-                        addr: x,
-                        measured: Instant::now(),
-                    })
-                    .await
-                    .unwrap();
-
-                return;
-            }
+        let mut last = self.last.clone();
+        if self.asked_all.is_none_or(|at| at.elapsed() >= ALL_INTERVAL) {
+            last = None;
+            self.asked_all = Some(Instant::now());
         }
 
-        tracing::warn!("failed to stun");
-    }
-
-    async fn stun_once(&self, ep: SocketAddr) -> Option<SocketAddr> {
-        let (tx, rx) = oneshot::channel();
+        let (responses, mut responses_rx) = mpsc::unbounded_channel();
         let env = self.env.clone();
-
-        // Intentionally don't supervise this actor: we're using it as a task that can listen to the
-        // bus. We want it to be destroyed when the aref drops (if this function times out in
-        // `try_stun`).
-        let _aref = StunRoundtripper::spawn((ep, tx, env));
-
-        let (ep, _rxed_inst) = rx.await.ok()?;
-        Some(ep)
+        let actor = slf.downgrade();
+        let task = tokio::spawn(async move {
+            let send = |buf, ep| {
+                let env = env.clone();
+                async move {
+                    let sent = env.ask::<DirectActor, _>(None, SendStun { buf, ep }, true);
+                    sent.await.map_err(io::Error::other)
+                }
+            };
+            let report = ts_netcheck::report(
+                &map,
+                versions,
+                last.as_deref(),
+                home,
+                send,
+                &mut responses_rx,
+            );
+            let report = report.await;
+            tell(&actor, Finished(report)).await;
+        });
+        self.running = Some(Running {
+            responses,
+            task: AbortOnDropHandle::new(task),
+        });
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct StunAddress {
-    pub addr: SocketAddr,
-    pub measured: Instant,
-}
-
-impl BusMessage for StunAddress {
+/// Whoever misses one gets the addresses and latencies again with the next.
+impl BusMessage for Arc<Report> {
     const WAITING: Waiting = Waiting::Merge;
 }
-
-#[derive(Copy, Clone)]
-struct Tick;
 
 impl kameo::Actor for Stunner {
     type Args = Env;
@@ -90,32 +149,77 @@ impl kameo::Actor for Stunner {
 
     async fn on_start(env: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
-
-        env.scheduler
-            .tell(
-                kameo_actors::scheduler::SetInterval::new(
-                    slf.downgrade(),
-                    Duration::from_secs(20),
-                    Tick,
-                )
-                .set_missed_tick_behaviour(MissedTickBehavior::Skip),
-            )
-            .await?;
-
+        env.subscribe::<Arc<netmon::State>>(&slf).await?;
+        env.subscribe::<IncomingStunMsg>(&slf).await?;
         env.register(None, &slf).await?;
 
-        Ok(Self {
+        let mut stunner = Self {
             env,
-            servers: vec![],
-        })
+            network: None,
+            last: None,
+            asked_all: None,
+            running: None,
+            again: false,
+            timer: None,
+        };
+        stunner.start(&slf);
+        Ok(stunner)
     }
 }
 
 impl Message<Tick> for Stunner {
     type Reply = ();
 
-    async fn handle(&mut self, _: Tick, _ctx: &mut Context<Self, Self::Reply>) {
-        self.try_stun().await;
+    async fn handle(&mut self, _: Tick, ctx: &mut Context<Self, Self::Reply>) {
+        self.start(ctx.actor_ref());
+    }
+}
+
+impl Message<Finished> for Stunner {
+    type Reply = ();
+
+    async fn handle(&mut self, Finished(report): Finished, ctx: &mut Context<Self, Self::Reply>) {
+        self.running = None;
+        tracing::debug!(?report, "stun report");
+        if !report.udp() && self.last.as_ref().is_none_or(|last| last.udp()) {
+            tracing::warn!("no stun server answers");
+        }
+
+        let report = Arc::new(report);
+        self.last = Some(report.clone());
+        self.env.publish(report).await.unwrap();
+
+        if self.again {
+            self.start(ctx.actor_ref());
+        }
+    }
+}
+
+impl Message<IncomingStunMsg> for Stunner {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: IncomingStunMsg, _ctx: &mut Context<Self, Self::Reply>) {
+        // Anybody can send these, so there is no more than a debug message.
+        let Some(response) = stun::try_decode(&msg.pkt) else {
+            tracing::debug!(sender = ?msg.sender, "not a stun response");
+            return;
+        };
+        if let Some(running) = &self.running {
+            // This fails if the report has just been finished.
+            let _finished = running.responses.send(response);
+        }
+    }
+}
+
+impl Message<Arc<netmon::State>> for Stunner {
+    type Reply = ();
+
+    async fn handle(&mut self, state: Arc<netmon::State>, ctx: &mut Context<Self, Self::Reply>) {
+        let network = Some(Network::from(&*state));
+        if self.network != network {
+            self.network = network;
+            self.start(ctx.actor_ref());
+        }
     }
 }
 
@@ -128,106 +232,281 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
         ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         match msg {
-            StreamMessage::Next(notifications) if !kv::has_derp_map(&notifications) => return,
+            StreamMessage::Next(notifications) if kv::has_derp_map(&notifications) => {
+                self.asked_all = None;
+                self.start(ctx.actor_ref());
+            }
             StreamMessage::Finished(()) => {
                 tracing::error!("kv store subscription ended, restarting");
                 ctx.stop();
-                return;
             }
             _ => {}
         }
+    }
+}
 
-        let was_empty = self.servers.is_empty();
-        self.servers.clear();
+#[cfg(test)]
+mod tests {
+    use std::{
+        net::Ipv4Addr,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        },
+    };
 
-        let mut use_dns = Vec::new();
-        self.env
-            .kv_store()
-            .DerpMap
-            .with_values(KV_OWNER, |regions| {
-                // Have to use a loop and `push` rather than `filter_map` and `collect` due to lifetimes.
-                for server in regions.flat_map(|region| region.servers.iter()) {
-                    let Some(stun_port) = server.stun_port else {
-                        continue;
-                    };
-                    match server.ipv4 {
-                        IpUsage::FixedAddr(a) => {
-                            let addr = (a, stun_port).into();
-                            tracing::trace!(%addr, "identified stun server (fixed address)");
-                            self.servers.push(addr);
-                        }
-                        IpUsage::UseDns => use_dns.push((server.hostname.to_string(), stun_port)),
-                        _ => {}
+    use kameo::actor::Spawn;
+    use tokio::net::UdpSocket;
+    use ts_control::{DerpRegion, EndpointType};
+    use ts_derp::{IpUsage, RegionId, RegionInfo, ServerConnInfo, TlsValidationConfig};
+    use ts_keys::NodeState;
+
+    use super::*;
+    use crate::{control_runner, dataplane::DataplaneActor, direct::NewEndpoints, test_util};
+
+    const SOON: Duration = Duration::from_secs(2);
+
+    /// What a server says for the address from which it was asked.
+    type Answer = Box<dyn Fn(SocketAddr) -> Option<SocketAddr> + Send>;
+
+    /// A STUN server on a loopback address. It stops with the test's runtime.
+    struct Server {
+        port: u16,
+        answer: Arc<Mutex<Answer>>,
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl Server {
+        async fn new(answer: Answer) -> Self {
+            let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let server = Self {
+                port: sock.local_addr().unwrap().port(),
+                answer: Arc::new(Mutex::new(answer)),
+                requests: Default::default(),
+            };
+            let (answer, requests) = (server.answer.clone(), server.requests.clone());
+            tokio::spawn(async move {
+                let mut buf = [0; 1500];
+                loop {
+                    let (len, from) = sock.recv_from(&mut buf).await.unwrap();
+                    let txn = stun::try_decode_request(&buf[..len]).unwrap();
+                    requests.fetch_add(1, Relaxed);
+                    let seen = answer.lock().unwrap()(from);
+                    if let Some(seen) = seen {
+                        let response = stun::response(txn, seen);
+                        sock.send_to(&response, from).await.unwrap();
                     }
                 }
             });
+            server
+        }
 
-        // Loop over these servers separately since we can't hold a kv store iterator over an await point.
-        for host in use_dns {
-            let addr = tokio::net::lookup_host(host)
-                .await
-                .ok()
-                .and_then(|mut x| x.next());
-
-            let Some(addr) = addr else {
-                continue;
+        fn region(&self) -> DerpRegion {
+            let server = ServerConnInfo {
+                hostname: String::new(),
+                ipv4: IpUsage::FixedAddr(Ipv4Addr::LOCALHOST),
+                ipv6: IpUsage::Disable,
+                tls_validation_config: TlsValidationConfig::CommonName {
+                    common_name: String::new(),
+                },
+                https_port: 443,
+                stun_port: Some(self.port),
+                stun_only: false,
+                supports_port_80: false,
             };
-
-            tracing::trace!(%addr, "identified stun server (with dns)");
-            self.servers.push(addr);
-        }
-
-        tracing::debug!(n_server = self.servers.len(), "updated stun servers");
-
-        if was_empty && !self.servers.is_empty() {
-            tracing::trace!("stun server set became populated, trying stun now");
-            self.try_stun().await;
+            let info = RegionInfo {
+                name: String::new(),
+                code: String::new(),
+                no_measure_no_home: false,
+            };
+            DerpRegion {
+                info,
+                servers: vec![server],
+            }
         }
     }
-}
 
-/// Glorified task that just runs a STUN binding request to a specified server endpoint,
-/// then reports the result on a response channel.
-///
-/// Needed (as opposed to spawning a tokio task or [`Task`][crate::Task]) because we need
-/// to listen on the bus for the response to our binding request.
-struct StunRoundtripper {
-    txn: TransactionId,
-    resp: Option<oneshot::Sender<(SocketAddr, Instant)>>,
-}
-
-impl kameo::Actor for StunRoundtripper {
-    type Args = (SocketAddr, oneshot::Sender<(SocketAddr, Instant)>, Env);
-    type Error = crate::Error;
-
-    async fn on_start((ep, tx, env): Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        env.subscribe::<IncomingStunMsg>(&slf).await?;
-
-        let (tid, buf) = ts_netcheck::stun::new_txn();
-
-        env.ask::<DirectActor, _>(None, crate::direct::SendStun { buf, ep }, true)
-            .await?;
-
-        Ok(Self {
-            txn: tid,
-            resp: Some(tx),
-        })
+    fn says(addr: &str) -> Answer {
+        let addr = addr.parse().unwrap();
+        Box::new(move |_| Some(addr))
     }
-}
 
-impl Message<IncomingStunMsg> for StunRoundtripper {
-    type Reply = ();
+    /// Passes on what the others get to know.
+    #[derive(kameo::Actor)]
+    struct Listener {
+        endpoints: mpsc::UnboundedSender<Vec<(SocketAddr, EndpointType)>>,
+        reports: mpsc::UnboundedSender<Arc<Report>>,
+    }
 
-    async fn handle(&mut self, msg: IncomingStunMsg, ctx: &mut Context<Self, Self::Reply>) {
-        let Some((txid, addr)) = ts_netcheck::stun::try_decode(msg.pkt.as_bytes()) else {
-            return;
+    impl Message<NewEndpoints> for Listener {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: NewEndpoints, _: &mut Context<Self, Self::Reply>) {
+            let endpoints = msg.0.iter().map(|ep| (ep.endpoint, ep.ty));
+            self.endpoints.send(endpoints.collect()).unwrap();
+        }
+    }
+
+    impl Message<Arc<Report>> for Listener {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: Arc<Report>, _: &mut Context<Self, Self::Reply>) {
+            self.reports.send(msg).unwrap();
+        }
+    }
+
+    struct Setup {
+        env: Env,
+        stunner: ActorRef<Stunner>,
+        endpoints: mpsc::UnboundedReceiver<Vec<(SocketAddr, EndpointType)>>,
+        reports: mpsc::UnboundedReceiver<Arc<Report>>,
+    }
+
+    impl Setup {
+        async fn new(port: u16) -> Self {
+            let env = Env::new(NodeState::generate());
+            let (endpoints_tx, endpoints) = mpsc::unbounded_channel();
+            let (reports_tx, reports) = mpsc::unbounded_channel();
+            let listener = Listener::spawn(Listener {
+                endpoints: endpoints_tx,
+                reports: reports_tx,
+            });
+            env.subscribe::<NewEndpoints>(&listener).await.unwrap();
+            env.subscribe::<Arc<Report>>(&listener).await.unwrap();
+            DataplaneActor::spawn(env.clone()).wait_for_startup().await;
+            let direct = DirectActor::spawn((env.clone(), port));
+            direct.wait_for_startup().await;
+            let stunner = Stunner::spawn(env.clone());
+            stunner.wait_for_startup().await;
+            Self {
+                env,
+                stunner,
+                endpoints,
+                reports,
+            }
+        }
+
+        /// Puts one region for each server into the map.
+        fn set_servers(&self, servers: &[Server]) {
+            let mut txn = self
+                .env
+                .kv_store()
+                .begin_transaction(control_runner::KV_OWNER);
+            for (id, server) in (1u32..).zip(servers) {
+                let id = RegionId(id.try_into().unwrap());
+                txn.DerpMap.insert(id, server.region());
+            }
+            txn.commit().unwrap();
+        }
+
+        async fn report(&mut self) -> Arc<Report> {
+            let report = tokio::time::timeout(SOON * 2, self.reports.recv());
+            report.await.expect("no report").unwrap()
+        }
+
+        async fn endpoints(&mut self) -> Vec<(SocketAddr, EndpointType)> {
+            let endpoints = tokio::time::timeout(SOON, self.endpoints.recv());
+            endpoints.await.expect("no new endpoints").unwrap()
+        }
+    }
+
+    fn stun_endpoint(addr: &str) -> (SocketAddr, EndpointType) {
+        (addr.parse().unwrap(), EndpointType::Stun)
+    }
+
+    #[tokio::test]
+    async fn addresses_are_found_and_stay_for_a_while() {
+        let (old, new) = ("192.0.2.1:1", "198.51.100.1:2");
+        let mut setup = Setup::new(0).await;
+        let servers = [Server::new(says(old)).await, Server::new(says(old)).await];
+        // The map comes later than the actor starts.
+        setup.set_servers(&servers);
+        assert_eq!(setup.endpoints().await, [stun_endpoint(old)]);
+        assert_eq!(setup.report().await.mapping_varies_by_dest_ip, Some(false));
+
+        // The same once more is no news.
+        setup.stunner.tell(Tick).await.unwrap();
+        setup.report().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(setup.endpoints.is_empty());
+
+        for server in &servers {
+            *server.answer.lock().unwrap() = says(new);
+        }
+        setup.stunner.tell(Tick).await.unwrap();
+        assert_eq!(
+            setup.endpoints().await,
+            [stun_endpoint(new), stun_endpoint(old)]
+        );
+    }
+
+    /// Two ports for one address: the router is one that nobody gets through, unless it has a rule
+    /// for our own port.
+    #[tokio::test]
+    async fn the_own_port_is_tried_behind_a_difficult_router() {
+        let is_own = |ty| ty == EndpointType::Stun4LocalPort;
+        let port = loop {
+            // Systems choose higher ones, so no other test gets it by chance.
+            let port = rand::random_range(20_000..30_000);
+            if UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await.is_ok() {
+                break port;
+            }
         };
+        for configured in [port, 0] {
+            let mut setup = Setup::new(configured).await;
+            setup.set_servers(&[
+                Server::new(says("192.0.2.1:1")).await,
+                Server::new(says("192.0.2.1:2")).await,
+            ]);
+            let endpoints = setup.endpoints().await;
+            assert_eq!(setup.report().await.mapping_varies_by_dest_ip, Some(true));
 
-        if txid != self.txn {
-            return;
+            let own: Vec<_> = endpoints.iter().filter(|(_, ty)| is_own(*ty)).collect();
+            if configured == 0 {
+                assert!(own.is_empty(), "{own:?}");
+            } else {
+                let addr = ([192, 0, 2, 1], port).into();
+                assert_eq!(own, [&(addr, EndpointType::Stun4LocalPort)]);
+            }
+            // Which of the two was first is not certain, but there is only one.
+            assert_eq!(endpoints.len() - own.len(), 1, "{endpoints:?}");
         }
+    }
 
-        let _ = self.resp.take().unwrap().send((addr, Instant::now()));
-        ctx.stop();
+    /// A report from before a change may be wrong, so there is another one right after it.
+    #[tokio::test]
+    async fn a_change_during_a_report_is_not_missed() {
+        let mut setup = Setup::new(0).await;
+        let server = Server::new(Box::new(|_| None)).await;
+        let requests = server.requests.clone();
+        setup.set_servers(&[server]);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(requests.load(Relaxed), 3);
+
+        let state = test_util::network(&["192.0.2.1/24"]);
+        setup.env.publish(Arc::new(state)).await.unwrap();
+
+        assert!(!setup.report().await.udp());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(requests.load(Relaxed), 6);
+    }
+
+    /// Anybody can send us something that looks like it is from a STUN server.
+    #[tokio::test]
+    async fn strangers_do_not_decide_our_address() {
+        let mut setup = Setup::new(0).await;
+        let wrong = "203.0.113.66:666".parse().unwrap();
+        let answer = move |from| {
+            let stranger = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let response = stun::response(stun::new_txn().0, wrong);
+            stranger.send_to(&response, from).unwrap();
+            Some("192.0.2.1:1".parse().unwrap())
+        };
+        setup.set_servers(&[
+            Server::new(Box::new(answer)).await,
+            Server::new(Box::new(answer)).await,
+        ]);
+        assert_eq!(setup.endpoints().await, [stun_endpoint("192.0.2.1:1")]);
+        assert_eq!(setup.report().await.mapping_varies_by_dest_ip, Some(false));
     }
 }
