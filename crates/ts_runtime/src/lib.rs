@@ -216,6 +216,7 @@ impl kameo::Actor for Runtime {
         env.wait::<PeerTracker>(None).await?;
         env.wait::<packetfilter::PacketfilterUpdater>(None).await?;
         env.wait::<exit_dns::ExitDnsFilter>(None).await?;
+        env.wait::<path_discoverer::PathDiscoverer>(None).await?;
 
         Ok(Self {
             env,
@@ -272,6 +273,8 @@ macro_rules! forward {
 }
 
 forward!(NetstackActor, netstack_actor::GetChannel);
+forward!(path_discoverer::PathDiscoverer, path_discoverer::PeerPaths);
+pub use path_discoverer::PeerPath;
 forward!(
     ControlRunner,
     control_runner::Ipv4,

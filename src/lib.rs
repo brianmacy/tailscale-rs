@@ -140,6 +140,8 @@ pub use ts_control::{Node as NodeInfo, UserProfile};
 #[doc(inline)]
 pub use ts_control::{RoutePrefs, StableNodeId};
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
+#[doc(inline)]
+pub use ts_runtime::PeerPath;
 use ts_runtime::{Spawn, control_runner::AuthResponse};
 
 /// A control server and whole nodes, for tests of programs built on this crate (feature `test-util`).
@@ -411,6 +413,16 @@ impl Device {
     pub async fn peer_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<NodeInfo>, Error> {
         self.runtime
             .ask(ts_runtime::peer_tracker::PeerByTailnetIp { ip })
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// How each peer with recent traffic is reached now: directly at an address, or through a DERP
+    /// region. Idle peers are left out.
+    pub async fn peer_paths(&self) -> Result<Vec<(keys::NodePublicKey, PeerPath)>, Error> {
+        self.runtime
+            .ask(ts_runtime::PeerPaths)
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)

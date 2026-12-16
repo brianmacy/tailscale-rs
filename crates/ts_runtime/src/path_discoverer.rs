@@ -67,6 +67,21 @@ pub const LOG_TARGET: &str = "ts_runtime::path";
 
 const KV_OWNER_LOG: ts_kv_store::Owner = ts_kv_store::Owner("path discovery");
 
+/// How a peer is reached now, as [`PeerPaths`] answers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerPath {
+    /// Directly, at this address.
+    Direct(std::net::SocketAddr),
+    /// Through the DERP server of this region (its code, such as `nyc`, or its number); empty if the
+    /// peer has no home region.
+    Relay(String),
+}
+
+/// Asks how each peer with recent traffic is reached. Idle peers have no path and are left out, as Go
+/// shows none for them.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerPaths;
+
 /// How a peer is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Way {
@@ -174,6 +189,32 @@ impl PathDiscoverer {
             .publish(BestPaths(Arc::new(self.best_paths.clone())))
             .await
             .unwrap();
+    }
+}
+
+impl Message<PeerPaths> for PathDiscoverer {
+    type Reply = Vec<(ts_keys::NodePublicKey, PeerPath)>;
+
+    async fn handle(&mut self, _: PeerPaths, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        let store = self.env.kv_store();
+        self.active_peers
+            .iter()
+            .filter_map(|peer| {
+                let (key, region) = store
+                    .Peers
+                    .with(KV_OWNER_LOG, peer, |node| (node.node_key, node.derp_region))?;
+                let direct = self.best_paths.get(peer).and_then(|(_, ep)| ep.as_udp());
+                let path = match direct {
+                    Some(address) => PeerPath::Direct(address),
+                    None => PeerPath::Relay(
+                        region
+                            .map(|id| crate::home_region::region_code(store, KV_OWNER_LOG, id))
+                            .unwrap_or_default(),
+                    ),
+                };
+                Some((key, path))
+            })
+            .collect()
     }
 }
 
@@ -903,6 +944,7 @@ mod tests {
         reachable: watch::Sender<bool>,
         path: watch::Receiver<Option<DynEndpoint>>,
         pings: mpsc::UnboundedReceiver<bool>,
+        discoverer: ActorRef<PathDiscoverer>,
     }
 
     /// Starts discovery of a path to one active peer.
@@ -934,7 +976,8 @@ mod tests {
         })
         .wait_for_startup()
         .await;
-        PathDiscoverer::spawn(env.clone()).wait_for_startup().await;
+        let discoverer = PathDiscoverer::spawn(env.clone());
+        discoverer.wait_for_startup().await;
 
         let address: SocketAddr = ADDRESS.parse().unwrap();
         let mut txn = env
@@ -964,6 +1007,7 @@ mod tests {
             reachable,
             path,
             pings,
+            discoverer,
         }
     }
 
@@ -1046,6 +1090,35 @@ mod tests {
         assert!(is_better((&link_local, ms(10)), (&private, ms(10))));
         // No time at all.
         assert!(!is_better((&public, ms(0)), (&other, ms(0))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paths_are_told_direct_or_through_derp() {
+        let Setup {
+            reachable,
+            mut path,
+            discoverer,
+            ..
+        } = start_at(ADDRESS, true).await;
+        let long = Duration::from_secs(60);
+        let paths = async || -> Vec<PeerPath> {
+            let found = discoverer.ask(PeerPaths).await.unwrap();
+            found.into_iter().map(|(_, path)| path).collect()
+        };
+
+        tokio::time::timeout(long, path.wait_for(Option::is_some))
+            .await
+            .expect("no path found")
+            .unwrap();
+        let address: SocketAddr = ADDRESS.parse().unwrap();
+        assert_eq!(paths().await, vec![PeerPath::Direct(address)]);
+
+        reachable.send_replace(false);
+        tokio::time::timeout(long, path.wait_for(Option::is_none))
+            .await
+            .expect("still using the dead path")
+            .unwrap();
+        assert_eq!(paths().await, vec![PeerPath::Relay("1".into())]);
     }
 
     #[tokio::test(start_paused = true)]
