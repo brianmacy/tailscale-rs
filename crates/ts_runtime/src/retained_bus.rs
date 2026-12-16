@@ -576,6 +576,7 @@ mod test {
         let update = |number: u16| {
             Arc::new(StateUpdate {
                 derp: None,
+                dns_config: None,
                 node: None,
                 peer_update: None,
                 ping: None,

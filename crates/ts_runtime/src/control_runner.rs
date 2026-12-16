@@ -1347,6 +1347,7 @@ mod tests {
             derp_latency: vec![],
             waiting: None,
             peerapi_port: None,
+            dns_config: None,
         };
 
         for stream in [false, true] {
