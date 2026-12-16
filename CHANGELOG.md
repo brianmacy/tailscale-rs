@@ -90,6 +90,16 @@ Put changes for the upcoming release here!
   could reach the UDP port could do that with any packets. The queues between the sockets, the data
   plane and the network stack now have limits, and the log says when packets are dropped. **Breaking**
   (Rust API): `ts_dataplane::async_tokio::{Tx, Rx}` are types of their own.
+- Changed (ts_netcheck, ts_runtime): the node finds out how it looks from outside as the Go client does.
+  It asks STUN servers in all DERP regions or in the nearest ones, over IPv4 and IPv6, instead of one
+  server, and repeats lost requests. Peers get every address at which we can probably be reached, for
+  5 minutes after we last saw it, and behind a router that has a port for each destination also our
+  own port if it is fixed with `Config::udp_port`. Control is told whether that is such a router, and
+  whether UDP and IPv6 work.
+- Fixed (ts_runtime): the addresses that a peer sends through DERP are used as paths at once, and pings
+  leave before our own addresses do, so that our router lets the peer's in. As in the Go client.
+- **Breaking** (ts_netcheck): the `stun` module has its own `TransactionId` and reads `MAPPED-ADDRESS`
+  too. `stun-rs` is no longer needed.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

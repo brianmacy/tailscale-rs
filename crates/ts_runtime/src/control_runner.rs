@@ -1,5 +1,5 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
-use std::{sync::Arc, time::Duration};
+use std::{net::UdpSocket, sync::Arc, time::Duration};
 
 use futures::{StreamExt, stream::BoxStream};
 use kameo::{
@@ -12,9 +12,11 @@ use kameo::{
 };
 use tokio_util::task::AbortOnDropHandle;
 use ts_control::{
-    ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, RegistrationError, StateUpdate,
+    ControlDialer, DialPlan, Endpoint, Error as ControlError, NetInfo, Node, RegistrationError,
+    StateUpdate,
     client::{HttpConn, handle_ping, map_stream, send_map_request},
 };
+use ts_netcheck::Report;
 
 use crate::{
     Task,
@@ -46,6 +48,9 @@ pub struct ControlRunner {
 
     /// The stream of updates from control, if we have asked for it.
     updates: Option<Updates>,
+
+    /// What we know about the network, without the DERP regions.
+    net_info: NetInfo<'static>,
 }
 
 /// The number of a stream of updates. It tells whether the end of a stream that is reported is that of
@@ -219,6 +224,7 @@ impl kameo::Actor for ControlRunner {
         .await;
 
         params.env.subscribe::<direct::NewEndpoints>(&slf).await?;
+        params.env.subscribe::<Arc<Report>>(&slf).await?;
         params
             .env
             .subscribe_store::<kv::DerpLatency>(&slf, KV_OWNER);
@@ -238,6 +244,7 @@ impl kameo::Actor for ControlRunner {
             self_node: None,
             pending_node_requests: Default::default(),
             updates: None,
+            net_info: Default::default(),
         })
     }
 }
@@ -349,6 +356,7 @@ impl ControlRunner {
         };
 
         mrb = mrb.endpoints(self.endpoints.clone());
+        mrb = mrb.net_info(self.net_info.clone());
 
         if let Some(hostname) = self.params.config.hostname.as_deref() {
             mrb = mrb.hostname(hostname);
@@ -613,6 +621,24 @@ impl Message<direct::NewEndpoints> for ControlRunner {
     }
 }
 
+impl Message<Arc<Report>> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, report: Arc<Report>, ctx: &mut Context<Self, Self::Reply>) {
+        let net_info = NetInfo {
+            mapping_varies_by_dest_ip: report.mapping_varies_by_dest_ip,
+            working_ipv6: Some(report.ipv6()),
+            os_has_ipv6: Some(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()),
+            working_udp: Some(report.udp()),
+            ..Default::default()
+        };
+        if self.net_info != net_info {
+            self.net_info = net_info;
+            self.update_map_request(ctx).await;
+        }
+    }
+}
+
 impl Message<ts_kv_store_kameo::Message<kv::Notification>> for ControlRunner {
     type Reply = ();
 
@@ -797,6 +823,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn control_hears_of_changes_of_the_network() {
+        let (_node, env, control) = start().await;
+        let mut updates = control.requests().updates;
+
+        let region = ts_derp::RegionId(1.try_into().unwrap());
+        let mut report = Report::default();
+        report.latency_v4.insert(region, Duration::from_millis(10));
+        for varies in [false, true] {
+            report.mapping_varies_by_dest_ip = Some(varies);
+            env.publish(Arc::new(report.clone())).await.unwrap();
+            updates += 1;
+            control
+                .wait_for(|requests| requests.updates == updates)
+                .await;
+            let net_info = control.net_info();
+            assert_eq!(net_info["MappingVariesByDestIP"], varies);
+            assert_eq!(net_info["WorkingUDP"], true);
+            assert_eq!(net_info["WorkingIPv6"], false);
+
+            // Each report has another latency. That is no news.
+            *report.latency_v4.get_mut(&region).unwrap() *= 2;
+            env.publish(Arc::new(report.clone())).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(control.requests().updates, updates);
+        }
+    }
+
+    #[tokio::test]
     async fn map_requests_have_the_tags() {
         let runner = ControlRunner {
             state: RegState::NotRegistered {
@@ -814,6 +868,7 @@ mod tests {
             self_node: None,
             pending_node_requests: vec![],
             updates: None,
+            net_info: Default::default(),
         };
 
         for stream in [false, true] {

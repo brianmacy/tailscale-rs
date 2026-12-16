@@ -8,9 +8,9 @@
 //!
 //! [`PeerPd`]'s job is to generate disco traffic to attempt to reach the peer through an avenue
 //! other than DERP. Currently, this means probing for UDP connectivity by measuring RTT of a disco
-//! ping/pong. A `CallMeMaybe` message is sent to the peer before pings go out to attempt to get it
-//! to open a reverse path. Once a path is found, it's published to the bus and interested actors
-//! may consume it -- most importantly, the route updater will update the underlay route table to
+//! ping/pong. A `CallMeMaybe` message is sent to the peer after the pings to attempt to get it to
+//! open a reverse path, and the endpoints in the one that the peer sends are pinged too. Once a path
+//! is found, it's published to the bus and interested actors may consume it -- most importantly, the route updater will update the underlay route table to
 //! use the discovered path, meaning that dataplane traffic will begin using it. If more than one
 //! path is found, the path with the lowest RTT latency is selected and published as the best path
 //! for this peer.
@@ -241,8 +241,8 @@ const TRUST_DURATION: Duration = Duration::from_millis(6_500);
 const SEEN_ENDPOINTS_TIMEOUT: Duration = Duration::from_millis(30_000);
 
 enum ProbeState {
-    /// This probe is in-flight with the given transaction id. It was sent at `sent`.
-    InFlight { transaction: TxId, sent: Instant },
+    /// There is no answer yet. The pings are in [`PeerPd::tx_lookup`].
+    InFlight,
     /// This probe succeeded, measuring the indicated `latency`.
     Success {
         /// The round-trip latency measured by this probe.
@@ -286,11 +286,11 @@ struct PeerPd {
 
     /// Records for current-generation probes (in-flight, or newly succeeded).
     current_probes: HashMap<DynEndpoint, ProbeState>,
-    /// Lookup from transaction id to the endpoint to which it corresponds.
+    /// Lookup from transaction id to the endpoint to which it corresponds, and when the ping was sent.
     ///
     /// It is expected that we may get incoming pong traffic from endpoints not in this map, e.g.
     /// from timed out probes.
-    tx_lookup: HashMap<TxId, DynEndpoint>,
+    tx_lookup: HashMap<TxId, (DynEndpoint, Instant)>,
     /// The path in use, if there is one.
     best: Option<Best>,
     /// Heartbeats that were sent over the best path, and when.
@@ -424,6 +424,17 @@ impl PeerPd {
         self.tx_lookup.clear();
         self.choose_best().await;
 
+        // Pings go to all endpoints that are not disco coordinators, and they go first: when the peer
+        // gets our `CallMeMaybe` and answers it with pings, our router lets those in. As in Go
+        // (`sendDiscoPingsLocked`).
+        let mut eps = self.seen_peer_endpoints.keys().collect::<HashSet<_>>();
+        eps.extend(&self.endpoints_cmm);
+        eps.extend(&self.endpoints_ctrl);
+        let eps: Vec<_> = eps.into_iter().cloned().collect();
+        for ep in eps {
+            self.probe(ep, disco_key).await;
+        }
+
         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
         // already filtered at reception-time by Endpoint::is_disco_coordinator.
         for ep in &self.coord_endpoints_ctrl {
@@ -452,27 +463,29 @@ impl PeerPd {
 
             tracing::trace!(?ep, sent_eps = ?self.this_node_endpoints, "sent callmemaybe");
         }
+    }
 
-        // Send pings for all non-disco-coordinator endpoints.
-        let mut eps = self.seen_peer_endpoints.keys().collect::<HashSet<_>>();
-        eps.extend(&self.endpoints_cmm);
-        eps.extend(&self.endpoints_ctrl);
+    /// Pings an endpoint. The one with the fastest answer becomes the best path.
+    async fn probe(&mut self, ep: DynEndpoint, disco_key: DiscoPublicKey) {
+        if ep.is_disco_coordinator() {
+            return;
+        }
+        let tx_id = Self::send_disco_ping(&self.env, ep.clone(), disco_key).await;
+        self.current_probes
+            .entry(ep.clone())
+            .or_insert(ProbeState::InFlight);
+        self.tx_lookup.insert(tx_id, (ep, Instant::now()));
+    }
 
-        for ep in eps {
-            if ep.is_disco_coordinator() {
-                continue;
-            }
-
-            let tx_id = Self::send_disco_ping(&self.env, ep.clone(), disco_key).await;
-
-            self.current_probes.insert(
-                ep.clone(),
-                ProbeState::InFlight {
-                    sent: Instant::now(),
-                    transaction: tx_id,
-                },
-            );
-            self.tx_lookup.insert(tx_id, ep.clone());
+    /// Remembers where the peer says that it can be reached, and tries that at once. As in Go
+    /// (`handleCallMeMaybe`).
+    async fn call_me_maybe(&mut self, cmm: &CallMeMaybe) {
+        let Some(disco_key) = self.disco_key else {
+            return;
+        };
+        self.endpoints_cmm = Disco::endpoints(cmm).map(DynEndpoint::udp).collect();
+        for ep in self.endpoints_cmm.clone() {
+            self.probe(ep, disco_key).await;
         }
     }
 
@@ -655,11 +668,8 @@ impl Message<Arc<PeerState>> for PeerPd {
                     continue;
                 }
 
-                if let Some(ent) = self.current_probes.remove(&ep)
-                    && let ProbeState::InFlight { transaction, .. } = ent
-                {
-                    self.tx_lookup.remove(&transaction);
-                }
+                self.current_probes.remove(&ep);
+                self.tx_lookup.retain(|_, (pinged, _)| *pinged != ep);
             }
 
             tracing::debug!(peer_id = ?self.peer_id, "peer deletion: state wiped, waiting for disappearance from activepeers");
@@ -731,6 +741,13 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             return;
         }
 
+        if msg.sender.is_disco_coordinator()
+            && let Some(cmm) = pkt.as_msg::<CallMeMaybe>()
+        {
+            self.call_me_maybe(cmm).await;
+            return;
+        }
+
         self.seen_peer_endpoints.insert(msg.sender, Instant::now());
 
         let Some(pong) = pkt.as_msg::<Pong>() else {
@@ -748,7 +765,7 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             return;
         }
 
-        let Some(ep) = self.tx_lookup.remove(&pong.tx_id) else {
+        let Some((ep, sent)) = self.tx_lookup.remove(&pong.tx_id) else {
             tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&pong.tx_id)), "no pong known with this tx id");
             return;
         };
@@ -759,14 +776,13 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             return;
         };
 
-        let ProbeState::InFlight { sent, .. } = &entry else {
-            tracing::warn!("got ping response but it wasn't in-flight in endpoint entry");
-            return;
-        };
-
-        let elapsed = now - *sent;
+        let mut elapsed = now - sent;
         tracing::trace!(rtt = ?elapsed, endpoint = ?ep, peer_id = %self.peer_id, "measured latency");
 
+        // There was an earlier answer if the endpoint was pinged again for a `CallMeMaybe`.
+        if let ProbeState::Success { latency, .. } = entry {
+            elapsed = elapsed.min(*latency);
+        }
         *entry = ProbeState::Success {
             latency: elapsed,
             transport: msg.transport,
@@ -785,7 +801,7 @@ impl Message<IncomingDiscoMsg> for PeerPd {
 mod tests {
     use std::net::SocketAddr;
 
-    use tokio::sync::watch;
+    use tokio::sync::{mpsc, watch};
     use ts_control::{Endpoint, EndpointType};
     use ts_derp::RegionId;
     use ts_disco_protocol::Packet;
@@ -797,10 +813,17 @@ mod tests {
     const PEER: PeerId = PeerId(1);
     const TRANSPORT: UnderlayTransportId = UnderlayTransportId(7);
 
+    /// What control says about the peer's address.
+    const ADDRESS: &str = "192.0.2.1:41641";
+
     /// The peer, which only speaks disco, and what we think is the best path to it.
     struct Peer {
         env: Env,
         keys: DiscoKeyPair,
+        /// Where it can be reached.
+        address: DynEndpoint,
+        /// What we have sent: whether each one was a ping.
+        pings: mpsc::UnboundedSender<bool>,
         /// Whether pings reach it, and its pongs us.
         reachable: watch::Receiver<bool>,
         path: watch::Sender<Option<DynEndpoint>>,
@@ -817,44 +840,50 @@ mod tests {
         }
     }
 
+    /// Sends us a message from the peer.
+    async fn send_us(env: &Env, sender: DynEndpoint, packet: bytes::Bytes) {
+        let mut packet = ts_packet::PacketMut::from(&packet[..]);
+        Packet::from_encrypted_bytes_mut(packet.as_mut())
+            .unwrap()
+            .decrypt_in_place(&env.keys.disco_keys.private)
+            .unwrap();
+        let packet = yoke::Yoke::try_attach_to_cart(packet.freeze(), |buf| {
+            // SAFETY: it has just been decrypted.
+            unsafe { Packet::from_bytes_unchecked(buf) }
+        })
+        .unwrap();
+
+        env.publish_noretain(IncomingDiscoMsg {
+            transport: TRANSPORT,
+            sender,
+            packet,
+        })
+        .await
+        .unwrap();
+    }
+
     impl Message<SendDisco> for Peer {
         type Reply = ();
 
         async fn handle(&mut self, msg: SendDisco, _: &mut Context<Self, Self::Reply>) {
-            if !*self.reachable.borrow() {
-                return;
-            }
-
             let mut ping = msg.buf.to_vec();
             let ping = Packet::from_encrypted_bytes_mut(&mut ping).unwrap();
             let ping = ping.decrypt_in_place(&self.keys.private).unwrap();
-            let Some(ping) = ping.as_msg::<Ping>() else {
+            let ping = ping.as_msg::<Ping>();
+            // Not every test looks at them.
+            let _unused = self.pings.send(ping.is_some());
+            let Some(ping) = ping else {
                 return;
             };
+            if !*self.reachable.borrow() || msg.ep != self.address {
+                return;
+            }
 
             let us = &self.env.keys.disco_keys;
             let pong = Disco::mk_pkt::<Pong>(Pong::size(), &self.keys, &us.public, |pong| {
                 pong.tx_id = ping.tx_id;
             });
-            let mut pong = ts_packet::PacketMut::from(&pong[..]);
-            Packet::from_encrypted_bytes_mut(pong.as_mut())
-                .unwrap()
-                .decrypt_in_place(&us.private)
-                .unwrap();
-            let packet = yoke::Yoke::try_attach_to_cart(pong.freeze(), |buf| {
-                // SAFETY: it has just been decrypted.
-                unsafe { Packet::from_bytes_unchecked(buf) }
-            })
-            .unwrap();
-
-            self.env
-                .publish_noretain(IncomingDiscoMsg {
-                    transport: TRANSPORT,
-                    sender: msg.ep,
-                    packet,
-                })
-                .await
-                .unwrap();
+            send_us(&self.env, msg.ep, pong).await;
         }
     }
 
@@ -867,17 +896,38 @@ mod tests {
         }
     }
 
+    struct Setup {
+        env: Env,
+        keys: DiscoKeyPair,
+        reachable: watch::Sender<bool>,
+        path: watch::Receiver<Option<DynEndpoint>>,
+        pings: mpsc::UnboundedReceiver<bool>,
+    }
+
     /// Starts discovery of a path to one active peer.
     async fn start(
         is_reachable: bool,
     ) -> (watch::Sender<bool>, watch::Receiver<Option<DynEndpoint>>) {
+        let setup = start_at(ADDRESS, is_reachable).await;
+        (setup.reachable, setup.path)
+    }
+
+    fn udp(address: &str) -> DynEndpoint {
+        DynEndpoint::udp(address.parse().unwrap())
+    }
+
+    /// The same for a peer with that address, which may be another one than control knows.
+    async fn start_at(address: &str, is_reachable: bool) -> Setup {
         let env = Env::new(NodeState::generate());
         let keys = DiscoKeyPair::random();
         let (reachable, reachable_rx) = watch::channel(is_reachable);
         let (path_tx, path) = watch::channel(None);
+        let (pings_tx, pings) = mpsc::unbounded_channel();
         Peer::spawn(Peer {
             env: env.clone(),
             keys: keys.clone(),
+            address: udp(address),
+            pings: pings_tx,
             reachable: reachable_rx,
             path: path_tx,
         })
@@ -885,7 +935,7 @@ mod tests {
         .await;
         PathDiscoverer::spawn(env.clone()).wait_for_startup().await;
 
-        let address: SocketAddr = "192.0.2.1:41641".parse().unwrap();
+        let address: SocketAddr = ADDRESS.parse().unwrap();
         let mut txn = env
             .kv_store()
             .begin_transaction(crate::peer_tracker::KV_OWNER);
@@ -907,7 +957,56 @@ mod tests {
             .await
             .unwrap();
 
-        (reachable, path)
+        Setup {
+            env,
+            keys,
+            reachable,
+            path,
+            pings,
+        }
+    }
+
+    /// Tells us that the peer has another address. Returns how long it takes until we use that.
+    async fn call_me_maybe(setup: &mut Setup, sender: DynEndpoint, address: &str) -> Duration {
+        // The search must have begun, and not be about to begin again.
+        tokio::time::sleep(PROBE_PERIOD / 2).await;
+        let us = setup.env.keys.disco_keys.public;
+        let size = CallMeMaybe::size_for_endpoint_count(1);
+        let packet = Disco::mk_pkt::<CallMeMaybe>(size, &setup.keys, &us, |cmm| {
+            cmm.endpoints[0] = address.parse::<SocketAddr>().unwrap().into();
+        });
+        let start = Instant::now();
+        send_us(&setup.env, sender, packet).await;
+        let found = setup.path.wait_for(|path| *path == Some(udp(address)));
+        let found = tokio::time::timeout(PROBE_PERIOD * 4, found).await;
+        drop(found.map(|path| path.map(drop)));
+        start.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn addresses_from_the_peer_are_tried_at_once() {
+        let address = "198.51.100.1:1";
+        let mut setup = start_at(address, true).await;
+        let node_key = ts_keys::NodeKeyPair::random().public;
+        let took = call_me_maybe(&mut setup, DynEndpoint::derp(node_key), address).await;
+        assert!(took <= PROBE_PERIOD, "{took:?}");
+    }
+
+    /// Only control and DERP know who sent something.
+    #[tokio::test(start_paused = true)]
+    async fn addresses_count_only_if_they_come_over_derp() {
+        let address = "198.51.100.1:1";
+        let mut setup = start_at(address, true).await;
+        let took = call_me_maybe(&mut setup, udp("203.0.113.1:1"), address).await;
+        assert_eq!(took, PROBE_PERIOD * 4, "the address was used");
+    }
+
+    /// When the peer gets our addresses, our router has to know its ones already.
+    #[tokio::test(start_paused = true)]
+    async fn pings_are_sent_before_our_addresses() {
+        let mut setup = start_at(ADDRESS, false).await;
+        assert_eq!(setup.pings.recv().await, Some(true));
+        assert_eq!(setup.pings.recv().await, Some(false));
     }
 
     #[tokio::test(start_paused = true)]

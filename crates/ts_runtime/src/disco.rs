@@ -6,7 +6,7 @@ use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
-use ts_disco_protocol::{MessageType, Ping, Pong};
+use ts_disco_protocol::{CallMeMaybe, MessageType, Ping, Pong};
 use ts_keys::{DiscoKeyPair, DiscoPublicKey};
 use ts_transport::DynEndpoint;
 use ts_util::fmt::IterFmt;
@@ -70,17 +70,12 @@ impl Message<IncomingDiscoMsg> for Disco {
                     return;
                 };
 
-                let Some(cmm) = pkt.as_msg::<ts_disco_protocol::CallMeMaybe>() else {
+                let Some(cmm) = pkt.as_msg::<CallMeMaybe>() else {
                     tracing::debug!("malformed call me maybe");
                     return;
                 };
 
-                let addrs = cmm.endpoints.iter().copied().map(SocketAddr::from);
-                for addr in addrs.unique() {
-                    // Like Go, ignore these: we don't know on which interface to ping them.
-                    if matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local()) {
-                        continue;
-                    }
+                for addr in Self::endpoints(cmm) {
                     let ep = DynEndpoint::udp(addr);
 
                     let tx_id = rand::random();
@@ -155,6 +150,15 @@ impl Message<IncomingDiscoMsg> for Disco {
 }
 
 impl Disco {
+    /// The endpoints in the message that can be pinged.
+    pub fn endpoints(cmm: &CallMeMaybe) -> impl Iterator<Item = SocketAddr> {
+        let addrs = cmm.endpoints.iter().copied().map(SocketAddr::from);
+        // Like Go, ignore these: we don't know on which interface to ping them.
+        addrs
+            .unique()
+            .filter(|addr| !matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local()))
+    }
+
     pub fn mk_pkt<Msg>(
         payload_size: usize,
         disco_keys: &DiscoKeyPair,
@@ -188,7 +192,7 @@ mod tests {
     use kameo::actor::Spawn;
     use tokio::sync::mpsc;
     use ts_dataplane::async_tokio::{FromUnderlay, Tx};
-    use ts_disco_protocol::{CallMeMaybe, Packet};
+    use ts_disco_protocol::Packet;
     use ts_keys::NodeState;
     use ts_packet::PacketMut;
     use ts_transport::{PeerId, UnderlayTransportId};

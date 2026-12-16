@@ -1,6 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, atomic::AtomicUsize},
     time::Duration,
 };
@@ -12,6 +13,7 @@ use kameo::{
     message::{Context, Message, StreamMessage},
 };
 use smol_str::ToSmolStr;
+use ts_netcheck::IpVersions;
 use ts_netmon::{Event, Family, InterfaceId, Netmon};
 
 use crate::{
@@ -137,6 +139,50 @@ impl State {
                 }))
             })
             .flatten()
+    }
+}
+
+/// What decides from which of our addresses a packet leaves.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Network {
+    addrs: HashSet<IpAddr>,
+    default_v4: Option<InterfaceId>,
+    default_v6: Option<InterfaceId>,
+}
+
+impl From<&State> for Network {
+    fn from(state: &State) -> Self {
+        Self {
+            addrs: state.up_addrs().map(|(_, addr)| addr.addr()).collect(),
+            default_v4: state.default_route_interface_v4.clone(),
+            default_v6: state.default_route_interface_v6.clone(),
+        }
+    }
+}
+
+impl Network {
+    /// The IP versions that could work, as far as our addresses tell.
+    pub fn ip_versions(&self) -> IpVersions {
+        let usable = |ip: &&IpAddr| !ip.is_loopback() && !is_tailscale(ip);
+        let mut addrs = self.addrs.iter().filter(usable);
+        IpVersions {
+            ipv4: addrs
+                .clone()
+                .any(|ip| matches!(ip, IpAddr::V4(ip) if !ip.is_link_local())),
+            ipv6: addrs.any(|ip| matches!(ip, IpAddr::V6(ip) if !ip.is_unicast_link_local())),
+        }
+    }
+}
+
+const CGNAT_RANGE: ipnet::Ipv4Net = ipnet::Ipv4Net::new_assert(Ipv4Addr::new(100, 64, 0, 0), 10);
+const TS_IP6_ULA: ipnet::Ipv6Net =
+    ipnet::Ipv6Net::new_assert(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0), 48);
+
+/// Whether the address is in a range that Tailscale uses.
+pub fn is_tailscale(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => CGNAT_RANGE.contains(v4),
+        IpAddr::V6(v6) => TS_IP6_ULA.contains(v6),
     }
 }
 
@@ -359,5 +405,25 @@ impl NetmonActor {
         } else {
             (*addr, addr.prefix_len())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util;
+
+    #[test]
+    fn only_addresses_that_reach_the_internet_count() {
+        let check = |addrs: &[&str], ipv4, ipv6| {
+            let versions = Network::from(&test_util::network(addrs)).ip_versions();
+            assert_eq!(versions, IpVersions { ipv4, ipv6 }, "{addrs:?}");
+        };
+        check(&[], false, false);
+        check(&["127.0.0.1/8", "::1/128", "169.254.1.1/16"], false, false);
+        // Those that Tailscale itself has.
+        check(&["100.64.0.1/32", "fd7a:115c:a1e0::1/128"], false, false);
+        check(&["192.0.2.1/24", "fe80::1/64"], true, false);
+        check(&["192.0.2.1/24", "2001:db8::1/64"], true, true);
     }
 }
