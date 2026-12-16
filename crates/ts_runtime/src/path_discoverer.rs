@@ -25,6 +25,8 @@
 //! (`TRUST_DURATION`), and pinged more often than others to keep that up (`HEARTBEAT_INTERVAL`).
 //! When the trust runs out, the path is withdrawn, so that traffic goes through DERP again until
 //! another one is found.
+//!
+//! [`PathDiscoverer`] logs one line whenever a peer starts to be reached in another way, under [`LOG_TARGET`].
 
 use std::{
     collections::{HashMap, HashSet},
@@ -50,11 +52,25 @@ use ts_util::fmt::IterFmt;
 use crate::{
     Error,
     dataplane::IncomingDiscoMsg,
+    derp_latency,
     direct::NewEndpoints,
     disco::{Disco, SendDisco},
     env::Env,
     peer_tracker::PeerState,
 };
+
+/// The log target for changes of the way to peers and of our home region. Their lines have names, but no
+/// addresses.
+pub const LOG_TARGET: &str = "ts_runtime::path";
+
+const KV_OWNER_LOG: ts_kv_store::Owner = ts_kv_store::Owner("path discovery");
+
+/// How a peer is reached.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Direct,
+    Derp,
+}
 
 /// Top-level actor responsible for coordinating path discovery for peers.
 ///
@@ -62,6 +78,8 @@ use crate::{
 pub struct PathDiscoverer {
     active_peers: ActivePeers,
     best_paths: BestPathMap,
+    /// What we have logged last. Peers stay in it when they go inactive, so that only a change is news.
+    logged: HashMap<PeerId, Way>,
     env: Env,
 }
 
@@ -70,10 +88,13 @@ pub type BestPathMap = HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>;
 #[derive(Clone)]
 pub struct BestPaths(pub Arc<BestPathMap>);
 
+/// The result of the search for a path to one peer. It is sent as long as there is none, too.
 #[derive(Clone)]
 struct PeerBestPath {
     peer: PeerId,
     ep: Option<(UnderlayTransportId, DynEndpoint)>,
+    /// The round trip over it, when it was found.
+    latency: Option<Duration>,
 }
 
 impl kameo::Actor for PathDiscoverer {
@@ -88,6 +109,7 @@ impl kameo::Actor for PathDiscoverer {
         Ok(Self {
             env,
             best_paths: Default::default(),
+            logged: Default::default(),
             active_peers: Default::default(),
         })
     }
@@ -105,6 +127,34 @@ impl kameo::Actor for PathDiscoverer {
 }
 
 impl PathDiscoverer {
+    fn log_change(&mut self, path: &PeerBestPath) {
+        let way = match path.ep {
+            Some(_) => Way::Direct,
+            None => Way::Derp,
+        };
+        if self.logged.get(&path.peer) == Some(&way) {
+            return;
+        }
+
+        let store = self.env.kv_store();
+        let Some((name, region)) = store.Peers.with(KV_OWNER_LOG, &path.peer, |node| {
+            (node.hostname.clone(), node.derp_region)
+        }) else {
+            return;
+        };
+        self.logged.insert(path.peer, way);
+        match way {
+            Way::Direct => {
+                tracing::info!(target: LOG_TARGET, peer = %name, rtt = ?path.latency.unwrap_or_default(), "direct path");
+            }
+            Way::Derp => {
+                let region = region.map(|id| derp_latency::region_code(store, KV_OWNER_LOG, id));
+                let region = region.unwrap_or_else(|| "none".to_owned());
+                tracing::info!(target: LOG_TARGET, peer = %name, %region, "no direct path, going through DERP");
+            }
+        }
+    }
+
     async fn publish_best_paths(&self) {
         self.env
             .publish(BestPaths(Arc::new(self.best_paths.clone())))
@@ -145,11 +195,9 @@ impl Message<ActivePeers> for PathDiscoverer {
 impl Message<PeerBestPath> for PathDiscoverer {
     type Reply = ();
 
-    async fn handle(
-        &mut self,
-        PeerBestPath { peer, ep }: PeerBestPath,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) {
+    async fn handle(&mut self, path: PeerBestPath, _ctx: &mut Context<Self, Self::Reply>) {
+        self.log_change(&path);
+        let PeerBestPath { peer, ep, .. } = path;
         let changed = match ep {
             Some(ep) => {
                 let ret = self.best_paths.insert(peer, ep.clone());
@@ -197,6 +245,7 @@ enum ProbeState {
 struct Best {
     transport: UnderlayTransportId,
     ep: DynEndpoint,
+    latency: Duration,
     trusted_until: Instant,
 }
 
@@ -205,9 +254,9 @@ struct PeerPd {
     peer_id: PeerId,
     disco_key: Option<DiscoPublicKey>,
 
-    /// Indicates whether we've had enough information to send probes yet.
+    /// When we first had enough information to send probes.
     ///
-    /// If not, we try to immediately send a probe whenever we get new information that might make
+    /// Until then, we try to immediately send a probe whenever we get new information that might make
     /// this possible.
     ///
     /// This is used as a heuristic improvement to reduce the delay to first probe in the common
@@ -216,11 +265,11 @@ struct PeerPd {
     /// asynchronously and with no guaranteed order, we will need to wait briefly (milliseconds at
     /// most in a normal system) for all of them to be delivered/until we have enough local info to
     /// actually send the probes. The message handlers for [`PeerState`] and [`NewEndpoints`] thus
-    /// _try_ to call [`PeerPd::start_probes`] only if this field is `false`; that function
+    /// _try_ to call [`PeerPd::start_probes`] only if this field is `None`; that function
     /// evaluates whether it has enough info to actually send the probes, and if so, sets this field
-    /// to `true` (preventing anything other than the scheduled probe intervals from triggering
+    /// (preventing anything other than the scheduled probe intervals from triggering
     /// probes).
-    started_probing: bool,
+    probing_since: Option<Instant>,
 
     /// Records for current-generation probes (in-flight, or newly succeeded).
     current_probes: HashMap<DynEndpoint, ProbeState>,
@@ -290,7 +339,12 @@ impl PeerPd {
             })
             .min_by_key(|&(latency, ..)| latency);
 
-        let Some((_, transport, ep, at)) = fastest else {
+        let Some((latency, transport, ep, at)) = fastest else {
+            // Not before the first probes had time for an answer.
+            let probing = self.probing_since.map_or(Duration::ZERO, |at| at.elapsed());
+            if self.best.is_none() && probing >= PROBE_PERIOD / 2 {
+                self.publish_best().await;
+            }
             return;
         };
 
@@ -306,6 +360,7 @@ impl PeerPd {
         self.best = Some(Best {
             transport,
             ep,
+            latency,
             trusted_until,
         });
         self.publish_best().await;
@@ -317,6 +372,7 @@ impl PeerPd {
             .publish_noretain(PeerBestPath {
                 peer: self.peer_id,
                 ep: best.map(|best| (best.transport, best.ep.clone())),
+                latency: best.map(|best| best.latency),
             })
             .await
             .unwrap();
@@ -350,7 +406,7 @@ impl PeerPd {
             return;
         }
 
-        self.started_probing = true;
+        self.probing_since.get_or_insert_with(Instant::now);
 
         self.tx_lookup.clear();
         self.choose_best().await;
@@ -500,7 +556,7 @@ impl kameo::Actor for PeerPd {
         Ok(Self {
             env,
             peer_id,
-            started_probing: false,
+            probing_since: None,
             best: None,
             heartbeats: Default::default(),
             this_node_endpoints: Default::default(),
@@ -622,7 +678,7 @@ impl Message<Arc<PeerState>> for PeerPd {
 
         tracing::trace!(peer_id = ?self.peer_id, endpoints_ctrl = ?self.endpoints_ctrl, disco_endpoints_ctrl = ?self.coord_endpoints_ctrl, "endpoint state updated");
 
-        if !self.started_probing {
+        if self.probing_since.is_none() {
             self.start_probes().await;
         }
     }
@@ -634,7 +690,7 @@ impl Message<NewEndpoints> for PeerPd {
     async fn handle(&mut self, msg: NewEndpoints, _ctx: &mut Context<Self, Self::Reply>) {
         self.this_node_endpoints = msg.0;
 
-        if !self.started_probing {
+        if self.probing_since.is_none() {
             self.start_probes().await;
         }
     }
@@ -718,6 +774,7 @@ mod tests {
 
     use tokio::sync::watch;
     use ts_control::{Endpoint, EndpointType};
+    use ts_derp::RegionId;
     use ts_disco_protocol::Packet;
     use ts_keys::{DiscoKeyPair, NodeState};
 
@@ -798,10 +855,12 @@ mod tests {
     }
 
     /// Starts discovery of a path to one active peer.
-    async fn start() -> (watch::Sender<bool>, watch::Receiver<Option<DynEndpoint>>) {
+    async fn start(
+        is_reachable: bool,
+    ) -> (watch::Sender<bool>, watch::Receiver<Option<DynEndpoint>>) {
         let env = Env::new(NodeState::generate());
         let keys = DiscoKeyPair::random();
-        let (reachable, reachable_rx) = watch::channel(true);
+        let (reachable, reachable_rx) = watch::channel(is_reachable);
         let (path_tx, path) = watch::channel(None);
         Peer::spawn(Peer {
             env: env.clone(),
@@ -820,6 +879,7 @@ mod tests {
         let mut node = test_util::node(1);
         node.disco_key = Some(keys.public);
         node.underlay_addresses = vec![address];
+        node.derp_region = Some(RegionId(1.try_into().unwrap()));
         txn.Peers.insert(PEER, node);
         txn.commit().unwrap();
 
@@ -839,7 +899,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_dead_path_is_given_up() {
-        let (reachable, mut path) = start().await;
+        let (reachable, mut path) = start(true).await;
         let long = Duration::from_secs(60);
 
         let found = tokio::time::timeout(long, path.wait_for(Option::is_some)).await;
@@ -858,7 +918,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_short_loss_does_not_change_the_path() {
-        let (reachable, mut path) = start().await;
+        let (reachable, mut path) = start(true).await;
         path.wait_for(Option::is_some).await.unwrap();
         path.mark_unchanged();
 
@@ -871,5 +931,45 @@ mod tests {
             assert!(path.borrow().is_some());
         }
         assert!(!path.has_changed().unwrap(), "the path was given up");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_changes_of_the_way_are_logged() {
+        let (log, _guard) = test_util::capture_log(LOG_TARGET);
+        let long = Duration::from_secs(60);
+        let (reachable, _path) = start(true).await;
+        tokio::time::sleep(long).await;
+        let lines = log.take();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("direct path peer=peer1 rtt="),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("192.0.2.1"), "{lines:?}");
+
+        reachable.send_replace(false);
+        tokio::time::sleep(long).await;
+        let lines = log.take();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("through DERP peer=peer1 region=1"),
+            "{lines:?}"
+        );
+
+        reachable.send_replace(true);
+        tokio::time::sleep(long).await;
+        let lines = log.take();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("direct path peer=peer1"), "{lines:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_without_a_direct_path_is_logged_once() {
+        let (log, _guard) = test_util::capture_log(LOG_TARGET);
+        let _peer = start(false).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let lines = log.take();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("through DERP peer=peer1"), "{lines:?}");
     }
 }

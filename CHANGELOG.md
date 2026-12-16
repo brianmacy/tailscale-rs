@@ -74,6 +74,8 @@ Put changes for the upcoming release here!
   gets a socket of its own on the same port, and the other peers keep theirs.
 - Fixed (ts_runtime): pings that arrive through DERP are answered, as in the Go client. `tailscale ping`
   got no answer without a direct path.
+- Added (ts_runtime): one log line, with the target `ts_runtime::path`, when the way to a peer changes
+  between a direct path and DERP, and when our home region changes.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
