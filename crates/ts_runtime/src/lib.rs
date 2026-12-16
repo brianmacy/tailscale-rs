@@ -63,6 +63,8 @@ pub struct Config {
     pub udp_buffer_size: usize,
     /// Datagrams each direction of each UDP socket can hold.
     pub udp_message_count: usize,
+    /// The UDP port for traffic with peers, or 0 for any.
+    pub udp_port: u16,
 }
 
 impl kameo::Actor for Runtime {
@@ -95,7 +97,7 @@ impl kameo::Actor for Runtime {
         disco::Disco::supervise(&slf, env.clone()).spawn().await;
 
         Multiderp::supervise(&slf, env.clone()).spawn().await;
-        direct::DirectActor::supervise(&slf, env.clone())
+        direct::DirectActor::supervise(&slf, (env.clone(), config.udp_port))
             .spawn()
             .await;
 

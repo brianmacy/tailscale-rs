@@ -67,6 +67,8 @@ Put changes for the upcoming release here!
   server's health no longer cause a panic or a reconnect.
 - Fixed (ts_runtime, ts_control): no longer panic when control gives the node key or name of a peer to
   another one, for example when a node is added again. Map responses over 256 MiB are refused.
+- Added (tailscale): `Config::udp_port` sets the UDP port for traffic with peers, for example for a
+  rule in a router. If it is taken, the node uses another one.
 - Fixed (ts_runtime): a UDP socket that the system has closed is opened again, as in the Go client.
   If macOS blocks all incoming connections and a peer's packet came before ours, the way to this peer
   gets a socket of its own on the same port, and the other peers keep theirs.

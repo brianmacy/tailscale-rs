@@ -63,6 +63,11 @@ pub struct Config {
 
     /// Datagrams each direction of each UDP socket can hold.
     pub udp_message_count: usize,
+
+    /// The UDP port for traffic with peers, for example for a rule in a router.
+    ///
+    /// 0, the default, means any. If the port is taken, the node uses another one.
+    pub udp_port: u16,
 }
 
 impl Config {
@@ -201,6 +206,7 @@ impl Default for Config {
             ephemeral: false,
             udp_buffer_size: 4 * 1024,
             udp_message_count: 32,
+            udp_port: 0,
         }
     }
 }
