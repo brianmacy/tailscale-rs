@@ -7,7 +7,12 @@ use kameo::{
 use ts_bart::{RoutingTable, Table};
 use ts_transport::PeerId;
 
-use crate::{Error, env::Env, peer_tracker::PeerState};
+use crate::{
+    Error,
+    env::Env,
+    outbox::{BusMessage, Waiting},
+    peer_tracker::PeerState,
+};
 
 pub struct SourceFilterUpdater {
     env: Env,
@@ -29,6 +34,10 @@ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("source filter");
 
 #[derive(Clone)]
 pub struct SourceFilterState(pub Arc<Table<PeerId>>);
+
+impl BusMessage for SourceFilterState {
+    const WAITING: Waiting = Waiting::Merge;
+}
 
 impl Message<Arc<PeerState>> for SourceFilterUpdater {
     type Reply = ();

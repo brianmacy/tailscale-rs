@@ -76,6 +76,15 @@ Put changes for the upcoming release here!
   got no answer without a direct path.
 - Added (ts_runtime): one log line, with the target `ts_runtime::path`, when the way to a peer changes
   between a direct path and DERP, and when our home region changes.
+- Fixed (ts_runtime, ts_kv_store_kameo): a node no longer locks up for good after many reconnects to
+  control. A restarted control runner kept its old netmap stream, so that control and the node ended
+  each other's streams in turn, and each restart left another subscription behind that sent every
+  update once more. When these filled the control runner's queue, it and the message bus could wait
+  for each other forever: pings went unanswered, and paths to peers were no longer found or changed.
+- Changed (ts_runtime): the message bus no longer waits for a slow actor, and what waits for one has a
+  limit. States are merged, so that an actor may skip older ones, and of more than 256 waiting disco or
+  STUN packets the oldest are dropped, which the log says. Each message type has to say which of these
+  applies, see `BusMessage`.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

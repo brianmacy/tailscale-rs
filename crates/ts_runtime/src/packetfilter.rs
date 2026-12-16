@@ -5,7 +5,11 @@ use kameo::{
     message::{Context, Message},
 };
 
-use crate::{Error, env::Env};
+use crate::{
+    Error,
+    env::Env,
+    outbox::{BusMessage, Waiting},
+};
 
 pub struct PacketfilterUpdater {
     env: Env,
@@ -17,6 +21,10 @@ pub struct PacketfilterUpdater {
 
 #[derive(Clone)]
 pub struct PacketFilterState(pub Arc<dyn ts_packetfilter::Filter + Send + Sync>);
+
+impl BusMessage for PacketFilterState {
+    const WAITING: Waiting = Waiting::Merge;
+}
 
 impl kameo::Actor for PacketfilterUpdater {
     type Args = Env;

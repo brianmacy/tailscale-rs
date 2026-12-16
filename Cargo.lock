@@ -6011,6 +6011,7 @@ version = "0.8.0+brianmacy.9"
 dependencies = [
  "futures",
  "kameo",
+ "tokio",
  "ts_kv_store",
  "ts_kv_store_tokio",
 ]
@@ -6196,9 +6197,13 @@ dependencies = [
 name = "ts_runtime"
 version = "0.8.0+brianmacy.9"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "futures",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "itertools 0.15.0",
  "jiff 1.1.0",
@@ -6206,6 +6211,7 @@ dependencies = [
  "kameo_actors",
  "libc",
  "rand 0.10.4",
+ "serde_json",
  "smallvec",
  "smol_str",
  "socket2",
@@ -6218,7 +6224,9 @@ dependencies = [
  "tracing-subscriber",
  "ts_bart",
  "ts_bart_packetfilter",
+ "ts_capabilityversion",
  "ts_control",
+ "ts_control_noise",
  "ts_dataplane",
  "ts_derp",
  "ts_disco_protocol",
@@ -6228,6 +6236,7 @@ dependencies = [
  "ts_netcheck",
  "ts_netmon",
  "ts_netstack_smoltcp",
+ "ts_noise",
  "ts_packet",
  "ts_packetfilter",
  "ts_packetfilter_state",

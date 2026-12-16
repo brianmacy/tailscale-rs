@@ -12,7 +12,13 @@ use ts_transport::DynEndpoint;
 use ts_util::fmt::IterFmt;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
-use crate::{dataplane::IncomingDiscoMsg, derp_latency, env::Env, kv};
+use crate::{
+    dataplane::IncomingDiscoMsg,
+    derp_latency,
+    env::Env,
+    kv,
+    outbox::{BusMessage, Waiting},
+};
 
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("disco");
 
@@ -44,6 +50,10 @@ impl kameo::Actor for Disco {
 pub struct SendDisco {
     pub buf: Bytes,
     pub ep: DynEndpoint,
+}
+
+impl BusMessage for SendDisco {
+    const WAITING: Waiting = Waiting::Drop;
 }
 
 impl Message<IncomingDiscoMsg> for Disco {

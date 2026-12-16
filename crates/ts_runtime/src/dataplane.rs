@@ -19,6 +19,7 @@ use ts_transport::{DynEndpoint, OverlayTransportId, UnderlayTransportId};
 use crate::{
     Error, Task,
     env::Env,
+    outbox::{BusMessage, Waiting},
     packetfilter::PacketFilterState,
     peer_tracker::PeerState,
     route_updater::{PeerRouteUpdate, SelfRouteUpdate},
@@ -91,6 +92,10 @@ pub struct IncomingDiscoMsg {
     pub packet: DiscoPacket,
 }
 
+impl BusMessage for IncomingDiscoMsg {
+    const WAITING: Waiting = Waiting::Drop;
+}
+
 impl Debug for IncomingDiscoMsg {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         self.packet.get().fmt(f)
@@ -111,6 +116,14 @@ pub struct IncomingStunMsg {
     pub transport: UnderlayTransportId,
     pub sender: DynEndpoint,
     pub pkt: ts_packet::Packet,
+}
+
+impl BusMessage for IncomingStunMsg {
+    const WAITING: Waiting = Waiting::Drop;
+}
+
+impl BusMessage for ActivePeers {
+    const WAITING: Waiting = Waiting::Merge;
 }
 
 struct StunInternal(StunBatch);

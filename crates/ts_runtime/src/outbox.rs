@@ -1,0 +1,201 @@
+//! What waits for one actor that gets messages from the [bus][crate::retained_bus].
+//!
+//! Actors both publish to the bus and get messages from it. So the bus must not wait for an actor: if that
+//! one waited for the bus at the same time, nothing would be delivered any more. It puts the messages into
+//! the actor's [`Outbox`] instead, and a task of its own passes them on.
+//!
+//! The space there has a limit, because others decide how many messages there are: every disco packet of a
+//! peer is one. What happens at the limit depends on the kind of message, see [`BusMessage`].
+
+use core::{any::Any, convert::Infallible};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use futures::future::BoxFuture;
+use kameo::actor::Recipient;
+use tokio::sync::{Notify, mpsc};
+use tokio_util::task::AbortOnDropHandle;
+
+/// How many packets of a type can wait for an actor, in addition to the 64 messages in its mailbox.
+///
+/// It is more than one burst of pings to the endpoints of all active peers in a usual tailnet. These are sent
+/// again after a few seconds anyway.
+const MAX_PACKETS: usize = 256;
+
+/// The least time between two lines in the log about dropped packets.
+const LOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// What happens with messages while the actor has not taken an earlier one of the same type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waiting {
+    /// The new one is [merged][BusMessage::merge] into the earlier one.
+    ///
+    /// This is for states, of which only the newest counts, and for changes that can be combined.
+    Merge,
+    /// They wait in line. If there are too many, the oldest is dropped.
+    ///
+    /// This is for packets, which can also get lost on the network.
+    Drop,
+    /// They wait in line, and who publishes one waits until all actors have it in their mailbox.
+    ///
+    /// This is for changes of which each is needed. The actors that get them must never wait for one that
+    /// publishes them, as both would wait forever.
+    Block,
+}
+
+/// A message that can be published on the bus.
+pub trait BusMessage: Clone + Send + 'static {
+    /// What happens if it has to wait.
+    const WAITING: Waiting;
+
+    /// With [`Waiting::Merge`]: whether `newer` can be merged into this one.
+    fn can_merge(&self, _newer: &Self) -> bool {
+        true
+    }
+
+    /// With [`Waiting::Merge`]: adds what has happened since. By default, `newer` replaces this one.
+    fn merge(&mut self, newer: Self) {
+        *self = newer;
+    }
+}
+
+/// Held by a message until it is delivered. The publisher waits until all copies are gone.
+pub type Undelivered = mpsc::Sender<Infallible>;
+
+struct Entry<M: Send + 'static> {
+    message: M,
+    recipient: Recipient<M>,
+    undelivered: Option<Undelivered>,
+}
+
+/// An [`Entry`] of any type.
+trait AnyEntry: Any + Send {
+    /// Puts the message into the actor's mailbox. Returns whether the actor is still there.
+    fn deliver(self: Box<Self>) -> BoxFuture<'static, bool>;
+}
+
+impl<M: Send + 'static> AnyEntry for Entry<M> {
+    fn deliver(self: Box<Self>) -> BoxFuture<'static, bool> {
+        Box::pin(async move {
+            let delivered = self.recipient.tell(self.message).await.is_ok();
+            drop(self.undelivered);
+            delivered
+        })
+    }
+}
+
+fn downcast<M: Send + 'static>(entry: &mut Box<dyn AnyEntry>) -> Option<&mut Entry<M>> {
+    let entry: &mut dyn Any = entry.as_mut();
+    entry.downcast_mut()
+}
+
+struct Queue {
+    /// `None` if the actor has stopped.
+    entries: Mutex<Option<VecDeque<Box<dyn AnyEntry>>>>,
+    added: Notify,
+}
+
+impl Queue {
+    fn next(&self) -> Option<Box<dyn AnyEntry>> {
+        self.entries.lock().unwrap().as_mut()?.pop_front()
+    }
+
+    /// Passes the messages on until the actor has stopped.
+    async fn run(self: Arc<Self>) {
+        loop {
+            let added = self.added.notified();
+            match self.next() {
+                Some(entry) => {
+                    if !entry.deliver().await {
+                        // Nobody should wait for the delivery of the others.
+                        self.entries.lock().unwrap().take();
+                        return;
+                    }
+                }
+                None => added.await,
+            }
+        }
+    }
+}
+
+/// The messages that wait for an actor. They are dropped with this.
+pub struct Outbox {
+    queue: Arc<Queue>,
+    task: AbortOnDropHandle<()>,
+    dropped: u64,
+    logged: Option<Instant>,
+}
+
+impl Outbox {
+    pub fn new() -> Self {
+        let queue = Arc::new(Queue {
+            entries: Mutex::new(Some(VecDeque::new())),
+            added: Notify::new(),
+        });
+        Self {
+            task: AbortOnDropHandle::new(tokio::spawn(queue.clone().run())),
+            queue,
+            dropped: 0,
+            logged: None,
+        }
+    }
+
+    /// Whether the actor was still there at the last message.
+    pub fn is_open(&self) -> bool {
+        !self.task.is_finished()
+    }
+
+    /// Adds a message, if the actor is still there. This never waits.
+    pub fn push<M: BusMessage>(
+        &mut self,
+        message: M,
+        recipient: &Recipient<M>,
+        undelivered: Option<Undelivered>,
+    ) {
+        let mut queue = self.queue.entries.lock().unwrap();
+        let Some(entries) = queue.as_mut() else {
+            return;
+        };
+        let mut dropped = None;
+        match M::WAITING {
+            Waiting::Merge => {
+                let mut same = entries.iter_mut().filter_map(downcast::<M>);
+                if let Some(old) = same.find(|old| old.message.can_merge(&message)) {
+                    old.message.merge(message);
+                    return;
+                }
+            }
+            Waiting::Drop => {
+                let is_same = |entry| downcast::<M>(entry).is_some();
+                if entries.iter_mut().filter_map(downcast::<M>).count() >= MAX_PACKETS {
+                    let oldest = entries.iter_mut().position(is_same);
+                    dropped = oldest.and_then(|at| entries.remove(at));
+                }
+            }
+            Waiting::Block => {}
+        }
+        entries.push_back(Box::new(Entry {
+            message,
+            recipient: recipient.clone(),
+            undelivered,
+        }));
+        drop(queue);
+        self.queue.added.notify_one();
+
+        if dropped.is_some() {
+            self.dropped += 1;
+            if self.logged.is_none_or(|at| at.elapsed() >= LOG_INTERVAL) {
+                self.logged = Some(Instant::now());
+                tracing::warn!(
+                    actor = %recipient.id(),
+                    message = core::any::type_name::<M>(),
+                    dropped = self.dropped,
+                    "an actor gets more packets than it can handle, dropping the oldest"
+                );
+            }
+        }
+    }
+}

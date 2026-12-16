@@ -14,6 +14,7 @@ use crate::{
     Error,
     env::Env,
     multiderp::DerpTransportMap,
+    outbox::{BusMessage, Waiting},
     path_discoverer::{BestPathMap, BestPaths},
     peer_tracker::PeerState,
 };
@@ -141,9 +142,17 @@ pub struct SelfRouteUpdate {
     pub overlay_in_routes: Arc<ts_bart::Table<InboundRouteAction>>,
 }
 
+impl BusMessage for SelfRouteUpdate {
+    const WAITING: Waiting = Waiting::Merge;
+}
+
 #[derive(Clone)]
 pub struct PeerRouteUpdate {
     pub inner: Arc<PeerRoutesInner>,
+}
+
+impl BusMessage for PeerRouteUpdate {
+    const WAITING: Waiting = Waiting::Merge;
 }
 
 #[derive(Default)]

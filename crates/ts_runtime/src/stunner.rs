@@ -12,7 +12,13 @@ use ts_derp::IpUsage;
 use ts_netcheck::stun::TransactionId;
 use zerocopy::IntoBytes;
 
-use crate::{dataplane::IncomingStunMsg, direct::DirectActor, env::Env, kv};
+use crate::{
+    dataplane::IncomingStunMsg,
+    direct::DirectActor,
+    env::Env,
+    kv,
+    outbox::{BusMessage, Waiting},
+};
 
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("stunner");
 
@@ -69,6 +75,10 @@ impl Stunner {
 pub struct StunAddress {
     pub addr: SocketAddr,
     pub measured: Instant,
+}
+
+impl BusMessage for StunAddress {
+    const WAITING: Waiting = Waiting::Merge;
 }
 
 #[derive(Copy, Clone)]

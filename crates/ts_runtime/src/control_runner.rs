@@ -1,14 +1,16 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
 use std::{sync::Arc, time::Duration};
 
-use futures::StreamExt;
+use futures::{StreamExt, stream::BoxStream};
 use kameo::{
     actor::{ActorRef, Spawn},
+    error::SendError,
     message::{Context, StreamMessage},
     prelude::{Message, ReplySender},
     reply::DelegatedReply,
     supervision::RestartPolicy,
 };
+use tokio_util::task::AbortOnDropHandle;
 use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, RegistrationError, StateUpdate,
     client::{HttpConn, handle_ping, map_stream, send_map_request},
@@ -21,6 +23,7 @@ use crate::{
     direct,
     env::Env,
     kv,
+    outbox::{BusMessage, Waiting},
 };
 
 /// Pause before reconnecting when control was reached but a request failed.
@@ -40,6 +43,30 @@ pub struct ControlRunner {
 
     self_node: Option<Node>,
     pending_node_requests: Vec<PendingNodeRequest>,
+
+    /// The stream of updates from control, if we have asked for it.
+    updates: Option<Updates>,
+}
+
+/// The number of a stream of updates. It tells whether the end of a stream that is reported is that of
+/// the current one, as messages in the mailbox outlive a restart of the actor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UpdatesId(u64);
+
+type BoxedUpdates = BoxStream<'static, Arc<StateUpdate>>;
+type UpdateMessage = StreamMessage<Arc<StateUpdate>, (), UpdatesId>;
+
+/// An update says what has changed, so none may be skipped. Those who get them don't wait for the
+/// [`ControlRunner`]: they only write to the store and publish what can be merged.
+impl BusMessage for Arc<StateUpdate> {
+    const WAITING: Waiting = Waiting::Block;
+}
+
+/// Forwards the updates from control to the actor. This ends with the actor's state: if it went on
+/// after a restart, control would end one of the two streams, which would make us reconnect again.
+struct Updates {
+    id: UpdatesId,
+    _forwarder: AbortOnDropHandle<Result<BoxedUpdates, SendError<UpdateMessage>>>,
 }
 
 /// The response to [`AuthUrl`]: what the state of control server auth is.
@@ -210,6 +237,7 @@ impl kameo::Actor for ControlRunner {
             endpoints: Default::default(),
             self_node: None,
             pending_node_requests: Default::default(),
+            updates: None,
         })
     }
 }
@@ -478,7 +506,12 @@ impl Message<RegisterResult> for ControlRunner {
 
         let stream = map_stream(reader).map(Arc::new);
 
-        ctx.actor_ref().attach_stream(stream.boxed(), (), ());
+        let id = UpdatesId(rand::random());
+        let forwarder = ctx.actor_ref().attach_stream(stream.boxed(), (), id);
+        self.updates = Some(Updates {
+            id,
+            _forwarder: AbortOnDropHandle::new(forwarder),
+        });
     }
 }
 
@@ -488,14 +521,10 @@ enum PendingNodeRequest {
     SelfNode(ReplySender<Option<Node>>),
 }
 
-impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
+impl Message<UpdateMessage> for ControlRunner {
     type Reply = ();
 
-    async fn handle(
-        &mut self,
-        msg: StreamMessage<Arc<StateUpdate>, (), ()>,
-        ctx: &mut Context<Self, Self::Reply>,
-    ) {
+    async fn handle(&mut self, msg: UpdateMessage, ctx: &mut Context<Self, Self::Reply>) {
         let msg = match msg {
             StreamMessage::Started(_) => {
                 tracing::trace!("started listening to state updates");
@@ -504,7 +533,11 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
 
             StreamMessage::Next(msg) => msg,
 
-            StreamMessage::Finished(_) => {
+            StreamMessage::Finished(id) => {
+                if self.updates.as_ref().is_none_or(|updates| updates.id != id) {
+                    tracing::debug!("an earlier state update stream terminated");
+                    return;
+                }
                 tracing::error!("state update stream terminated, will reconnect");
                 ctx.stop();
                 return;
@@ -642,7 +675,126 @@ impl DialerActor {
 
 #[cfg(test)]
 mod tests {
+    use kameo::error::Infallible;
+    use ts_control::{Endpoint, EndpointType};
+    use ts_keys::NodeState;
+
     use super::*;
+    use crate::test_control::{Requests, TestControl};
+
+    /// The parent of the actors, which starts them again when they stop.
+    struct Node;
+
+    impl kameo::Actor for Node {
+        type Args = Params;
+        type Error = Infallible;
+
+        async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+            let env = params.env.clone();
+            DialerActor::supervise(&slf, env).spawn().await;
+            ControlRunner::supervise(&slf, params)
+                .restart_limit(u32::MAX, Duration::MAX)
+                .spawn()
+                .await;
+            Ok(Self)
+        }
+    }
+
+    /// A node that is connected to a control server. It stops when the reference to it is dropped.
+    async fn start() -> (ActorRef<Node>, Env, TestControl) {
+        let control = TestControl::start().await;
+        let env = Env::new(NodeState::generate());
+        let node = Node::spawn(Params {
+            config: ts_control::Config {
+                server_url: control.url.clone(),
+                ..Default::default()
+            },
+            auth_key: None,
+            env: env.clone(),
+        });
+        control.wait_for(|requests| requests.streams == 1).await;
+        (node, env, control)
+    }
+
+    /// Endpoints of this node that differ with the port.
+    fn endpoints(port: u16) -> direct::NewEndpoints {
+        direct::NewEndpoints(Arc::new([Endpoint {
+            endpoint: ([192, 0, 2, 1], port).into(),
+            ty: EndpointType::Local,
+        }]))
+    }
+
+    /// Puts another latency to a DERP region into the store, as [`DerpLatencyMeasurer`] does.
+    fn measured(env: &Env, latency: f64) {
+        let mut txn = env.kv_store().begin_transaction(derp_latency::KV_OWNER);
+        txn.DerpLatency
+            .insert(ts_derp::RegionId(1.try_into().unwrap()), latency);
+        txn.commit().unwrap();
+    }
+
+    /// The old connection must not live on, as control ends its stream in favor of the new one.
+    #[tokio::test]
+    async fn a_refused_update_takes_one_reconnect() {
+        let (_node, env, control) = start().await;
+
+        control.refuse_an_update();
+        env.publish(endpoints(1)).await.unwrap();
+        control.wait_for(|requests| requests.streams == 2).await;
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(control.requests().streams, 2);
+    }
+
+    #[tokio::test]
+    async fn reconnects_do_not_multiply_the_updates() {
+        let (_node, env, control) = start().await;
+        for streams in 2..=6 {
+            control.end_stream();
+            control
+                .wait_for(|requests| requests.streams == streams)
+                .await;
+        }
+
+        let Requests { updates, .. } = control.requests();
+        measured(&env, 0.1);
+        control
+            .wait_for(|requests| requests.updates > updates)
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(control.requests().updates, updates + 1);
+    }
+
+    /// The control runner both gets messages from the bus and publishes to it. When it has more to
+    /// do than fits into the queues, the two must not wait for each other.
+    #[tokio::test]
+    async fn the_bus_survives_a_slow_control_server() {
+        const CHANGES: u16 = 200;
+
+        let (_node, env, control) = start().await;
+        let Requests { updates, .. } = control.requests();
+
+        // While the first update waits for its answer, a netmap gets in line, and then more from the
+        // bus than the queues hold. It comes from several tasks, as many actors publish to the bus.
+        control.answer_updates(false);
+        env.publish(endpoints(1)).await.unwrap();
+        control
+            .wait_for(|requests| requests.updates == updates + 1)
+            .await;
+        control.send(&serde_json::json!({"KeepAlive": true}));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for port in 2..=CHANGES {
+            let env = env.clone();
+            tokio::spawn(async move { env.publish(endpoints(port)).await.unwrap() });
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // What waits is merged, so control hears of the last change, but not of each one.
+        control.answer_updates(true);
+        let last = env.publish(endpoints(CHANGES + 1));
+        let last = tokio::time::timeout(Duration::from_secs(10), last).await;
+        last.expect("the bus waits").unwrap();
+        control.wait_for_endpoint(CHANGES + 1).await;
+    }
 
     #[tokio::test]
     async fn map_requests_have_the_tags() {
@@ -661,6 +813,7 @@ mod tests {
             endpoints: vec![],
             self_node: None,
             pending_node_requests: vec![],
+            updates: None,
         };
 
         for stream in [false, true] {

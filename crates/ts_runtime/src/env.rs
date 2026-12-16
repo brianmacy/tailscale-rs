@@ -10,14 +10,17 @@ use kameo::{
 };
 use kameo_actors::scheduler::Scheduler;
 use smol_str::SmolStr;
+use tokio::sync::mpsc;
 use ts_kv_store::Owner;
 
 use crate::{
     Error, ErrorKind,
     error::ResultExt,
-    kv, registry,
+    kv,
+    outbox::{BusMessage, Waiting},
+    registry,
     registry::{ErasedWeakRef, Forward, Registry},
-    retained_bus::RetainedBus,
+    retained_bus::{Publish, RetainedBus},
 };
 
 #[derive(Clone)]
@@ -57,7 +60,7 @@ impl Env {
 
     pub async fn subscribe<M>(&self, slf: &ActorRef<impl Message<M>>) -> Result<(), Error>
     where
-        M: Clone + Send + 'static,
+        M: BusMessage,
     {
         self.bus
             .tell(crate::retained_bus::Register(slf.clone().recipient::<M>()))
@@ -67,27 +70,27 @@ impl Env {
         Ok(())
     }
 
-    pub async fn publish<M>(&self, msg: M) -> Result<(), Error>
-    where
-        M: Clone + Send + 'static,
-    {
-        self.bus
-            .tell(crate::retained_bus::Publish::retained(msg))
-            .await
-            .with_actor_info(&self.bus)?;
-
-        Ok(())
+    /// Sends a message to all actors that have [subscribed][Self::subscribe] to its type, and to those that
+    /// do so later.
+    ///
+    /// Its type decides whether it may be merged with another one or dropped if an actor is slow, see
+    /// [`BusMessage`].
+    pub async fn publish<M: BusMessage>(&self, msg: M) -> Result<(), Error> {
+        self.send(Publish::retained(msg)).await
     }
 
-    pub async fn publish_noretain<M>(&self, msg: M) -> Result<(), Error>
-    where
-        M: Clone + Send + 'static,
-    {
-        self.bus
-            .tell(crate::retained_bus::Publish::unretained(msg))
-            .await
-            .with_actor_info(&self.bus)?;
+    /// As [`Self::publish`], but only to the actors that have subscribed already.
+    pub async fn publish_noretain<M: BusMessage>(&self, msg: M) -> Result<(), Error> {
+        self.send(Publish::unretained(msg)).await
+    }
 
+    async fn send<M: BusMessage>(&self, mut publish: Publish<M>) -> Result<(), Error> {
+        let (undelivered, mut delivered) = mpsc::channel(1);
+        publish.undelivered = (M::WAITING == Waiting::Block).then_some(undelivered);
+        self.bus.tell(publish).await.with_actor_info(&self.bus)?;
+
+        // Nothing is ever sent: this ends when the last copy of `undelivered` is gone.
+        delivered.recv().await;
         Ok(())
     }
 

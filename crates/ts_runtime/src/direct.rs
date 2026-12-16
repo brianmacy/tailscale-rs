@@ -55,7 +55,13 @@ use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
 
 use crate::{
-    dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon, stunner::StunAddress, udp,
+    dataplane::DataplaneActor,
+    disco::SendDisco,
+    env::Env,
+    netmon,
+    outbox::{BusMessage, Waiting},
+    stunner::StunAddress,
+    udp,
 };
 
 /// The minimum time between rebinds, and between repairs for the same address. As in Go
@@ -100,6 +106,10 @@ pub struct DirectActor {
 
 #[derive(Clone, Debug)]
 pub struct NewEndpoints(pub Arc<[Endpoint]>);
+
+impl BusMessage for NewEndpoints {
+    const WAITING: Waiting = Waiting::Merge;
+}
 
 /// The task that passes received packets on to the actor.
 type Receiver =

@@ -21,7 +21,13 @@ use ts_bart::RoutingTable;
 use ts_control::{Node, UserId, UserProfile};
 use ts_transport::PeerId;
 
-use crate::{Error, env::Env, expiry::ExpiryManager, kv};
+use crate::{
+    Error,
+    env::Env,
+    expiry::ExpiryManager,
+    kv,
+    outbox::{BusMessage, Waiting},
+};
 
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
@@ -252,6 +258,18 @@ pub use msg_impl::*;
 pub(crate) struct PeerState {
     pub deletions: HashSet<PeerId>,
     pub upserts: HashSet<PeerId>,
+}
+
+impl BusMessage for Arc<PeerState> {
+    const WAITING: Waiting = Waiting::Merge;
+
+    fn merge(&mut self, newer: Self) {
+        let this = Arc::make_mut(self);
+        this.upserts.retain(|id| !newer.deletions.contains(id));
+        this.deletions.retain(|id| !newer.upserts.contains(id));
+        this.upserts.extend(&newer.upserts);
+        this.deletions.extend(&newer.deletions);
+    }
 }
 
 impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
