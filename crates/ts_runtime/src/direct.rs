@@ -12,8 +12,9 @@
 //! `CallMeMaybe` endpoints). It just aggregates the netmon and stun discovered addresses to
 //! (combining the netmon addresses with the local port) to make this report.
 //!
-//! If a send fails because the system has closed the socket or blocks the way to a peer, the actor
-//! opens a new one on the same port, see [`DirectActor::rebind`].
+//! If a send fails because the system has closed the socket, the actor opens it again, see
+//! [`DirectActor::rebind`]. If it only blocks the way to one address, that gets a socket of its own, see
+//! [`DirectActor::repair`].
 //!
 //! No disco concerns are directly handled by this actor; these are done in [`disco`][crate::disco]
 //! (incoming `CallMeMaybe` and `Ping`s from peers) and [`path_discoverer`][crate::path_discoverer]
@@ -23,8 +24,8 @@
 
 use std::{
     borrow::Borrow,
-    collections::HashMap,
-    io,
+    collections::{HashMap, HashSet},
+    future, io,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -40,7 +41,12 @@ use kameo::{
     error::SendError,
     message::{Context, Message, StreamMessage},
 };
-use tokio::{net::UdpSocket, task::JoinHandle, time::Instant};
+use kameo_actors::scheduler::SetInterval;
+use tokio::{
+    net::UdpSocket,
+    task::JoinHandle,
+    time::{Instant, MissedTickBehavior},
+};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
@@ -49,12 +55,21 @@ use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
 
 use crate::{
-    dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon, path_discoverer::BestPaths,
-    stunner::StunAddress,
+    dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon, stunner::StunAddress, udp,
 };
 
-/// The minimum time between rebinds. As in Go (`errRebindInterval`).
+/// The minimum time between rebinds, and between repairs for the same address. As in Go
+/// (`errRebindInterval`).
 const REBIND_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How many addresses can have a socket of their own.
+const MAX_REPAIRS: usize = 8;
+
+/// When the socket of an address is closed if we send nothing there.
+const REPAIR_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How often we look for such sockets.
+const REPAIR_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 pub struct DirectActor {
     transport_id: UnderlayTransportId,
@@ -63,8 +78,11 @@ pub struct DirectActor {
     sock6: Option<Socket>,
     /// When we last replaced a socket.
     rebound: Option<Instant>,
-    /// Whether any peer is reached directly.
-    has_direct_path: bool,
+    /// Addresses that the system has blocked for the sockets above.
+    repairs: HashMap<SocketAddr, Repair>,
+    /// Tells whether the system has closed a socket. A field because tests can't make it do so.
+    is_defunct: fn(&UdpSocket) -> bool,
+    network: Network,
 
     tx: Tx<FromUnderlay>,
 
@@ -98,8 +116,27 @@ impl Socket {
         Ok(Self { sock, receiver })
     }
 
+    /// Opens a socket for a single address on the port of this one.
+    fn connect(&self, addr: SocketAddr, actor: &ActorRef<DirectActor>) -> io::Result<Self> {
+        let sock = Arc::new(udp::connect_from(&self.sock, addr)?);
+        // If it fails, we go back to the shared socket. That has to outlive errors, this one doesn't.
+        let received = udp_rx(sock.clone()).take_while(|rx| future::ready(rx.0.is_ok()));
+        let receiver = actor.attach_stream(received.boxed(), (), ());
+        Ok(Self { sock, receiver })
+    }
+
     fn receive(sock: &Arc<UdpSocket>, actor: &ActorRef<DirectActor>) -> Receiver {
         actor.attach_stream(udp_rx(sock.clone()).boxed(), (), ())
+    }
+
+    /// Stops receiving. The system closes the socket once nobody has it any more.
+    async fn stop(&mut self) {
+        self.receiver.abort();
+        if let Err(error) = (&mut self.receiver).await
+            && !error.is_cancelled()
+        {
+            tracing::error!(%error, "receiving from the old udp socket");
+        }
     }
 
     /// Opens the socket again, if possible on the same port.
@@ -108,22 +145,42 @@ impl Socket {
         // In case that the port can't be had again.
         let spare = UdpSocket::bind((ip, 0)).await?;
 
-        // The old one has to be closed first. It is once nobody has it any more.
-        self.receiver.abort();
-        if let Err(error) = (&mut self.receiver).await
-            && !error.is_cancelled()
-        {
-            tracing::error!(%error, "receiving from the old udp socket");
-        }
+        // The old one has to be closed first.
+        self.stop().await;
         self.sock = Arc::new(spare);
 
-        match UdpSocket::bind((ip, port)).await {
+        match udp::bind_again(SocketAddr::new(ip, port)).await {
             Ok(sock) => self.sock = Arc::new(sock),
             Err(error) => tracing::warn!(port, %error, "the new udp socket needs another port"),
         }
         self.receiver = Self::receive(&self.sock, actor);
         Ok(())
     }
+}
+
+/// A socket for one address that the system blocks for the shared one.
+struct Repair {
+    /// None if it could not be opened.
+    socket: Option<Socket>,
+    opened: Instant,
+    /// When we last sent something to the address.
+    used: Instant,
+}
+
+impl Repair {
+    /// The socket, if it still receives.
+    fn socket(&self) -> Option<&UdpSocket> {
+        let socket = self.socket.as_ref()?;
+        (!socket.receiver.is_finished()).then_some(&*socket.sock)
+    }
+}
+
+/// What decides from which of our addresses a packet leaves.
+#[derive(Default, PartialEq, Eq)]
+struct Network {
+    addrs: HashSet<IpAddr>,
+    default_v4: Option<ts_netmon::InterfaceId>,
+    default_v6: Option<ts_netmon::InterfaceId>,
 }
 
 struct UdpRx(io::Result<HashMap<SocketAddr, Vec<PacketMut>>>);
@@ -146,12 +203,16 @@ impl DirectActor {
             .await
     }
 
-    fn sock(&self, ipv4: bool) -> Option<&UdpSocket> {
+    fn socket(&self, ipv4: bool) -> Option<&Socket> {
         if ipv4 {
-            Some(self.sock4.sock.as_ref())
+            Some(&self.sock4)
         } else {
-            self.sock6.as_ref().map(|sock6| sock6.sock.as_ref())
+            self.sock6.as_ref()
         }
+    }
+
+    fn sock(&self, ipv4: bool) -> Option<&UdpSocket> {
+        self.socket(ipv4).map(|socket| socket.sock.as_ref())
     }
 
     /// Sends a packet, if necessary from a new socket.
@@ -161,41 +222,116 @@ impl DirectActor {
         addr: SocketAddr,
         actor: &ActorRef<Self>,
     ) -> io::Result<()> {
-        let Some(sock) = self.sock(addr.is_ipv4()) else {
-            return Err(ErrorKind::AddrNotAvailable.into());
-        };
-        let error = match sock.send_to(buf, addr).await {
-            Ok(_) => return Ok(()),
+        let error = match self.try_send(buf, addr).await {
+            Ok(()) => return Ok(()),
             Err(error) => error,
         };
-        if !self.should_rebind(&error) {
+        if !matches!(
+            error.kind(),
+            ErrorKind::BrokenPipe | ErrorKind::NotConnected
+        ) {
+            return Err(error);
+        }
+        let Some(shared) = self.sock(addr.is_ipv4()) else {
+            return Err(error);
+        };
+
+        // macOS reports a closed pipe in two cases. It may have closed the socket during sleep. Or it blocks all
+        // incoming connections and has got a packet from that address before we sent one there.
+        let dead = (self.is_defunct)(shared);
+        let last = if dead {
+            self.rebound
+        } else {
+            self.repairs.get(&addr).map(|repair| repair.opened)
+        };
+        if last.is_some_and(|last| last.elapsed() < REBIND_INTERVAL) {
             return Err(error);
         }
 
-        tracing::info!(%addr, %error, "opening a new udp socket");
-        self.rebind(addr.is_ipv4(), actor).await?;
-        // At once, so that the system takes what the peer sends for an answer.
-        if let Some(sock) = self.sock(addr.is_ipv4()) {
-            sock.send_to(buf, addr).await?;
+        if dead {
+            tracing::info!(%addr, %error, "opening a new udp socket");
+            self.rebind(addr.is_ipv4(), actor).await?;
+        } else {
+            tracing::info!(%addr, %error, "opening a udp socket for a blocked address");
+            self.repair(addr, actor).await?;
         }
-        Ok(())
+        // At once, so that the system takes what the peer sends for an answer.
+        self.try_send(buf, addr).await
     }
 
-    /// Whether a new socket may help, and harms nobody.
+    /// Sends a packet from the address's own socket if it has one, otherwise from the shared one.
+    async fn try_send(&mut self, buf: &[u8], addr: SocketAddr) -> io::Result<()> {
+        if let Some(repair) = self.repairs.get_mut(&addr) {
+            repair.used = Instant::now();
+            if let Some(sock) = repair.socket() {
+                return match sock.send(buf).await {
+                    // About an earlier packet. The shared socket does not hear of that at all.
+                    Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                        sock.send(buf).await.map(|_| ())
+                    }
+                    result => result.map(|_| ()),
+                };
+            }
+        }
+        let Some(sock) = self.sock(addr.is_ipv4()) else {
+            return Err(ErrorKind::AddrNotAvailable.into());
+        };
+        sock.send_to(buf, addr).await.map(|_| ())
+    }
+
+    /// Opens a socket for a single address that macOS blocks for the shared one.
     ///
-    /// macOS reports a closed pipe in two cases. It may have closed the socket during sleep. Or it blocks
-    /// all incoming connections and has got a packet from that peer before we sent one. Then the socket
-    /// still works for other peers, so it stays as long as any of them is reached directly.
-    fn should_rebind(&self, error: &io::Error) -> bool {
-        let closed = matches!(
-            error.kind(),
-            ErrorKind::BrokenPipe | ErrorKind::NotConnected
+    /// It has the same port, so that the peer's firewall still knows it. Opening the shared one again would
+    /// also help, but then the same would happen to every other peer that sends before we do.
+    async fn repair(&mut self, addr: SocketAddr, actor: &ActorRef<Self>) -> io::Result<()> {
+        // Two sockets on the same port can't be connected to the same address.
+        self.close_repair(addr).await;
+        if self.repairs.len() >= MAX_REPAIRS
+            && let Some((&oldest, _)) = self.repairs.iter().min_by_key(|(_, repair)| repair.used)
+        {
+            self.close_repair(oldest).await;
+        }
+
+        let socket = match self.socket(addr.is_ipv4()) {
+            Some(shared) => shared.connect(addr, actor),
+            None => Err(ErrorKind::AddrNotAvailable.into()),
+        };
+        let now = Instant::now();
+        let (socket, result) = match socket {
+            Ok(socket) => (Some(socket), Ok(())),
+            Err(error) => (None, Err(error)),
+        };
+        self.repairs.insert(
+            addr,
+            Repair {
+                socket,
+                opened: now,
+                used: now,
+            },
         );
-        closed
-            && !self.has_direct_path
-            && self
-                .rebound
-                .is_none_or(|rebound| rebound.elapsed() >= REBIND_INTERVAL)
+        result
+    }
+
+    async fn close_repair(&mut self, addr: SocketAddr) {
+        if let Some(Repair {
+            socket: Some(mut socket),
+            ..
+        }) = self.repairs.remove(&addr)
+        {
+            socket.stop().await;
+        }
+    }
+
+    async fn close_repairs(&mut self, which: impl Fn(SocketAddr, &Repair) -> bool) {
+        let addrs: Vec<_> = self
+            .repairs
+            .iter()
+            .filter(|&(&addr, repair)| which(addr, repair))
+            .map(|(&addr, _)| addr)
+            .collect();
+        for addr in addrs {
+            self.close_repair(addr).await;
+        }
     }
 
     /// Opens a socket again, as the Go client does.
@@ -203,6 +339,8 @@ impl DirectActor {
     /// It keeps its port, so that peers and their firewalls still know it.
     async fn rebind(&mut self, ipv4: bool, actor: &ActorRef<Self>) -> io::Result<()> {
         self.rebound = Some(Instant::now());
+        // They have the port that the new one needs.
+        self.close_repairs(|addr, _| addr.is_ipv4() == ipv4).await;
         let (sock, ip, addrs): (_, IpAddr, _) = if ipv4 {
             let ip = Ipv4Addr::UNSPECIFIED.into();
             (Some(&mut self.sock4), ip, &mut self.addrs_v4)
@@ -253,7 +391,13 @@ impl kameo::Actor for DirectActor {
         env.subscribe::<StunAddress>(&slf).await?;
         env.subscribe::<Arc<netmon::State>>(&slf).await?;
         env.subscribe::<SendDisco>(&slf).await?;
-        env.subscribe::<BestPaths>(&slf).await?;
+
+        env.scheduler
+            .tell(
+                SetInterval::new(slf.downgrade(), REPAIR_CHECK_INTERVAL, CloseIdle)
+                    .set_missed_tick_behaviour(MissedTickBehavior::Skip),
+            )
+            .await?;
 
         env.register(None, &slf).await?;
 
@@ -262,7 +406,9 @@ impl kameo::Actor for DirectActor {
             sock4,
             sock6,
             rebound: None,
-            has_direct_path: false,
+            repairs: HashMap::new(),
+            is_defunct: udp::is_defunct,
+            network: Network::default(),
             env,
             stun_addr: None,
             addrs_v4: vec![],
@@ -307,6 +453,10 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
                     Ok((n, who)) => (n, who),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         break;
+                    }
+                    // A connected socket reports that nobody listens there. That may change.
+                    Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                        continue;
                     }
                     Err(e) => return Err(e),
                 };
@@ -370,6 +520,17 @@ impl Message<Arc<netmon::State>> for DirectActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: Arc<netmon::State>, _ctx: &mut Context<Self, Self::Reply>) {
+        let network = Network {
+            addrs: msg.up_addrs().map(|(_, addr)| addr.addr()).collect(),
+            default_v4: msg.default_route_interface_v4.clone(),
+            default_v6: msg.default_route_interface_v6.clone(),
+        };
+        if self.network != network {
+            self.network = network;
+            // A connected socket keeps the address from which it sends.
+            self.close_repairs(|_, _| true).await;
+        }
+
         self.addrs_v4.clear();
         self.addrs_v6.clear();
         self.reachable.clear();
@@ -446,11 +607,16 @@ impl Message<Arc<netmon::State>> for DirectActor {
     }
 }
 
-impl Message<BestPaths> for DirectActor {
+/// Closes the sockets of addresses to which we no longer send.
+#[derive(Clone, Copy)]
+struct CloseIdle;
+
+impl Message<CloseIdle> for DirectActor {
     type Reply = ();
 
-    async fn handle(&mut self, paths: BestPaths, _ctx: &mut Context<Self, Self::Reply>) {
-        self.has_direct_path = paths.0.values().any(|(_, ep)| ep.as_udp().is_some());
+    async fn handle(&mut self, _: CloseIdle, _: &mut Context<Self, Self::Reply>) {
+        self.close_repairs(|_, repair| repair.used.elapsed() >= REPAIR_TIMEOUT)
+            .await;
     }
 }
 
@@ -555,26 +721,40 @@ mod tests {
         os::fd::AsFd,
     };
 
+    use bytes::Bytes;
     use kameo::actor::Spawn;
     use tokio::sync::mpsc;
     use ts_keys::NodeState;
-    use ts_transport::PeerId;
 
     use super::*;
     use crate::dataplane::IncomingStunMsg;
 
-    /// Makes sends fail as if the system had closed the IPv4 socket.
-    struct Break;
+    /// Makes all sends from the IPv4 socket fail, as if the system had closed it, or only blocked the addresses.
+    struct Break {
+        defunct: bool,
+    }
 
     impl Message<Break> for DirectActor {
         type Reply = ();
 
-        async fn handle(&mut self, _: Break, _: &mut Context<Self, Self::Reply>) {
+        async fn handle(&mut self, msg: Break, _: &mut Context<Self, Self::Reply>) {
             let sock = &self.sock4.sock;
             // Only a connected socket can be shut down.
             sock.connect((Ipv4Addr::LOCALHOST, 9)).await.unwrap();
             let fd = sock.as_fd().try_clone_to_owned().unwrap();
             TcpStream::from(fd).shutdown(Shutdown::Write).unwrap();
+            self.is_defunct = if msg.defunct { |_| true } else { |_| false };
+        }
+    }
+
+    /// Returns a copy of the IPv4 socket, which keeps the port taken. A process that is being started has those.
+    struct Copy;
+
+    impl Message<Copy> for DirectActor {
+        type Reply = io::Result<std::net::UdpSocket>;
+
+        async fn handle(&mut self, _: Copy, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+            Ok(self.sock4.sock.as_fd().try_clone_to_owned()?.into())
         }
     }
 
@@ -609,66 +789,336 @@ mod tests {
             Self {
                 direct,
                 received,
-                peer: UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap(),
+                peer: local_peer().await,
             }
         }
 
         /// Sends a message to the peer and returns the port from which it arrived, if it did.
         async fn send(&self) -> Option<u16> {
-            let ep = DynEndpoint::udp(self.peer.local_addr().unwrap());
-            let buf = bytes::Bytes::from_static(b"ping");
-            self.direct.ask(SendDisco { ep, buf }).await.unwrap();
+            self.send_to(&self.peer).await
+        }
 
-            let mut buf = [0; 8];
-            let arrival = self.peer.recv_from(&mut buf);
-            let (len, from) = tokio::time::timeout(Duration::from_millis(200), arrival)
-                .await
-                .ok()?
-                .unwrap();
-            assert_eq!(&buf[..len], b"ping");
+        async fn send_to(&self, peer: &UdpSocket) -> Option<u16> {
+            let ep = DynEndpoint::udp(peer.local_addr().unwrap());
+            let buf = Bytes::from_static(b"ping");
+            self.direct.ask(SendDisco { ep, buf }).await.unwrap();
+            let (msg, from) = receive(peer).await?;
+            assert_eq!(msg, b"ping");
             Some(from.port())
         }
 
-        async fn publish_path(&self, ep: Option<DynEndpoint>) {
-            let paths = ep.map(|ep| (PeerId(1), (UnderlayTransportId(1), ep)));
-            let paths = BestPaths(Arc::new(paths.into_iter().collect()));
-            self.direct.ask(paths).await.unwrap();
+        /// Whether a message from the peer arrives.
+        async fn receives_from(&mut self, peer: &UdpSocket, to: SocketAddr) -> bool {
+            // The dataplane passes on STUN messages without asking who sent them.
+            let (_, msg) = ts_netcheck::stun::new_txn();
+            peer.send_to(&msg, to).await.unwrap();
+            let received = tokio::time::timeout(WAIT, self.received.recv());
+            received.await.is_ok_and(|msg| msg.is_some())
         }
     }
 
+    const WAIT: Duration = Duration::from_millis(300);
+
+    async fn local_peer() -> UdpSocket {
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
+    }
+
+    async fn receive(sock: &UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
+        let mut buf = [0; 64];
+        let arrival = tokio::time::timeout(WAIT, sock.recv_from(&mut buf));
+        let (len, from) = arrival.await.ok()?.unwrap();
+        Some((buf[..len].to_vec(), from))
+    }
+
     #[tokio::test]
-    async fn a_broken_socket_is_replaced() {
+    async fn a_closed_socket_is_replaced() {
         let mut setup = Setup::new().await;
         let port = setup.send().await.unwrap();
 
-        setup.direct.ask(Break).await.unwrap();
+        setup.direct.ask(Break { defunct: true }).await.unwrap();
         // The message itself arrives too, and from the same port.
         assert_eq!(setup.send().await, Some(port));
 
         // Answers are received.
-        let (_, answer) = ts_netcheck::stun::new_txn();
-        setup
-            .peer
-            .send_to(&answer, (Ipv4Addr::LOCALHOST, port))
-            .await
-            .unwrap();
-        let received = tokio::time::timeout(Duration::from_secs(5), setup.received.recv());
-        assert!(received.await.unwrap().is_some());
+        let peer = local_peer().await;
+        let to = (Ipv4Addr::LOCALHOST, port).into();
+        assert!(setup.receives_from(&peer, to).await);
 
         // Not again and again, in case that it does not help.
-        setup.direct.ask(Break).await.unwrap();
+        setup.direct.ask(Break { defunct: true }).await.unwrap();
         assert_eq!(setup.send().await, None);
     }
 
     #[tokio::test]
-    async fn a_socket_with_a_direct_path_stays() {
+    async fn the_port_is_kept_though_it_is_taken_for_a_moment() {
         let setup = Setup::new().await;
-        let peer = DynEndpoint::udp((Ipv4Addr::new(192, 0, 2, 1), 1).into());
-        setup.publish_path(Some(peer)).await;
-        setup.direct.ask(Break).await.unwrap();
-        assert_eq!(setup.send().await, None);
+        let port = setup.send().await.unwrap();
+        let copy = setup.direct.ask(Copy).await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(copy);
+        });
 
-        setup.publish_path(None).await;
-        assert!(setup.send().await.is_some());
+        setup.direct.ask(Break { defunct: true }).await.unwrap();
+        assert_eq!(setup.send().await, Some(port));
+    }
+
+    #[cfg(target_os = "macos")]
+    mod macos {
+        use std::process::Command;
+
+        use ts_netmon::Netmon as _;
+
+        use super::*;
+        use crate::netmon;
+
+        /// The addresses that have a socket of their own.
+        struct Repaired;
+
+        impl Message<Repaired> for DirectActor {
+            type Reply = Vec<SocketAddr>;
+
+            async fn handle(
+                &mut self,
+                _: Repaired,
+                _: &mut Context<Self, Self::Reply>,
+            ) -> Self::Reply {
+                let open = |repair: &Repair| repair.socket().is_some();
+                let repaired = self.repairs.iter().filter(|(_, repair)| open(repair));
+                repaired.map(|(&addr, _)| addr).collect()
+            }
+        }
+
+        fn addr(sock: &UdpSocket) -> SocketAddr {
+            sock.local_addr().unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_blocked_address_gets_its_own_socket() {
+            let mut setup = Setup::new().await;
+            let port = setup.send().await.unwrap();
+            setup.direct.ask(Break { defunct: false }).await.unwrap();
+
+            // Each one at once, and from the port that everybody knows.
+            let other = local_peer().await;
+            assert_eq!(setup.send().await, Some(port));
+            assert_eq!(setup.send_to(&other).await, Some(port));
+            let mut repaired = setup.direct.ask(Repaired).await.unwrap();
+            repaired.sort();
+            let mut expected = [addr(&setup.peer), addr(&other)];
+            expected.sort();
+            assert_eq!(repaired, expected);
+
+            let to = (Ipv4Addr::LOCALHOST, port).into();
+            assert!(setup.receives_from(&other, to).await);
+
+            // It stays in use.
+            assert_eq!(setup.send_to(&other).await, Some(port));
+            assert_eq!(setup.direct.ask(Repaired).await.unwrap().len(), 2);
+        }
+
+        #[tokio::test]
+        async fn a_peer_that_stopped_listening_can_come_back() {
+            let setup = Setup::new().await;
+            let port = setup.send().await.unwrap();
+            setup.direct.ask(Break { defunct: false }).await.unwrap();
+            let peer = local_peer().await;
+            let peer_addr = addr(&peer);
+            assert_eq!(setup.send_to(&peer).await, Some(port));
+
+            drop(peer);
+            for _ in 0..5 {
+                let ep = DynEndpoint::udp(peer_addr);
+                let buf = Bytes::from_static(b"lost");
+                setup.direct.ask(SendDisco { ep, buf }).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let peer = UdpSocket::bind(peer_addr).await.unwrap();
+            assert_eq!(setup.send_to(&peer).await, Some(port));
+        }
+
+        #[tokio::test]
+        async fn only_some_addresses_get_a_socket() {
+            let setup = Setup::new().await;
+            setup.direct.ask(Break { defunct: false }).await.unwrap();
+            let mut peers = vec![];
+            for _ in 0..=MAX_REPAIRS {
+                let peer = local_peer().await;
+                assert!(setup.send_to(&peer).await.is_some());
+                peers.push(peer);
+            }
+
+            // The one that was unused for longest had to go.
+            let repaired = setup.direct.ask(Repaired).await.unwrap();
+            assert_eq!(repaired.len(), MAX_REPAIRS);
+            assert!(!repaired.contains(&addr(&peers[0])));
+        }
+
+        #[tokio::test]
+        async fn unused_sockets_are_closed() {
+            let setup = Setup::new().await;
+            setup.direct.ask(Break { defunct: false }).await.unwrap();
+            let other = local_peer().await;
+            assert!(setup.send().await.is_some());
+            assert!(setup.send_to(&other).await.is_some());
+
+            tokio::time::pause();
+            tokio::time::advance(REPAIR_TIMEOUT / 2).await;
+            let ep = DynEndpoint::udp(addr(&other));
+            let buf = Bytes::from_static(b"ping");
+            setup.direct.ask(SendDisco { ep, buf }).await.unwrap();
+            setup.direct.ask(CloseIdle).await.unwrap();
+            assert_eq!(setup.direct.ask(Repaired).await.unwrap().len(), 2);
+
+            tokio::time::advance(REPAIR_TIMEOUT / 2).await;
+            setup.direct.ask(CloseIdle).await.unwrap();
+            assert_eq!(setup.direct.ask(Repaired).await.unwrap(), [addr(&other)]);
+        }
+
+        #[tokio::test]
+        async fn a_change_of_network_closes_them() {
+            let setup = Setup::new().await;
+            let ty = ts_netmon::platform_mon().unwrap().ty();
+            let mut state = netmon::State {
+                id: netmon::Id {
+                    ty: ty.clone(),
+                    id: 0,
+                },
+                interfaces: Default::default(),
+                routes: Default::default(),
+                addrs: Default::default(),
+                default_route_interface_v4: None,
+                default_route_interface_v6: None,
+            };
+            setup.direct.ask(Arc::new(state.clone())).await.unwrap();
+            setup.direct.ask(Break { defunct: false }).await.unwrap();
+            assert!(setup.send().await.is_some());
+
+            // The same network again.
+            setup.direct.ask(Arc::new(state.clone())).await.unwrap();
+            assert_eq!(setup.direct.ask(Repaired).await.unwrap().len(), 1);
+
+            state.default_route_interface_v4 = Some(ts_netmon::InterfaceId::new(ty, 1));
+            setup.direct.ask(Arc::new(state)).await.unwrap();
+            assert!(setup.direct.ask(Repaired).await.unwrap().is_empty());
+        }
+
+        /// Opens a socket for the address, as if it were blocked.
+        struct RepairNow(SocketAddr);
+
+        impl Message<RepairNow> for DirectActor {
+            type Reply = io::Result<()>;
+
+            async fn handle(
+                &mut self,
+                msg: RepairNow,
+                ctx: &mut Context<Self, Self::Reply>,
+            ) -> Self::Reply {
+                self.repair(msg.0, ctx.actor_ref()).await
+            }
+        }
+
+        #[tokio::test]
+        async fn the_port_stays_ours() {
+            let mut setup = Setup::new().await;
+            let port = setup.send().await.unwrap();
+            setup
+                .direct
+                .ask(RepairNow(addr(&setup.peer)))
+                .await
+                .unwrap();
+
+            let sock =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+            sock.set_reuse_port(true).unwrap();
+            let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+            let error = sock.bind(&any.into()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::AddrInUse);
+
+            // The shared socket still gets everything from others, and is the one that sends to them.
+            let other = local_peer().await;
+            assert!(
+                setup
+                    .receives_from(&other, (Ipv4Addr::LOCALHOST, port).into())
+                    .await
+            );
+            assert_eq!(setup.send_to(&other).await, Some(port));
+            assert_eq!(
+                setup.direct.ask(Repaired).await.unwrap(),
+                [addr(&setup.peer)]
+            );
+        }
+
+        #[tokio::test]
+        async fn it_works_over_ipv6() {
+            let mut setup = Setup::new().await;
+            let peer = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+            let port = setup.send_to(&peer).await.unwrap();
+            setup.direct.ask(RepairNow(addr(&peer))).await.unwrap();
+
+            assert_eq!(setup.send_to(&peer).await, Some(port));
+            assert!(
+                setup
+                    .receives_from(&peer, (Ipv6Addr::LOCALHOST, port).into())
+                    .await
+            );
+            assert_eq!(setup.direct.ask(Repaired).await.unwrap(), [addr(&peer)]);
+        }
+
+        /// The Mac's address in its network, if macOS blocks all incoming connections. That applies between
+        /// two sockets with this address too, but not between ones with 127.0.0.1.
+        async fn blocking_address() -> Option<IpAddr> {
+            let firewall = "/usr/libexec/ApplicationFirewall/socketfilterfw";
+            let state = Command::new(firewall).arg("--getblockall").output().ok()?;
+            if !String::from_utf8_lossy(&state.stdout).contains("is blocking all") {
+                return None;
+            }
+            let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
+            // Only looks up the route.
+            sock.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).await.ok()?;
+            Some(addr(&sock).ip())
+        }
+
+        /// The real thing, on Macs whose firewall is set to block all.
+        #[tokio::test]
+        async fn the_firewall_blocks_one_peer_and_the_others_stay() {
+            let Some(ip) = blocking_address().await else {
+                eprintln!("skipped: macOS does not block all incoming connections here");
+                return;
+            };
+            let mut setup = Setup::new().await;
+            let port = setup.send().await.unwrap();
+            let us = SocketAddr::new(ip, port);
+            let (other, peer) = (
+                UdpSocket::bind((ip, 0)).await.unwrap(),
+                UdpSocket::bind((ip, 0)).await.unwrap(),
+            );
+
+            // We send to the one first. Its own socket is blocked then, so it needs a new one.
+            assert_eq!(setup.send_to(&other).await, None);
+            let other_addr = addr(&other);
+            drop(other);
+            let other = UdpSocket::bind(other_addr).await.unwrap();
+            assert!(setup.receives_from(&other, us).await);
+            assert_eq!(setup.send_to(&other).await, Some(port));
+
+            // The peer sends first, and is blocked. So our first message needs a new socket, and opens the way
+            // in both directions. On a busy Mac, the first ones can get lost without an error instead.
+            let mut rounds = 0..10;
+            let from = loop {
+                assert!(rounds.next().is_some(), "still blocked");
+                assert!(!setup.receives_from(&peer, us).await);
+                if let Some(from) = setup.send_to(&peer).await {
+                    break from;
+                }
+            };
+            assert_eq!(from, port);
+            assert_eq!(setup.direct.ask(Repaired).await.unwrap(), [addr(&peer)]);
+            assert!(setup.receives_from(&peer, us).await);
+
+            // The other one has not noticed.
+            assert!(setup.receives_from(&other, us).await);
+            assert_eq!(setup.send_to(&other).await, Some(port));
+        }
     }
 }

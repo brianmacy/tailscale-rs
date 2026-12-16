@@ -37,6 +37,7 @@ mod stunner;
 mod task;
 #[cfg(test)]
 mod test_util;
+mod udp;
 
 pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};
