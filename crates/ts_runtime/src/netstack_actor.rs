@@ -51,7 +51,10 @@ impl kameo::Actor for NetstackActor {
 
         Task::spawn_link(&slf, async move {
             while let Some(buf) = netstack_down_rx.recv_async().await {
-                if netstack_up.send((id, vec![buf.to_vec().into()])).is_err() {
+                if netstack_up
+                    .send_or_drop((id, vec![buf.to_vec().into()]))
+                    .is_err()
+                {
                     break;
                 }
             }

@@ -85,6 +85,11 @@ Put changes for the upcoming release here!
   limit. States are merged, so that an actor may skip older ones, and of more than 256 waiting disco or
   STUN packets the oldest are dropped, which the log says. Each message type has to say which of these
   applies, see `BusMessage`.
+- Security (ts_runtime, ts_dataplane, ts_netstack_smoltcp): packets that come faster than they are
+  handled no longer take more and more memory, nor keep everything else from running. Before, anyone who
+  could reach the UDP port could do that with any packets. The queues between the sockets, the data
+  plane and the network stack now have limits, and the log says when packets are dropped. **Breaking**
+  (Rust API): `ts_dataplane::async_tokio::{Tx, Rx}` are types of their own.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

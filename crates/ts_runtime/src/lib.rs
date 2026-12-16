@@ -22,6 +22,8 @@ mod disco;
 mod env;
 mod error;
 mod expiry;
+#[cfg(test)]
+mod flood_test;
 mod kv;
 mod multiderp;
 mod netmon;

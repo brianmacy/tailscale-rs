@@ -47,15 +47,14 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, MissedTickBehavior},
 };
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
-use ts_dataplane::async_tokio::{FromUnderlay, ToUnderlay, Tx};
+use ts_dataplane::async_tokio::{FromUnderlay, Space, ToUnderlay, Tx};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
 
 use crate::{
-    dataplane::DataplaneActor,
+    dataplane::{self, DataplaneActor},
     disco::SendDisco,
     env::Env,
     netmon,
@@ -73,6 +72,12 @@ const MAX_REPAIRS: usize = 8;
 
 /// When the socket of an address is closed if we send nothing there.
 const REPAIR_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many packets are read at once. As in wireguard-go (`IdealBatchSize`).
+const MAX_BATCH: usize = 128;
+
+/// No more packets are added to a batch of this many bytes.
+const MAX_BATCH_BYTES: usize = 128 << 10;
 
 /// How often we look for such sockets.
 const REPAIR_CHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -213,7 +218,7 @@ struct Network {
 }
 
 struct UdpRx(io::Result<HashMap<SocketAddr, Vec<PacketMut>>>);
-struct UdpTx(ToUnderlay);
+struct UdpTx((ToUnderlay, Space));
 
 impl DirectActor {
     async fn publish_endpoints(&self) -> Result<(), crate::Error> {
@@ -418,7 +423,7 @@ impl kameo::Actor for DirectActor {
             tracing::debug!("could not bind ipv6 direct");
         }
 
-        slf.attach_stream(UnboundedReceiverStream::new(rx).map(UdpTx), (), ());
+        slf.attach_stream(dataplane::stream(rx).map(UdpTx).boxed(), (), ());
 
         env.subscribe::<StunAddress>(&slf).await?;
         env.subscribe::<Arc<netmon::State>>(&slf).await?;
@@ -490,12 +495,14 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
         let mut v = vec![];
 
         // Batch receive: wait until any packets are available from the socket, then try
-        // to read as many as possible until we exhaust the underlying buffer and see a wouldblock.
+        // to read as many as possible until we exhaust the underlying buffer and see a wouldblock. It needs
+        // a limit, as packets can come faster than they are read.
         {
             let sock = sock.borrow();
             sock.readable().await?;
 
-            loop {
+            let mut bytes = 0;
+            while v.len() < MAX_BATCH && bytes < MAX_BATCH_BYTES {
                 let (n, who) = match sock.try_recv_from(&mut buf) {
                     Ok((n, who)) => (n, who),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -508,6 +515,7 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
                     Err(e) => return Err(e),
                 };
 
+                bytes += n;
                 v.push((who, PacketMut::from(&buf[..n])));
             }
         };
@@ -684,7 +692,7 @@ impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
         msg: StreamMessage<UdpTx, (), ()>,
         ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let (ep_info, pkts) = match msg {
+        let ((ep_info, pkts), _space) = match msg {
             StreamMessage::Next(msg) => msg.0,
             StreamMessage::Finished(_) => {
                 tracing::warn!("udp tx stream shut down, closing");
@@ -745,8 +753,10 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                 for (ep, pkts) in mp {
                     tracing::trace!(who = %ep, n_pkts = pkts.len(), "udp rx batch (by sender)");
 
+                    // If the dataplane is busy, the system keeps or drops what comes meanwhile.
                     self.tx
                         .send((self.transport_id, DynEndpoint::udp(ep), pkts))
+                        .await
                         .unwrap();
                 }
             }
@@ -879,6 +889,23 @@ mod tests {
         let arrival = tokio::time::timeout(WAIT, sock.recv_from(&mut buf));
         let (len, from) = arrival.await.ok()?.unwrap();
         Some((buf[..len].to_vec(), from))
+    }
+
+    /// Otherwise it would never end while packets come faster than they are read.
+    #[tokio::test]
+    async fn a_batch_has_a_limit() {
+        for (size, packets) in [(10, MAX_BATCH), (9000, MAX_BATCH_BYTES.div_ceil(9000))] {
+            let (sock, peer) = (Arc::new(local_peer().await), local_peer().await);
+            let mut received = udp_rx(sock.clone()).boxed();
+            // As many as the system has space for.
+            for _ in 0..2 * packets {
+                peer.send_to(&vec![0; size], sock.local_addr().unwrap())
+                    .await
+                    .unwrap();
+            }
+            let batch = received.next().await.unwrap().0.unwrap();
+            assert_eq!(batch.values().map(Vec::len).sum::<usize>(), packets);
+        }
     }
 
     #[tokio::test]

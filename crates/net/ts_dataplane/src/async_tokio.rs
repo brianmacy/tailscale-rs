@@ -1,4 +1,9 @@
 //! The packet processing dataplane, as a tokio task.
+//!
+//! What waits for it or comes from it has a limit, as others decide how many packets they send us. Those who
+//! pass packets from the underlay to it should [wait][Tx::send] when it is busy, so that the system or the
+//! DERP server drops packets, which is cheaper. The dataplane itself never waits for those who receive from
+//! it, as they may wait for it: what they have no space for is dropped.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -7,12 +12,20 @@ use std::{
     sync::{Arc, atomic::AtomicU32},
 };
 
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, watch};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;
 
-use crate::{InboundResult, OutboundResult, underlay_router};
+pub use crate::queue::{Rx, Space, Tx};
+use crate::{InboundResult, OutboundResult, queue, underlay_router};
+
+/// How many bytes of packets can wait in each queue with traffic. For comparison, 1024 packets can wait in
+/// those of wireguard-go.
+const TRAFFIC_LIMIT: u32 = 4 << 20;
+
+/// The same for disco and STUN packets. These are small, and nobody needs an answer that comes late.
+const CONTROL_LIMIT: u32 = 256 << 10;
 
 // NOTE(npry): this used to have unique types for each queue, but the names got confusing due to
 // having to think about the cartesian product of PacketType x QueueDirection x Network
@@ -41,12 +54,6 @@ pub type StunBatch = (UnderlayTransportId, DynEndpoint, Vec<PacketMut>);
 /// Hashset where membership indicates that a peer has had activity recently and we should run
 /// path discovery.
 pub type ActivePeers = Arc<HashSet<PeerId>>;
-
-/// Shorthand for a sender channel.
-pub type Tx<T> = mpsc::UnboundedSender<T>;
-
-/// Shorthand for a receiver channel.
-pub type Rx<T> = mpsc::UnboundedReceiver<T>;
 
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
@@ -107,11 +114,11 @@ impl DataPlane {
         Rx<StunBatch>,
         watch::Receiver<ActivePeers>,
     ) {
-        let (overlay_up, overlay_down) = mpsc::unbounded_channel();
-        let (underlay_down, underlay_up) = mpsc::unbounded_channel();
+        let (overlay_up, overlay_down) = queue::channel("from overlay", TRAFFIC_LIMIT);
+        let (underlay_down, underlay_up) = queue::channel("from underlay", TRAFFIC_LIMIT);
 
-        let (disco_tx, disco_rx) = mpsc::unbounded_channel();
-        let (stun_tx, stun_rx) = mpsc::unbounded_channel();
+        let (disco_tx, disco_rx) = queue::channel("disco", CONTROL_LIMIT);
+        let (stun_tx, stun_rx) = queue::channel("stun", CONTROL_LIMIT);
         let (peer_tx, peer_rx) = watch::channel(Default::default());
 
         let sync = crate::DataPlane::new(my_key);
@@ -155,7 +162,7 @@ impl DataPlane {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .into();
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = queue::channel("to underlay", TRAFFIC_LIMIT);
 
         {
             let mut rest = self.core_state.lock().await;
@@ -179,7 +186,7 @@ impl DataPlane {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .into();
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = queue::channel("to overlay", TRAFFIC_LIMIT);
 
         {
             let mut rest = self.core_state.lock().await;
@@ -206,7 +213,7 @@ impl DataPlane {
             return false;
         };
 
-        transport.send((ep, buf)).is_ok()
+        transport.send_or_drop((ep, buf)).is_ok()
     }
 
     /// Run the data plane forever, moving packets from the input queues to output queues.
@@ -314,13 +321,14 @@ impl DataPlane {
                 if !disco.is_empty()
                     && core
                         .disco_out
-                        .send((underlay_id, ep.clone(), disco))
+                        .send_or_drop((underlay_id, ep.clone(), disco))
                         .is_err()
                 {
                     tracing::warn!("disco packets dropped: no receiver");
                 }
 
-                if !stun.is_empty() && core.stun_out.send((underlay_id, ep, stun)).is_err() {
+                if !stun.is_empty() && core.stun_out.send_or_drop((underlay_id, ep, stun)).is_err()
+                {
                     tracing::warn!("stun packets dropped: no receiver");
                 }
 
@@ -382,7 +390,9 @@ async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, 
     for (id, packets) in packets {
         if let Some(queue) = slf.overlay_transports.get(&id) {
             tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
-            queue.send(packets).unwrap();
+            if queue.send_or_drop(packets).is_err() {
+                tracing::debug!(overlay_id = ?id, "overlay transport is gone, packets dropped");
+            }
         }
     }
 }
@@ -391,8 +401,10 @@ async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::
     for ((tid, endpoint), packets) in packets {
         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
 
-        if let Some(queue) = slf.underlay_transports.get(&tid) {
-            queue.send((endpoint, packets)).unwrap();
+        if let Some(queue) = slf.underlay_transports.get(&tid)
+            && queue.send_or_drop((endpoint, packets)).is_err()
+        {
+            tracing::debug!(underlay_id = ?tid, "underlay transport is gone, packets dropped");
         }
     }
 }
