@@ -40,6 +40,8 @@ mod path_discoverer;
 pub mod peer_tracker;
 mod port_mapper;
 mod registry;
+#[cfg(test)]
+mod restart_test;
 mod retained_bus;
 mod route_updater;
 mod src_filter;

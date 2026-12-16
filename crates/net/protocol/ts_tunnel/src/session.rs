@@ -404,6 +404,11 @@ impl Session {
         }
     }
 
+    /// Reports whether there is a session, be it expired.
+    pub fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
     /// Activate the session with the given keys.
     pub fn activate(
         &mut self,

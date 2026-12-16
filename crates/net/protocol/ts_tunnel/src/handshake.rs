@@ -206,6 +206,8 @@ pub struct Handshake {
     cookie_sender: MACSender,
     last_seen_timestamp: Option<TAI64N>,
     state: State,
+    /// When we last sent an initiation or a response.
+    last_sent: Option<Instant>,
 }
 
 /// Error returned from [`Handshake::timeout`].
@@ -228,12 +230,21 @@ impl Handshake {
             cookie_sender,
             last_seen_timestamp: None,
             state: State::None,
+            last_sent: None,
         }
     }
 
     /// Report whether a handshake is currently in flight.
     pub fn is_active(&self) -> bool {
         !matches!(self.state, State::None)
+    }
+
+    /// Report whether [`Handshake::initiate`] makes sense to replace a session that may be dead.
+    ///
+    /// It doesn't while an initiation is repeated anyway, nor shortly after the last handshake message.
+    pub fn can_restart(&self, now: Instant) -> bool {
+        let waits = |sent| now < sent + HANDSHAKE_RETRY_TIMEOUT;
+        !matches!(self.state, State::Initiated(_)) && !self.last_sent.is_some_and(waits)
     }
 
     /// Abandon any in-flight handshake, returning to the idle state.
@@ -347,6 +358,7 @@ impl Handshake {
         let tr = TimeRange::new_around(now + HANDSHAKE_RETRY_TIMEOUT, Duration::from_millis(500));
         let timeout = endpoint.scheduler.add(tr, Event::HandshakeTimeout(peer.id));
 
+        self.last_sent = Some(now);
         self.state = State::Initiated(SentHandshake {
             responder_to_initiator_handle: session_handle,
             noise,
@@ -484,6 +496,7 @@ impl Handshake {
         // We may also be able to resolve this race with a 4th handshake state wherein we are
         // simultaneously initiator and responder, and temporarily exist in quantum superposition
         // until confirmation packets collapse the state again.
+        self.last_sent = Some(now);
         self.state = State::Responded(session);
         Some(pkt)
     }

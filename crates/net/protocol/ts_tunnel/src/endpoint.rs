@@ -9,7 +9,7 @@ use zerocopy::{IntoBytes, TryFromBytes};
 
 use crate::{
     config::{PeerConfig, PeerId},
-    handshake::{Handshake, ReceivedHandshake, TimeoutError},
+    handshake::{HANDSHAKE_RETRY_TIMEOUT, Handshake, ReceivedHandshake, TimeoutError},
     ids::IdMap,
     load::{LoadDetector, RateLimiter, Source},
     macs::MACReceiver,
@@ -25,6 +25,11 @@ use crate::{
 /// See: WireGuard spec, section 6.5
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// If nothing at all comes back for this long after an endpoint has sent data, not even a keepalive,
+/// the peer no longer has the session, and the endpoint must start a new handshake.
+/// See: WireGuard spec, section 6.2
+const NO_ANSWER_TIMEOUT: Duration = KEEPALIVE_TIMEOUT.saturating_add(HANDSHAKE_RETRY_TIMEOUT);
+
 struct Peer {
     config: PeerConfig,
     session: Session,
@@ -32,6 +37,9 @@ struct Peer {
     queue: Queue,
     keepalive: Option<Handle<Event>>,
     send_another_keepalive: bool,
+    /// Runs since the first data that we have sent after the peer's last packet.
+    no_answer: Option<Handle<Event>>,
+    handshake_on_next_send: bool,
 }
 
 impl From<PeerConfig> for Peer {
@@ -45,6 +53,8 @@ impl From<PeerConfig> for Peer {
             keepalive: None,
             queue: Default::default(),
             send_another_keepalive: false,
+            no_answer: None,
+            handshake_on_next_send: false,
         }
     }
 }
@@ -59,6 +69,17 @@ impl Peer {
         self.keepalive = Some(scheduler.add(tr, Event::MaybeSendKeepalive(self.config.id)));
     }
 
+    /// Note that data was sent, which the peer has to answer, at least with a keepalive.
+    fn data_sent(&mut self, scheduler: &mut Scheduler<Event>, now: Instant) {
+        if self.no_answer.is_none() {
+            let tr = TimeRange::new(
+                now + NO_ANSWER_TIMEOUT,
+                now + NO_ANSWER_TIMEOUT + Duration::from_millis(500),
+            );
+            self.no_answer = Some(scheduler.add(tr, Event::NoAnswer(self.config.id)));
+        }
+    }
+
     // TODO: consider replacing outparam with plain SendResult that supports merging.
     fn send(
         &mut self,
@@ -68,11 +89,18 @@ impl Peer {
         out: &mut SendResult,
     ) {
         self.check_invariants(now);
+        let has_data = !packets.is_empty();
 
         match self.session.send(&mut packets, now) {
             Ok(_) => {
                 tracing::trace!("enqueueing packets to peer");
                 out.queue_to_peer(self.config.id, packets);
+                if has_data {
+                    self.data_sent(&mut endpoint.scheduler, now);
+                    if self.handshake_on_next_send {
+                        self.restart_handshake(endpoint, now, out);
+                    }
+                }
             }
             Err(_) => {
                 self.queue.append(packets);
@@ -142,6 +170,7 @@ impl Peer {
             return;
         };
 
+        self.no_answer = None;
         self.session
             .activate(endpoint, self.config.id, session, now);
         let mut packets = self.queue.drain();
@@ -149,6 +178,8 @@ impl Peer {
             // Initiator must transmit one packet to confirm session. If there are none queued,
             // send a keepalive.
             packets.push(PacketMut::new(0));
+        } else {
+            self.data_sent(&mut endpoint.scheduler, now);
         }
         // Session was just activated, so can always send.
         self.session.send(&mut packets, now).unwrap();
@@ -166,6 +197,7 @@ impl Peer {
         if let Some(recv) = self.session.get_recv(session_id, now) {
             let packets = recv.decrypt(packets);
             if !packets.is_empty() {
+                self.no_answer = None;
                 out.queue_to_local(self.config.id, packets);
                 self.schedule_keepalive(&mut endpoint.scheduler, now);
                 self.maybe_start_handshake(endpoint, now, out);
@@ -183,6 +215,7 @@ impl Peer {
             return;
         };
 
+        self.no_answer = None;
         out.queue_to_local(self.config.id, packets);
         self.schedule_keepalive(&mut endpoint.scheduler, now);
 
@@ -193,6 +226,7 @@ impl Peer {
             // Session was just activated, so can always send.
             self.session.send(&mut packets, now).unwrap();
             out.queue_to_peer(self.config.id, packets);
+            self.data_sent(&mut endpoint.scheduler, now);
         }
     }
 
@@ -207,6 +241,7 @@ impl Peer {
             .handshake
             .respond(handshake, endpoint, &self.config, now);
         if let Some(packet) = packet {
+            self.no_answer = None;
             out.queue_to_peer(self.config.id, [packet]);
         }
     }
@@ -221,7 +256,10 @@ impl Peer {
         self.check_invariants(now);
 
         match self.handshake.timeout(endpoint, &self.config, now) {
-            Ok(packet) => out.queue_to_peer(self.config.id, [packet]),
+            Ok(packet) => {
+                self.handshake_on_next_send = false;
+                out.queue_to_peer(self.config.id, [packet]);
+            }
             Err(TimeoutError::WrongHandshakeState) => {}
             Err(TimeoutError::HandshakeTimeout) => {
                 tracing::warn!("timeout while waiting for handshake response");
@@ -236,13 +274,14 @@ impl Peer {
         now: Instant,
         out: &mut EventResult,
     ) {
+        // First, because otherwise no other one would ever be scheduled.
+        self.keepalive = None;
         let Some(packet) = self.session.send_keepalive(now) else {
             tracing::trace!("send keepalive: session expired, skipping");
+            self.send_another_keepalive = false;
             return;
         };
         out.queue_to_peer(self.config.id, [packet]);
-
-        self.keepalive = None;
 
         if self.send_another_keepalive {
             self.schedule_keepalive(&mut endpoint.scheduler, now);
@@ -265,6 +304,7 @@ impl Peer {
         self.session.deactivate();
         self.handshake.abandon();
         self.keepalive = None;
+        self.no_answer = None;
     }
 
     #[tracing::instrument(skip_all, fields(now, peer_id = ?self.config.id))]
@@ -284,6 +324,28 @@ impl Peer {
             return;
         }
 
+        self.initiate_handshake(endpoint, now, out);
+    }
+
+    /// Start a handshake although there is a session, because the peer may no longer have it.
+    fn restart_handshake(
+        &mut self,
+        endpoint: &mut EndpointState,
+        now: Instant,
+        out: &mut impl QueueToPeer,
+    ) {
+        if self.handshake.can_restart(now) {
+            self.initiate_handshake(endpoint, now, out);
+        }
+    }
+
+    fn initiate_handshake(
+        &mut self,
+        endpoint: &mut EndpointState,
+        now: Instant,
+        out: &mut impl QueueToPeer,
+    ) {
+        self.handshake_on_next_send = false;
         let packet = self.handshake.initiate(endpoint, &self.config, now);
         out.queue_to_peer(self.config.id, [packet]);
     }
@@ -445,6 +507,18 @@ impl Endpoint {
         }
     }
 
+    /// Starts a new handshake together with the next packets that are sent to the peer, if there is a session.
+    ///
+    /// For when the peer may have restarted, so that it no longer has the session. The session stays in use until the
+    /// handshake completes. Less than 5 s after the last handshake message to the peer, this waits for later packets.
+    pub fn handshake_on_next_send(&mut self, peer: PeerId) {
+        if let Some(peer) = self.peers.get_mut(&peer)
+            && peer.session.is_some()
+        {
+            peer.handshake_on_next_send = true;
+        }
+    }
+
     /// Send packets to peers.
     pub fn send(
         &mut self,
@@ -573,6 +647,14 @@ impl Endpoint {
                     };
                     peer.send_keepalive(&mut self.state, now, &mut out);
                 }
+                Event::NoAnswer(peer_id) => {
+                    let Some(peer) = self.peers.get_mut(&peer_id) else {
+                        continue;
+                    };
+                    tracing::debug!(?peer_id, "no answer, starting a new handshake");
+                    peer.no_answer = None;
+                    peer.restart_handshake(&mut self.state, now, &mut out);
+                }
                 Event::ExpireSession(peer_id) => {
                     let Some(peer) = self.peers.get_mut(&peer_id) else {
                         continue;
@@ -672,6 +754,8 @@ pub enum Event {
     HandshakeTimeout(PeerId),
     /// Send a keepalive packet, if there was no recent outgoing traffic.
     MaybeSendKeepalive(PeerId),
+    /// Sent data, but got nothing back from the peer since.
+    NoAnswer(PeerId),
     /// Clean up expired session state.
     ExpireSession(PeerId),
 }
@@ -1392,6 +1476,189 @@ mod tests {
         // Only the latest sent packet survives, packet(1) and packet(2) are lost.
         assert_no_packets(&p.received_at_b);
         p.assert_received_at_a([packet(3)]);
+    }
+
+    /// A pair with a session that A started, all done at second 3.
+    fn connected() -> (EndpointPair, TestClock) {
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(1));
+        p.recv_at_a(t.at(2));
+        p.recv_at_b(t.at(3));
+        p.assert_received_at_b([packet(1)]);
+        (p, t)
+    }
+
+    /// Replaces an endpoint with one that has the same keys, but knows of no session.
+    fn restart(endpoint: &mut Endpoint) {
+        let PeerConfig { id, key, psk, .. } = endpoint.peers[&PeerId(1)].config;
+        *endpoint = Endpoint::new(endpoint.state.my_key.clone());
+        endpoint.upsert_peer(PeerConfig::new(id, key, psk));
+    }
+
+    #[test]
+    fn test_no_answer_starts_handshake() {
+        use PacketMatcher::*;
+
+        let (mut p, t) = connected();
+        // B's keepalive, and A's for that one.
+        p.event_b(t.at(15));
+        p.recv_at_a(t.at(15));
+        restart(&mut p.b);
+        p.event_a(t.at(27));
+        p.assert_a_to_b([TransportData]);
+        p.drop_a_to_b();
+
+        // B can't read it.
+        p.send_from_a(t.at(30), [packet(2)]);
+        p.recv_at_b(t.at(30));
+        assert_no_packets(&p.received_at_b);
+        assert_no_packets(&p.b_to_a);
+
+        // Later packets don't put it off.
+        p.send_from_a(t.at(40), [packet(3)]);
+        p.drop_a_to_b();
+        p.event_a(t.at(44));
+        assert_no_packets(&p.a_to_b);
+        p.event_a(t.at(46));
+        p.assert_a_to_b([HandshakeInitiation]);
+
+        p.recv_at_b(t.at(46));
+        p.recv_at_a(t.at(46));
+        p.recv_at_b(t.at(46));
+        p.send_from_a(t.at(47), [packet(4)]);
+        p.recv_at_b(t.at(47));
+        p.assert_received_at_b([packet(4)]);
+    }
+
+    #[test]
+    fn test_no_answer_starts_handshake_as_responder() {
+        use PacketMatcher::*;
+
+        let (mut p, t) = connected();
+        restart(&mut p.a);
+
+        p.send_from_b(t.at(10), [packet(2)]);
+        p.recv_at_a(t.at(10));
+        p.event_b(t.at(26));
+        // The other one is the keepalive for what B got at first.
+        p.assert_b_to_a([TransportData, HandshakeInitiation]);
+        p.recv_at_a(t.at(26));
+        p.recv_at_b(t.at(26));
+        p.recv_at_a(t.at(26));
+        p.send_from_b(t.at(27), [packet(3)]);
+        p.recv_at_a(t.at(27));
+        p.assert_received_at_a([packet(3)]);
+    }
+
+    #[test]
+    fn test_answers_prevent_handshake() {
+        use PacketMatcher::*;
+
+        let (mut p, t) = connected();
+        // Only A has something to say. B's keepalives are enough.
+        for at in 4..110 {
+            p.send_from_a(t.at(at), [packet(2)]);
+            p.event_a(t.at(at));
+            for packet in &p.a_to_b {
+                TransportData.assert_matches(packet);
+            }
+            p.recv_at_b(t.at(at));
+            p.event_b(t.at(at));
+            for packet in &p.b_to_a {
+                TransportData.assert_matches(packet);
+            }
+            p.recv_at_a(t.at(at));
+        }
+    }
+
+    #[test]
+    fn test_keepalive_needs_no_answer() {
+        use PacketMatcher::*;
+
+        let (mut p, t) = connected();
+        p.event_b(t.at(15));
+        p.assert_b_to_a([TransportData]);
+        p.drop_b_to_a();
+        p.event_b(t.at(100));
+        assert_no_packets(&p.b_to_a);
+    }
+
+    #[test]
+    fn test_keepalives_go_on_after_expired_session() {
+        use PacketMatcher::*;
+
+        let (mut p, t) = connected();
+        // The last packet of a session. It is gone when the keepalive is due.
+        p.event_b(t.at(15));
+        p.drop_b_to_a();
+        p.send_from_a(t.at(119), [packet(2)]);
+        p.recv_at_b(t.at(175));
+        p.event_b(t.at(190));
+        assert_no_packets(&p.b_to_a);
+
+        p.send_from_a(t.at(200), [packet(3)]);
+        p.recv_at_b(t.at(200));
+        p.recv_at_a(t.at(200));
+        p.recv_at_b(t.at(200));
+        p.event_b(t.at(212));
+        p.assert_b_to_a([TransportData]);
+    }
+
+    #[test]
+    fn test_handshake_on_next_send() {
+        use PacketMatcher::*;
+
+        let (mut p, t) = connected();
+        restart(&mut p.b);
+
+        p.a.handshake_on_next_send(PeerId(1));
+        p.event_a(t.at(9));
+        assert_no_packets(&p.a_to_b);
+        // Also with the session, as B may still have it.
+        p.send_from_a(t.at(10), [packet(2)]);
+        p.assert_a_to_b([TransportData, HandshakeInitiation]);
+        p.recv_at_b(t.at(10));
+        p.recv_at_a(t.at(10));
+        p.recv_at_b(t.at(10));
+        assert_no_packets(&p.received_at_b);
+
+        // Only once.
+        p.send_from_a(t.at(20), [packet(3)]);
+        p.assert_a_to_b([TransportData]);
+        p.recv_at_b(t.at(20));
+        p.assert_received_at_b([packet(3)]);
+    }
+
+    #[test]
+    fn test_handshake_on_next_send_waits_after_handshake() {
+        use PacketMatcher::*;
+
+        let (mut p, t) = connected();
+        p.a.handshake_on_next_send(PeerId(1));
+        p.send_from_a(t.at(4), [packet(2)]);
+        p.assert_a_to_b([TransportData]);
+        p.drop_a_to_b();
+        // It is put off, not forgotten.
+        p.send_from_a(t.at(6), [packet(3)]);
+        p.assert_a_to_b([TransportData, HandshakeInitiation]);
+    }
+
+    #[test]
+    fn test_handshake_on_next_send_needs_session() {
+        use PacketMatcher::*;
+
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+        p.a.handshake_on_next_send(PeerId(1));
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.assert_a_to_b([HandshakeInitiation]);
+        p.recv_at_b(t.at(0));
+        p.recv_at_a(t.at(0));
+        p.drop_a_to_b();
+        p.send_from_a(t.at(10), [packet(2)]);
+        p.assert_a_to_b([TransportData]);
     }
 
     /// Replace B with a new endpoint that has another key, and tell A about the new key.
