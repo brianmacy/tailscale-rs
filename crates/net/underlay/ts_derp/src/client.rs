@@ -4,7 +4,7 @@ use crypto_box::aead::{Aead, AeadCore, AeadMutInPlace, OsRng};
 use futures::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
-    sync::Mutex,
+    sync::{Mutex, watch},
     time::{Instant, timeout_at},
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
@@ -27,15 +27,11 @@ pub type DefaultClient = Client<DefaultIo>;
 /// The connection is considered dead if the server sends nothing for this long.
 const SERVER_SILENCE_LIMIT: Duration = Duration::from_secs(2 * frame::KEEP_ALIVE as u64);
 
-struct ReadConn<Io> {
-    frames: FramedRead<ReadHalf<Io>, frame::Codec>,
-    last_frame: Instant,
-}
-
 /// Single-region DERP client.
 pub struct Client<Io> {
-    read_conn: Mutex<ReadConn<Io>>,
+    read_conn: Mutex<FramedRead<ReadHalf<Io>, frame::Codec>>,
     write_conn: Mutex<FramedWrite<WriteHalf<Io>, frame::Codec>>,
+    last_frame: watch::Sender<Instant>,
 }
 
 /// Establish and upgrade a http connection to the derp region.
@@ -121,12 +117,16 @@ where
         tracing::trace!(server_info = ?info);
 
         Ok(Self {
-            read_conn: Mutex::new(ReadConn {
-                frames: fr,
-                last_frame: Instant::now(),
-            }),
+            read_conn: Mutex::new(fr),
             write_conn: Mutex::new(fw),
+            last_frame: watch::Sender::new(Instant::now()),
         })
+    }
+
+    /// When the server has last sent something, including keep-alives. The value stays when the
+    /// connection is closed.
+    pub fn last_frame(&self) -> watch::Receiver<Instant> {
+        self.last_frame.subscribe()
     }
 
     /// Send a message to a nodekey on the derp server.
@@ -171,14 +171,14 @@ where
             let frame = {
                 let mut r = self.read_conn.lock().await;
                 // Measured from the last frame, because callers may cancel and restart this future.
-                let deadline = r.last_frame + SERVER_SILENCE_LIMIT;
-                let frame = timeout_at(deadline, r.frames.next())
+                let deadline = *self.last_frame.borrow() + SERVER_SILENCE_LIMIT;
+                let frame = timeout_at(deadline, r.next())
                     .await
                     .map_err(|_| Error::ServerSilent)?
                     .ok_or_else(|| {
                         std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "derp stream ended")
                     })??;
-                r.last_frame = Instant::now();
+                self.last_frame.send_replace(Instant::now());
                 frame
             };
             let frame = frame.get();
@@ -360,11 +360,9 @@ mod tests {
     fn client(conn: tokio::io::DuplexStream) -> Client<tokio::io::DuplexStream> {
         let (read, write) = tokio::io::split(conn);
         Client {
-            read_conn: Mutex::new(ReadConn {
-                frames: FramedRead::new(read, frame::Codec),
-                last_frame: Instant::now(),
-            }),
+            read_conn: Mutex::new(FramedRead::new(read, frame::Codec)),
             write_conn: Mutex::new(FramedWrite::new(write, frame::Codec)),
+            last_frame: watch::Sender::new(Instant::now()),
         }
     }
 
@@ -385,6 +383,30 @@ mod tests {
 
         assert!(matches!(error, Error::ServerSilent), "{error}");
         assert_eq!(started.elapsed(), SERVER_SILENCE_LIMIT);
+    }
+
+    /// An idle server sends nothing else, and nobody else gets to know of them.
+    #[tokio::test(start_paused = true)]
+    async fn keep_alives_count_as_a_sign_of_life() {
+        let (ours, mut server) = tokio::io::duplex(1024);
+        let client = client(ours);
+        let last_frame = client.last_frame();
+        let started = Instant::now();
+        let receiver = tokio::spawn(async move { client.recv_one().await.map(drop) });
+
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            #[allow(deprecated)]
+            let keep_alive = [u8::from(FrameType::KeepAlive), 0, 0, 0, 0];
+            server.write_all(&keep_alive).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(*last_frame.borrow() - started, Duration::from_secs(300));
+
+        drop(server);
+        assert!(receiver.await.unwrap().is_err());
+        // It is still known when the connection is gone.
+        assert_eq!(*last_frame.borrow() - started, Duration::from_secs(300));
     }
 
     #[tokio::test]

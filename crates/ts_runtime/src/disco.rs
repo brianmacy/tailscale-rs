@@ -14,8 +14,8 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 use crate::{
     dataplane::IncomingDiscoMsg,
-    derp_latency,
     env::Env,
+    home_region::home_region,
     kv,
     outbox::{BusMessage, Waiting},
 };
@@ -25,7 +25,7 @@ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("disco");
 /// What we report as the address of peers that reached us through DERP. As in Go, it is not a real one
 /// (`DerpMagicIPAddr`), and the port is the region, which is our own.
 fn derp_address(store: &kv::KvStore) -> SocketAddr {
-    let region = derp_latency::preferred_region(store, KV_OWNER);
+    let region = home_region(store, KV_OWNER);
     let port = region.and_then(|region| u16::try_from(region.0.get()).ok());
     (Ipv4Addr::new(127, 3, 3, 40), port.unwrap_or_default()).into()
 }

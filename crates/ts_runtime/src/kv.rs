@@ -12,7 +12,7 @@ use ts_kv_store::{
 };
 use ts_transport::PeerId;
 
-use crate::{control_runner, derp_latency, peer_tracker};
+use crate::{control_runner, home_region, peer_tracker};
 
 ts_kv_store::store! {
     tables: {
@@ -37,9 +37,10 @@ ts_kv_store::store! {
             RegionId => DerpRegion;
             control_runner::KV_OWNER;
         ),
-        DerpLatency(
-            RegionId => f64;
-            derp_latency::KV_OWNER;
+        // Has one row at most.
+        HomeRegion(
+            () => RegionId;
+            home_region::KV_OWNER;
         ),
     }
 }
@@ -143,8 +144,8 @@ pub fn has_derp_map(notifications: &[Notification]) -> bool {
         .any(|n| matches!(n, Notification::DerpMap(_)))
 }
 
-pub fn has_derp_latency(notifications: &[Notification]) -> bool {
+pub fn has_home_region(notifications: &[Notification]) -> bool {
     notifications
         .iter()
-        .any(|n| matches!(n, Notification::DerpLatency(_)))
+        .any(|n| matches!(n, Notification::HomeRegion(_)))
 }

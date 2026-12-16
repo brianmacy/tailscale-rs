@@ -20,6 +20,9 @@ pub struct Config {
     /// complete), the derp map measurement ends.
     pub min_timeout: Duration,
 
+    /// How long to try one region.
+    pub region_timeout: Duration,
+
     /// Config for HTTP probes.
     pub https: crate::https::Config,
 }
@@ -29,6 +32,8 @@ impl Default for Config {
         Config {
             complete_threshold: 3,
             min_timeout: Duration::from_millis(250),
+            // As in Go (`httpsProbeTimeout`).
+            region_timeout: Duration::from_secs(5),
 
             https: Default::default(),
         }
@@ -70,14 +75,16 @@ pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResul
         let servers = region.servers.clone();
         let latency_map_key = latency_map_key(id);
 
+        let region_timeout = config.region_timeout;
         let config = config.https;
 
         joinset.spawn(async move {
-            let sample_info = crate::measure_https_latency(&servers, config)
-                .await
-                .map(|(dur, _info, addr)| (dur, addr));
+            let measure = crate::measure_https_latency(&servers, config);
+            let sample_info = tokio::time::timeout(region_timeout, measure).await;
+            let sample_info = sample_info.unwrap_or_default();
+            let sample_info = sample_info.map(|(dur, _info, addr)| (dur, addr));
 
-            Result::<_, crate::https::Error>::Ok((id, latency_map_key, sample_info))
+            (id, latency_map_key, sample_info)
         });
     }
 
@@ -85,7 +92,7 @@ pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResul
 
     let process_joinset_result = |out: &mut Vec<_>, ret| {
         match ret {
-            Ok(Ok((id, latency_map_key, Some((dur, addr))))) => {
+            Ok((id, latency_map_key, Some((dur, addr)))) => {
                 out.push(RegionResult {
                     latency: dur,
                     connected_remote: addr,
@@ -93,11 +100,9 @@ pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResul
                     latency_map_key,
                 });
             }
-            Ok(Err(e)) => {
-                tracing::error!(error = %e, "measuring region failed");
-            }
-            Ok(Ok((id, ..))) => {
-                tracing::error!(%id, "region had no reachable servers");
+            Ok((id, ..)) => {
+                // Without a network this is so for all of them, again and again.
+                tracing::debug!(%id, "region had no reachable servers");
             }
             Err(e) => {
                 tracing::error!(error = %e, "failed to join");

@@ -123,11 +123,11 @@ pub async fn measure_https_latency<'c>(
         let (conn, server, remote) = match ts_derp::dial::dial_region_tls(&mut servers).await {
             Ok(Some(x)) => x,
             Ok(None) => {
-                tracing::warn!("ran out of servers to dial");
+                tracing::debug!("ran out of servers to dial");
                 return None;
             }
             Err(e) => {
-                tracing::error!(error = %e, "dialing tls");
+                tracing::debug!(error = %e, "dialing tls");
                 continue;
             }
         };
@@ -135,7 +135,7 @@ pub async fn measure_https_latency<'c>(
         match measure_server_latency(conn, server, &config).await {
             Ok(dur) => return Some((dur, server, remote)),
             Err(e) => {
-                tracing::error!(error = %e, %remote, %server.hostname, "measuring server latency failed, try next server");
+                tracing::debug!(error = %e, %remote, %server.hostname, "measuring server latency failed, try next server");
             }
         }
     }

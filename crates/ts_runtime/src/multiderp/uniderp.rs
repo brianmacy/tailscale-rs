@@ -23,8 +23,8 @@ use crate::{
     Task,
     backoff::Backoff,
     dataplane::{DataplaneActor, NewUnderlayTransport},
-    derp_latency,
     env::Env,
+    home_region::home_region,
     kv,
     multiderp::{Multiderp, SetRegionTransportId},
     task::ErasedTask,
@@ -68,6 +68,13 @@ impl Uniderp {
     pub fn transport_id(&self) -> Option<UnderlayTransportId> {
         Some(self.transport_id)
     }
+
+    /// When the server has last sent something, which may have been on an earlier connection.
+    #[message]
+    pub fn last_heard(&self) -> Option<tokio::time::Instant> {
+        let last_frame = self.runner_state.last_frame.lock().unwrap();
+        last_frame.as_ref().map(|at| *at.borrow())
+    }
 }
 
 async fn start_runner(mut runner: Runner) {
@@ -88,7 +95,7 @@ impl kameo::Actor for Uniderp {
     type Error = crate::Error;
 
     async fn on_start(args: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        args.env.subscribe_store::<kv::DerpLatency>(&slf, KV_OWNER);
+        args.env.subscribe_store::<kv::HomeRegion>(&slf, KV_OWNER);
 
         let (home_derp_tx, home_derp_rx) = watch::channel(false);
 
@@ -113,6 +120,7 @@ impl kameo::Actor for Uniderp {
             to_dataplane,
             keys: args.env.keys.node_keys.clone(),
             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
+            last_frame: Default::default(),
         };
 
         let task = Task::spawn_link(&slf, start_runner(runner.clone()).boxed()).await;
@@ -158,8 +166,8 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
     ) {
         match msg {
             StreamMessage::Next(notifications) => {
-                if kv::has_derp_latency(&notifications) {
-                    let preferred = derp_latency::preferred_region(self.env.kv_store(), KV_OWNER);
+                if kv::has_home_region(&notifications) {
+                    let preferred = home_region(self.env.kv_store(), KV_OWNER);
                     self.home_derp_tx.send_if_modified(|x| {
                         let new_val = preferred == Some(self.runner_state.region_id);
                         let changed = new_val != *x;
@@ -224,6 +232,8 @@ struct Runner {
     to_dataplane: Tx<FromUnderlay>,
     from_dataplane: Arc<Mutex<Rx<ToUnderlay>>>,
     keys: NodeKeyPair,
+    /// When the server has last sent something on the last connection.
+    last_frame: Arc<std::sync::Mutex<Option<watch::Receiver<tokio::time::Instant>>>>,
 }
 
 impl Runner {
@@ -268,6 +278,7 @@ impl Runner {
         tracing::trace!("establishing derp connection");
 
         let transport = ts_derp::DefaultClient::connect(&self.region.servers, &self.keys).await?;
+        *self.last_frame.lock().unwrap() = Some(transport.last_frame());
 
         if let Some((info, pending)) = pending {
             tracing::trace!("sending queued packet");
@@ -340,5 +351,19 @@ async fn option_timeout(duration: Option<Instant>) {
     match duration {
         Some(dur) => tokio::time::sleep_until(dur.into()).await,
         None => core::future::pending().await,
+    }
+}
+
+/// Pretends that the server has just sent something.
+#[cfg(test)]
+pub struct Heard;
+
+#[cfg(test)]
+impl Message<Heard> for Uniderp {
+    type Reply = ();
+
+    async fn handle(&mut self, _: Heard, _: &mut Context<Self, Self::Reply>) {
+        let now = watch::Sender::new(tokio::time::Instant::now());
+        *self.runner_state.last_frame.lock().unwrap() = Some(now.subscribe());
     }
 }

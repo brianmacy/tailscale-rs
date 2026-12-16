@@ -100,6 +100,11 @@ Put changes for the upcoming release here!
   leave before our own addresses do, so that our router lets the peer's in. As in the Go client.
 - **Breaking** (ts_netcheck): the `stun` module has its own `TransactionId` and reads `MAPPED-ADDRESS`
   too. `stun-rs` is no longer needed.
+- Changed (ts_netcheck, ts_runtime): the home DERP region is chosen again after each STUN report, by the
+  rules of the Go client. It is left only for one that is at least 10 ms and a third faster, or if it
+  neither answers nor sends anything, and never while control is unreachable, because peers would not
+  hear of it. Before, it was chosen once, from one measurement over HTTPS, which is now only used if no
+  STUN server answers. Control hears only of a new region, not of each measurement.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
