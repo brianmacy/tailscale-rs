@@ -60,6 +60,18 @@ impl From<PeerConfig> for Peer {
 }
 
 impl Peer {
+    /// Schedule the answer to packets that were received, unless all of them are keepalives.
+    fn keepalive_after(
+        &mut self,
+        received: &[PacketMut],
+        scheduler: &mut Scheduler<Event>,
+        now: Instant,
+    ) {
+        if received.iter().any(|packet| !packet.is_empty()) {
+            self.schedule_keepalive(scheduler, now);
+        }
+    }
+
     fn schedule_keepalive(&mut self, scheduler: &mut Scheduler<Event>, now: Instant) {
         if self.keepalive.is_some() {
             self.send_another_keepalive = true;
@@ -198,8 +210,8 @@ impl Peer {
             let packets = recv.decrypt(packets);
             if !packets.is_empty() {
                 self.no_answer = None;
+                self.keepalive_after(&packets, &mut endpoint.scheduler, now);
                 out.queue_to_local(self.config.id, packets);
-                self.schedule_keepalive(&mut endpoint.scheduler, now);
                 self.maybe_start_handshake(endpoint, now, out);
             }
             return;
@@ -216,8 +228,8 @@ impl Peer {
         };
 
         self.no_answer = None;
+        self.keepalive_after(&packets, &mut endpoint.scheduler, now);
         out.queue_to_local(self.config.id, packets);
-        self.schedule_keepalive(&mut endpoint.scheduler, now);
 
         self.session
             .activate(endpoint, self.config.id, session, now);
@@ -1502,13 +1514,12 @@ mod tests {
         use PacketMatcher::*;
 
         let (mut p, t) = connected();
-        // B's keepalive, and A's for that one.
+        // B's keepalive.
         p.event_b(t.at(15));
         p.recv_at_a(t.at(15));
         restart(&mut p.b);
         p.event_a(t.at(27));
-        p.assert_a_to_b([TransportData]);
-        p.drop_a_to_b();
+        assert_no_packets(&p.a_to_b);
 
         // B can't read it.
         p.send_from_a(t.at(30), [packet(2)]);
@@ -1581,6 +1592,30 @@ mod tests {
         p.event_b(t.at(15));
         p.assert_b_to_a([TransportData]);
         p.drop_b_to_a();
+        p.event_b(t.at(100));
+        assert_no_packets(&p.b_to_a);
+    }
+
+    /// Otherwise, two endpoints would keep each other busy forever.
+    #[test]
+    fn test_keepalives_are_not_answered() {
+        use PacketMatcher::*;
+
+        let (mut p, t) = connected();
+        p.event_b(t.at(15));
+        p.assert_b_to_a([TransportData]);
+        p.recv_at_a(t.at(15));
+        p.event_a(t.at(100));
+        assert_no_packets(&p.a_to_b);
+
+        // Also not the one that confirms a session.
+        let mut p = EndpointPair::new();
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(0));
+        p.a.peers.get_mut(&PeerId(1)).unwrap().queue.drain();
+        p.recv_at_a(t.at(0));
+        p.assert_a_to_b([TransportData]);
+        p.recv_at_b(t.at(0));
         p.event_b(t.at(100));
         assert_no_packets(&p.b_to_a);
     }
