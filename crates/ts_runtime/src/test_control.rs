@@ -1,0 +1,261 @@
+//! A control server for tests, on a loopback address.
+//!
+//! It speaks the real protocol, but only as much of it as a node needs to register, to get a
+//! netmap and to send updates.
+
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use bytes::Bytes;
+use futures::{SinkExt, StreamExt};
+use http_body_util::{BodyExt, StreamBody, combinators::BoxBody};
+use hyper::{
+    Request, Response, StatusCode,
+    body::{Frame, Incoming},
+    header::{CONNECTION, UPGRADE},
+    server::conn::{http1, http2},
+    service::service_fn,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+    sync::{mpsc, watch},
+};
+use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_util::{
+    codec::Framed,
+    io::{CopyToBytes, SinkWriter, StreamReader},
+};
+use ts_capabilityversion::CapabilityVersion;
+use ts_control_noise::{BiCodec, Initiation};
+use ts_keys::MachineKeyPair;
+use ts_noise::ik::ReceivedHandshake;
+
+type Body = BoxBody<Bytes, Infallible>;
+
+/// What the server has been asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Requests {
+    /// How often the node asked for a stream of netmaps, so how often it connected.
+    pub streams: usize,
+    /// How many updates about itself it sent.
+    pub updates: usize,
+}
+
+struct State {
+    keys: MachineKeyPair,
+    requests: watch::Sender<Requests>,
+    /// How many updates to refuse.
+    refuse: watch::Sender<usize>,
+    /// Whether updates are answered, or wait until they are.
+    answer: watch::Sender<bool>,
+    /// The ports of the endpoints in the last update.
+    endpoints: watch::Sender<Vec<u16>>,
+    /// The stream of netmaps. As with the real server, a node has only one: a new one ends it.
+    netmaps: Mutex<Option<mpsc::UnboundedSender<Bytes>>>,
+}
+
+/// The control server. It stops with the test's runtime.
+#[derive(Clone)]
+pub struct TestControl {
+    pub url: url::Url,
+    state: Arc<State>,
+}
+
+impl TestControl {
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(State {
+            keys: MachineKeyPair::random(),
+            requests: Default::default(),
+            refuse: Default::default(),
+            answer: watch::Sender::new(true),
+            endpoints: Default::default(),
+            netmaps: Default::default(),
+        });
+
+        tokio::spawn({
+            let state = state.clone();
+            async move {
+                loop {
+                    let (conn, _) = listener.accept().await.unwrap();
+                    let state = state.clone();
+                    let service = service_fn(move |req| http1_request(state.clone(), req));
+                    let conn = http1::Builder::new().serve_connection(TokioIo::new(conn), service);
+                    tokio::spawn(conn.with_upgrades());
+                }
+            }
+        });
+
+        Self {
+            url: url.parse().unwrap(),
+            state,
+        }
+    }
+
+    pub fn requests(&self) -> Requests {
+        *self.state.requests.borrow()
+    }
+
+    /// Waits until the requests are as wanted.
+    pub async fn wait_for(&self, wanted: impl FnMut(&Requests) -> bool) -> Requests {
+        let mut requests = self.state.requests.subscribe();
+        let requests = tokio::time::timeout(Duration::from_secs(30), requests.wait_for(wanted));
+        *requests.await.expect("the node did not ask").unwrap()
+    }
+
+    /// Waits until the last update has an endpoint with this port.
+    pub async fn wait_for_endpoint(&self, port: u16) {
+        let mut endpoints = self.state.endpoints.subscribe();
+        let endpoints = endpoints.wait_for(|ports| ports.contains(&port));
+        let endpoints = tokio::time::timeout(Duration::from_secs(30), endpoints);
+        endpoints.await.expect("the node did not say it").unwrap();
+    }
+
+    /// Answers the next update with an error.
+    pub fn refuse_an_update(&self) {
+        self.state.refuse.send_replace(1);
+    }
+
+    /// Sets whether updates are answered. Those that wait for an answer get it as well.
+    pub fn answer_updates(&self, answer: bool) {
+        self.state.answer.send_replace(answer);
+    }
+
+    /// Sends a netmap.
+    pub fn send(&self, netmap: &Value) {
+        let netmaps = self.state.netmaps.lock().unwrap();
+        netmaps.as_ref().unwrap().send(message(netmap)).unwrap();
+    }
+
+    /// Ends the stream of netmaps, so that the node has to connect again.
+    pub fn end_stream(&self) {
+        self.state.netmaps.lock().unwrap().take();
+    }
+}
+
+/// A netmap as it is in the stream: with its length in front.
+fn message(netmap: &Value) -> Bytes {
+    let netmap = serde_json::to_vec(netmap).unwrap();
+    let len = u32::try_from(netmap.len()).unwrap();
+    [&len.to_le_bytes(), &netmap[..]].concat().into()
+}
+
+fn response(status: StatusCode, body: String) -> Response<Body> {
+    let mut response = Response::new(body.boxed());
+    *response.status_mut() = status;
+    response
+}
+
+/// Answers the request for our key, and the one to change to the control protocol.
+async fn http1_request(
+    state: Arc<State>,
+    mut req: Request<Incoming>,
+) -> Result<Response<Body>, Infallible> {
+    if req.uri().path() == "/key" {
+        let key = state.keys.public;
+        let keys = json!({"legacyPublicKey": key, "publicKey": key});
+        return Ok(response(StatusCode::OK, keys.to_string()));
+    }
+
+    let init = STANDARD
+        .decode(&req.headers()["X-Tailscale-Handshake"])
+        .unwrap();
+    let mut init = init[init.len() - Initiation::PAYLOAD_LEN..].to_vec();
+    let prologue = format!("Tailscale Control Protocol v{}", CapabilityVersion::CURRENT);
+    let keys = state.keys.to_x25519_dalek();
+    let handshake = ReceivedHandshake::new(&mut init, prologue.as_bytes(), &keys).unwrap();
+
+    let mut answer = [0; 3 + ReceivedHandshake::RESP_SIZE];
+    answer[0] = ts_control_noise::MessageType::Response as u8;
+    answer[2] = ReceivedHandshake::RESP_SIZE as u8;
+    let session = handshake.finish(&mut answer[3..]);
+
+    let upgraded = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        let mut conn = TokioIo::new(upgraded.await.unwrap());
+        conn.write_all(&answer).await.unwrap();
+        let conn = encrypted(conn, session.into());
+        let service = service_fn(move |req| http2_request(state.clone(), req));
+        // This fails when the node closes the connection.
+        drop(
+            http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(conn), service)
+                .await,
+        );
+    });
+
+    let mut response = response(StatusCode::SWITCHING_PROTOCOLS, String::new());
+    let headers = response.headers_mut();
+    headers.insert(CONNECTION, "Upgrade".parse().unwrap());
+    headers.insert(UPGRADE, req.headers()[UPGRADE].clone());
+    Ok(response)
+}
+
+fn encrypted(
+    conn: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    codec: BiCodec,
+) -> impl AsyncRead + AsyncWrite + Send + Unpin + 'static {
+    let (tx, rx) = Framed::new(conn, codec).split::<Bytes>();
+    let tx = SinkWriter::new(CopyToBytes::new(tx.sink_map_err(std::io::Error::from)));
+    tokio::io::join(StreamReader::new(rx), tx)
+}
+
+/// Answers a registration, the request for netmaps, or an update.
+async fn http2_request(
+    state: Arc<State>,
+    req: Request<Incoming>,
+) -> Result<Response<Body>, Infallible> {
+    let (parts, body) = req.into_parts();
+    let Ok(body) = body.collect().await else {
+        return Ok(response(StatusCode::BAD_REQUEST, String::new()));
+    };
+    if parts.uri.path() == "/machine/register" {
+        let registered = json!({
+            "User": {"ID": 1},
+            "Login": {"ID": 1, "Provider": "", "LoginName": ""},
+            "NodeKeyExpired": false,
+            "MachineAuthorized": true,
+            "AuthURL": "",
+            "Error": "",
+        });
+        return Ok(response(StatusCode::OK, registered.to_string()));
+    }
+
+    let body: Value = serde_json::from_slice(&body.to_bytes()).unwrap();
+    if body["Stream"] == true {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *state.netmaps.lock().unwrap() = Some(tx);
+        state.requests.send_modify(|requests| requests.streams += 1);
+        let netmaps = UnboundedReceiverStream::new(rx).map(|netmap| Ok(Frame::data(netmap)));
+        return Ok(Response::new(BodyExt::boxed(StreamBody::new(netmaps))));
+    }
+
+    let endpoints = body["Endpoints"].as_array().into_iter().flatten();
+    let ports = endpoints.filter_map(|endpoint| {
+        let endpoint: SocketAddr = endpoint.as_str()?.parse().ok()?;
+        Some(endpoint.port())
+    });
+    state.endpoints.send_replace(ports.collect());
+    state.requests.send_modify(|requests| requests.updates += 1);
+    let refuse = state.refuse.send_if_modified(|refuse| {
+        let some = *refuse > 0;
+        *refuse = refuse.saturating_sub(1);
+        some
+    });
+    if refuse {
+        let status = StatusCode::INTERNAL_SERVER_ERROR;
+        return Ok(response(status, String::new()));
+    }
+    let mut answer = state.answer.subscribe();
+    answer.wait_for(|&answer| answer).await.unwrap();
+    Ok(response(StatusCode::OK, String::new()))
+}

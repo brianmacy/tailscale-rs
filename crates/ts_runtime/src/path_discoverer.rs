@@ -48,6 +48,7 @@ use crate::{
     direct::NewEndpoints,
     disco::{Disco, SendDisco},
     env::Env,
+    outbox::{BusMessage, Waiting},
     peer_tracker::PeerState,
 };
 
@@ -65,10 +66,22 @@ pub type BestPathMap = HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>;
 #[derive(Clone)]
 pub struct BestPaths(pub Arc<BestPathMap>);
 
+impl BusMessage for BestPaths {
+    const WAITING: Waiting = Waiting::Merge;
+}
+
 #[derive(Clone)]
-struct PeerBestPath {
-    peer: PeerId,
-    ep: Option<(UnderlayTransportId, DynEndpoint)>,
+pub(crate) struct PeerBestPath {
+    pub(crate) peer: PeerId,
+    pub(crate) ep: Option<(UnderlayTransportId, DynEndpoint)>,
+}
+
+impl BusMessage for PeerBestPath {
+    const WAITING: Waiting = Waiting::Merge;
+
+    fn can_merge(&self, newer: &Self) -> bool {
+        self.peer == newer.peer
+    }
 }
 
 impl kameo::Actor for PathDiscoverer {

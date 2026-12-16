@@ -2,25 +2,33 @@
 //!
 //! Kameo integration for [`ts_kv_store`] notifications.
 
-use std::sync::Arc;
+use std::{
+    any::TypeId,
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use futures::StreamExt;
 use kameo::{
-    actor::ActorRef,
+    actor::{ActorId, ActorRef},
     message::{Message as KameoMessage, StreamMessage},
 };
+use tokio::task::AbortHandle;
 use ts_kv_store::{GeneratedStorage, GeneratedStore, Owner, schema::PrimaryTableDesc};
 use ts_kv_store_tokio::TokioNotifier;
 
 /// A `ts_kv_store` notifier which notifies via messages to Kameo actors.
 pub struct Notifier<Store: GeneratedStore> {
     notifier: Arc<TokioNotifier<Store>>,
+    /// The tasks that forward notifications, by actor and table.
+    forwarders: Arc<Mutex<HashMap<(ActorId, TypeId), AbortHandle>>>,
 }
 
 impl<Store: GeneratedStore> Clone for Notifier<Store> {
     fn clone(&self) -> Self {
         Notifier {
             notifier: self.notifier.clone(),
+            forwarders: self.forwarders.clone(),
         }
     }
 }
@@ -40,6 +48,7 @@ impl<Store: GeneratedStore> Notifier<Store> {
     pub fn new() -> Self {
         Notifier {
             notifier: TokioNotifier::new(),
+            forwarders: Default::default(),
         }
     }
 
@@ -50,7 +59,9 @@ impl<Store: GeneratedStore> Notifier<Store> {
 
     /// Subscribe to changes in the kv store and deliver them as Kameo messages.
     ///
-    /// Subscribes `actor` to the whole table described by `D`.
+    /// Subscribes `actor` to the whole table described by `D`. This replaces an earlier subscription of
+    /// the actor to that table: one that a supervisor has restarted is still the same actor, and would
+    /// otherwise get every notification once more per restart.
     pub fn subscribe_and_notify<D: TableBound<Store>>(
         &self,
         actor: &ActorRef<impl MessageBound<Notification<Store>>>,
@@ -63,7 +74,14 @@ impl<Store: GeneratedStore> Notifier<Store> {
         let notifications = futures::stream::unfold(subscriber, async move |mut s| {
             s.recv().await.ok().map(|n| (n, s))
         });
-        actor.attach_stream(notifications.boxed(), (), ());
+
+        let mut forwarders = self.forwarders.lock().unwrap();
+        forwarders.retain(|_, forwarder| !forwarder.is_finished());
+        let forwarder = actor.attach_stream(notifications.boxed(), (), ());
+        let id = (actor.id(), TypeId::of::<D>());
+        if let Some(old) = forwarders.insert(id, forwarder.abort_handle()) {
+            old.abort();
+        }
     }
 }
 

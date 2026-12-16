@@ -24,6 +24,7 @@ mod kv;
 mod multiderp;
 mod netmon;
 mod netstack_actor;
+mod outbox;
 mod packetfilter;
 mod path_discoverer;
 pub mod peer_tracker;
@@ -33,6 +34,8 @@ mod route_updater;
 mod src_filter;
 mod stunner;
 mod task;
+#[cfg(test)]
+mod test_control;
 
 pub(crate) use env::Env;
 pub use error::{Error, ErrorKind};

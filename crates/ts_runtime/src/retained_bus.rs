@@ -10,6 +10,8 @@ use kameo::{
 };
 pub use kameo_actors::message_bus::Register;
 
+use crate::outbox::{BusMessage, Outbox, Undelivered};
+
 /// Type-erased [`SubState<M>`].
 type ErasedSubState = Box<dyn Any + Send>;
 
@@ -19,10 +21,14 @@ type ErasedSubState = Box<dyn Any + Send>;
 /// [`Publish`] messages may optionally set the `retained` flag to indicate that the message should
 /// be retained on the bus. When present, new [`Register`]ed actors receive the current retained
 /// message immediately.
+///
+/// It never waits for an actor, so whoever publishes doesn't have to wait long for its mailbox.
 #[derive(Default, kameo::Actor)]
 pub struct RetainedBus {
     /// Essentially: `Map<M, SubState<M>>`.
     subscriptions: HashMap<TypeId, ErasedSubState>,
+    /// The messages that wait for each actor.
+    outboxes: HashMap<ActorId, Outbox>,
 }
 
 // The unwraps in this impl block are safe because they are only present on downcasts, which are
@@ -44,18 +50,6 @@ impl RetainedBus {
         Some(state.downcast_mut().unwrap())
     }
 
-    fn entry_or_default<M>(&mut self) -> &mut SubState<M>
-    where
-        M: Send + 'static,
-    {
-        let state = self
-            .subscriptions
-            .entry(TypeId::of::<M>())
-            .or_insert_with(|| Box::new(SubState::<M>::default()));
-
-        state.downcast_mut().unwrap()
-    }
-
     fn remove<M>(&mut self) -> Option<SubState<M>>
     where
         M: Send + 'static,
@@ -68,6 +62,18 @@ impl RetainedBus {
 
         Some(ret)
     }
+}
+
+fn entry_or_default<M>(subscriptions: &mut HashMap<TypeId, ErasedSubState>) -> &mut SubState<M>
+where
+    M: Send + 'static,
+{
+    let state = subscriptions
+        .entry(TypeId::of::<M>())
+        .or_insert_with(|| Box::new(SubState::<M>::default()));
+
+    // As above, the value has this type.
+    state.downcast_mut().unwrap()
 }
 
 struct SubState<M>
@@ -90,10 +96,12 @@ where
     }
 }
 
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Publish<M> {
     pub message: M,
     pub retained: bool,
+    /// Dropped when all actors have the message in their mailbox.
+    pub undelivered: Option<Undelivered>,
 }
 
 impl<M> Publish<M> {
@@ -105,6 +113,7 @@ impl<M> Publish<M> {
         Self {
             message: m,
             retained: false,
+            undelivered: None,
         }
     }
 
@@ -115,56 +124,55 @@ impl<M> Publish<M> {
         Self {
             message: m,
             retained: true,
+            undelivered: None,
         }
     }
 }
 
 impl<M> Message<Publish<M>> for RetainedBus
 where
-    M: Clone + Send + 'static,
+    M: BusMessage,
 {
     type Reply = ();
 
     async fn handle(
         &mut self,
-        Publish { message, retained }: Publish<M>,
+        Publish {
+            message,
+            retained,
+            undelivered,
+        }: Publish<M>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let state = self.entry_or_default::<M>();
+        let outboxes = &mut self.outboxes;
+        let state = entry_or_default::<M>(&mut self.subscriptions);
 
         if retained {
             state.retained = Some(message.clone());
         }
 
-        let mut any_missing = false;
-
-        for recip in state.recipients.values_mut() {
+        state.recipients.retain(|id, recip| {
             // actor is dead (this is an expected case)
-            if recip.tell(message.clone()).await.is_err() {
-                any_missing = true;
+            if !recip.is_alive() {
+                tracing::trace!(
+                    ?id,
+                    msgty = core::any::type_name::<M>(),
+                    "actor gone, remove subscription"
+                );
+                outboxes.remove(id);
+                return false;
             }
-        }
 
-        if any_missing {
-            state.recipients.retain(|id, recip| {
-                let retain = recip.is_alive();
-                if !retain {
-                    tracing::trace!(
-                        ?id,
-                        msgty = core::any::type_name::<M>(),
-                        "actor gone, remove subscription"
-                    );
-                }
-
-                retain
-            });
-        }
+            let outbox = outboxes.entry(*id).or_insert_with(Outbox::new);
+            outbox.push(message.clone(), recip, undelivered.clone());
+            true
+        });
     }
 }
 
 impl<M> Message<Register<M>> for RetainedBus
 where
-    M: Clone + Send + 'static,
+    M: BusMessage,
 {
     type Reply = Option<Recipient<M>>;
 
@@ -173,13 +181,14 @@ where
         Register(recip): Register<M>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let state = self.entry_or_default::<M>();
+        self.outboxes.retain(|_, outbox| outbox.is_open());
+        let state = entry_or_default::<M>(&mut self.subscriptions);
 
         if let Some(retained) = &state.retained
             && !state.recipients.contains_key(&recip.id())
-            && let Err(e) = recip.tell(retained.clone()).await
         {
-            tracing::error!(error = %e);
+            let outbox = self.outboxes.entry(recip.id()).or_insert_with(Outbox::new);
+            outbox.push(retained.clone(), &recip, None);
         }
 
         state.recipients.insert(recip.id(), recip)
@@ -251,12 +260,23 @@ where
 
 #[cfg(test)]
 mod test {
-    use std::time::Duration;
+    use std::{collections::HashSet, sync::Arc, time::Duration};
 
+    use bytes::Bytes;
     use kameo::actor::{ActorRef, Spawn};
-    use tokio::sync::oneshot;
+    use tokio::{
+        sync::{mpsc, oneshot, watch},
+        time::timeout,
+    };
+    use ts_control::{Endpoint, EndpointType, StateUpdate};
+    use ts_keys::NodeState;
+    use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
 
     use super::*;
+    use crate::{
+        Env, direct::NewEndpoints, disco::SendDisco, outbox::Waiting,
+        path_discoverer::PeerBestPath, peer_tracker::PeerState,
+    };
 
     /// Ensure that the downcasts are of the correct types.
     #[test]
@@ -265,7 +285,7 @@ mod test {
 
         let mut bus = RetainedBus::default();
 
-        let ent = bus.entry_or_default::<T>();
+        let ent = entry_or_default::<T>(&mut bus.subscriptions);
         assert!(ent.retained.is_none());
         assert!(ent.recipients.is_empty());
 
@@ -302,6 +322,10 @@ mod test {
             }
         }
 
+        impl BusMessage for Test2 {
+            const WAITING: Waiting = Waiting::Merge;
+        }
+
         impl Clone for Test2 {
             fn clone(&self) -> Self {
                 Self
@@ -316,5 +340,286 @@ mod test {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    /// Gets messages, but only handles them when it may.
+    #[derive(kameo::Actor)]
+    struct Receiver {
+        go: watch::Receiver<bool>,
+        got: mpsc::UnboundedSender<Box<dyn Any + Send>>,
+    }
+
+    impl<M: Send + 'static> Message<M> for Receiver {
+        type Reply = ();
+
+        async fn handle(&mut self, message: M, _: &mut Context<Self, ()>) {
+            self.go.wait_for(|&go| go).await.unwrap();
+            self.got.send(Box::new(message)).unwrap();
+        }
+    }
+
+    /// The other end of a [`Receiver`].
+    struct Got {
+        go: watch::Sender<bool>,
+        got: mpsc::UnboundedReceiver<Box<dyn Any + Send>>,
+        actor: ActorRef<Receiver>,
+    }
+
+    impl Got {
+        fn start(go: bool) -> Self {
+            let (go, going) = watch::channel(go);
+            let (got_tx, got) = mpsc::unbounded_channel();
+            let actor = Receiver::spawn(Receiver {
+                go: going,
+                got: got_tx,
+            });
+            Self { go, got, actor }
+        }
+
+        async fn next<M: 'static>(&mut self) -> M {
+            let next = timeout(Duration::from_secs(5), self.got.recv()).await;
+            *next.expect("nothing arrives").unwrap().downcast().unwrap()
+        }
+
+        /// Everything up to the first message that fits.
+        async fn until<M: 'static>(&mut self, last: impl Fn(&M) -> bool) -> Vec<M> {
+            let mut all = vec![];
+            while !all.last().is_some_and(&last) {
+                all.push(self.next().await);
+            }
+            all
+        }
+    }
+
+    fn env() -> Env {
+        Env::new(NodeState::generate())
+    }
+
+    /// Memory that a message holds. All copies of the message share it.
+    struct Counted(#[expect(dead_code)] Arc<()>);
+
+    impl AsRef<[u8]> for Counted {
+        fn as_ref(&self) -> &[u8] {
+            b"disco"
+        }
+    }
+
+    fn packet(memory: &Arc<()>, number: u16) -> SendDisco {
+        SendDisco {
+            buf: Bytes::from_owner(Counted(memory.clone())),
+            ep: DynEndpoint::udp(([192, 0, 2, 1], number).into()),
+        }
+    }
+
+    fn endpoints(port: u16) -> NewEndpoints {
+        NewEndpoints(Arc::new([Endpoint {
+            endpoint: ([192, 0, 2, 1], port).into(),
+            ty: EndpointType::Local,
+        }]))
+    }
+
+    /// The most that may wait for one actor: in the queue for it, in its mailbox, and on the way between.
+    const MOST: usize = 256 + 64 + 2;
+
+    #[tokio::test]
+    async fn a_flood_takes_limited_memory_and_holds_up_nobody_else() {
+        let env = env();
+        let stuck = Got::start(false);
+        let mut healthy = Got::start(true);
+        env.subscribe::<SendDisco>(&stuck.actor).await.unwrap();
+        env.subscribe::<SendDisco>(&healthy.actor).await.unwrap();
+
+        let memory = Arc::new(());
+        for number in 0..20_000 {
+            let published = env.publish_noretain(packet(&memory, number));
+            timeout(Duration::from_secs(5), published)
+                .await
+                .expect("the bus waits for an actor")
+                .unwrap();
+            healthy.next::<SendDisco>().await;
+        }
+        let waiting = Arc::strong_count(&memory) - 1;
+        assert!(waiting <= MOST, "{waiting} messages wait");
+    }
+
+    /// Without waiting for anybody between the messages, so that the queue of the bus is tested, too.
+    #[tokio::test]
+    async fn a_burst_takes_limited_memory_and_the_newest_arrive() {
+        let env = env();
+        let mut slow = Got::start(false);
+        env.subscribe::<SendDisco>(&slow.actor).await.unwrap();
+
+        let memory = Arc::new(());
+        for number in 0..20_000 {
+            let published = env.publish_noretain(packet(&memory, number));
+            timeout(Duration::from_secs(5), published)
+                .await
+                .expect("the bus waits for an actor")
+                .unwrap();
+            // The bus itself has a queue for 64 messages, and one that it handles.
+            let waiting = Arc::strong_count(&memory) - 1;
+            assert!(waiting <= MOST + 65, "{waiting} messages wait");
+        }
+
+        slow.go.send_replace(true);
+        let number = |sent: &SendDisco| sent.ep.as_udp().unwrap().port();
+        let got = slow.until(|sent| number(sent) == 19_999).await;
+        let newest = got.iter().rev().take(256).map(number);
+        assert!(newest.eq((0..20_000).rev().take(256)));
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_state_waits() {
+        let env = env();
+        let mut slow = Got::start(false);
+        env.subscribe::<NewEndpoints>(&slow.actor).await.unwrap();
+        for port in 1..=1000 {
+            env.publish(endpoints(port)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        slow.go.send_replace(true);
+        let port = |new: &NewEndpoints| new.0[0].endpoint.port();
+        let got = slow.until(|new| port(new) == 1000).await;
+        assert!(got.len() <= 64 + 3, "{} states waited", got.len());
+        assert!(got.is_sorted_by_key(port));
+    }
+
+    /// They say what has changed, so none may get lost.
+    #[tokio::test]
+    async fn peer_changes_are_combined() {
+        let env = env();
+        let mut slow = Got::start(false);
+        env.subscribe::<Arc<PeerState>>(&slow.actor).await.unwrap();
+
+        // Each peer comes, and the even ones go again. One of them comes back at the end.
+        let change = async |id: u32, here: bool| {
+            let (mut upserts, mut deletions) = (HashSet::new(), HashSet::new());
+            (if here { &mut upserts } else { &mut deletions }).insert(PeerId(id));
+            let state = PeerState { deletions, upserts };
+            env.publish(Arc::new(state)).await.unwrap();
+        };
+        for id in 0..500 {
+            change(id, true).await;
+            if id % 2 == 0 {
+                change(id, false).await;
+            }
+        }
+        change(498, true).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        slow.go.send_replace(true);
+        let mut here = HashSet::new();
+        let mut waited = 0;
+        loop {
+            let state = slow.next::<Arc<PeerState>>().await;
+            assert!(state.deletions.is_disjoint(&state.upserts));
+            here.retain(|id| !state.deletions.contains(id));
+            here.extend(&state.upserts);
+            waited += 1;
+            if here.contains(&PeerId(498)) && here.contains(&PeerId(499)) {
+                break;
+            }
+        }
+        assert!(waited <= 64 + 3, "{waited} changes waited");
+        let odd = (0..500).filter(|id| id % 2 == 1 || *id == 498).map(PeerId);
+        assert_eq!(here, odd.collect());
+    }
+
+    /// There is one for each peer, so one peer's doesn't replace that of another one.
+    #[tokio::test]
+    async fn the_newest_path_to_each_peer_waits() {
+        let env = env();
+        let mut slow = Got::start(false);
+        env.subscribe::<PeerBestPath>(&slow.actor).await.unwrap();
+        let path = |peer, port: Option<u16>| {
+            let ep = port.map(|port| {
+                let ep = DynEndpoint::udp(([192, 0, 2, 1], port).into());
+                (UnderlayTransportId::from(1), ep)
+            });
+            PeerBestPath {
+                peer: PeerId(peer),
+                ep,
+            }
+        };
+        for port in 1..=200 {
+            for peer in 1..=5 {
+                env.publish_noretain(path(peer, Some(port))).await.unwrap();
+            }
+        }
+        for peer in 1..=5 {
+            env.publish_noretain(path(peer, None)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        slow.go.send_replace(true);
+        let mut paths = HashMap::new();
+        let mut waited = 0;
+        while paths.len() < 5 || paths.values().any(Option::is_some) {
+            let path = slow.next::<PeerBestPath>().await;
+            paths.insert(path.peer, path.ep);
+            waited += 1;
+        }
+        assert!(waited <= 64 + 5 + 2, "{waited} paths waited");
+    }
+
+    /// A netmap update is neither skipped nor combined, so who publishes them has to wait.
+    #[tokio::test]
+    async fn every_netmap_update_arrives() {
+        let env = env();
+        let mut slow = Got::start(false);
+        env.subscribe::<Arc<StateUpdate>>(&slow.actor)
+            .await
+            .unwrap();
+
+        let update = |number: u16| {
+            Arc::new(StateUpdate {
+                derp: None,
+                node: None,
+                peer_update: None,
+                ping: None,
+                packetfilter: None,
+                pop_browser_url: Some(format!("http://localhost/{number}").parse().unwrap()),
+                dial_plan: None,
+            })
+        };
+        let publisher = tokio::spawn(async move {
+            for number in 1..=1000 {
+                env.publish(update(number)).await.unwrap();
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!publisher.is_finished(), "all updates wait somewhere");
+
+        slow.go.send_replace(true);
+        for number in 1..=1000 {
+            let update = slow.next::<Arc<StateUpdate>>().await;
+            let url = update.pop_browser_url.as_ref().unwrap();
+            assert_eq!(url.path(), format!("/{number}"));
+        }
+        publisher.await.unwrap();
+    }
+
+    /// Nothing is left of an actor that has stopped, and nobody waits for it.
+    #[tokio::test]
+    async fn a_stopped_actor_leaves_nothing_behind() {
+        let env = env();
+        let memory = Arc::new(());
+        let stuck = Got::start(false);
+        env.subscribe::<SendDisco>(&stuck.actor).await.unwrap();
+        for _ in 0..1000 {
+            env.publish_noretain(packet(&memory, 0)).await.unwrap();
+        }
+        stuck.actor.kill();
+        stuck.actor.wait_for_shutdown().await;
+
+        let freed = async {
+            while Arc::strong_count(&memory) > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), freed)
+            .await
+            .expect("its messages are still there");
     }
 }

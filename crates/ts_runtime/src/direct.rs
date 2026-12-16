@@ -43,7 +43,14 @@ use ts_dataplane::async_tokio::{FromUnderlay, ToUnderlay, Tx};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
 
-use crate::{dataplane::DataplaneActor, disco::SendDisco, env::Env, netmon, stunner::StunAddress};
+use crate::{
+    dataplane::DataplaneActor,
+    disco::SendDisco,
+    env::Env,
+    netmon,
+    outbox::{BusMessage, Waiting},
+    stunner::StunAddress,
+};
 
 pub struct DirectActor {
     transport_id: UnderlayTransportId,
@@ -64,6 +71,10 @@ pub struct DirectActor {
 
 #[derive(Clone, Debug)]
 pub struct NewEndpoints(pub Arc<[Endpoint]>);
+
+impl BusMessage for NewEndpoints {
+    const WAITING: Waiting = Waiting::Merge;
+}
 
 struct UdpRx(io::Result<HashMap<SocketAddr, Vec<PacketMut>>>);
 struct UdpTx(ToUnderlay);

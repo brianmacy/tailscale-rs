@@ -9,7 +9,11 @@ use ts_transport::DynEndpoint;
 use ts_util::fmt::IterFmt;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
-use crate::{dataplane::IncomingDiscoMsg, env::Env};
+use crate::{
+    dataplane::IncomingDiscoMsg,
+    env::Env,
+    outbox::{BusMessage, Waiting},
+};
 
 pub struct Disco {
     env: Env,
@@ -31,6 +35,10 @@ impl kameo::Actor for Disco {
 pub struct SendDisco {
     pub buf: Bytes,
     pub ep: DynEndpoint,
+}
+
+impl BusMessage for SendDisco {
+    const WAITING: Waiting = Waiting::Drop;
 }
 
 impl Message<IncomingDiscoMsg> for Disco {

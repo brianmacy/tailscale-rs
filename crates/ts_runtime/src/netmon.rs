@@ -14,7 +14,10 @@ use kameo::{
 use smol_str::ToSmolStr;
 use ts_netmon::{Event, Family, InterfaceId, Netmon};
 
-use crate::env::Env;
+use crate::{
+    env::Env,
+    outbox::{BusMessage, Waiting},
+};
 
 pub struct NetmonActor {
     mon: Arc<dyn Netmon>,
@@ -71,6 +74,10 @@ pub struct State {
     pub default_route_interface_v6: Option<InterfaceId>,
 }
 
+impl BusMessage for Arc<State> {
+    const WAITING: Waiting = Waiting::Merge;
+}
+
 impl State {
     /// Iterate the addresses on all interfaces in the `up` state.
     pub fn up_addrs(&self) -> impl Iterator<Item = (InterfaceId, ipnet::IpNet)> {
@@ -95,7 +102,6 @@ impl State {
     ///
     /// Like [`routes`][State::routes], the final element of the tuple is the full per-route
     /// metric including the interface metric (if present).
-    #[expect(dead_code)]
     pub fn up_routes(&self) -> impl Iterator<Item = (InterfaceId, ts_netmon::Route, usize)> {
         self.routes()
             .filter(|(iid, ..)| self.interfaces.get(iid).is_some_and(|iface| iface.up))
@@ -107,7 +113,6 @@ impl State {
     /// metric (if there is one).
     ///
     /// Includes routes on down interfaces.
-    #[expect(dead_code)]
     pub fn routes(&self) -> impl Iterator<Item = (InterfaceId, ts_netmon::Route, usize)> {
         self.routes
             .iter()

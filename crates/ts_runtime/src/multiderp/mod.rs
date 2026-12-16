@@ -23,6 +23,7 @@ use crate::{
     disco::SendDisco,
     kv,
     multiderp::uniderp::Uniderp,
+    outbox::{BusMessage, Waiting},
 };
 
 /// Consumes derp map updates and spawns an actor per region that runs an underlay transport.
@@ -164,6 +165,10 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Multiderp {
 
 #[derive(Clone, Debug, Default)]
 pub struct DerpTransportMap(pub Arc<HashMap<RegionId, UnderlayTransportId>>);
+
+impl BusMessage for DerpTransportMap {
+    const WAITING: Waiting = Waiting::Merge;
+}
 
 struct SetRegionTransportId(RegionId, Option<UnderlayTransportId>);
 
