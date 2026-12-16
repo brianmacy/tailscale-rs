@@ -3,13 +3,14 @@ use std::{
     sync::Arc,
 };
 
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use kameo::{
     actor::{ActorRef, Spawn},
     message::{Context, Message, StreamMessage},
 };
 use ts_dataplane::async_tokio::{
-    ActivePeers, DiscoBatch, FromOverlay, FromUnderlay, Rx, StunBatch, ToOverlay, ToUnderlay, Tx,
+    ActivePeers, DiscoBatch, FromOverlay, FromUnderlay, Rx, Space, StunBatch, ToOverlay,
+    ToUnderlay, Tx,
 };
 use ts_disco_protocol::{Packet, Plaintext};
 use ts_keys::DiscoPublicKey;
@@ -108,7 +109,12 @@ impl AsRef<Packet<Plaintext>> for IncomingDiscoMsg {
     }
 }
 
-struct DiscoInternal(DiscoBatch);
+/// The batches that come out of a queue. They count there until they have been handled.
+pub fn stream<T>(rx: Rx<T>) -> impl Stream<Item = (T, Space)> {
+    futures_util::stream::unfold(rx, async |mut rx| Some((rx.recv_with_space().await?, rx)))
+}
+
+struct DiscoInternal((DiscoBatch, Space));
 
 #[derive(Debug, Clone)]
 #[expect(dead_code)]
@@ -126,7 +132,7 @@ impl BusMessage for ActivePeers {
     const WAITING: Waiting = Waiting::Merge;
 }
 
-struct StunInternal(StunBatch);
+struct StunInternal((StunBatch, Space));
 
 impl kameo::Actor for DataplaneActor {
     type Args = Env;
@@ -138,17 +144,9 @@ impl kameo::Actor for DataplaneActor {
 
         let dataplane = Arc::new(dataplane);
 
-        slf.attach_stream(
-            tokio_stream::wrappers::UnboundedReceiverStream::new(disco).map(DiscoInternal),
-            (),
-            (),
-        );
+        slf.attach_stream(stream(disco).map(DiscoInternal).boxed(), (), ());
 
-        slf.attach_stream(
-            tokio_stream::wrappers::UnboundedReceiverStream::new(stun).map(StunInternal),
-            (),
-            (),
-        );
+        slf.attach_stream(stream(stun).map(StunInternal).boxed(), (), ());
 
         slf.attach_stream(
             tokio_stream::wrappers::WatchStream::new(active_peers),
@@ -184,7 +182,7 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
         msg: StreamMessage<DiscoInternal, (), ()>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let (transport_id, ep, bufs) = match msg {
+        let ((transport_id, ep, bufs), _space) = match msg {
             StreamMessage::Next(pkt) => pkt.0,
             _ => return,
         };
@@ -251,7 +249,7 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
         msg: StreamMessage<StunInternal, (), ()>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let (transport_id, ep, pkts) = match msg {
+        let ((transport_id, ep, pkts), _space) = match msg {
             StreamMessage::Next(pkt) => pkt.0,
             _ => return,
         };
@@ -458,6 +456,7 @@ mod tests {
         for packet in &packets {
             let ep = DynEndpoint::udp("192.0.2.1:1".parse().unwrap());
             tx.send((id, ep, vec![PacketMut::from(&packet[..])]))
+                .await
                 .unwrap();
         }
         // Everything runs in this thread, so that this lets it process the packets.

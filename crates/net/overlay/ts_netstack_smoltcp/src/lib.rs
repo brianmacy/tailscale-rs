@@ -45,13 +45,20 @@ pub struct Netstack<D> {
     clock: Clock,
 }
 
+/// How many packets for the network stack can wait in the pipe of [`piped`].
+///
+/// There is no limit for the other direction, as the stack would block its thread there. Whoever reads from
+/// the pipe must do so without waiting for anything else.
+#[cfg(feature = "std")]
+const PIPE_LIMIT: usize = 1024;
+
 /// Convenience function to construct a new network stack around a [`WakingPipeDev`].
 ///
 /// Returns the netstack and the remote end of the pipe (from which outgoing packets
 /// can be read and to which incoming packets can be transmitted).
 #[cfg(feature = "std")]
 pub fn piped(config: netcore::Config) -> (Netstack<WakingPipeDev>, WakingPipe) {
-    let (pipe1, pipe2) = WakingPipe::unbounded();
+    let (pipe1, pipe2) = WakingPipe::with_rx_limit(PIPE_LIMIT);
 
     let dev = WakingPipeDev {
         pipe: pipe1,

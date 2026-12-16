@@ -90,6 +90,15 @@ impl WakingPipe {
         Self::_new(pipe1, pipe2)
     }
 
+    /// Construct a new pipe where at most `limit` packets can wait for the first end, and any number for
+    /// the second one.
+    pub fn with_rx_limit(limit: usize) -> (Self, Self) {
+        let (tx1, rx2) = flume::unbounded();
+        let (tx2, rx1) = flume::bounded(limit);
+
+        Self::_new(Pipe { tx: tx1, rx: rx1 }, Pipe { tx: tx2, rx: rx2 })
+    }
+
     fn _new(pipe1: Pipe, pipe2: Pipe) -> (Self, Self) {
         let pipe1_rx_waker = Arc::new(AtomicWaker::new());
         let pipe2_rx_waker = Arc::new(AtomicWaker::new());

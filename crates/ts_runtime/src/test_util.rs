@@ -2,10 +2,13 @@
 
 use std::{
     io,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
-use tracing::subscriber::DefaultGuard;
+use tracing::{
+    Dispatch,
+    subscriber::{DefaultGuard, NoSubscriber},
+};
 use tracing_subscriber::{filter::Targets, layer::SubscriberExt, util::SubscriberInitExt};
 use ts_control::{Node, StableNodeId, TailnetAddress};
 
@@ -34,6 +37,10 @@ impl io::Write for Log {
 
 /// Collects what this thread logs under a target at the level INFO, until the guard is dropped.
 pub fn capture_log(target: &str) -> (Log, DefaultGuard) {
+    // As long as there is only one, a message that another test's thread logs first is off for all threads.
+    static OTHER: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(NoSubscriber::new()));
+    LazyLock::force(&OTHER);
+
     let log = Log::default();
     let writer = log.clone();
     let layer = tracing_subscriber::fmt::layer()

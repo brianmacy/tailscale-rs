@@ -301,7 +301,7 @@ impl Runner {
 
                         tracing::trace!(parent: &span, ?ep, len = pkts.len(), "packets from derp server");
 
-                        let Ok(()) = self.to_dataplane.send((self.transport_id, ep, pkts)) else {
+                        let Ok(()) = self.to_dataplane.send((self.transport_id, ep, pkts)).await else {
                             tracing::error!(parent: &span, "underlay receive channel closed");
                             break;
                         };

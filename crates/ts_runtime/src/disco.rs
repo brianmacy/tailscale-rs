@@ -269,7 +269,7 @@ mod tests {
                 )
                 .unwrap();
             self.tx
-                .send((self.id, from.clone(), vec![PacketMut::from(&buf[..])]))
+                .send_or_drop((self.id, from.clone(), vec![PacketMut::from(&buf[..])]))
                 .unwrap();
         }
 
