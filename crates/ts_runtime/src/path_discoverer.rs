@@ -10,10 +10,10 @@
 //! other than DERP. Currently, this means probing for UDP connectivity by measuring RTT of a disco
 //! ping/pong. A `CallMeMaybe` message is sent to the peer after the pings to attempt to get it to
 //! open a reverse path, and the endpoints in the one that the peer sends are pinged too. Once a path
-//! is found, it's published to the bus and interested actors may consume it -- most importantly, the route updater will update the underlay route table to
-//! use the discovered path, meaning that dataplane traffic will begin using it. If more than one
-//! path is found, the path with the lowest RTT latency is selected and published as the best path
-//! for this peer.
+//! is found, it's published to the bus and interested actors may consume it -- most importantly, the
+//! route updater will update the underlay route table to use the discovered path, meaning that
+//! dataplane traffic will begin using it. The first answer makes the path, and a later one replaces
+//! it if that path is better (`is_better`).
 //!
 //! [`PeerPd`]s attempt to perform path discovery immediately on startup and on a repeating time
 //! interval thereafter. Currently, the timeout period for ping responses _is_ this interval
@@ -30,6 +30,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    net::IpAddr,
     sync::Arc,
     time::Duration,
 };
@@ -240,26 +241,47 @@ const TRUST_DURATION: Duration = Duration::from_millis(6_500);
 /// Duration after which peers' "seen endpoints" are cleaned up if they haven't sent traffic.
 const SEEN_ENDPOINTS_TIMEOUT: Duration = Duration::from_millis(30_000);
 
-enum ProbeState {
-    /// There is no answer yet. The pings are in [`PeerPd::tx_lookup`].
-    InFlight,
-    /// This probe succeeded, measuring the indicated `latency`.
-    Success {
-        /// The round-trip latency measured by this probe.
-        latency: Duration,
-        /// The transport used to perform this probe.
-        transport: UnderlayTransportId,
-        /// When the pong arrived.
-        at: Instant,
-    },
-}
-
 /// The path that we have published for a peer.
 struct Best {
     transport: UnderlayTransportId,
     ep: DynEndpoint,
     latency: Duration,
     trusted_until: Instant,
+}
+
+/// Whether path `a` is better than path `b`. As in Go (`betterAddr`).
+///
+/// A path gets a point for each percent that it is faster, and some for its kind of address. One point alone is not
+/// enough, so that we don't go back and forth between two paths.
+fn is_better(a: (&DynEndpoint, Duration), b: (&DynEndpoint, Duration)) -> bool {
+    let faster = |fast: Duration, slow: Duration| {
+        if fast < slow {
+            100 - fast.as_nanos() * 100 / slow.as_nanos()
+        } else {
+            0
+        }
+    };
+    let a_points = faster(a.1, b.1) + address_points(a.0);
+    let b_points = faster(b.1, a.1) + address_points(b.0);
+    a_points > b_points && (a_points > 1 || b_points > 0)
+}
+
+/// Prefers networks that cost nothing and are likely to be near, and IPv6 as the more robust one.
+fn address_points(ep: &DynEndpoint) -> u128 {
+    let Some(ip) = ep.as_udp().map(|addr| addr.ip().to_canonical()) else {
+        return 0;
+    };
+    let (link_local, private) = match ip {
+        IpAddr::V4(ip) => (ip.is_link_local(), ip.is_private()),
+        IpAddr::V6(ip) => (ip.is_unicast_link_local(), ip.is_unique_local()),
+    };
+    let kind = match () {
+        () if ip.is_loopback() => 50,
+        () if link_local => 30,
+        () if private => 20,
+        () => 0,
+    };
+    kind + if ip.is_ipv6() { 10 } else { 0 }
 }
 
 /// Single-peer path discovery agent.
@@ -284,8 +306,6 @@ struct PeerPd {
     /// probes).
     probing_since: Option<Instant>,
 
-    /// Records for current-generation probes (in-flight, or newly succeeded).
-    current_probes: HashMap<DynEndpoint, ProbeState>,
     /// Lookup from transaction id to the endpoint to which it corresponds, and when the ping was sent.
     ///
     /// It is expected that we may get incoming pong traffic from endpoints not in this map, e.g.
@@ -330,46 +350,28 @@ impl PeerPd {
         smol_str::format_smolstr!("peerpd_{}", peer_id.0)
     }
 
-    /// Publishes the fastest path that the last probes found. If they found none, the one before
-    /// stays until its trust runs out.
-    async fn choose_best(&mut self) {
-        let fastest = self
-            .current_probes
-            .drain()
-            .filter_map(|(ep, state)| {
-                let ProbeState::Success {
-                    latency,
-                    transport,
-                    at,
-                } = state
-                else {
-                    tracing::trace!(?ep, "probe did not succeed before next start_probe");
-                    return None;
-                };
+    /// Uses the path that a pong came over, if it is the first or a better one. As in Go (`handlePongConnLocked`).
+    async fn path_works(
+        &mut self,
+        ep: DynEndpoint,
+        transport: UnderlayTransportId,
+        latency: Duration,
+    ) {
+        let now = Instant::now();
+        let trusted_until = now + TRUST_DURATION;
 
-                tracing::trace!(?ep, ?latency, "valid latency");
-                Some((latency, transport, ep, at))
-            })
-            .min_by_key(|&(latency, ..)| latency);
-
-        let Some((latency, transport, ep, at)) = fastest else {
-            // Not before the first probes had time for an answer.
-            let probing = self.probing_since.map_or(Duration::ZERO, |at| at.elapsed());
-            if self.best.is_none() && probing >= PROBE_PERIOD / 2 {
-                self.publish_best().await;
+        if let Some(best) = self.best.as_mut().filter(|best| now < best.trusted_until) {
+            if (best.transport, &best.ep) == (transport, &ep) {
+                best.latency = latency;
+                best.trusted_until = trusted_until;
+                return;
             }
-            return;
-        };
-
-        let mut trusted_until = at + TRUST_DURATION;
-        if let Some(old) = &self.best
-            && (old.transport, &old.ep) == (transport, &ep)
-        {
-            trusted_until = trusted_until.max(old.trusted_until);
-        } else {
-            self.heartbeats.clear();
+            if !is_better((&ep, latency), (&best.ep, best.latency)) {
+                return;
+            }
         }
 
+        self.heartbeats.clear();
         self.best = Some(Best {
             transport,
             ep,
@@ -409,7 +411,6 @@ impl PeerPd {
     /// confirmed one. We have one path at a time, and only DERP is sure to reach the peer.
     async fn forget_path(&mut self) {
         self.probing_since = None;
-        self.current_probes.clear();
         self.tx_lookup.clear();
         self.heartbeats.clear();
         if self.best.take().is_some() {
@@ -437,7 +438,11 @@ impl PeerPd {
         self.probing_since.get_or_insert_with(Instant::now);
 
         self.tx_lookup.clear();
-        self.choose_best().await;
+        // If there is none, not before the first probes had time for an answer.
+        let probing = self.probing_since.map_or(Duration::ZERO, |at| at.elapsed());
+        if self.best.is_some() || probing >= PROBE_PERIOD / 2 {
+            self.publish_best().await;
+        }
 
         // Pings go to all endpoints that are not disco coordinators, and they go first: when the peer
         // gets our `CallMeMaybe` and answers it with pings, our router lets those in. As in Go
@@ -480,15 +485,12 @@ impl PeerPd {
         }
     }
 
-    /// Pings an endpoint. The one with the fastest answer becomes the best path.
+    /// Pings an endpoint. See [`Self::path_works`] for what its answer does.
     async fn probe(&mut self, ep: DynEndpoint, disco_key: DiscoPublicKey) {
         if ep.is_disco_coordinator() {
             return;
         }
         let tx_id = Self::send_disco_ping(&self.env, ep.clone(), disco_key).await;
-        self.current_probes
-            .entry(ep.clone())
-            .or_insert(ProbeState::InFlight);
         self.tx_lookup.insert(tx_id, (ep, Instant::now()));
     }
 
@@ -603,7 +605,6 @@ impl kameo::Actor for PeerPd {
             this_node_endpoints: Default::default(),
             disco_key: Default::default(),
             tx_lookup: Default::default(),
-            current_probes: Default::default(),
             endpoints_cmm: Default::default(),
             coord_endpoints_ctrl: Default::default(),
             endpoints_ctrl: Default::default(),
@@ -683,7 +684,6 @@ impl Message<Arc<PeerState>> for PeerPd {
                     continue;
                 }
 
-                self.current_probes.remove(&ep);
                 self.tx_lookup.retain(|_, (pinged, _)| *pinged != ep);
             }
 
@@ -778,8 +778,9 @@ impl Message<IncomingDiscoMsg> for PeerPd {
 
         let now = Instant::now();
 
-        if self.heartbeats.remove(&pong.tx_id).is_some() {
+        if let Some(sent) = self.heartbeats.remove(&pong.tx_id) {
             if let Some(best) = &mut self.best {
+                best.latency = now - sent;
                 best.trusted_until = now + TRUST_DURATION;
             }
             return;
@@ -790,30 +791,9 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             return;
         };
 
-        let Some(entry) = self.current_probes.get_mut(&ep) else {
-            // this endpoint must have been removed while the check was in-flight, drop it
-            tracing::trace!(peer_id = ?self.peer_id, ?ep, "drop probe with missing state entry");
-            return;
-        };
-
-        let mut elapsed = now - sent;
-        tracing::trace!(rtt = ?elapsed, endpoint = ?ep, peer_id = %self.peer_id, "measured latency");
-
-        // There was an earlier answer if the endpoint was pinged again for a `CallMeMaybe`.
-        if let ProbeState::Success { latency, .. } = entry {
-            elapsed = elapsed.min(*latency);
-        }
-        *entry = ProbeState::Success {
-            latency: elapsed,
-            transport: msg.transport,
-            at: now,
-        };
-
-        if let Some(best) = &mut self.best
-            && (best.transport, &best.ep) == (msg.transport, &ep)
-        {
-            best.trusted_until = now + TRUST_DURATION;
-        }
+        let latency = now - sent;
+        tracing::trace!(rtt = ?latency, endpoint = ?ep, peer_id = %self.peer_id, "measured latency");
+        self.path_works(ep, msg.transport, latency).await;
     }
 }
 
@@ -1011,7 +991,7 @@ mod tests {
         let mut setup = start_at(address, true).await;
         let node_key = ts_keys::NodeKeyPair::random().public;
         let took = call_me_maybe(&mut setup, DynEndpoint::derp(node_key), address).await;
-        assert!(took <= PROBE_PERIOD, "{took:?}");
+        assert!(took < Duration::from_millis(100), "{took:?}");
     }
 
     /// Only control and DERP know who sent something.
@@ -1029,6 +1009,43 @@ mod tests {
         let mut setup = start_at(ADDRESS, false).await;
         assert_eq!(setup.pings.recv().await, Some(true));
         assert_eq!(setup.pings.recv().await, Some(false));
+    }
+
+    /// It isn't kept until the next search, which is when traffic to the peer would still go through DERP.
+    #[tokio::test(start_paused = true)]
+    async fn the_first_answer_makes_the_path() {
+        // A peer becomes active with each first packet after a while.
+        let (_reachable, mut path) = start(true).await;
+        let soon = Duration::from_millis(100);
+        let found = tokio::time::timeout(soon, path.wait_for(Option::is_some)).await;
+        assert!(found.expect("still no path").is_ok());
+    }
+
+    #[test]
+    fn better_paths_are_chosen_as_in_go() {
+        let ms = Duration::from_millis;
+        let (public, other) = (udp("203.0.113.1:1"), udp("198.51.100.1:1"));
+        let private = udp("192.168.1.1:1");
+        let v6 = udp("[2001:db8::1]:1");
+        let link_local = udp("[fe80::1]:1");
+
+        assert!(is_better((&public, ms(10)), (&other, ms(20))));
+        assert!(!is_better((&public, ms(20)), (&other, ms(10))));
+        // Not back and forth between two that are as good as each other.
+        assert!(!is_better(
+            (&public, Duration::from_micros(9_950)),
+            (&other, ms(10))
+        ));
+        assert!(!is_better((&public, ms(10)), (&other, ms(10))));
+        // The same network counts for 20 percent, IPv6 for 10.
+        assert!(is_better((&private, ms(11)), (&public, ms(10))));
+        assert!(!is_better((&public, ms(10)), (&private, ms(11))));
+        assert!(!is_better((&private, ms(15)), (&public, ms(10))));
+        assert!(is_better((&v6, ms(10)), (&public, ms(10))));
+        assert!(!is_better((&v6, ms(12)), (&public, ms(10))));
+        assert!(is_better((&link_local, ms(10)), (&private, ms(10))));
+        // No time at all.
+        assert!(!is_better((&public, ms(0)), (&other, ms(0))));
     }
 
     #[tokio::test(start_paused = true)]
