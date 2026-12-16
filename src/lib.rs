@@ -138,6 +138,8 @@ pub use packet_tunnel::{PacketReceiver, PacketSender, PacketTunnel};
 #[doc(inline)]
 pub use ts_control::{Node as NodeInfo, UserProfile};
 #[doc(inline)]
+pub use ts_control::{NodeLastSeen, NodeStatus};
+#[doc(inline)]
 pub use ts_control::{RoutePrefs, StableNodeId};
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 use ts_runtime::{Spawn, control_runner::AuthResponse};
