@@ -16,6 +16,12 @@ Put changes for the upcoming release here!
   header, and IPv6 packets with other extension headers are dropped.
 - Fixed (ts_dataplane): ICMPv6 "packet too big", ICMP "parameter problem" and replies to SCTP flows from
   beyond the tailnet get in.
+- Added (Rust API): `Device::set_route_prefs` chooses an exit node and whether subnet routes are
+  used, by Go's rule. `NodeInfo::offers_exit_node` and `NodeInfo::subnet_routes` tell what a peer
+  offers.
+- Fixed: a peer's default routes are used only if it is the chosen exit node. Before, every exit
+  node's `0.0.0.0/0` went into one table, and one of them won.
+
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error

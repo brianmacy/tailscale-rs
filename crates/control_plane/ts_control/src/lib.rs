@@ -29,7 +29,7 @@ pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
 pub use dial_plan::{DialCandidate, DialMode, DialPlan};
 pub use map_request_builder::MapRequestBuilder;
 pub use node::{
-    Id as NodeId, Node, NodeLastSeen, NodeStatus, NodeUpdate, StableId as StableNodeId,
+    Id as NodeId, Node, NodeLastSeen, NodeStatus, NodeUpdate, RoutePrefs, StableId as StableNodeId,
     TailnetAddress, UserId, UserProfile,
 };
 pub use ts_control_serde::{Endpoint, EndpointType, MapRequest, NetInfo};

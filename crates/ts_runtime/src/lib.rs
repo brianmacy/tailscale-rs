@@ -256,3 +256,19 @@ forward!(
     peer_tracker::PeerByAcceptedRoute,
     peer_tracker::UserByTailnetIp,
 );
+
+/// Choose which of the peers' routes are used: the exit node, and whether subnet routes are.
+#[derive(Debug, Clone)]
+pub struct SetRoutePrefs(pub ts_control::RoutePrefs);
+
+impl kameo::message::Message<SetRoutePrefs> for Runtime {
+    type Reply = Result<(), Error>;
+
+    async fn handle(
+        &mut self,
+        msg: SetRoutePrefs,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.env.publish(msg.0).await
+    }
+}

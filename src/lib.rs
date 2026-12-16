@@ -136,6 +136,8 @@ pub use config::Config;
 pub use error::{Error, InternalErrorKind};
 #[doc(inline)]
 pub use ts_control::{Node as NodeInfo, UserProfile};
+#[doc(inline)]
+pub use ts_control::{RoutePrefs, StableNodeId};
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 use ts_runtime::{Spawn, control_runner::AuthResponse};
 
@@ -296,6 +298,18 @@ impl Device {
             .tcp_connect((ip, ephemeral_port).into(), remote)
             .await
             .map_err(Into::into)
+    }
+
+    /// Choose which of the peers' routes this device uses: an exit node's default routes, and
+    /// other peers' subnet routes. Peers' own addresses are always used. Until this is called,
+    /// [`RoutePrefs::default`] applies: no exit node, subnet routes used.
+    pub async fn set_route_prefs(&self, prefs: RoutePrefs) -> Result<(), Error> {
+        self.runtime
+            .ask(ts_runtime::SetRoutePrefs(prefs))
+            .await
+            .map_err(ts_runtime::Error::from)?;
+
+        Ok(())
     }
 
     /// Get our node info.

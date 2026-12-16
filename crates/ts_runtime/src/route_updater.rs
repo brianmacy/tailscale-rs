@@ -25,6 +25,8 @@ pub struct RouteUpdater {
     /// region.
     derp_transport_map: DerpTransportMap,
     best_paths: Arc<BestPathMap>,
+    /// Which of the peers' routes are used.
+    prefs: ts_control::RoutePrefs,
     env: Env,
 }
 
@@ -88,7 +90,7 @@ impl RouteUpdater {
 
             tracing::trace!(?ep, ?transport_id, "selected route for peer");
 
-            for route in &peer.accepted_routes {
+            for route in peer.routes_in_use(&self.prefs) {
                 routes
                     .overlay_out_routes
                     .insert(*route, OutboundRouteAction::Wireguard(*id));
@@ -125,6 +127,7 @@ impl kameo::Actor for RouteUpdater {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
         env.subscribe::<DerpTransportMap>(&slf).await?;
         env.subscribe::<BestPaths>(&slf).await?;
+        env.subscribe::<ts_control::RoutePrefs>(&slf).await?;
 
         env.register(None, &slf).await?;
 
@@ -132,6 +135,7 @@ impl kameo::Actor for RouteUpdater {
             default_overlay_transport: default_transport,
             derp_transport_map: Default::default(),
             best_paths: Default::default(),
+            prefs: Default::default(),
             env,
         })
     }
@@ -178,6 +182,21 @@ impl Message<Arc<PeerState>> for RouteUpdater {
         {
             tracing::error!(error = %e, "publishing peer route update");
         }
+    }
+}
+
+impl Message<ts_control::RoutePrefs> for RouteUpdater {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: ts_control::RoutePrefs, _ctx: &mut Context<Self, Self::Reply>) {
+        if self.prefs == msg {
+            return;
+        }
+
+        tracing::debug!(prefs = ?msg, "route preferences changed, building new routes");
+
+        self.prefs = msg;
+        self.publish_peer_routes().await;
     }
 }
 
