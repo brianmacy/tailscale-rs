@@ -17,6 +17,7 @@ use ts_tunnel::{Endpoint, NodeKeyPair, Source};
 
 pub mod async_tokio;
 mod flows;
+mod header;
 pub mod overlay_router;
 mod packet_ident;
 #[cfg(feature = "async_tokio")]
@@ -121,7 +122,9 @@ impl DataPlane {
     #[tracing::instrument(skip_all, fields(n_packets = packets.len()))]
     pub fn process_outbound(&mut self, packets: Vec<PacketMut>) -> OutboundResult {
         for packet in &packets {
-            self.flows.sent(packet.as_ref());
+            if let Some(header) = header::Header::of(packet.as_ref()) {
+                self.flows.sent(&header);
+            }
         }
         let overlay_router::outbound::Result {
             to_wireguard,
@@ -232,47 +235,21 @@ impl DataPlane {
                     tracing::trace_span!("packet_filter_inbound", n_packet = v.len()).entered();
 
                 v.retain(|pkt| {
+                    let Some(header) = header::Header::of(pkt.as_ref()) else {
+                        tracing::trace!("not a whole ip packet");
+                        return false;
+                    };
                     // Replies to what this node sent get in whatever the rules say, as in Go.
-                    if flows.is_reply(pkt.as_ref()) {
+                    if flows.is_reply(&header) {
                         tracing::trace!("a reply to what this node sent");
                         return true;
                     }
-                    let Ok(pkt) = etherparse::SlicedPacket::from_ip(pkt.as_ref()) else {
-                        tracing::trace!("does not look like ip packet");
-                        return false;
-                    };
-
-                    let (proto, src, dst) = match pkt.net {
-                        Some(etherparse::NetSlice::Ipv4(ipv4)) => (
-                            IpProto::new(ipv4.payload().ip_number.0 as _),
-                            ipv4.header().source_addr().into(),
-                            ipv4.header().destination_addr().into(),
-                        ),
-                        Some(etherparse::NetSlice::Ipv6(ipv6)) => (
-                            IpProto::new(ipv6.payload().ip_number.0 as _),
-                            ipv6.header().source_addr().into(),
-                            ipv6.header().destination_addr().into(),
-                        ),
-                        _ => {
-                            unreachable!("unexpected packet kind");
-                        }
-                    };
-
-                    let (_src_port, dst_port) = match pkt.transport {
-                        Some(etherparse::TransportSlice::Udp(udp)) => {
-                            (udp.source_port(), udp.destination_port())
-                        }
-                        Some(etherparse::TransportSlice::Tcp(tcp)) => {
-                            (tcp.source_port(), tcp.destination_port())
-                        }
-                        _ => (0, 0),
-                    };
 
                     let info = ts_packetfilter::PacketInfo {
-                        ip_proto: proto,
-                        port: dst_port,
-                        src,
-                        dst,
+                        ip_proto: IpProto::new(header.proto.into()),
+                        port: header.dst_port(),
+                        src: header.src,
+                        dst: header.dst,
                     };
 
                     // TODO(npry): wire in nodecaps

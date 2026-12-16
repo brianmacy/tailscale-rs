@@ -26,7 +26,6 @@ ts_disco_protocol.workspace = true
 
 # Unconditionally required dependencies.
 bytes.workspace = true
-etherparse = "0.19"
 tracing.workspace = true
 bitrs = "0.11"
 itertools.workspace = true
@@ -35,6 +34,7 @@ itertools.workspace = true
 tokio = { workspace = true, optional = true, features = ["time", "sync"] }
 
 [dev-dependencies]
+etherparse = "0.19"
 ipnet.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "sync"] }

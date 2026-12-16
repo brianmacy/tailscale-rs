@@ -10,6 +10,12 @@ Put changes for the upcoming release here!
   router, get in again. The packet filter's rules name only tailnet sources, so every reply was
   dropped; now, as in Go, ICMP echo replies and errors, TCP other than a connection's first SYN, and UDP
   to a flow this node sent (the last 512) get in before the rules.
+- Fixed (ts_dataplane): fragmented packets get in. The packet filter could not read the ports of a first
+  fragment and dropped every later one; packet headers are now read as Go reads them. Like in Go, what is
+  cut off, a first fragment too short for its transport header, a later one that could rewrite that
+  header, and IPv6 packets with other extension headers are dropped.
+- Fixed (ts_dataplane): ICMPv6 "packet too big", ICMP "parameter problem" and replies to SCTP flows from
+  beyond the tailnet get in.
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
