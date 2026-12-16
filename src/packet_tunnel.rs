@@ -40,8 +40,30 @@ impl PacketTunnel {
 }
 
 impl PacketSender {
-    /// Sends a batch of packets. Fails only when the device has shut down.
-    pub fn send<P: AsRef<[u8]>>(&self, packets: impl IntoIterator<Item = P>) -> Result<(), Error> {
+    /// Sends a batch of packets, and waits while the tailnet's side is full, as a TUN device's reader
+    /// does. Fails only when the device has shut down.
+    pub async fn send<P: AsRef<[u8]>>(
+        &self,
+        packets: impl IntoIterator<Item = P>,
+    ) -> Result<(), Error> {
+        let batch = self.batch(packets);
+        self.tx.send(batch).await.map_err(|_| closed())
+    }
+
+    /// Sends a batch of packets, or drops it if the tailnet's side is full, as the network would.
+    /// Fails only when the device has shut down.
+    pub fn send_or_drop<P: AsRef<[u8]>>(
+        &self,
+        packets: impl IntoIterator<Item = P>,
+    ) -> Result<(), Error> {
+        let batch = self.batch(packets);
+        self.tx.send_or_drop(batch).map_err(|_| closed())
+    }
+
+    fn batch<P: AsRef<[u8]>>(
+        &self,
+        packets: impl IntoIterator<Item = P>,
+    ) -> (OverlayTransportId, Vec<PacketMut>) {
         let packets = packets
             .into_iter()
             .map(|packet| {
@@ -50,10 +72,12 @@ impl PacketSender {
                 buf
             })
             .collect();
-        self.tx
-            .send((self.id, packets))
-            .map_err(|_| Error::Internal(InternalErrorKind::InternalChannelClosed))
+        (self.id, packets)
     }
+}
+
+fn closed() -> Error {
+    Error::Internal(InternalErrorKind::InternalChannelClosed)
 }
 
 impl PacketReceiver {

@@ -68,7 +68,7 @@ async fn packet_tunnel_to_netstack_and_back() {
     let builder = etherparse::PacketBuilder::ipv4(src.octets(), dst.octets(), 64).udp(5353, 4242);
     let mut reply = Vec::new();
     builder.write(&mut reply, b"pong").unwrap();
-    tunnel.sender.send([reply]).unwrap();
+    tunnel.sender.send([reply]).await.unwrap();
     let (from, payload) = timeout(PATIENCE, socket.recv_from_bytes())
         .await
         .expect("the reply arrives")

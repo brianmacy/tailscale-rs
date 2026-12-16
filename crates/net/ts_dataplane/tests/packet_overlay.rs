@@ -117,6 +117,7 @@ async fn raw_packets_cross_wireguard_between_overlays() {
         while let Some((_, packets)) = a_sent.recv().await {
             if b_received
                 .send((b_under, DynEndpoint::derp(a_pub), packets))
+                .await
                 .is_err()
             {
                 break;
@@ -127,6 +128,7 @@ async fn raw_packets_cross_wireguard_between_overlays() {
         while let Some((_, packets)) = b_sent.recv().await {
             if a_received
                 .send((a_under, DynEndpoint::derp(b_pub), packets))
+                .await
                 .is_err()
             {
                 break;
@@ -157,7 +159,11 @@ async fn raw_packets_cross_wireguard_between_overlays() {
             loop {
                 let mut packet = PacketMut::new(0);
                 packet.extend_from_slice(&sent);
-                a_node.up.send((a_node.overlay_id, vec![packet])).unwrap();
+                a_node
+                    .up
+                    .send((a_node.overlay_id, vec![packet]))
+                    .await
+                    .unwrap();
                 if let Ok(Some(batch)) =
                     tokio::time::timeout(Duration::from_millis(200), b_node.down.recv()).await
                 {
@@ -178,7 +184,11 @@ async fn raw_packets_cross_wireguard_between_overlays() {
         "100.64.0.9".parse().unwrap(),
         b"nobody",
     ));
-    a_node.up.send((a_node.overlay_id, vec![stray])).unwrap();
+    a_node
+        .up
+        .send((a_node.overlay_id, vec![stray]))
+        .await
+        .unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(500), b_node.down.recv())
             .await
