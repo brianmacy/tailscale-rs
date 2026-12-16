@@ -288,6 +288,15 @@
             cargoNextestPartitionsExtraArgs = "--no-tests=pass --show-progress=counter --no-fail-fast";
         });
 
+        # `--all-features` includes `classical-fallback`, so the code of the default build needs its own run.
+        nextest_default = pkgs.craneLib.cargoNextest (common // packages.deps.buildDeps // {
+          cargoArtifacts = packages.deps;
+            partitions = 1;
+            partitionType = "count";
+            cargoExtraArgs = "--locked --workspace";
+            cargoNextestPartitionsExtraArgs = "--no-tests=pass --show-progress=counter --no-fail-fast";
+        });
+
         # Nextest can't run doctests, so run them separately
         docTest = pkgs.craneLib.cargoDocTest (common // packages.deps.buildDeps // {
             cargoArtifacts = packages.deps;

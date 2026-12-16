@@ -82,6 +82,10 @@
 //!
 //! - `axum`: enables the [`axum`] module, which enables you to run an [`axum` HTTP server] on top
 //!   of a [`netstack::TcpListener`].
+//! - `classical-fallback`: also connects to peers that don't have the hybrid post-quantum WireGuard
+//!   handshake, which are those with a client older than version 1.106. Without it, they can't
+//!   connect. Cargo turns a feature on for the whole program as soon as one crate asks for it.
+//! - `post-quantum-only`: does nothing, because that is the default now. It will go away.
 //!
 //! ## Platform Support
 //!

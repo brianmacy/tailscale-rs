@@ -1,7 +1,7 @@
 use core::fmt::{Debug, Formatter};
 
 use ts_noise::ikhfs_psk2;
-#[cfg(not(feature = "post-quantum-only"))]
+#[cfg(feature = "classical-fallback")]
 use ts_noise::ikpsk2;
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned,
@@ -88,10 +88,10 @@ pub fn is_handshake_retry(packet: &[u8]) -> bool {
 }
 
 /// A handshake initiation with WireGuard's original handshake.
-#[cfg(not(feature = "post-quantum-only"))]
+#[cfg(feature = "classical-fallback")]
 pub type ClassicalInitiation = HandshakeInitiation<{ ikpsk2::SentHandshake::<TAI64N>::INIT_SIZE }>;
 /// A handshake response with WireGuard's original handshake.
-#[cfg(not(feature = "post-quantum-only"))]
+#[cfg(feature = "classical-fallback")]
 pub type ClassicalResponse = HandshakeResponse<{ ikpsk2::ReceivedHandshake::RESP_SIZE }>;
 
 /// A handshake initiation with the hybrid post-quantum handshake. It has the same message type as
@@ -222,14 +222,14 @@ impl Default for CookieReply {
 
 /// A received handshake initiation of either type.
 pub enum InitiationMut<'packet> {
-    #[cfg(not(feature = "post-quantum-only"))]
+    #[cfg(feature = "classical-fallback")]
     Classical(&'packet mut ClassicalInitiation),
     Hybrid(&'packet mut HybridInitiation),
 }
 
 impl<'packet> InitiationMut<'packet> {
     fn parse(raw: &'packet mut [u8]) -> Result<Self, ()> {
-        #[cfg(not(feature = "post-quantum-only"))]
+        #[cfg(feature = "classical-fallback")]
         if raw.len() == size_of::<ClassicalInitiation>() {
             return ClassicalInitiation::try_mut_from_bytes(raw)
                 .map(Self::Classical)
@@ -244,14 +244,14 @@ impl<'packet> InitiationMut<'packet> {
 
 /// A received handshake response of either type.
 pub enum ResponseMut<'packet> {
-    #[cfg(not(feature = "post-quantum-only"))]
+    #[cfg(feature = "classical-fallback")]
     Classical(&'packet mut ClassicalResponse),
     Hybrid(&'packet mut HybridResponse),
 }
 
 impl<'packet> ResponseMut<'packet> {
     pub fn parse(raw: &'packet mut [u8]) -> Result<Self, ()> {
-        #[cfg(not(feature = "post-quantum-only"))]
+        #[cfg(feature = "classical-fallback")]
         if raw.len() == size_of::<ClassicalResponse>() {
             return ClassicalResponse::try_mut_from_bytes(raw)
                 .map(Self::Classical)
@@ -265,7 +265,7 @@ impl<'packet> ResponseMut<'packet> {
 
     pub fn as_bytes(&self) -> &[u8] {
         match self {
-            #[cfg(not(feature = "post-quantum-only"))]
+            #[cfg(feature = "classical-fallback")]
             Self::Classical(resp) => resp.as_bytes(),
             Self::Hybrid(resp) => resp.as_bytes(),
         }
@@ -273,7 +273,7 @@ impl<'packet> ResponseMut<'packet> {
 
     pub fn sender_id(&self) -> SessionId {
         match self {
-            #[cfg(not(feature = "post-quantum-only"))]
+            #[cfg(feature = "classical-fallback")]
             Self::Classical(resp) => resp.sender_id,
             Self::Hybrid(resp) => resp.sender_id,
         }
@@ -297,7 +297,7 @@ impl<'packet> TryFrom<&'packet [u8]> for Message<'packet> {
 
         match msg_type {
             MessageType::HandshakeInitiation => {
-                #[cfg(not(feature = "post-quantum-only"))]
+                #[cfg(feature = "classical-fallback")]
                 if ClassicalInitiation::try_ref_from_bytes(raw).is_ok() {
                     return Ok(Message::HandshakeInitiation);
                 }
@@ -307,7 +307,7 @@ impl<'packet> TryFrom<&'packet [u8]> for Message<'packet> {
                     .map_err(|_| ())
             }
             MessageType::HandshakeResponse => {
-                #[cfg(not(feature = "post-quantum-only"))]
+                #[cfg(feature = "classical-fallback")]
                 if let Ok(resp) = ClassicalResponse::try_ref_from_bytes(raw) {
                     return Ok(Message::HandshakeResponse {
                         receiver_id: resp.receiver_id,
@@ -373,7 +373,7 @@ impl<'packet> TryFrom<&'packet mut [u8]> for MessageMut<'packet> {
     }
 }
 
-#[cfg(all(test, feature = "post-quantum-only"))]
+#[cfg(all(test, not(feature = "classical-fallback")))]
 mod tests {
     use super::*;
 

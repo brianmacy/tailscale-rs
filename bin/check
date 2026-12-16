@@ -25,5 +25,8 @@ cargo deny        --workspace                                          --all-fea
 cargo machete     $SCOPE_NO_WS  --with-metadata
 cargo vet         $SCOPE_NO_WS || true
 cargo nextest run $SCOPE                                               --all-features --no-tests=pass
+# `--all-features` includes `classical-fallback`, so the code of the default build needs its own run.
+cargo clippy      $SCOPE --all-targets                       --no-deps                -- -D warnings -A missing_docs
+cargo nextest run $SCOPE                                                              --no-tests=pass
 cargo test        $SCOPE --doc                                         --all-features
 cargo build       $SCOPE --all-targets                                 --all-features

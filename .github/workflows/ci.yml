@@ -143,6 +143,12 @@ jobs:
               $COMMON_FLAGS \
               ${{ case(env.is_windows_gnu == 'true', '--exclude ts_python', '') }}
 
+      # `--all-features` includes `classical-fallback`, so the code of the default build needs its own run.
+      - name: Lint and test without features
+        run: |-
+          cargo clippy --workspace --no-deps --all-targets -- -D warnings -A missing_docs
+          cargo test --workspace ${{ case(env.is_windows_gnu == 'true', '--exclude ts_python', '') }}
+
       - name: Release build (cargo build --release)
         if: ${{ github.event_name != 'pull_request' }}
         run: cargo build $COMMON_FLAGS --release --all-targets

@@ -680,11 +680,11 @@ pub enum Event {
 mod tests {
     use zerocopy::TryFromBytes;
 
-    #[cfg(not(feature = "post-quantum-only"))]
+    #[cfg(feature = "classical-fallback")]
     use crate::messages::{
         ClassicalInitiation as TestInitiation, ClassicalResponse as TestResponse,
     };
-    #[cfg(feature = "post-quantum-only")]
+    #[cfg(not(feature = "classical-fallback"))]
     use crate::messages::{HybridInitiation as TestInitiation, HybridResponse as TestResponse};
 
     use super::*;
@@ -1152,7 +1152,7 @@ mod tests {
     }
 
     /// There is no fallback to the other handshake, and the peers can connect as soon as both agree.
-    #[cfg(not(feature = "post-quantum-only"))]
+    #[cfg(feature = "classical-fallback")]
     #[test]
     fn test_handshake_type_must_match() {
         for a_is_hybrid in [false, true] {

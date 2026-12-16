@@ -7,8 +7,8 @@ pub struct PeerId(pub u32);
 /// A wireguard symmetric pre-shared key.
 pub type Psk = ts_noise::core::Psk;
 
-/// Whether the classical handshake was left out, with the `post-quantum-only` feature.
-pub const POST_QUANTUM_ONLY: bool = cfg!(feature = "post-quantum-only");
+/// Whether there is only the hybrid post-quantum handshake, so unless the `classical-fallback` feature is on.
+pub const POST_QUANTUM_ONLY: bool = cfg!(not(feature = "classical-fallback"));
 
 /// The cryptographic configuration for a wireguard peer.
 pub struct PeerConfig {
@@ -28,7 +28,8 @@ pub struct PeerConfig {
 }
 
 impl PeerConfig {
-    /// Return a [`PeerConfig`] with the given configuration, using the classical handshake.
+    /// Return a [`PeerConfig`] with the given configuration, using the classical handshake unless
+    /// [`POST_QUANTUM_ONLY`].
     pub fn new(id: PeerId, key: NodePublicKey, psk: Psk) -> Self {
         Self {
             id,

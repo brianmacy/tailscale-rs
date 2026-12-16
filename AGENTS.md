@@ -36,6 +36,8 @@
 - Formatting uses nightly rustfmt (`cargo +nightly fmt`) with the settings in `.rustfmt.toml`.
 - Clippy runs with `-D warnings` and `--all-features`, so code behind features (e.g. `axum`,
   `ssh`) must be warning-free too.
+- `--all-features` also turns on `classical-fallback`. The default build has no classical handshake, so
+  check and test changes to the tunnel without features too.
 - Tests run with `cargo nextest`; doc tests run separately with `cargo test --doc`.
 
 ## Commits and changes
