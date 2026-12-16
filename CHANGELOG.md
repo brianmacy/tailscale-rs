@@ -119,6 +119,9 @@ Put changes for the upcoming release here!
   Added `Endpoint::handshake_on_next_send`.
 - Fixed (ts_tunnel): a keepalive that came due after its session had expired stopped all later ones to that
   peer.
+- Fixed (ts_runtime): the first answer to a ping makes the direct path, as in Go. Before, it was used only
+  from the next search on, so that traffic to a peer went through DERP for up to 5 more seconds after each
+  idle time. A path replaces another one only if it is better by Go's rules.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
