@@ -105,6 +105,8 @@ Put changes for the upcoming release here!
   neither answers nor sends anything, and never while control is unreachable, because peers would not
   hear of it. Before, it was chosen once, from one measurement over HTTPS, which is now only used if no
   STUN server answers. Control hears only of a new region, not of each measurement.
+- Fixed (ts_netmon): on Linux, all addresses and routes are known from the start. Before, the kernel
+  refused to list them while it was still listing others, so that some were missing until they changed.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
