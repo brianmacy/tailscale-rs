@@ -16,6 +16,7 @@ mod config;
 mod control_dialer;
 mod derp;
 mod dial_plan;
+mod dns;
 mod map_request_builder;
 mod node;
 
@@ -29,6 +30,7 @@ pub use config::{Config, DEFAULT_CONTROL_SERVER};
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
 pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
 pub use dial_plan::{DialCandidate, DialMode, DialPlan};
+pub use dns::{DnsConfig, DnsRecord, DnsResolver, DnsResolverAddr};
 pub use map_request_builder::MapRequestBuilder;
 pub use node::{
     Id as NodeId, Node, NodeLastSeen, NodeStatus, NodeUpdate, RoutePrefs, StableId as StableNodeId,

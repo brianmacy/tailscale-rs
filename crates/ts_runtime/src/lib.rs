@@ -278,6 +278,7 @@ forward!(
     control_runner::Ipv6,
     control_runner::SelfNode,
     control_runner::AuthUrl,
+    control_runner::DnsConfig,
     control_runner::Logout,
 );
 forward!(packetfilter::PacketfilterUpdater, packetfilter::AllowsTcp);
