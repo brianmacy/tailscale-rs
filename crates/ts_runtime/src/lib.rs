@@ -38,6 +38,8 @@ mod outbox;
 mod packetfilter;
 mod path_discoverer;
 pub mod peer_tracker;
+#[cfg(test)]
+mod ping_test;
 mod port_mapper;
 mod registry;
 #[cfg(test)]
@@ -51,6 +53,8 @@ mod stunner;
 mod task;
 #[cfg(test)]
 mod test_control;
+#[cfg(test)]
+mod test_node;
 #[cfg(test)]
 mod test_util;
 mod udp;
