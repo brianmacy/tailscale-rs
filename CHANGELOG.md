@@ -12,6 +12,8 @@ Put changes for the upcoming release here!
   in a future release.
 - Fixed (ts_netstack_smoltcp): the netstack answers pings to its own addresses, as the Go client does.
   Before, a node could not be pinged, although its TCP and UDP sockets worked.
+- Fixed (ts_packetfilter, ts_bart_packetfilter): as in Go, ICMP gets in from a source for which any port
+  is open. Before, it took a rule for ICMP and port 0, so a rule for single ports kept pings out.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

@@ -50,6 +50,19 @@ pub struct PacketInfo {
     pub port: u16,
 }
 
+impl PacketInfo {
+    /// Whether this is ICMP of the packet's IP version.
+    ///
+    /// Such a packet gets in if a rule opens any port of `dst` to `src`, whatever the rule's
+    /// protocols, as in Go (`matchIPsOnly`).
+    pub const fn is_icmp(&self) -> bool {
+        matches!(
+            (self.dst, self.ip_proto),
+            (IpAddr::V4(_), IpProto::ICMP) | (IpAddr::V6(_), IpProto::ICMPV6)
+        )
+    }
+}
+
 /// Trivial filter that drops all traffic.
 ///
 /// Can be used as an initial filter before the actual filter has been downloaded from

@@ -205,6 +205,12 @@ impl BartFilter {
             return all_matches;
         }
 
+        // except for icmp: src AND dest ip
+        if info.is_icmp() {
+            all_matches.intersect_inplace(&self.dsts.lookup_ip(&info.dst));
+            return all_matches;
+        }
+
         if let Some(proto_matches) = self.ip_protos.get(&info.ip_proto) {
             all_matches.intersect_inplace(proto_matches);
         } else {
@@ -424,6 +430,53 @@ mod test {
         assert!(filter.rule_freelist.is_empty());
         assert!(filter.rules_to_rulesets.is_empty());
         assert!(filter.rulesets.is_empty());
+    }
+
+    /// As Go's `matchIPsOnly`: the rule's ports and protocols do not matter, its addresses do.
+    #[test]
+    fn icmp_gets_in_if_any_port_is_open() {
+        let rule = |src: &str, dst: &str, port| Rule {
+            src: pf::SrcMatch {
+                pfxs: vec![src.parse().unwrap()],
+                ..Default::default()
+            },
+            protos: vec![IpProto::TCP],
+            dst: vec![pf::DstMatch {
+                ports: port..=port,
+                ips: vec![dst.parse().unwrap()],
+            }],
+        };
+        let mut filter = BartFilter::default();
+        filter.insert(
+            "a",
+            vec![
+                rule("1.2.3.4/32", "5.6.7.8/32", 22),
+                rule("1.2.3.5/32", "5.6.7.9/32", 80),
+                rule("fd00::2/128", "fd00::1/128", 22),
+            ],
+        );
+
+        let allowed = |src: &str, dst: &str, ip_proto| {
+            let info = PacketInfo {
+                src: src.parse().unwrap(),
+                dst: dst.parse().unwrap(),
+                ip_proto,
+                port: 0,
+            };
+            filter.can_access(&info, [])
+        };
+        assert!(allowed("1.2.3.4", "5.6.7.8", IpProto::ICMP));
+        assert!(allowed("1.2.3.5", "5.6.7.9", IpProto::ICMP));
+        assert!(allowed("fd00::2", "fd00::1", IpProto::ICMPV6));
+        // Another source, and the source of one rule with the destination of another.
+        assert!(!allowed("1.2.3.6", "5.6.7.8", IpProto::ICMP));
+        assert!(!allowed("1.2.3.4", "5.6.7.9", IpProto::ICMP));
+        assert!(!allowed("fd00::3", "fd00::1", IpProto::ICMPV6));
+        // Only in the family that the protocol belongs to, and no other protocol.
+        assert!(!allowed("1.2.3.4", "5.6.7.8", IpProto::ICMPV6));
+        assert!(!allowed("fd00::2", "fd00::1", IpProto::ICMP));
+        assert!(!allowed("1.2.3.4", "5.6.7.8", IpProto::UDP));
+        assert!(!allowed("1.2.3.4", "5.6.7.8", IpProto::TCP));
     }
 
     impl BartFilter {

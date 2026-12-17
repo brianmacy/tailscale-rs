@@ -11,7 +11,7 @@ pub type Ruleset = Vec<Rule>;
 /// and ports.
 ///
 /// Conjunctive: `src` _and_ `protos` _and_ `dst` must match for this rule to accept a
-/// packet.
+/// packet. For ICMP, only `src` and the IPs of `dst` must (see [`PacketInfo::is_icmp`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Rule {
     /// Sender info this rule applies to.
@@ -31,6 +31,10 @@ impl Rule {
         info: &PacketInfo,
         caps: impl IntoIterator<Item = &'cap str>,
     ) -> bool {
+        if info.is_icmp() {
+            return self.src.matches(info, caps) && self.dst.iter().any(|dst| dst.matches_ip(info));
+        }
+
         self.protos.contains(&info.ip_proto)
             && self.src.matches(info, caps)
             && self.dst.iter().any(|dst| dst.matches(info))
@@ -83,6 +87,11 @@ pub struct DstMatch {
 impl DstMatch {
     /// Report whether this matcher matches the given [`PacketInfo`].
     pub fn matches(&self, info: &PacketInfo) -> bool {
-        self.ports.contains(&info.port) && self.ips.iter().any(|pfx| pfx.contains(&info.dst))
+        self.ports.contains(&info.port) && self.matches_ip(info)
+    }
+
+    /// Report whether this matcher matches the given [`PacketInfo`] on some port.
+    fn matches_ip(&self, info: &PacketInfo) -> bool {
+        self.ips.iter().any(|pfx| pfx.contains(&info.dst))
     }
 }
