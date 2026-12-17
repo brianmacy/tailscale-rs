@@ -535,8 +535,8 @@ impl Node {
             .filter(|route| is_subnet_route(&self.tailnet_address, route))
     }
 
-    /// The routes of this peer that this node uses under `prefs`, as Go's `nmcfg.WGCfg` chooses
-    /// a peer's allowed IPs: a default route only from the exit node, a subnet route only if
+    /// The routes of this peer that this node uses under `prefs`, as Go's `routemanager`
+    /// chooses a peer's allowed IPs: a default route only from the exit node, a subnet route only if
     /// subnet routes are accepted, and the peer's own addresses always.
     pub fn routes_in_use<'a>(
         &'a self,
@@ -556,16 +556,28 @@ impl Node {
     }
 }
 
-/// Go's `cidrIsSubnet`: anything but a default route and a node's own single address.
+/// Whether `route` is one that a node offers to others' networks, as in Go's
+/// `routemanager.peerViewOf`: not a default route, nor one of its own addresses. A single tailnet
+/// address always counts as its own, such as that of a Tailscale Service it hosts.
 fn is_subnet_route(own: &TailnetAddress, route: &ipnet::IpNet) -> bool {
-    if route.prefix_len() == 0 {
-        return false;
+    let single = route.prefix_len() == route.max_prefix_len();
+    let is_own = single && is_tailnet_address(route.addr())
+        || *route == own.ipv4.into()
+        || *route == own.ipv6.into();
+    route.prefix_len() != 0 && !is_own
+}
+
+/// Go's `tsaddr.IsTailscaleIP`.
+fn is_tailnet_address(addr: IpAddr) -> bool {
+    match addr {
+        // 100.64.0.0/10, but ChromeOS uses 100.115.92.0/23 for itself.
+        IpAddr::V4(v4) => {
+            let bits = v4.to_bits();
+            bits >> 22 == 0x6440_0000 >> 22 && bits >> 9 != 0x6473_5c00 >> 9
+        }
+        // fd7a:115c:a1e0::/48
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
     }
-    if route.prefix_len() != route.max_prefix_len() {
-        return true;
-    }
-    route.addr() != std::net::IpAddr::from(own.ipv4.addr())
-        && route.addr() != std::net::IpAddr::from(own.ipv6.addr())
 }
 
 #[cfg(test)]
@@ -686,6 +698,27 @@ mod route_tests {
         assert!(!used(&one, &prefs).contains(&"0.0.0.0/0".to_string()));
         assert!(used(&two, &prefs).contains(&"0.0.0.0/0".to_string()));
         assert!(used(&two, &prefs).contains(&"::/0".to_string()));
+    }
+
+    #[test]
+    fn single_tailnet_addresses_are_not_subnets() {
+        // Such as the addresses of a Tailscale Service that this peer hosts.
+        let service = ["100.100.7.7/32", "fd7a:115c:a1e0::7:7/128"];
+        let host = node("host", 4, &service);
+        assert_eq!(host.subnet_routes().count(), 0);
+        let prefs = RoutePrefs {
+            exit_node: None,
+            accept_subnet_routes: false,
+        };
+        assert_eq!(used(&host, &prefs)[2..], service);
+
+        let router = node(
+            "router",
+            5,
+            &["100.64.0.0/10", "198.51.100.7/32", "100.115.92.7/32"],
+        );
+        assert_eq!(router.subnet_routes().count(), 3);
+        assert_eq!(used(&router, &prefs).len(), 2);
     }
 
     #[test]

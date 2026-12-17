@@ -12,6 +12,7 @@ use crate::{
     env::Env,
     outbox::{BusMessage, Waiting},
     peer_tracker::PeerState,
+    route_updater::routes_in_use,
 };
 
 pub struct SourceFilterUpdater {
@@ -69,18 +70,17 @@ impl Message<ts_control::RoutePrefs> for SourceFilterUpdater {
 }
 
 impl SourceFilterUpdater {
-    async fn publish(&self) {
+    fn build(&self) -> Table<PeerId> {
+        let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
         let mut src_filter = Table::default();
+        for (route, id) in routes_in_use(peers.iter(), &self.prefs) {
+            src_filter.insert(route, id);
+        }
+        src_filter
+    }
 
-        self.env.kv_store().Peers.for_each(KV_OWNER, |id, node| {
-            if node.expired {
-                return;
-            }
-
-            for route in node.routes_in_use(&self.prefs) {
-                src_filter.insert(route.to_owned(), *id);
-            }
-        });
+    async fn publish(&self) {
+        let src_filter = self.build();
 
         tracing::trace!(updated_source_filter = ?src_filter);
 
