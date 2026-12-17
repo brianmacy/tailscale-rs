@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (ts_netstack_smoltcp): the netstack answers pings to its own addresses, as the Go client does.
+  Before, a node could not be pinged, although its TCP and UDP sockets worked.
+- Fixed (ts_packetfilter, ts_bart_packetfilter): as in Go, ICMP gets in from a source for which any port
+  is open. Before, it took a rule for ICMP and port 0, so a rule for single ports kept pings out.
 - Fixed (ts_dataplane): replies from beyond the tailnet, such as through an exit node or a subnet
   router, get in again. The packet filter's rules name only tailnet sources, so every reply was
   dropped; now, as in Go, ICMP echo replies and errors, TCP other than a connection's first SYN, and UDP

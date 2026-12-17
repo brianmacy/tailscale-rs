@@ -169,17 +169,27 @@ impl DstMatchLookup {
                 acc
             });
 
-        let dst_matches = self
-            .dsts
+        port_matches.intersect_inplace(&self.ip_matches(dst));
+
+        self.rules(&port_matches)
+    }
+
+    /// Like [`Self::lookup`], for any port.
+    pub fn lookup_ip(&self, dst: &IpAddr) -> DynBitset {
+        self.rules(&self.ip_matches(dst))
+    }
+
+    fn ip_matches(&self, dst: &IpAddr) -> DstMatchBitset {
+        self.dsts
             .lookup_all(*dst)
             .fold(DynBitset::default(), |mut acc, x| {
                 acc.union_inplace(x);
                 acc
-            });
+            })
+    }
 
-        port_matches.intersect_inplace(&dst_matches);
-
-        port_matches
+    fn rules(&self, matches: &DstMatchBitset) -> DynBitset {
+        matches
             .bits()
             .filter_map(|x| self.dstmatch_id_to_rule_id[x])
             .collect()

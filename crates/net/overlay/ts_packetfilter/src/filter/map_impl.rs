@@ -177,4 +177,43 @@ mod test {
         assert_match(filters, [CAP]);
         assert_match_src(filters, [], SRC);
     }
+
+    /// As Go's `matchIPsOnly`: the rule's ports and protocols do not matter, its addresses do.
+    #[test]
+    fn icmp_gets_in_if_any_port_is_open() {
+        let mut filters = BTreeMap::new();
+        let v6 = Rule {
+            src: SrcMatch {
+                pfxs: vec!["fd00::2/128".parse().unwrap()],
+                ..Default::default()
+            },
+            dst: vec![DstMatch {
+                ports: PORT..=PORT,
+                ips: vec!["fd00::1/128".parse().unwrap()],
+            }],
+            ..default_rule()
+        };
+        filters.insert(RULESET_NAME.to_string(), vec![default_rule(), v6]);
+
+        let allowed = |src: &str, dst: &str, ip_proto| {
+            let info = PacketInfo {
+                src: src.parse().unwrap(),
+                dst: dst.parse().unwrap(),
+                ip_proto,
+                port: 0,
+            };
+            filters.can_access(&info, [])
+        };
+        assert!(allowed("1.2.3.4", "5.6.7.8", IpProto::ICMP));
+        assert!(allowed("fd00::2", "fd00::1", IpProto::ICMPV6));
+        // Another source, and another destination.
+        assert!(!allowed("1.2.3.5", "5.6.7.8", IpProto::ICMP));
+        assert!(!allowed("1.2.3.4", "5.6.7.9", IpProto::ICMP));
+        assert!(!allowed("fd00::3", "fd00::1", IpProto::ICMPV6));
+        // Only in the family that the protocol belongs to, and no other protocol.
+        assert!(!allowed("1.2.3.4", "5.6.7.8", IpProto::ICMPV6));
+        assert!(!allowed("fd00::2", "fd00::1", IpProto::ICMP));
+        assert!(!allowed("1.2.3.4", "5.6.7.8", IpProto::UDP));
+        assert!(!allowed("1.2.3.4", "5.6.7.8", PROTO));
+    }
 }
