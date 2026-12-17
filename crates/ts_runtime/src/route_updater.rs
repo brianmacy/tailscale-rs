@@ -1,10 +1,12 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{cmp::Reverse, collections::HashMap, sync::Arc};
 
+use ipnet::IpNet;
 use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
 use ts_bart::RoutingTable;
+use ts_control::{Node, RoutePrefs};
 use ts_dataplane::overlay_router::{
     inbound::RouteAction as InboundRouteAction, outbound::RouteAction as OutboundRouteAction,
 };
@@ -25,10 +27,28 @@ pub struct RouteUpdater {
     /// region.
     derp_transport_map: DerpTransportMap,
     best_paths: Arc<BestPathMap>,
+    /// Which of the peers' routes are used.
+    prefs: RoutePrefs,
     env: Env,
 }
 
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("route updater");
+
+/// The peers' routes that are used under `prefs`, to insert into a table in this order.
+///
+/// Of several peers with the same route, the one with the lowest node id comes last and so gets it,
+/// as in Go's `RouteManager.desiredFor`. Both who packets are sent to and who they are accepted from
+/// follow this order: if the two differed, every reply would be dropped.
+pub fn routes_in_use<'a>(
+    peers: impl Iterator<Item = (&'a PeerId, &'a Node)>,
+    prefs: &'a RoutePrefs,
+) -> impl Iterator<Item = (IpNet, PeerId)> + 'a {
+    let mut peers: Vec<_> = peers.filter(|(_, node)| !node.expired).collect();
+    peers.sort_unstable_by_key(|(_, node)| Reverse(node.id));
+    peers
+        .into_iter()
+        .flat_map(|(id, node)| node.routes_in_use(prefs).map(|route| (*route, *id)))
+}
 
 impl RouteUpdater {
     fn build_peer_routes(&self) -> PeerRoutesInner {
@@ -87,12 +107,15 @@ impl RouteUpdater {
             span.record("ep", tracing::field::debug(&ep));
 
             tracing::trace!(?ep, ?transport_id, "selected route for peer");
+        }
 
-            for route in &peer.accepted_routes {
-                routes
-                    .overlay_out_routes
-                    .insert(*route, OutboundRouteAction::Wireguard(*id));
-            }
+        let reachable = peers
+            .iter()
+            .filter(|(id, _)| routes.underlay_routes.contains_key(id));
+        for (route, id) in routes_in_use(reachable, &self.prefs) {
+            routes
+                .overlay_out_routes
+                .insert(route, OutboundRouteAction::Wireguard(id));
         }
 
         routes
@@ -125,6 +148,7 @@ impl kameo::Actor for RouteUpdater {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
         env.subscribe::<DerpTransportMap>(&slf).await?;
         env.subscribe::<BestPaths>(&slf).await?;
+        env.subscribe::<RoutePrefs>(&slf).await?;
 
         env.register(None, &slf).await?;
 
@@ -132,6 +156,7 @@ impl kameo::Actor for RouteUpdater {
             default_overlay_transport: default_transport,
             derp_transport_map: Default::default(),
             best_paths: Default::default(),
+            prefs: Default::default(),
             env,
         })
     }
@@ -178,6 +203,21 @@ impl Message<Arc<PeerState>> for RouteUpdater {
         {
             tracing::error!(error = %e, "publishing peer route update");
         }
+    }
+}
+
+impl Message<RoutePrefs> for RouteUpdater {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: RoutePrefs, _ctx: &mut Context<Self, Self::Reply>) {
+        if self.prefs == msg {
+            return;
+        }
+
+        tracing::debug!(prefs = ?msg, "route preferences changed, building new routes");
+
+        self.prefs = msg;
+        self.publish_peer_routes().await;
     }
 }
 
@@ -260,7 +300,10 @@ mod tests {
     use ts_keys::NodeState;
 
     use super::*;
-    use crate::test_util;
+    use crate::{
+        src_filter::{SourceFilterState, SourceFilterUpdater},
+        test_util,
+    };
 
     #[derive(kameo::Actor)]
     struct Routes(watch::Sender<Arc<PeerRoutesInner>>);
@@ -316,5 +359,99 @@ mod tests {
 
         env.publish(BestPaths(Default::default())).await.unwrap();
         expect(Some(&derp), None).await;
+    }
+
+    #[derive(kameo::Actor)]
+    struct Sources(watch::Sender<Option<SourceFilterState>>);
+
+    impl Message<SourceFilterState> for Sources {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: SourceFilterState, _: &mut Context<Self, Self::Reply>) {
+            self.0.send_replace(Some(msg));
+        }
+    }
+
+    /// Of several peers with the same route, packets go to one, and are accepted only from it.
+    #[tokio::test(start_paused = true)]
+    async fn packets_go_to_the_peer_they_are_accepted_from() {
+        let env = Env::new(NodeState::generate());
+        let (routes_tx, mut routes) = watch::channel(Default::default());
+        let (sources_tx, mut sources) = watch::channel(None);
+        let recorder = Routes::spawn(Routes(routes_tx));
+        env.subscribe::<PeerRouteUpdate>(&recorder).await.unwrap();
+        let recorder = Sources::spawn(Sources(sources_tx));
+        env.subscribe::<SourceFilterState>(&recorder).await.unwrap();
+
+        let region = RegionId(1.try_into().unwrap());
+        let mut txn = env
+            .kv_store()
+            .begin_transaction(crate::peer_tracker::KV_OWNER);
+        for id in 1..=20 {
+            let mut node = test_util::node(id);
+            node.derp_region = Some(region);
+            let routes = ["0.0.0.0/0", "::/0", "192.168.7.0/24"];
+            node.accepted_routes = routes.map(|route| route.parse().unwrap()).into();
+            // The order of the peer ids is not that of control's.
+            txn.Peers.insert(PeerId(100 - u32::from(id)), node);
+        }
+        txn.commit().unwrap();
+
+        RouteUpdater::spawn((env.clone(), OverlayTransportId(1)))
+            .wait_for_startup()
+            .await;
+        SourceFilterUpdater::spawn(env.clone())
+            .wait_for_startup()
+            .await;
+        env.publish(DerpTransportMap(Arc::new(
+            [(region, UnderlayTransportId(1))].into(),
+        )))
+        .await
+        .unwrap();
+
+        let exit_node = |id: u8| RoutePrefs {
+            exit_node: Some(test_util::node(id).stable_id),
+            accept_subnet_routes: true,
+        };
+        let router = Some(PeerId(99));
+        for (prefs, exit, router) in [
+            (exit_node(7), Some(PeerId(93)), router),
+            (exit_node(12), Some(PeerId(88)), router),
+            // One that is gone: nothing goes to another instead.
+            (exit_node(21), None, router),
+            (
+                RoutePrefs {
+                    exit_node: None,
+                    accept_subnet_routes: false,
+                },
+                None,
+                None,
+            ),
+        ] {
+            env.publish(prefs.clone()).await.unwrap();
+            for (far, expected) in [
+                ("9.9.9.9", exit),
+                ("2620:fe::fe", exit),
+                ("192.168.7.20", router.or(exit)),
+            ] {
+                let far = far.parse().unwrap();
+                let sent_to = |routes: &Arc<PeerRoutesInner>| {
+                    let to = match routes.overlay_out_routes.lookup(far) {
+                        Some(OutboundRouteAction::Wireguard(peer)) => Some(*peer),
+                        _ => None,
+                    };
+                    to == expected
+                };
+                let accepted_from = |sources: &Option<SourceFilterState>| {
+                    let sources = sources.as_ref();
+                    sources.is_some_and(|sources| sources.0.lookup(far).copied() == expected)
+                };
+                let limit = Duration::from_secs(1);
+                let sent = tokio::time::timeout(limit, routes.wait_for(sent_to)).await;
+                assert!(sent.is_ok(), "{prefs:?}: {far} is sent to another peer");
+                let accepted = tokio::time::timeout(limit, sources.wait_for(accepted_from)).await;
+                assert!(accepted.is_ok(), "{prefs:?}: {far} comes from another peer");
+            }
+        }
     }
 }

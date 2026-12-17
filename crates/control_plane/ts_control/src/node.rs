@@ -501,6 +501,85 @@ impl From<&ts_control_serde::PeerChange<'_>> for NodeUpdate {
     }
 }
 
+/// Which of the peers' routes this node uses. Peers' own addresses are always used.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RoutePrefs {
+    /// The peer whose default routes (`0.0.0.0/0`, `::/0`) are used, if any: the exit node.
+    pub exit_node: Option<StableId>,
+    /// Whether the peers' subnet routes are used.
+    pub accept_subnet_routes: bool,
+}
+
+impl Default for RoutePrefs {
+    /// No exit node, and subnet routes used, as before there were preferences.
+    fn default() -> Self {
+        Self {
+            exit_node: None,
+            accept_subnet_routes: true,
+        }
+    }
+}
+
+impl Node {
+    /// Whether this node offers itself as an exit node: it has both default routes, as in Go's
+    /// `tsaddr.ContainsExitRoutes`.
+    pub fn offers_exit_node(&self) -> bool {
+        let has = |default: ipnet::IpNet| self.accepted_routes.contains(&default);
+        has(ipnet::Ipv4Net::default().into()) && has(ipnet::Ipv6Net::default().into())
+    }
+
+    /// The routes of this node that are neither one of its own addresses nor a default route.
+    pub fn subnet_routes(&self) -> impl Iterator<Item = &ipnet::IpNet> {
+        self.accepted_routes
+            .iter()
+            .filter(|route| is_subnet_route(&self.tailnet_address, route))
+    }
+
+    /// The routes of this peer that this node uses under `prefs`, as Go's `routemanager`
+    /// chooses a peer's allowed IPs: a default route only from the exit node, a subnet route only if
+    /// subnet routes are accepted, and the peer's own addresses always.
+    pub fn routes_in_use<'a>(
+        &'a self,
+        prefs: &'a RoutePrefs,
+    ) -> impl Iterator<Item = &'a ipnet::IpNet> + 'a {
+        let is_exit_node = prefs.exit_node.as_ref() == Some(&self.stable_id);
+
+        self.accepted_routes.iter().filter(move |route| {
+            if route.prefix_len() == 0 {
+                is_exit_node
+            } else if is_subnet_route(&self.tailnet_address, route) {
+                prefs.accept_subnet_routes
+            } else {
+                true
+            }
+        })
+    }
+}
+
+/// Whether `route` is one that a node offers to others' networks, as in Go's
+/// `routemanager.peerViewOf`: not a default route, nor one of its own addresses. A single tailnet
+/// address always counts as its own, such as that of a Tailscale Service it hosts.
+fn is_subnet_route(own: &TailnetAddress, route: &ipnet::IpNet) -> bool {
+    let single = route.prefix_len() == route.max_prefix_len();
+    let is_own = single && is_tailnet_address(route.addr())
+        || *route == own.ipv4.into()
+        || *route == own.ipv6.into();
+    route.prefix_len() != 0 && !is_own
+}
+
+/// Go's `tsaddr.IsTailscaleIP`.
+fn is_tailnet_address(addr: IpAddr) -> bool {
+    match addr {
+        // 100.64.0.0/10, but ChromeOS uses 100.115.92.0/23 for itself.
+        IpAddr::V4(v4) => {
+            let bits = v4.to_bits();
+            bits >> 22 == 0x6440_0000 >> 22 && bits >> 9 != 0x6473_5c00 >> 9
+        }
+        // fd7a:115c:a1e0::/48
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,5 +596,133 @@ mod tests {
             )
             .uses_hybrid_handshakes()
         );
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    fn node(stable_id: &str, last_octet: u8, routes: &[&str]) -> Node {
+        let ipv4 = format!("100.64.0.{last_octet}/32");
+        let ipv6 = format!("fd7a:115c:a1e0::{last_octet}/128");
+        let mut accepted_routes: Vec<ipnet::IpNet> =
+            vec![ipv4.parse().unwrap(), ipv6.parse().unwrap()];
+        accepted_routes.extend(
+            routes
+                .iter()
+                .map(|route| route.parse::<ipnet::IpNet>().unwrap()),
+        );
+        Node {
+            id: Default::default(),
+            stable_id: StableId(stable_id.into()),
+            hostname: stable_id.into(),
+            capability_version: Default::default(),
+            status: NodeStatus::Unknown,
+            tailnet: None,
+            node_capabilities: Default::default(),
+            tags: vec![],
+            tailnet_address: TailnetAddress {
+                ipv4: ipv4.parse().unwrap(),
+                ipv6: ipv6.parse().unwrap(),
+            },
+            node_key: ts_keys::NodePublicKey::from_bytes([last_octet; 32]),
+            node_key_expiry: None,
+            expired: false,
+            user_id: Default::default(),
+            machine_key: None,
+            disco_key: None,
+            tailnet_lock_key_signature: None,
+            accepted_routes,
+            underlay_addresses: vec![],
+            derp_region: None,
+        }
+    }
+
+    fn used(node: &Node, prefs: &RoutePrefs) -> Vec<String> {
+        node.routes_in_use(prefs)
+            .map(|route| route.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn exit_node_subnet_router_and_plain_peer() {
+        let exit = node("exit", 1, &["0.0.0.0/0", "::/0"]);
+        let router = node("router", 2, &["192.168.50.0/24", "10.1.2.3/32"]);
+        let plain = node("plain", 3, &[]);
+
+        assert!(exit.offers_exit_node());
+        assert!(!router.offers_exit_node());
+        assert_eq!(
+            router
+                .subnet_routes()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["192.168.50.0/24", "10.1.2.3/32"]
+        );
+        assert_eq!(exit.subnet_routes().count(), 0);
+
+        for exit_node in [None, Some(StableId("exit".into()))] {
+            for accept_subnet_routes in [false, true] {
+                let prefs = RoutePrefs {
+                    exit_node: exit_node.clone(),
+                    accept_subnet_routes,
+                };
+                let mut exit_routes = vec!["100.64.0.1/32", "fd7a:115c:a1e0::1/128"];
+                if exit_node.is_some() {
+                    exit_routes.extend(["0.0.0.0/0", "::/0"]);
+                }
+                let mut router_routes = vec!["100.64.0.2/32", "fd7a:115c:a1e0::2/128"];
+                if accept_subnet_routes {
+                    router_routes.extend(["192.168.50.0/24", "10.1.2.3/32"]);
+                }
+                assert_eq!(used(&exit, &prefs), exit_routes, "{prefs:?}");
+                assert_eq!(used(&router, &prefs), router_routes, "{prefs:?}");
+                assert_eq!(
+                    used(&plain, &prefs),
+                    ["100.64.0.3/32", "fd7a:115c:a1e0::3/128"],
+                    "{prefs:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_chosen_exit_node_gets_default_routes() {
+        let one = node("one", 1, &["0.0.0.0/0", "::/0"]);
+        let two = node("two", 2, &["0.0.0.0/0", "::/0"]);
+        let prefs = RoutePrefs {
+            exit_node: Some(StableId("two".into())),
+            accept_subnet_routes: true,
+        };
+        assert!(!used(&one, &prefs).contains(&"0.0.0.0/0".to_string()));
+        assert!(used(&two, &prefs).contains(&"0.0.0.0/0".to_string()));
+        assert!(used(&two, &prefs).contains(&"::/0".to_string()));
+    }
+
+    #[test]
+    fn single_tailnet_addresses_are_not_subnets() {
+        // Such as the addresses of a Tailscale Service that this peer hosts.
+        let service = ["100.100.7.7/32", "fd7a:115c:a1e0::7:7/128"];
+        let host = node("host", 4, &service);
+        assert_eq!(host.subnet_routes().count(), 0);
+        let prefs = RoutePrefs {
+            exit_node: None,
+            accept_subnet_routes: false,
+        };
+        assert_eq!(used(&host, &prefs)[2..], service);
+
+        let router = node(
+            "router",
+            5,
+            &["100.64.0.0/10", "198.51.100.7/32", "100.115.92.7/32"],
+        );
+        assert_eq!(router.subnet_routes().count(), 3);
+        assert_eq!(used(&router, &prefs).len(), 2);
+    }
+
+    #[test]
+    fn half_an_exit_node_is_not_one() {
+        assert!(!node("v4only", 1, &["0.0.0.0/0"]).offers_exit_node());
     }
 }
