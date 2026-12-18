@@ -6,6 +6,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (ts_runtime): a task that the runtime cancels as it shuts down no longer counts as a panic of its
+  actor. Before, a device that stopped together with its runtime could end with a panic report.
 - Added (Rust API): `Device::logout` signs out, as `tailscale logout` does: control expires the node key
   at once. `PersistState::renew_node_key` makes a new node key and keeps the machine key, as Go does
   after a key expires or the node signs out; `save_key_file` writes the key state back; and
