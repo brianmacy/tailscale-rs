@@ -61,6 +61,35 @@ async fn cut_off_after_restart(new_port: bool, told: bool) -> Duration {
     cut_off
 }
 
+/// A direct path stays when DERP goes away: nothing about keeping it needs DERP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_path_outlives_derp() {
+    let relay = Relay::default();
+    let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+    let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+    a.knows(&b);
+    b.knows(&a);
+    b.echo().await;
+    until_answered(&a, &b, Duration::from_secs(30)).await;
+    // Until they have a direct path.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    until_answered(&a, &b, Duration::from_secs(1)).await;
+
+    relay.cut();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(40) {
+        let waited = until_answered(&a, &b, Duration::from_secs(5)).await;
+        assert!(
+            waited < Duration::from_secs(1),
+            "{waited:?} without an answer, {:?} after DERP went",
+            start.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
 /// Once the control server says that the peer has a new disco key, the next packet starts a new handshake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_peer_is_back_at_once() {
