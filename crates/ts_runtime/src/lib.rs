@@ -37,6 +37,8 @@ mod netstack_actor;
 mod outbox;
 mod packetfilter;
 mod path_discoverer;
+#[cfg(test)]
+mod peer_api_test;
 pub mod peer_tracker;
 #[cfg(test)]
 mod ping_test;
@@ -193,6 +195,7 @@ impl kameo::Actor for Runtime {
         env.wait::<ControlRunner>(None).await?;
         env.wait::<NetstackActor>(None).await?;
         env.wait::<PeerTracker>(None).await?;
+        env.wait::<packetfilter::PacketfilterUpdater>(None).await?;
 
         Ok(Self {
             env,
@@ -256,6 +259,7 @@ forward!(
     control_runner::AuthUrl,
     control_runner::Logout,
 );
+forward!(packetfilter::PacketfilterUpdater, packetfilter::AllowsTcp);
 forward!(
     PeerTracker,
     peer_tracker::PeerByName,

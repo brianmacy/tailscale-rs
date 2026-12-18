@@ -494,14 +494,20 @@ impl ControlRunner {
             host_info.ssh_host_keys = Some(ssh_host_keys.iter().map(Into::into).collect());
         }
         if let Some(port) = self.peerapi_port {
+            // With the DNS proxy, version 1, which Go's clients look for when they use this
+            // node as their exit node, as Go's `peerAPIServicesLocked` adds on Linux and macOS.
             host_info.services = Some(
-                [ServiceProto::PeerApi4, ServiceProto::PeerApi6]
-                    .map(|proto| Service {
-                        proto,
-                        port,
-                        description: Default::default(),
-                    })
-                    .into(),
+                [
+                    (ServiceProto::PeerApi4, port),
+                    (ServiceProto::PeerApi6, port),
+                    (ServiceProto::PeerApiDnsProxy, 1),
+                ]
+                .map(|(proto, port)| Service {
+                    proto,
+                    port,
+                    description: Default::default(),
+                })
+                .into(),
             );
         }
         host_info.request_tags = self
@@ -1149,6 +1155,7 @@ mod tests {
                 serde_json::json!([
                     {"Proto": "peerapi4", "Port": 4321},
                     {"Proto": "peerapi6", "Port": 4321},
+                    {"Proto": "peerapi-dns-proxy", "Port": 1},
                 ]),
             ),
             (None, serde_json::Value::Null),

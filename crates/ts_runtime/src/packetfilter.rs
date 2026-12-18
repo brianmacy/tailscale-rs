@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{net::IpAddr, sync::Arc};
 
 use kameo::{
     actor::ActorRef,
@@ -64,5 +64,34 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         {
             tracing::error!(error = %e, "publishing packet filter state");
         }
+    }
+}
+
+/// Whether the tailnet's rules let `src` open a TCP connection to `port` at `dst`, as Go's
+/// `Filter.CheckTCP`. A peer API checks with it who may use what, as its connections get past
+/// the rules.
+#[derive(Debug, Clone, Copy)]
+pub struct AllowsTcp {
+    /// Who connects.
+    pub src: IpAddr,
+    /// Where to. Go asks about `0.0.0.0` (IPv4) or `2000::` (IPv6) for "the internet".
+    pub dst: IpAddr,
+    /// The port.
+    pub port: u16,
+}
+
+impl Message<AllowsTcp> for PacketfilterUpdater {
+    type Reply = bool;
+
+    async fn handle(&mut self, msg: AllowsTcp, _ctx: &mut Context<Self, Self::Reply>) -> bool {
+        use ts_packetfilter::FilterExt;
+
+        let info = ts_packetfilter::PacketInfo {
+            src: msg.src,
+            dst: msg.dst,
+            ip_proto: ts_packetfilter::IpProto::TCP,
+            port: msg.port,
+        };
+        self.pf_state.can_access(&info, [])
     }
 }

@@ -20,6 +20,10 @@ Put changes for the upcoming release here!
   still answers and can be shut down, and it sends control nothing.
 - Fixed (ts_derp): a device that stops while it is dialing a DERP server no longer panics. The
   runtime cancels the dial's tasks as it shuts down, and that was taken for a panic in them.
+- Added (ts_runtime, Rust API): a node with a PeerAPI (`Device::set_peerapi_port`) also advertises its DNS
+  proxy (`peerapi-dns-proxy`), through which Go clients send an exit node their DNS queries, and lets TCP
+  connections to the PeerAPI past the tailnet's rules, as Go's `tstun` does: the server checks who may use
+  it, and `Device::allows_tcp` (Go's `Filter.CheckTCP`) asks the rules.
 - Added (Rust API): `Device::set_advertised_routes` changes the offered routes while the node runs,
   as Go's `AdvertiseRoutes` pref does, and tells control at once. An exit node withdraws its
   default routes with it while it cannot reach the internet. The change outlives reconnects.
