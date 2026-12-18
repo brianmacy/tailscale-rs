@@ -37,6 +37,8 @@ mod netstack_actor;
 mod outbox;
 mod packetfilter;
 mod path_discoverer;
+#[cfg(test)]
+mod peer_api_test;
 pub mod peer_tracker;
 #[cfg(test)]
 mod ping_test;
@@ -193,6 +195,7 @@ impl kameo::Actor for Runtime {
         env.wait::<ControlRunner>(None).await?;
         env.wait::<NetstackActor>(None).await?;
         env.wait::<PeerTracker>(None).await?;
+        env.wait::<packetfilter::PacketfilterUpdater>(None).await?;
 
         Ok(Self {
             env,
@@ -256,6 +259,7 @@ forward!(
     control_runner::AuthUrl,
     control_runner::Logout,
 );
+forward!(packetfilter::PacketfilterUpdater, packetfilter::AllowsTcp);
 forward!(
     PeerTracker,
     peer_tracker::PeerByName,
@@ -299,6 +303,28 @@ pub struct SetRoutePrefs(pub ts_control::RoutePrefs);
 /// Only the newest preferences count.
 impl outbox::BusMessage for ts_control::RoutePrefs {
     const WAITING: outbox::Waiting = outbox::Waiting::Merge;
+}
+
+/// The port of this node's PeerAPI, which it then advertises to control as its `peerapi4` and
+/// `peerapi6` services; `None` advertises none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerApiPort(pub Option<u16>);
+
+/// Only the newest port counts.
+impl outbox::BusMessage for PeerApiPort {
+    const WAITING: outbox::Waiting = outbox::Waiting::Merge;
+}
+
+impl kameo::message::Message<PeerApiPort> for Runtime {
+    type Reply = Result<(), Error>;
+
+    async fn handle(
+        &mut self,
+        msg: PeerApiPort,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.env.publish(msg).await
+    }
 }
 
 impl kameo::message::Message<SetRoutePrefs> for Runtime {

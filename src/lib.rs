@@ -324,6 +324,31 @@ impl Device {
         Ok(())
     }
 
+    /// Advertise this device's PeerAPI, the HTTP server through which peers send it files
+    /// (Taildrop), on `port` of its tailnet addresses, or advertise none. Peers see it as
+    /// [`NodeInfo::peerapi_port`]. The caller runs the server; none is advertised until this is
+    /// called.
+    pub async fn set_peerapi_port(&self, port: Option<u16>) -> Result<(), Error> {
+        self.runtime
+            .ask(ts_runtime::PeerApiPort(port))
+            .await
+            .map_err(ts_runtime::Error::from)?;
+
+        Ok(())
+    }
+
+    /// Whether the tailnet's rules let `src` open a TCP connection to `port` at `dst`, as Go's
+    /// `Filter.CheckTCP`. A peer API ([`Device::set_peerapi_port`]) asks it who may use what: Go's
+    /// exit nodes answer DNS queries of peers that may reach `0.0.0.0` (`2000::` for IPv6) on
+    /// port 53, that is, the internet.
+    pub async fn allows_tcp(&self, src: IpAddr, dst: IpAddr, port: u16) -> Result<bool, Error> {
+        self.runtime
+            .ask(ts_runtime::AllowsTcp { src, dst, port })
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
     /// Get our node info.
     pub async fn self_node(&self) -> Result<NodeInfo, Error> {
         self.runtime

@@ -58,8 +58,6 @@ pub struct Requests {
 struct State {
     keys: MachineKeyPair,
     requests: watch::Sender<Requests>,
-    /// What the node said about its network in the last update.
-    net_info: Mutex<Value>,
     /// The `Hostinfo` of the last map request, a stream's or an update's.
     host_info: Mutex<Value>,
     /// How many updates to refuse.
@@ -111,7 +109,6 @@ impl TestControl {
         let state = Arc::new(State {
             keys: MachineKeyPair::random(),
             requests: Default::default(),
-            net_info: Default::default(),
             host_info: Default::default(),
             refuse: Default::default(),
             answer: watch::Sender::new(true),
@@ -145,7 +142,7 @@ impl TestControl {
 
     /// What the node said about its network in the last update.
     pub fn net_info(&self) -> Value {
-        self.state.net_info.lock().unwrap().clone()
+        self.host_info()["NetInfo"].clone()
     }
 
     /// The `Hostinfo` of the last map request, a stream's or an update's.
@@ -339,7 +336,7 @@ async fn http2_request(
         Some(endpoint.port())
     });
     state.endpoints.send_replace(ports.collect());
-    *state.net_info.lock().unwrap() = body["Hostinfo"]["NetInfo"].clone();
+    *state.host_info.lock().unwrap() = body["Hostinfo"].clone();
     state.requests.send_modify(|requests| requests.updates += 1);
     let refuse = state.refuse.send_if_modified(|refuse| {
         let some = *refuse > 0;

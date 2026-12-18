@@ -1,0 +1,72 @@
+//! Tests that peers reach a node's peer API whatever the rules say, and nothing else beside it,
+//! as in Go's `tstun`, and that the API can ask the rules who may use it.
+
+use std::{net::SocketAddr, time::Duration};
+
+use tokio::time::timeout;
+use ts_keys::NodeState;
+use ts_netstack_smoltcp::CreateSocket;
+
+use crate::{
+    AllowsTcp, GetChannel, PeerApiPort, Runtime,
+    test_node::{Relay, TestNode, free_port},
+};
+
+const PEER_API: u16 = 5252;
+const OTHER: u16 = 8080;
+
+/// Whether `from` opens a TCP connection to `to` within a few seconds.
+async fn connects(from: &TestNode, to: SocketAddr) -> bool {
+    let (channel,) = from.runtime.ask(GetChannel).await.unwrap();
+    let local = SocketAddr::from((from.address(), rand::random_range(49152..=u16::MAX)));
+    let connect = channel.tcp_connect(local, to);
+    matches!(timeout(Duration::from_secs(3), connect).await, Ok(Ok(_)))
+}
+
+/// The node lets in nothing but DNS, yet its peer API answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_peer_api_gets_past_the_rules() {
+    let relay = Relay::default();
+    let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+    a.runtime.ask(PeerApiPort(Some(PEER_API))).await.unwrap();
+    let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+    a.knows_with_ports(&b, 53..=53);
+    b.knows(&a);
+
+    let (channel,) = a.runtime.ask(GetChannel).await.unwrap();
+    let mut listeners = Vec::new();
+    for port in [PEER_API, OTHER] {
+        let listener = channel
+            .tcp_listen((a.address(), port).into())
+            .await
+            .unwrap();
+        listeners.push(tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                drop(stream);
+            }
+        }));
+    }
+
+    let mut rounds = 0..10;
+    while !connects(&b, (a.address(), PEER_API).into()).await {
+        assert!(rounds.next().is_some(), "the peer api is out of reach");
+    }
+    assert!(!connects(&b, (a.address(), OTHER).into()).await);
+
+    // Go's exit node asks whether the peer may reach "the internet" on port 53.
+    let allows = |dst: [u8; 4], port| {
+        a.runtime.ask(AllowsTcp {
+            src: b.address().into(),
+            dst: dst.into(),
+            port,
+        })
+    };
+    assert!(allows([0, 0, 0, 0], 53).await.unwrap());
+    assert!(!allows([0, 0, 0, 0], 80).await.unwrap());
+
+    for listener in listeners {
+        listener.abort();
+    }
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}

@@ -35,6 +35,10 @@ pub struct DataplaneActor {
     env: Env,
     /// The disco keys that WireGuard's peers had last.
     disco_keys: HashMap<PeerId, Option<DiscoPublicKey>>,
+    /// The port of this node's peer API, if it has one.
+    peer_api_port: Option<u16>,
+    /// This node's own tailnet addresses.
+    self_addresses: Vec<core::net::IpAddr>,
 }
 
 #[kameo::messages]
@@ -162,6 +166,8 @@ impl kameo::Actor for DataplaneActor {
         env.subscribe::<PacketFilterState>(&slf).await?;
         env.subscribe::<SourceFilterState>(&slf).await?;
         env.subscribe::<Arc<PeerState>>(&slf).await?;
+        env.subscribe::<crate::PeerApiPort>(&slf).await?;
+        env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
 
         let task_dataplane = dataplane.clone();
 
@@ -177,7 +183,56 @@ impl kameo::Actor for DataplaneActor {
             dataplane,
             env,
             disco_keys: HashMap::new(),
+            peer_api_port: None,
+            self_addresses: Vec::new(),
         })
+    }
+}
+
+impl DataplaneActor {
+    /// Let connections to the peer API in at each of this node's addresses.
+    async fn set_peer_api(&self) {
+        let peer_api = match self.peer_api_port {
+            Some(port) => self
+                .self_addresses
+                .iter()
+                .map(|&ip| core::net::SocketAddr::new(ip, port))
+                .collect(),
+            None => Vec::new(),
+        };
+        tracing::debug!(?peer_api, "peer api");
+        self.dataplane.inner().await.peer_api = peer_api;
+    }
+}
+
+impl Message<crate::PeerApiPort> for DataplaneActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: crate::PeerApiPort, _ctx: &mut Context<Self, Self::Reply>) {
+        if self.peer_api_port != msg.0 {
+            self.peer_api_port = msg.0;
+            self.set_peer_api().await;
+        }
+    }
+}
+
+impl Message<Arc<ts_control::StateUpdate>> for DataplaneActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: Arc<ts_control::StateUpdate>,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        let Some(node) = msg.node.as_ref() else {
+            return;
+        };
+        let address = &node.tailnet_address;
+        let self_addresses = vec![address.ipv4.addr().into(), address.ipv6.addr().into()];
+        if self.self_addresses != self_addresses {
+            self.self_addresses = self_addresses;
+            self.set_peer_api().await;
+        }
     }
 }
 
@@ -499,6 +554,8 @@ mod tests {
             dataplane: Arc::new(dataplane),
             env: env.clone(),
             disco_keys: HashMap::new(),
+            peer_api_port: None,
+            self_addresses: Vec::new(),
         };
 
         let (valid, valid_key) = peer_with_disco_key(1, false);

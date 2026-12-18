@@ -17,7 +17,7 @@ use kameo::{
 use tokio_util::task::AbortOnDropHandle;
 use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, NetInfo, Node, RegistrationError,
-    StateUpdate,
+    Service, ServiceProto, StateUpdate,
     client::{HttpConn, MapStreamError, handle_ping, map_stream, send_map_request},
 };
 use ts_netcheck::Report;
@@ -61,6 +61,8 @@ pub struct ControlRunner {
 
     /// Runs while control has asked to wait, and has the actor reconnect after that.
     waiting: Option<AbortOnDropHandle<()>>,
+    /// The port of this node's PeerAPI, advertised as its services.
+    peerapi_port: Option<u16>,
 }
 
 /// The number of a stream of updates. It tells whether the end of a stream that is reported is that of
@@ -310,6 +312,7 @@ impl kameo::Actor for ControlRunner {
         params.env.subscribe::<direct::NewEndpoints>(&slf).await?;
         params.env.subscribe::<Arc<Report>>(&slf).await?;
         params.env.subscribe::<PortMapped>(&slf).await?;
+        params.env.subscribe::<crate::PeerApiPort>(&slf).await?;
         params.env.subscribe_store::<kv::HomeRegion>(&slf, KV_OWNER);
 
         params.env.register(None, &slf).await?;
@@ -326,6 +329,7 @@ impl kameo::Actor for ControlRunner {
             net_info: Default::default(),
             derp_latency: vec![],
             waiting: None,
+            peerapi_port: None,
         })
     }
 }
@@ -488,6 +492,23 @@ impl ControlRunner {
         let ssh_host_keys = &self.params.config.ssh_host_keys;
         if !ssh_host_keys.is_empty() {
             host_info.ssh_host_keys = Some(ssh_host_keys.iter().map(Into::into).collect());
+        }
+        if let Some(port) = self.peerapi_port {
+            // With the DNS proxy, version 1, which Go's clients look for when they use this
+            // node as their exit node, as Go's `peerAPIServicesLocked` adds on Linux and macOS.
+            host_info.services = Some(
+                [
+                    (ServiceProto::PeerApi4, port),
+                    (ServiceProto::PeerApi6, port),
+                    (ServiceProto::PeerApiDnsProxy, 1),
+                ]
+                .map(|(proto, port)| Service {
+                    proto,
+                    port,
+                    description: Default::default(),
+                })
+                .into(),
+            );
         }
         host_info.request_tags = self
             .params
@@ -785,6 +806,17 @@ impl Message<Arc<Report>> for ControlRunner {
         // This alone is not worth an update, as each report has other ones.
         self.derp_latency = report.latency_map().collect();
         self.update_net_info(net_info, ctx).await;
+    }
+}
+
+impl Message<crate::PeerApiPort> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: crate::PeerApiPort, ctx: &mut Context<Self, Self::Reply>) {
+        if self.peerapi_port != msg.0 {
+            self.peerapi_port = msg.0;
+            self.update_map_request(ctx).await;
+        }
     }
 }
 
@@ -1113,6 +1145,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn control_hears_of_the_peerapi_port() {
+        let (_node, env, control) = start().await;
+        let mut updates = control.requests().updates;
+
+        for (port, services) in [
+            (
+                Some(4321),
+                serde_json::json!([
+                    {"Proto": "peerapi4", "Port": 4321},
+                    {"Proto": "peerapi6", "Port": 4321},
+                    {"Proto": "peerapi-dns-proxy", "Port": 1},
+                ]),
+            ),
+            (None, serde_json::Value::Null),
+        ] {
+            env.publish(crate::PeerApiPort(port)).await.unwrap();
+            updates += 1;
+            control
+                .wait_for(|requests| requests.updates == updates)
+                .await;
+            assert_eq!(control.host_info()["Services"], services);
+        }
+
+        // The same port again is no news.
+        env.publish(crate::PeerApiPort(None)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(control.requests().updates, updates);
+    }
+
+    #[tokio::test]
     async fn control_hears_of_changes_of_the_network() {
         let (_node, env, control) = start().await;
         let mut updates = control.requests().updates;
@@ -1271,6 +1333,7 @@ mod tests {
             net_info: Default::default(),
             derp_latency: vec![],
             waiting: None,
+            peerapi_port: None,
         };
 
         for stream in [false, true] {

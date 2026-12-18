@@ -20,12 +20,19 @@ Put changes for the upcoming release here!
   still answers and can be shut down, and it sends control nothing.
 - Fixed (ts_derp): a device that stops while it is dialing a DERP server no longer panics. The
   runtime cancels the dial's tasks as it shuts down, and that was taken for a panic in them.
+- Added (ts_runtime, Rust API): a node with a PeerAPI (`Device::set_peerapi_port`) also advertises its DNS
+  proxy (`peerapi-dns-proxy`), through which Go clients send an exit node their DNS queries, and lets TCP
+  connections to the PeerAPI past the tailnet's rules, as Go's `tstun` does: the server checks who may use
+  it, and `Device::allows_tcp` (Go's `Filter.CheckTCP`) asks the rules.
 - Added (Rust API): `Device::set_advertised_routes` changes the offered routes while the node runs,
   as Go's `AdvertiseRoutes` pref does, and tells control at once. An exit node withdraws its
   default routes with it while it cannot reach the internet. The change outlives reconnects.
 - Added (Rust API): `Config::advertise_routes` offers subnets, and `0.0.0.0/0` with `::/0` to be an exit
   node, as Go's `--advertise-routes` and `--advertise-exit-node`. They go to control in
   `HostInfo.RoutableIPs` of the register request and of every map request; an admin still approves them.
+- Added (Rust API): `Device::set_peerapi_port` advertises a PeerAPI, the HTTP server through which
+  peers send files (Taildrop), as the node's `peerapi4` and `peerapi6` services; the caller runs the
+  server. `NodeInfo::peerapi_port` and `NodeInfo::unsigned_peer_api_only` tell a peer's.
 - Fixed (ts_netstack_smoltcp): the netstack answers pings to its own addresses, as the Go client does.
   Before, a node could not be pinged, although its TCP and UDP sockets worked.
 - Fixed (ts_packetfilter, ts_bart_packetfilter): as in Go, ICMP gets in from a source for which any port

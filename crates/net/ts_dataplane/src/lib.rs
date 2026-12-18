@@ -4,6 +4,7 @@ extern crate ts_disco_protocol as disco;
 
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -59,6 +60,10 @@ pub struct DataPlane {
     /// The UDP flows this node sent, whose replies the packet filter lets in.
     flows: flows::Flows,
 
+    /// This node's peer API, at each of its own addresses. New TCP connections to it get in
+    /// whatever the rules say, as in Go's `tstun`: the API decides itself who may use what.
+    pub peer_api: Vec<SocketAddr>,
+
     /// Per-peer timestamps of last outgoing data packets.
     ///
     /// Used to determine whether we should be running path discovery for this peer.
@@ -86,6 +91,7 @@ impl DataPlane {
             events: Default::default(),
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
             flows: Default::default(),
+            peer_api: Vec::new(),
             active_peers: Default::default(),
             wg_next: None,
             peer_gc_next: None,
@@ -193,6 +199,7 @@ impl DataPlane {
         } = self.wireguard.recv(Instant::now(), from, wireguard);
 
         let flows = &mut self.flows;
+        let peer_api = &self.peer_api;
         let to_local = to_local
             .into_iter()
             .filter_map(
@@ -242,6 +249,10 @@ impl DataPlane {
                     // Replies to what this node sent get in whatever the rules say, as in Go.
                     if flows.is_reply(&header) {
                         tracing::trace!("a reply to what this node sent");
+                        return true;
+                    }
+                    if opens_peer_api(&header, peer_api) {
+                        tracing::trace!("a connection to the peer API");
                         return true;
                     }
 
@@ -399,4 +410,59 @@ pub struct InboundResult {
 
     /// STUN packets to be handled externally.
     pub stun: Vec<PacketMut>,
+}
+
+/// Whether `packet` opens a TCP connection to this node's peer API.
+fn opens_peer_api(packet: &header::Header, peer_api: &[SocketAddr]) -> bool {
+    match packet.transport {
+        header::Transport::Tcp {
+            dst_port,
+            first_syn: true,
+            ..
+        } => peer_api.contains(&SocketAddr::new(packet.dst, dst_port)),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod peer_api_tests {
+    use std::net::IpAddr;
+
+    use super::*;
+    use crate::header::{Header, Transport};
+
+    const ME: [u8; 4] = [100, 64, 0, 1];
+    const FAR: [u8; 4] = [203, 0, 113, 80];
+
+    fn syn(dst: [u8; 4], dst_port: u16) -> Header {
+        Header {
+            src: IpAddr::from([100, 64, 0, 2]),
+            dst: IpAddr::from(dst),
+            proto: 6,
+            transport: Transport::Tcp {
+                src_port: 40000,
+                dst_port,
+                first_syn: true,
+            },
+        }
+    }
+
+    #[test]
+    fn only_connections_to_our_own_peer_api_get_in() {
+        let peer_api = [SocketAddr::from((ME, 5252))];
+        assert!(opens_peer_api(&syn(ME, 5252), &peer_api));
+        assert!(!opens_peer_api(&syn(ME, 22), &peer_api));
+        // The same port anywhere else, through an exit node, is up to the rules.
+        assert!(!opens_peer_api(&syn(FAR, 5252), &peer_api));
+        assert!(!opens_peer_api(&syn(ME, 5252), &[]));
+        let udp = Header {
+            transport: Transport::Datagram {
+                src_port: 40000,
+                dst_port: 5252,
+            },
+            proto: 17,
+            ..syn(ME, 5252)
+        };
+        assert!(!opens_peer_api(&udp, &peer_api));
+    }
 }
