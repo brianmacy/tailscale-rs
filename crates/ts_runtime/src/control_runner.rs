@@ -14,7 +14,7 @@ use tokio_util::task::AbortOnDropHandle;
 use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, NetInfo, Node, RegistrationError,
     StateUpdate,
-    client::{HttpConn, handle_ping, map_stream, send_map_request},
+    client::{HttpConn, MapStreamError, handle_ping, map_stream, send_map_request},
 };
 use ts_netcheck::Report;
 
@@ -160,6 +160,15 @@ struct AuthRequired(url::Url);
 
 struct RegisterResult(Result<HttpConn, RegistrationError>);
 
+/// How long to wait before asking control again after a map request failed: what control asked
+/// for, if it did.
+fn retry_delay(error: &MapStreamError) -> Duration {
+    match error {
+        MapStreamError::RateLimited(wait) => *wait,
+        _ => RETRY_DELAY,
+    }
+}
+
 impl kameo::Actor for ControlRunner {
     type Args = Params;
     type Error = ControlRunnerError;
@@ -198,7 +207,7 @@ impl kameo::Actor for ControlRunner {
                             &params.config,
                             &params.config.server_url,
                             params.auth_key.as_deref(),
-                            followup,
+                            followup.clone(),
                             &params.env.keys,
                             &client,
                         )
@@ -218,6 +227,13 @@ impl kameo::Actor for ControlRunner {
                                 tracing::error!(error = %e, "failed to tell control runner required auth");
                             }
 
+                            continue;
+                        }
+
+                        // Control asked to wait (`429`, or `503` with `Retry-After`): then ask the
+                        // same again, still waiting on the sign-in URL if there is one.
+                        if let Err(RegistrationError::RateLimited(wait)) = result {
+                            tokio::time::sleep(wait).await;
                             continue;
                         }
 
@@ -427,7 +443,7 @@ impl ControlRunner {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 tracing::error!(error = %e, "could not update control, will reconnect");
-                tokio::time::sleep(RETRY_DELAY).await;
+                tokio::time::sleep(retry_delay(&e)).await;
                 ctx.stop();
             }
             Err(_) => {
@@ -518,7 +534,7 @@ impl Message<RegisterResult> for ControlRunner {
             Ok(reader) => reader,
             Err(e) => {
                 tracing::error!(error = %e, "could not get the netmap, will reconnect");
-                tokio::time::sleep(RETRY_DELAY).await;
+                tokio::time::sleep(retry_delay(&e)).await;
                 ctx.stop();
                 return;
             }
@@ -843,6 +859,40 @@ mod tests {
 
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(control.requests().streams, 2);
+    }
+
+    /// Control asking to wait, on registering and on the stream, is waited out, and then the
+    /// node carries on (capability versions 137 and 147).
+    #[tokio::test]
+    async fn waits_as_long_as_control_asks() {
+        let control = TestControl::start().await;
+        control.ask_to_wait(1, 1, "2");
+        let env = Env::new(NodeState::generate());
+        let started = tokio::time::Instant::now();
+        let _node = Node::spawn(Params {
+            config: ts_control::Config {
+                server_url: control.url.clone(),
+                ..Default::default()
+            },
+            auth_key: None,
+            env: env.clone(),
+        });
+
+        let registered = control.wait_for(|requests| requests.registers == 2).await;
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_secs(2),
+            "registered again after {waited:?}"
+        );
+        assert_eq!(registered.streams, 0);
+
+        control.wait_for(|requests| requests.streams == 1).await;
+        let waited = started.elapsed();
+        // Each wait is 2 s; a wait it made up would be 5 s or more.
+        assert!(
+            (Duration::from_secs(4)..Duration::from_secs(9)).contains(&waited),
+            "the stream after {waited:?}"
+        );
     }
 
     #[tokio::test]

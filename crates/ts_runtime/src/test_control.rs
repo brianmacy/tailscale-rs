@@ -43,6 +43,8 @@ type Body = BoxBody<Bytes, Infallible>;
 /// What the server has been asked for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Requests {
+    /// How often the node registered, rate-limited or not.
+    pub registers: usize,
     /// How often the node asked for a stream of netmaps, so how often it connected.
     pub streams: usize,
     /// How many updates about itself it sent.
@@ -62,6 +64,31 @@ struct State {
     endpoints: watch::Sender<Vec<u16>>,
     /// The stream of netmaps. As with the real server, a node has only one: a new one ends it.
     netmaps: Mutex<Option<mpsc::UnboundedSender<Bytes>>>,
+    /// How many registrations, then requests for a stream, to answer by asking to wait, and how.
+    limited: Mutex<Limited>,
+}
+
+/// Asking the node to wait: `429` for registrations, `503` with `Retry-After` for streams.
+#[derive(Default)]
+struct Limited {
+    registers: usize,
+    streams: usize,
+    retry_after: String,
+}
+
+impl Limited {
+    /// Takes one from `count`, and answers how to ask the node to wait if it was not used up.
+    fn take(count: &mut usize, status: StatusCode, retry_after: &str) -> Option<Response<Body>> {
+        if *count == 0 {
+            return None;
+        }
+        *count -= 1;
+        let mut response = response(status, "slow down".into());
+        response
+            .headers_mut()
+            .insert(hyper::header::RETRY_AFTER, retry_after.parse().unwrap());
+        Some(response)
+    }
 }
 
 /// The control server. It stops with the test's runtime.
@@ -83,6 +110,7 @@ impl TestControl {
             answer: watch::Sender::new(true),
             endpoints: Default::default(),
             netmaps: Default::default(),
+            limited: Default::default(),
         });
 
         tokio::spawn({
@@ -126,6 +154,16 @@ impl TestControl {
         let endpoints = endpoints.wait_for(|ports| ports.contains(&port));
         let endpoints = tokio::time::timeout(Duration::from_secs(30), endpoints);
         endpoints.await.expect("the node did not say it").unwrap();
+    }
+
+    /// Asks the node to wait `retry_after` (the header's value) at its next `registers`
+    /// registrations (`429`) and then its next `streams` requests for a stream (`503`).
+    pub fn ask_to_wait(&self, registers: usize, streams: usize, retry_after: &str) {
+        *self.state.limited.lock().unwrap() = Limited {
+            registers,
+            streams,
+            retry_after: retry_after.into(),
+        };
     }
 
     /// Answers the next update with an error.
@@ -227,6 +265,20 @@ async fn http2_request(
         return Ok(response(StatusCode::BAD_REQUEST, String::new()));
     };
     if parts.uri.path() == "/machine/register" {
+        state
+            .requests
+            .send_modify(|requests| requests.registers += 1);
+        let wait = {
+            let Limited {
+                registers,
+                retry_after,
+                ..
+            } = &mut *state.limited.lock().unwrap();
+            Limited::take(registers, StatusCode::TOO_MANY_REQUESTS, retry_after)
+        };
+        if let Some(wait) = wait {
+            return Ok(wait);
+        }
         let registered = json!({
             "User": {"ID": 1},
             "Login": {"ID": 1, "Provider": "", "LoginName": ""},
@@ -240,6 +292,17 @@ async fn http2_request(
 
     let body: Value = serde_json::from_slice(&body.to_bytes()).unwrap();
     if body["Stream"] == true {
+        let wait = {
+            let Limited {
+                streams,
+                retry_after,
+                ..
+            } = &mut *state.limited.lock().unwrap();
+            Limited::take(streams, StatusCode::SERVICE_UNAVAILABLE, retry_after)
+        };
+        if let Some(wait) = wait {
+            return Ok(wait);
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         *state.netmaps.lock().unwrap() = Some(tx);
         state.requests.send_modify(|requests| requests.streams += 1);
