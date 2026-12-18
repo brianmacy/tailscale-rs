@@ -60,6 +60,8 @@ struct State {
     requests: watch::Sender<Requests>,
     /// The `Hostinfo` of the last map request, a stream's or an update's.
     host_info: Mutex<Value>,
+    /// The disco key in the node's last map request.
+    disco_key: Mutex<Value>,
     /// How many updates to refuse.
     refuse: watch::Sender<usize>,
     /// Whether updates are answered, or wait until they are.
@@ -98,11 +100,13 @@ impl Limited {
 /// The control server. It stops with the test's runtime.
 #[derive(Clone)]
 pub struct TestControl {
+    /// Where the node reaches it: plain HTTP on the loopback.
     pub url: url::Url,
     state: Arc<State>,
 }
 
 impl TestControl {
+    /// Starts the server on a free loopback port.
     pub async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -110,6 +114,7 @@ impl TestControl {
             keys: MachineKeyPair::random(),
             requests: Default::default(),
             host_info: Default::default(),
+            disco_key: Default::default(),
             refuse: Default::default(),
             answer: watch::Sender::new(true),
             endpoints: Default::default(),
@@ -136,6 +141,7 @@ impl TestControl {
         }
     }
 
+    /// What the node has asked for so far.
     pub fn requests(&self) -> Requests {
         *self.state.requests.borrow()
     }
@@ -148,6 +154,11 @@ impl TestControl {
     /// The `Hostinfo` of the last map request, a stream's or an update's.
     pub fn host_info(&self) -> Value {
         self.state.host_info.lock().unwrap().clone()
+    }
+
+    /// The disco key in the node's last map request, as control would put it in peers' netmaps.
+    pub fn disco_key(&self) -> Value {
+        self.state.disco_key.lock().unwrap().clone()
     }
 
     /// Waits until the requests are as wanted.
@@ -308,6 +319,7 @@ async fn http2_request(
 
     let body: Value = serde_json::from_slice(&body.to_bytes()).unwrap();
     *state.host_info.lock().unwrap() = body["Hostinfo"].clone();
+    *state.disco_key.lock().unwrap() = body["DiscoKey"].clone();
     if body["Stream"] == true {
         let wait = {
             let Limited {

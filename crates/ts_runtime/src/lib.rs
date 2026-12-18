@@ -54,10 +54,21 @@ mod src_filter;
 mod stranger_test;
 mod stunner;
 mod task;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 mod test_control;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 mod test_node;
+/// A control server and whole nodes, for the tests of crates built on this one (feature `test-util`).
+/// Never for a program.
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod testing {
+    pub use crate::{
+        test_control::{Requests, TestControl},
+        test_node::{ECHO_PORT, Relay, TestNode, free_port},
+    };
+}
 #[cfg(test)]
 mod test_util;
 mod udp;

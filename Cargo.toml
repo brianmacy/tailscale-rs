@@ -267,6 +267,9 @@ ssh = ["dep:russh", "dep:bytes", "dep:ratatui"]
 # Without this feature they can't connect. Traffic with them can be recorded now and decrypted once
 # there are large quantum computers. All other peers still use the hybrid handshake only.
 classical-fallback = ["ts_runtime/classical-fallback"]
+# The `testing` module: a control server and whole nodes, for tests of programs built on this crate.
+# Never for a program.
+test-util = ["ts_runtime/test-util"]
 # Does nothing. Leaving the classical handshake out is the default now. For one release, so that
 # crates that ask for it still build.
 post-quantum-only = []
