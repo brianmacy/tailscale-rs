@@ -444,6 +444,7 @@ impl ControlRunner {
             .config
             .request_tags()
             .map(|tags| tags.into_iter().map(Into::into).collect());
+        host_info.routable_ips = self.params.config.routable_ips();
 
         f(request).await
     }
@@ -1089,6 +1090,29 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert_eq!(control.requests().updates, updates);
         }
+    }
+
+    /// Routes this node offers go to control in every map request, as Go's `Hostinfo` does.
+    #[tokio::test]
+    async fn control_hears_of_the_advertised_routes() {
+        let control = TestControl::start().await;
+        let routes: Vec<ipnet::IpNet> = ["0.0.0.0/0", "::/0"]
+            .map(|route| route.parse().unwrap())
+            .into();
+        let _node = Node::spawn(Params {
+            config: ts_control::Config {
+                server_url: control.url.clone(),
+                advertise_routes: routes,
+                ..Default::default()
+            },
+            auth_key: None,
+            env: Env::new(NodeState::generate()),
+        });
+        control.wait_for(|requests| requests.streams == 1).await;
+        assert_eq!(
+            control.host_info()["RoutableIPs"],
+            serde_json::json!(["0.0.0.0/0", "::/0"])
+        );
     }
 
     #[tokio::test]

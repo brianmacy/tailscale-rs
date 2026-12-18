@@ -60,6 +60,8 @@ struct State {
     requests: watch::Sender<Requests>,
     /// What the node said about its network in the last update.
     net_info: Mutex<Value>,
+    /// The `Hostinfo` of the last map request, a stream's or an update's.
+    host_info: Mutex<Value>,
     /// How many updates to refuse.
     refuse: watch::Sender<usize>,
     /// Whether updates are answered, or wait until they are.
@@ -110,6 +112,7 @@ impl TestControl {
             keys: MachineKeyPair::random(),
             requests: Default::default(),
             net_info: Default::default(),
+            host_info: Default::default(),
             refuse: Default::default(),
             answer: watch::Sender::new(true),
             endpoints: Default::default(),
@@ -143,6 +146,11 @@ impl TestControl {
     /// What the node said about its network in the last update.
     pub fn net_info(&self) -> Value {
         self.state.net_info.lock().unwrap().clone()
+    }
+
+    /// The `Hostinfo` of the last map request, a stream's or an update's.
+    pub fn host_info(&self) -> Value {
+        self.state.host_info.lock().unwrap().clone()
     }
 
     /// Waits until the requests are as wanted.
@@ -302,6 +310,7 @@ async fn http2_request(
     }
 
     let body: Value = serde_json::from_slice(&body.to_bytes()).unwrap();
+    *state.host_info.lock().unwrap() = body["Hostinfo"].clone();
     if body["Stream"] == true {
         let wait = {
             let Limited {

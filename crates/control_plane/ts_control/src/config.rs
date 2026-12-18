@@ -30,6 +30,12 @@ pub struct Config {
     /// Tags to request from the control server.
     pub tags: Vec<String>,
 
+    /// Routes this node offers to the tailnet, as Go's `Prefs.AdvertiseRoutes`: subnets, and
+    /// `0.0.0.0/0` with `::/0` to offer itself as an exit node. They are reported in
+    /// `HostInfo.RoutableIPs`; an admin of the tailnet still has to approve them.
+    #[serde(default)]
+    pub advertise_routes: Vec<ipnet::IpNet>,
+
     /// Whether this node is registered as ephemeral.
     ///
     /// Ephemeral nodes are deleted by control after a short period of inactivity.
@@ -64,6 +70,12 @@ impl Config {
 
         (!tags.is_empty()).then_some(tags)
     }
+
+    /// The advertised routes as `HostInfo.RoutableIPs` has them: `None` without any, as Go
+    /// leaves the field out then.
+    pub fn routable_ips(&self) -> Option<Vec<ipnet::IpNet>> {
+        (!self.advertise_routes.is_empty()).then(|| self.advertise_routes.clone())
+    }
 }
 
 impl Debug for Config {
@@ -85,6 +97,7 @@ impl Default for Config {
             client_name: None,
             ssh_host_keys: Vec::new(),
             tags: Default::default(),
+            advertise_routes: Vec::new(),
             ephemeral: false,
             old_node_key: None,
         }
