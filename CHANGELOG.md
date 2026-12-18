@@ -6,6 +6,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (ts_runtime): a task that the runtime cancels as it shuts down no longer counts as a panic of its
+  actor. Before, a device that stopped together with its runtime could end with a panic report.
 - Fixed (ts_netstack_smoltcp): the netstack answers pings to its own addresses, as the Go client does.
   Before, a node could not be pinged, although its TCP and UDP sockets worked.
 - Fixed (ts_packetfilter, ts_bart_packetfilter): as in Go, ICMP gets in from a source for which any port

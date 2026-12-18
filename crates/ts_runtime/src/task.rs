@@ -124,16 +124,20 @@ where
         let handle = self.0.take().unwrap();
 
         if handle.is_finished()
-            && let Err(e) = handle.detach().await
+            && let Some(panic) = panic_of(handle.detach().await)
         {
-            // The task was never canceled because it was still in the abort handle (the
-            // only way this particular task would be canceled), so the error must be due to
-            // a panic. Rethrow it here to make it appear as this actor's panic to kameo.
-            std::panic::resume_unwind(e.into_panic())
+            // Rethrow it here to make it appear as this actor's panic to kameo.
+            std::panic::resume_unwind(panic)
         }
 
         Ok(())
     }
+}
+
+/// The panic that a finished task ended with, if it did. A task that was cancelled did not panic: the
+/// runtime does that with every task when it shuts down, which this actor can still see happen.
+fn panic_of(result: Result<(), tokio::task::JoinError>) -> Option<Box<dyn core::any::Any + Send>> {
+    result.err()?.try_into_panic().ok()
 }
 
 impl<Fut> Message<Infallible> for Task<Fut>
@@ -160,6 +164,21 @@ mod test {
     use kameo::{actor::Spawn, error::HookError};
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_task_did_not_panic() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        assert!(panic_of(task.await).is_none());
+    }
+
+    #[tokio::test]
+    async fn the_panic_of_a_task_is_passed_on() {
+        let task = tokio::spawn(async { panic!("went wrong") });
+        let panic = panic_of(task.await).expect("a panic");
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"went wrong"));
+        assert!(panic_of(Ok(())).is_none());
+    }
 
     #[tokio::test]
     async fn kill_stops_task() {
