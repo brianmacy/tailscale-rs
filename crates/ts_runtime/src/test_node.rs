@@ -41,12 +41,20 @@ impl Message<GetEnv> for Runtime {
 
 /// Takes the place of a DERP server: passes packets on to the node with the key that they are for.
 #[derive(Clone, Default)]
-pub struct Relay(Arc<Mutex<HashMap<NodePublicKey, ToNode>>>);
+pub struct Relay(
+    Arc<Mutex<HashMap<NodePublicKey, ToNode>>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
 
 type ToNode = (UnderlayTransportId, Tx<FromUnderlay>);
 
 impl Relay {
     const REGION: u32 = 1;
+
+    /// Passes nothing on from now on, as when DERP is blocked.
+    pub fn cut(&self) {
+        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 
     /// Connects a node, in place of an earlier one with its key.
     async fn connect(&self, runtime: &ActorRef<Runtime>, key: NodePublicKey) {
@@ -62,6 +70,9 @@ impl Relay {
         let relay = self.clone();
         tokio::spawn(async move {
             while let Some((to, packets)) = from_node.recv().await {
+                if relay.1.load(std::sync::atomic::Ordering::Relaxed) {
+                    continue;
+                }
                 let to = to.as_derp().unwrap();
                 let to = relay.0.lock().unwrap().get(&to).cloned();
                 if let Some((id, tx)) = to {
