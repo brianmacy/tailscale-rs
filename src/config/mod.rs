@@ -44,6 +44,13 @@ pub struct Config {
     /// Tags this node will request.
     pub requested_tags: Vec<String>,
 
+    /// Routes this node offers to the tailnet, as `tailscale set --advertise-routes`: subnets,
+    /// and both `0.0.0.0/0` and `::/0` to offer itself as an exit node
+    /// (`--advertise-exit-node`). An admin of the tailnet still has to approve them.
+    ///
+    /// Only the offer is made here: forwarding the packets is up to the application.
+    pub advertise_routes: Vec<ipnet::IpNet>,
+
     /// Whether this node should register itself as ephemeral.
     ///
     /// This means that the node will be deleted from the tailnet after it is offline for a brief
@@ -210,6 +217,7 @@ impl From<&Config> for ts_control::Config {
             hostname: value.requested_hostname.clone(),
             server_url: value.control_server_url.clone(),
             tags: value.requested_tags.clone(),
+            advertise_routes: value.advertise_routes.clone(),
             ephemeral: value.ephemeral,
             old_node_key: value.old_node_key,
         }
@@ -234,6 +242,7 @@ impl Default for Config {
             control_server_url: ts_control::DEFAULT_CONTROL_SERVER.clone(),
             requested_hostname: None,
             requested_tags: vec![],
+            advertise_routes: vec![],
             ephemeral: false,
             udp_buffer_size: 4 * 1024,
             udp_message_count: 32,

@@ -4849,6 +4849,7 @@ dependencies = [
  "cfg-if",
  "clap",
  "include_dir",
+ "ipnet",
  "itertools 0.15.0",
  "jiff 1.1.0",
  "mime_guess",

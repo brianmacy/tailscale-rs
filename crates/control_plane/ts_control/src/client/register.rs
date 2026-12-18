@@ -144,6 +144,7 @@ fn register_request<'a>(
             request_tags: config
                 .request_tags()
                 .map(|tags| tags.into_iter().map(Into::into).collect()),
+            routable_ips: config.routable_ips(),
             ..Default::default()
         },
         nl_key: Some(node_keystate.network_lock_keys.public),
@@ -399,6 +400,25 @@ mod tests {
         );
         assert_eq!(request["Auth"], serde_json::Value::Null);
         assert_eq!(request["Followup"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn advertises_routes() {
+        let keys = ts_keys::NodeState::generate();
+        let mut config = crate::Config::default();
+        let hostinfo = |config: &crate::Config| {
+            let request = register_request(config, "", None, None, &keys);
+            serde_json::to_value(&request).unwrap()["Hostinfo"].clone()
+        };
+
+        assert_eq!(hostinfo(&config).get("RoutableIPs"), None);
+        config.advertise_routes = ["0.0.0.0/0", "::/0", "192.168.7.0/24"]
+            .map(|route| route.parse().unwrap())
+            .into();
+        assert_eq!(
+            hostinfo(&config)["RoutableIPs"],
+            serde_json::json!(["0.0.0.0/0", "::/0", "192.168.7.0/24"])
+        );
     }
 
     /// Check a response in the shape control sends: Go writes every field of `RegisterResponse`,
