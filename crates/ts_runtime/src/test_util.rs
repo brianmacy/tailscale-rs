@@ -118,5 +118,7 @@ pub fn node(id: u8) -> Node {
         accepted_routes: vec![],
         underlay_addresses: vec![],
         derp_region: None,
+        peerapi_port: None,
+        unsigned_peer_api_only: false,
     }
 }

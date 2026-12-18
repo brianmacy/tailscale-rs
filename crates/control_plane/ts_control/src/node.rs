@@ -220,6 +220,14 @@ pub struct Node {
 
     /// The DERP region for this node, if known.
     pub derp_region: Option<ts_derp::RegionId>,
+
+    /// The port of the node's PeerAPI, the HTTP server on its tailnet addresses through which
+    /// peers send it files (Taildrop), if it runs one: its `peerapi4` service, or `peerapi6` if
+    /// it has only that.
+    pub peerapi_port: Option<u16>,
+    /// Whether the node may only reach this node's PeerAPI unsigned, as a node shared in from
+    /// another tailnet does (Go's `UnsignedPeerAPIOnly`): it must not send files.
+    pub unsigned_peer_api_only: bool,
 }
 
 /// Node capability with which a tailnet's policy turns hybrid handshakes off for a node.
@@ -427,8 +435,24 @@ impl From<&ts_control_serde::Node<'_>> for Node {
                 .or(value.legacy_derp_string)
                 .or_else(|| value.host_info.net_info.as_ref()?.preferred_derp)
                 .map(|x| ts_derp::RegionId(x.into())),
+
+            peerapi_port: peerapi_port(&value.host_info),
+            unsigned_peer_api_only: value.unsigned_peer_api_only,
         }
     }
+}
+
+/// The port of a node's PeerAPI from its services, preferring the IPv4 one, as Go does.
+fn peerapi_port(host_info: &ts_control_serde::HostInfo) -> Option<u16> {
+    let services = host_info.services.as_deref().unwrap_or_default();
+    let port = |proto: &ts_control_serde::ServiceProto| {
+        services
+            .iter()
+            .find(|service| &service.proto == proto && service.port != 0)
+            .map(|service| service.port)
+    };
+    port(&ts_control_serde::ServiceProto::PeerApi4)
+        .or_else(|| port(&ts_control_serde::ServiceProto::PeerApi6))
 }
 
 /// A partial update to a [`Node`] in a tailnet.
@@ -585,6 +609,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_peerapi_port_comes_from_the_services() {
+        let node = |json: &str| Node::from(&serde_json::from_str(json).unwrap());
+        let with = |services: &str| node(&format!(r#"{{"Hostinfo": {{"Services": {services}}}}}"#));
+
+        assert_eq!(node("{}").peerapi_port, None);
+        assert_eq!(with("[]").peerapi_port, None);
+        let both = r#"[{"Proto": "tcp", "Port": 22}, {"Proto": "peerapi6", "Port": 2}, {"Proto": "peerapi4", "Port": 1}]"#;
+        assert_eq!(with(both).peerapi_port, Some(1));
+        assert_eq!(
+            with(r#"[{"Proto": "peerapi6", "Port": 2}]"#).peerapi_port,
+            Some(2)
+        );
+        assert_eq!(
+            with(r#"[{"Proto": "peerapi4", "Port": 0}]"#).peerapi_port,
+            None
+        );
+
+        assert!(!node("{}").unsigned_peer_api_only);
+        assert!(node(r#"{"UnsignedPeerAPIOnly": true}"#).unsigned_peer_api_only);
+    }
+
+    #[test]
     fn hybrid_handshakes_depend_on_version_and_policy() {
         let node = |json: &str| Node::from(&serde_json::from_str(json).unwrap());
 
@@ -636,6 +682,8 @@ mod route_tests {
             accepted_routes,
             underlay_addresses: vec![],
             derp_region: None,
+            peerapi_port: None,
+            unsigned_peer_api_only: false,
         }
     }
 

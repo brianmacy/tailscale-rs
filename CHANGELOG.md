@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (Rust API): `Device::set_peerapi_port` advertises a PeerAPI, the HTTP server through which
+  peers send files (Taildrop), as the node's `peerapi4` and `peerapi6` services; the caller runs the
+  server. `NodeInfo::peerapi_port` and `NodeInfo::unsigned_peer_api_only` tell a peer's.
 - Fixed (ts_netstack_smoltcp): the netstack answers pings to its own addresses, as the Go client does.
   Before, a node could not be pinged, although its TCP and UDP sockets worked.
 - Fixed (ts_packetfilter, ts_bart_packetfilter): as in Go, ICMP gets in from a source for which any port
