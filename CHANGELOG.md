@@ -6,6 +6,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (ts_derp): a device that stops while it is dialing a DERP server no longer panics. The
+  runtime cancels the dial's tasks as it shuts down, and that was taken for a panic in them.
 - Fixed (ts_netstack_smoltcp): the netstack answers pings to its own addresses, as the Go client does.
   Before, a node could not be pinged, although its TCP and UDP sockets worked.
 - Fixed (ts_packetfilter, ts_bart_packetfilter): as in Go, ICMP gets in from a source for which any port
