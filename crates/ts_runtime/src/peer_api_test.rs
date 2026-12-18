@@ -8,7 +8,7 @@ use ts_keys::NodeState;
 use ts_netstack_smoltcp::CreateSocket;
 
 use crate::{
-    AllowsTcp, GetChannel, PeerApiPort, Runtime,
+    AllowsTcp, ExitNodeDnsAllows, GetChannel, PeerApiPort, Runtime,
     test_node::{Relay, TestNode, free_port},
 };
 
@@ -67,6 +67,37 @@ async fn the_peer_api_gets_past_the_rules() {
     for listener in listeners {
         listener.abort();
     }
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
+/// As an exit node's DNS proxy, the node refuses the names that control filters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_dns_proxy_refuses_filtered_names() {
+    let relay = Relay::default();
+    let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+    let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+    let allows = async |name: &str| {
+        let name = name.to_owned();
+        a.runtime.ask(ExitNodeDnsAllows { name }).await.unwrap()
+    };
+
+    // A netmap without a DNS config filters nothing.
+    a.knows(&b);
+    let mut rounds = 0..50;
+    while !allows("example.com.").await {
+        assert!(rounds.next().is_some(), "still refused");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    a.send(&serde_json::json!({"DNSConfig": {"ExitNodeFilteredSet": [".ts.net"]}}));
+    let mut rounds = 0..50;
+    while allows("node.tailnet.ts.net.").await {
+        assert!(rounds.next().is_some(), "still answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(allows("example.com.").await);
+
     Runtime::stop(&a.runtime).await;
     Runtime::stop(&b.runtime).await;
 }

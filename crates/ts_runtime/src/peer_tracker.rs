@@ -605,6 +605,7 @@ mod tests {
                     dial_plan: None,
                     control_time,
                     user_profiles: vec![user(1)],
+                    exit_node_filtered_set: None,
                 }))
                 .await
                 .unwrap();
@@ -779,6 +780,7 @@ mod tests {
                 dial_plan: None,
                 control_time: None,
                 user_profiles: vec![],
+                exit_node_filtered_set: None,
             }))
             .await
             .unwrap();

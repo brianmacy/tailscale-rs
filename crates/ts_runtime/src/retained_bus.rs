@@ -584,6 +584,7 @@ mod test {
                 packetfilter: None,
                 pop_browser_url: Some(format!("http://localhost/{number}").parse().unwrap()),
                 dial_plan: None,
+                exit_node_filtered_set: None,
             })
         };
         let publisher = tokio::spawn(async move {
