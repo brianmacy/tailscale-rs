@@ -1013,14 +1013,14 @@ mod tests {
         control.ask_to_wait(1, 1, "2");
         let env = Env::new(NodeState::generate());
         let started = tokio::time::Instant::now();
-        let _node = Node::spawn(Params {
-            config: ts_control::Config {
+        let _node = Node::spawn(Params::new(
+            ts_control::Config {
                 server_url: control.url.clone(),
                 ..Default::default()
             },
-            auth_key: None,
-            env: env.clone(),
-        });
+            None,
+            env.clone(),
+        ));
 
         let registered = control.wait_for(|requests| requests.registers == 2).await;
         let waited = started.elapsed();
@@ -1057,14 +1057,14 @@ mod tests {
         let control = TestControl::start().await;
         control.ask_to_wait(0, 1, "300");
         let env = Env::new(NodeState::generate());
-        let node = Node::spawn(Params {
-            config: ts_control::Config {
+        let node = Node::spawn(Params::new(
+            ts_control::Config {
                 server_url: control.url.clone(),
                 ..Default::default()
             },
-            auth_key: None,
-            env: env.clone(),
-        });
+            None,
+            env.clone(),
+        ));
         control
             .wait_for(|requests| requests.asked_to_wait == 1)
             .await;
