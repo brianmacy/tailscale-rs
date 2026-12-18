@@ -47,6 +47,8 @@ pub struct Requests {
     pub logouts: usize,
     /// How often the node registered, rate-limited or not.
     pub registers: usize,
+    /// How often the node was asked to wait.
+    pub asked_to_wait: usize,
     /// How often the node asked for a stream of netmaps, so how often it connected.
     pub streams: usize,
     /// How many updates about itself it sent.
@@ -279,6 +281,9 @@ async fn http2_request(
             Limited::take(registers, StatusCode::TOO_MANY_REQUESTS, retry_after)
         };
         if let Some(wait) = wait {
+            state
+                .requests
+                .send_modify(|requests| requests.asked_to_wait += 1);
             return Ok(wait);
         }
         let request: Value = serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
@@ -307,6 +312,9 @@ async fn http2_request(
             Limited::take(streams, StatusCode::SERVICE_UNAVAILABLE, retry_after)
         };
         if let Some(wait) = wait {
+            state
+                .requests
+                .send_modify(|requests| requests.asked_to_wait += 1);
             return Ok(wait);
         }
         let (tx, rx) = mpsc::unbounded_channel();

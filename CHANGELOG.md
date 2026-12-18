@@ -16,7 +16,8 @@ Put changes for the upcoming release here!
 - Fixed (ts_control, ts_runtime): when control asks to wait, with a `429`, or a `503` with `Retry-After`, on
   registering or on a map request, the node waits as long as asked (at most 5 minutes; 5–10 s if the
   header is missing or odd) and asks again, as Go does. This is what capability versions 137 and 147,
-  which this client claims, promise. Before, it tried again after a second.
+  which this client claims, promise. Before, it tried again after a second. While it waits, the node
+  still answers and can be shut down, and it sends control nothing.
 - Fixed (ts_derp): a device that stops while it is dialing a DERP server no longer panics. The
   runtime cancels the dial's tasks as it shuts down, and that was taken for a panic in them.
 - Fixed (ts_netstack_smoltcp): the netstack answers pings to its own addresses, as the Go client does.

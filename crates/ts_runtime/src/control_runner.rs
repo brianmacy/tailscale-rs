@@ -54,6 +54,9 @@ pub struct ControlRunner {
     net_info: NetInfo<'static>,
     /// The latency to DERP regions, with the keys that control expects.
     derp_latency: Vec<(String, f64)>,
+
+    /// Runs while control has asked to wait, and has the actor reconnect after that.
+    waiting: Option<AbortOnDropHandle<()>>,
 }
 
 /// The number of a stream of updates. It tells whether the end of a stream that is reported is that of
@@ -169,14 +172,8 @@ struct AuthRequired(url::Url);
 
 struct RegisterResult(Result<HttpConn, RegistrationError>);
 
-/// How long to wait before asking control again after a map request failed: what control asked
-/// for, if it did.
-fn retry_delay(error: &MapStreamError) -> Duration {
-    match error {
-        MapStreamError::RateLimited(wait) => *wait,
-        _ => RETRY_DELAY,
-    }
-}
+/// The time that control asked to wait is over.
+struct Reconnect;
 
 impl kameo::Actor for ControlRunner {
     type Args = Params;
@@ -278,6 +275,7 @@ impl kameo::Actor for ControlRunner {
             updates: None,
             net_info: Default::default(),
             derp_latency: vec![],
+            waiting: None,
         })
     }
 }
@@ -460,7 +458,11 @@ impl ControlRunner {
 
     /// Tell control about a change to this node. Stops the actor, so that it reconnects, if that
     /// fails.
-    async fn update_map_request(&self, ctx: &mut Context<Self, ()>) {
+    async fn update_map_request(&mut self, ctx: &mut Context<Self, ()>) {
+        if self.waiting.is_some() {
+            tracing::debug!("control asked to wait: it hears of the change when we reconnect");
+            return;
+        }
         let RegState::Registered(conn) = &self.state else {
             tracing::debug!("attempt to update map request while not registered");
             return;
@@ -479,14 +481,44 @@ impl ControlRunner {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 tracing::error!(error = %e, "could not update control, will reconnect");
-                tokio::time::sleep(retry_delay(&e)).await;
-                ctx.stop();
+                self.reconnect_after(&e, ctx).await;
             }
             Err(_) => {
                 tracing::error!("control did not answer an update, will reconnect");
                 ctx.stop();
             }
         }
+    }
+
+    /// Reconnects after a map request failed, by stopping the actor: after a pause, or after as
+    /// long as control asked to wait.
+    ///
+    /// That can be minutes, which the actor does not sleep through: it could neither answer nor be
+    /// stopped meanwhile.
+    async fn reconnect_after(&mut self, error: &MapStreamError, ctx: &mut Context<Self, ()>) {
+        let MapStreamError::RateLimited(wait) = *error else {
+            tokio::time::sleep(RETRY_DELAY).await;
+            ctx.stop();
+            return;
+        };
+        if self.waiting.is_some() {
+            return;
+        }
+        let actor = ctx.actor_ref().downgrade();
+        self.waiting = Some(AbortOnDropHandle::new(tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            if let Some(actor) = actor.upgrade() {
+                drop(actor.tell(Reconnect).await);
+            }
+        })));
+    }
+}
+
+impl Message<Reconnect> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, _: Reconnect, ctx: &mut Context<Self, Self::Reply>) {
+        ctx.stop();
     }
 }
 
@@ -570,8 +602,7 @@ impl Message<RegisterResult> for ControlRunner {
             Ok(reader) => reader,
             Err(e) => {
                 tracing::error!(error = %e, "could not get the netmap, will reconnect");
-                tokio::time::sleep(retry_delay(&e)).await;
-                ctx.stop();
+                self.reconnect_after(&e, ctx).await;
                 return;
             }
         };
@@ -942,6 +973,43 @@ mod tests {
         assert_eq!(control.requests().logouts, 1);
     }
 
+    /// While the node waits as long as control asked, it still answers, sends control nothing and
+    /// can be stopped.
+    #[tokio::test]
+    async fn a_wait_for_control_does_not_hold_up_the_node() {
+        let control = TestControl::start().await;
+        control.ask_to_wait(0, 1, "300");
+        let env = Env::new(NodeState::generate());
+        let node = Node::spawn(Params {
+            config: ts_control::Config {
+                server_url: control.url.clone(),
+                ..Default::default()
+            },
+            auth_key: None,
+            env: env.clone(),
+        });
+        control
+            .wait_for(|requests| requests.asked_to_wait == 1)
+            .await;
+
+        let answer = env.ask::<ControlRunner, _>(None, AuthUrl, true);
+        let answer = tokio::time::timeout(Duration::from_secs(5), answer).await;
+        assert_eq!(
+            answer.expect("no answer while it waits").unwrap(),
+            AuthResponse::Authorized
+        );
+
+        env.publish(endpoints(1)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(control.requests().updates, 0);
+        assert_eq!(control.requests().streams, 0);
+
+        node.stop_gracefully().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), node.wait_for_shutdown())
+            .await
+            .expect("the node did not stop while it waits");
+    }
+
     #[tokio::test]
     async fn reconnects_do_not_multiply_the_updates() {
         let (_node, env, control) = start().await;
@@ -1086,6 +1154,7 @@ mod tests {
             updates: None,
             net_info: Default::default(),
             derp_latency: vec![],
+            waiting: None,
         };
 
         for stream in [false, true] {
