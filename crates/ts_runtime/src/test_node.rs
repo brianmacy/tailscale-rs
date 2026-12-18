@@ -163,6 +163,11 @@ impl TestNode {
         }));
     }
 
+    /// Sends the node a map response from its control server.
+    pub fn send(&self, response: &Value) {
+        self.control.send(response);
+    }
+
     pub async fn bind(&self, port: u16) -> ts_netstack_smoltcp::netsock::UdpSocket {
         let (channel,) = self.runtime.ask(GetChannel).await.unwrap();
         channel

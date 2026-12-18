@@ -118,6 +118,10 @@ pub struct StateUpdate {
     pub dial_plan: Option<DialPlan>,
     /// The time according to control.
     pub control_time: Option<jiff::Timestamp>,
+    /// Names that this node must not answer as an exit node's DNS proxy (`DNSConfig`'s
+    /// `ExitNodeFilteredSet`), lowercase: exact names, and suffixes that start with a dot.
+    /// `None` if the response had no DNS config, which leaves the last one in force, as in Go.
+    pub exit_node_filtered_set: Option<Vec<String>>,
 }
 
 /// The largest map response that we accept. As in Go (`maxCompressedMapResponseSize`).
@@ -248,6 +252,12 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                 }),
                 dial_plan: map_response.control_dial_plan.map(Into::into),
                 control_time: map_response.control_time,
+                exit_node_filtered_set: map_response.dns_config.as_ref().map(|dns| {
+                    dns.exit_node_filtered_set
+                        .iter()
+                        .map(|name| name.to_lowercase())
+                        .collect()
+                }),
             },
             reader,
         ))
@@ -421,6 +431,21 @@ mod test {
         let mut peer = peers[0].clone();
         peer.apply_update(&patch[0]);
         assert_eq!(peer.node_key_expiry, None);
+    }
+
+    #[tokio::test]
+    async fn exit_node_filtered_set() {
+        let responses = [
+            serde_json::json!({"DNSConfig": {"ExitNodeFilteredSet": [".Example.ts.net", "a.b"]}}),
+            serde_json::json!({"ControlTime": "2026-12-14T00:00:00Z"}),
+        ];
+        let stream = responses.iter().flat_map(framed).collect::<Vec<_>>();
+        let updates = map_stream(&stream[..]).collect::<Vec<_>>().await;
+        assert_eq!(
+            updates[0].exit_node_filtered_set.as_deref(),
+            Some(&[".example.ts.net".to_owned(), "a.b".to_owned()][..])
+        );
+        assert_eq!(updates[1].exit_node_filtered_set, None);
     }
 
     #[tokio::test]

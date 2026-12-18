@@ -349,6 +349,20 @@ impl Device {
             .map_err(Into::into)
     }
 
+    /// Whether this node, as an exit node's DNS proxy, may answer queries for `name`: false for
+    /// the names in the netmap's `DNSConfig.ExitNodeFilteredSet` (Go's
+    /// `allowExitNodeDNSProxyToServeName`), and for every name until control has sent a
+    /// netmap. A peer API answers a refused name with `REFUSED`, as Go does.
+    pub async fn exit_node_dns_allows(&self, name: &str) -> Result<bool, Error> {
+        self.runtime
+            .ask(ts_runtime::ExitNodeDnsAllows {
+                name: name.to_owned(),
+            })
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
     /// Get our node info.
     pub async fn self_node(&self) -> Result<NodeInfo, Error> {
         self.runtime

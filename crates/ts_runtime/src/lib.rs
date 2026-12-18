@@ -26,6 +26,7 @@ mod disco;
 mod endpoint_tracker;
 mod env;
 mod error;
+mod exit_dns;
 mod expiry;
 #[cfg(test)]
 mod flood_test;
@@ -140,6 +141,9 @@ impl kameo::Actor for Runtime {
         packetfilter::PacketfilterUpdater::supervise(&slf, env.clone())
             .spawn()
             .await;
+        exit_dns::ExitDnsFilter::supervise(&slf, env.clone())
+            .spawn()
+            .await;
         src_filter::SourceFilterUpdater::supervise(&slf, env.clone())
             .spawn()
             .await;
@@ -196,6 +200,7 @@ impl kameo::Actor for Runtime {
         env.wait::<NetstackActor>(None).await?;
         env.wait::<PeerTracker>(None).await?;
         env.wait::<packetfilter::PacketfilterUpdater>(None).await?;
+        env.wait::<exit_dns::ExitDnsFilter>(None).await?;
 
         Ok(Self {
             env,
@@ -260,6 +265,7 @@ forward!(
     control_runner::Logout,
 );
 forward!(packetfilter::PacketfilterUpdater, packetfilter::AllowsTcp);
+forward!(exit_dns::ExitDnsFilter, exit_dns::ExitNodeDnsAllows);
 forward!(
     PeerTracker,
     peer_tracker::PeerByName,
