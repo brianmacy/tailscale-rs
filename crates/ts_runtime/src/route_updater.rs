@@ -1,4 +1,4 @@
-use std::{cmp::Reverse, collections::HashMap, sync::Arc};
+use std::{cmp::Reverse, collections::HashMap, net::SocketAddr, sync::Arc};
 
 use ipnet::IpNet;
 use kameo::{
@@ -60,10 +60,24 @@ impl RouteUpdater {
         );
 
         let mut routes = PeerRoutesInner::default();
+        // An address that two peers have tells neither.
+        let mut addresses = HashMap::<SocketAddr, Option<PeerId>>::new();
 
         for (id, peer) in peers {
             if peer.expired {
                 continue;
+            }
+
+            let path = self.best_paths.get(id).and_then(|(_, ep)| ep.as_udp());
+            for &address in peer.underlay_addresses.iter().chain(&path) {
+                addresses
+                    .entry(address)
+                    .and_modify(|other| {
+                        if *other != Some(*id) {
+                            *other = None;
+                        }
+                    })
+                    .or_insert(Some(*id));
             }
 
             let span = tracing::trace_span!(
@@ -108,6 +122,11 @@ impl RouteUpdater {
 
             tracing::trace!(?ep, ?transport_id, "selected route for peer");
         }
+
+        routes.peer_addresses = addresses
+            .into_iter()
+            .filter_map(|(address, id)| Some((address, id?)))
+            .collect();
 
         let reachable = peers
             .iter()
@@ -185,6 +204,8 @@ pub struct PeerRoutesInner {
     pub underlay_routes: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,
     /// Where to send repeated handshakes in addition: DERP, for peers with a direct path.
     pub handshake_retry_routes: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,
+    /// The UDP addresses that each peer may send from: those in the netmap, and its direct path.
+    pub peer_addresses: HashMap<SocketAddr, PeerId>,
     pub overlay_out_routes: ts_bart::Table<OutboundRouteAction>,
 }
 
@@ -359,6 +380,51 @@ mod tests {
 
         env.publish(BestPaths(Default::default())).await.unwrap();
         expect(Some(&derp), None).await;
+    }
+
+    /// The peers' addresses, for telling who sends data for a session that WireGuard has lost:
+    /// those in the netmap and the direct paths, without any that two peers have.
+    #[tokio::test(start_paused = true)]
+    async fn peers_are_known_by_their_addresses() {
+        let env = Env::new(NodeState::generate());
+        let (routes_tx, mut routes) = watch::channel(Default::default());
+        let recorder = Routes::spawn(Routes(routes_tx));
+        env.subscribe::<PeerRouteUpdate>(&recorder).await.unwrap();
+        RouteUpdater::spawn((env.clone(), OverlayTransportId(1)))
+            .wait_for_startup()
+            .await;
+
+        let address = |s: &str| -> SocketAddr { s.parse().unwrap() };
+        let shared = address("203.0.113.9:41641");
+        let mut txn = env
+            .kv_store()
+            .begin_transaction(crate::peer_tracker::KV_OWNER);
+        for (id, own) in [(1, "192.0.2.1:41641"), (2, "192.0.2.2:41641")] {
+            let mut node = test_util::node(id);
+            node.underlay_addresses = vec![address(own), shared];
+            txn.Peers.insert(PeerId(id.into()), node);
+        }
+        txn.commit().unwrap();
+        let direct = address("198.51.100.1:5000");
+        let paths = [(
+            PeerId(1),
+            (UnderlayTransportId(2), DynEndpoint::udp(direct)),
+        )];
+        env.publish(BestPaths(Arc::new(paths.into_iter().collect())))
+            .await
+            .unwrap();
+
+        let expected: HashMap<_, _> = [
+            (address("192.0.2.1:41641"), PeerId(1)),
+            (address("192.0.2.2:41641"), PeerId(2)),
+            (direct, PeerId(1)),
+        ]
+        .into();
+        let wait = routes.wait_for(|routes| routes.peer_addresses == expected);
+        let wait = tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .is_ok();
+        assert!(wait, "{:?}", routes.borrow().peer_addresses);
     }
 
     #[derive(kameo::Actor)]

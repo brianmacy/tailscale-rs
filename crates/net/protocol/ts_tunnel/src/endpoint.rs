@@ -1,5 +1,5 @@
 use core::time::Duration;
-use std::{collections::HashMap, time::Instant};
+use std::{collections::HashMap, net::SocketAddr, time::Instant};
 
 use itertools::Itertools;
 use ts_keys::{NodeKeyPair, NodePublicKey};
@@ -30,6 +30,33 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// See: WireGuard spec, section 6.2
 const NO_ANSWER_TIMEOUT: Duration = KEEPALIVE_TIMEOUT.saturating_add(HANDSHAKE_RETRY_TIMEOUT);
 
+/// At most one handshake per peer in this time is started because the peer sends data for a session
+/// that this endpoint doesn't have, so that whoever can send packets from the peer's address gets
+/// no more than that out of it.
+const UNKNOWN_SESSION_HANDSHAKE_INTERVAL: Duration = HANDSHAKE_RETRY_TIMEOUT;
+
+/// How long the peer must have been sending such data before that. It often starts a handshake by
+/// itself with the first of it, and if ours crossed that one, each side would drop the other's
+/// answer.
+const UNKNOWN_SESSION_GRACE: Duration = Duration::from_millis(250);
+
+/// How long an address that sent a handshake initiation for a key we didn't know yet counts as
+/// that key's, should the key turn out to be a peer's: a restarted node hears from its peers before
+/// it has their keys.
+const INTRODUCTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most such addresses kept: anyone can send initiations for keys of their own.
+const MAX_INTRODUCTIONS: usize = 256;
+
+/// An address as a peer's, without what differs between where it comes from and the netmap: an
+/// IPv6 link-local address arrives with the interface it came in on.
+fn plain(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => SocketAddr::new((*v6.ip()).into(), v6.port()),
+        v4 => v4,
+    }
+}
+
 struct Peer {
     config: PeerConfig,
     session: Session,
@@ -40,6 +67,13 @@ struct Peer {
     /// Runs since the first data that we have sent after the peer's last packet.
     no_answer: Option<Handle<Event>>,
     handshake_on_next_send: bool,
+    /// When a handshake was last started because the peer sent data for a session we don't know.
+    unknown_session_handshake: Option<Instant>,
+    /// Since when the peer has been sending such data without a handshake.
+    unknown_session_since: Option<Instant>,
+    /// Whether to send what completes the current handshake back where the response came from,
+    /// because the handshake was started that way: there may be no route to the peer yet.
+    answer_at_source: bool,
 }
 
 impl From<PeerConfig> for Peer {
@@ -55,6 +89,9 @@ impl From<PeerConfig> for Peer {
             send_another_keepalive: false,
             no_answer: None,
             handshake_on_next_send: false,
+            unknown_session_handshake: None,
+            unknown_session_since: None,
+            answer_at_source: false,
         }
     }
 }
@@ -195,7 +232,12 @@ impl Peer {
         }
         // Session was just activated, so can always send.
         self.session.send(&mut packets, now).unwrap();
-        out.queue_to_peer(self.config.id, packets);
+        if core::mem::take(&mut self.answer_at_source) {
+            // The peer only uses the session once this arrives.
+            out.to_source.extend(packets);
+        } else {
+            out.queue_to_peer(self.config.id, packets);
+        }
     }
 
     fn recv_transport_data(
@@ -339,6 +381,50 @@ impl Peer {
         self.initiate_handshake(endpoint, now, out);
     }
 
+    /// Start a handshake because the peer sends data for a session that we don't have: we have
+    /// restarted, and it doesn't know yet. Not in Go, where the peer only notices after its own
+    /// timeouts, which takes 5 s or more. Only without a session of our own, nor a handshake in
+    /// flight, at most once per [`UNKNOWN_SESSION_HANDSHAKE_INTERVAL`], and only once the peer has
+    /// sent such data for [`UNKNOWN_SESSION_GRACE`].
+    ///
+    /// The initiation goes back where the data came from: just after a restart, there may be no
+    /// route to the peer yet.
+    fn handshake_for_unknown_session(
+        &mut self,
+        endpoint: &mut EndpointState,
+        now: Instant,
+        out: &mut RecvResult,
+    ) {
+        if self.session.is_active(now) || self.handshake.is_active() {
+            return;
+        }
+        if self
+            .unknown_session_handshake
+            .is_some_and(|last| now < last + UNKNOWN_SESSION_HANDSHAKE_INTERVAL)
+        {
+            tracing::trace!("handshake for an unknown session started lately, bail");
+            return;
+        }
+
+        // Data from longer ago says nothing about now.
+        let since = *self.unknown_session_since.get_or_insert(now);
+        if now >= since + UNKNOWN_SESSION_HANDSHAKE_INTERVAL {
+            self.unknown_session_since = Some(now);
+            return;
+        }
+        if now < since + UNKNOWN_SESSION_GRACE {
+            return;
+        }
+        self.unknown_session_since = None;
+
+        tracing::debug!("the peer sends for a session we don't have, starting a handshake");
+        self.unknown_session_handshake = Some(now);
+        self.answer_at_source = true;
+        self.handshake_on_next_send = false;
+        let packet = self.handshake.initiate(endpoint, &self.config, now);
+        out.to_source.push(packet);
+    }
+
     /// Start a handshake although there is a session, because the peer may no longer have it.
     fn restart_handshake(
         &mut self,
@@ -358,6 +444,7 @@ impl Peer {
         out: &mut impl QueueToPeer,
     ) {
         self.handshake_on_next_send = false;
+        self.answer_at_source = false;
         let packet = self.handshake.initiate(endpoint, &self.config, now);
         out.queue_to_peer(self.config.id, [packet]);
     }
@@ -386,6 +473,11 @@ impl Peer {
 pub struct Endpoint {
     state: EndpointState,
     peers: HashMap<PeerId, Peer>,
+    /// The peers' UDP addresses, to tell which peer sent data for a session that we don't have.
+    peer_addresses: HashMap<SocketAddr, PeerId>,
+    /// Addresses that sent a valid handshake initiation for a key that was no peer's, with the key
+    /// and when; at most [`MAX_INTRODUCTIONS`].
+    introductions: HashMap<SocketAddr, (NodePublicKey, Instant)>,
 }
 
 pub struct EndpointState {
@@ -461,6 +553,8 @@ impl Endpoint {
         Self {
             state: my_key.into(),
             peers: HashMap::new(),
+            peer_addresses: HashMap::new(),
+            introductions: HashMap::new(),
         }
     }
 
@@ -517,6 +611,55 @@ impl Endpoint {
                 true
             }
         }
+    }
+
+    /// Set the UDP addresses that peers send from, as the netmap and the paths found to them tell.
+    ///
+    /// Data for a session that this endpoint doesn't have, from one of these addresses or through
+    /// DERP from a peer's key, starts a handshake with that peer: it still has a session with us
+    /// from before we restarted. Data from anywhere else is dropped, as before.
+    ///
+    /// So does an address that sent a valid handshake initiation, which proves the key, in the
+    /// last 30 s, for a key that is a peer's by now.
+    pub fn set_peer_addresses(&mut self, addresses: HashMap<SocketAddr, PeerId>) {
+        self.peer_addresses = addresses
+            .into_iter()
+            .map(|(address, peer)| (plain(address), peer))
+            .collect();
+    }
+
+    /// The peer that packets from `from` come from, if it is one that we know.
+    fn peer_at(&self, from: Source, now: Instant) -> Option<PeerId> {
+        match from {
+            // DERP servers vouch for the sender's key.
+            Source::Derp(key) => self.state.ids.get_by_nodekey(&key),
+            Source::Udp(addr) => {
+                let addr = plain(addr);
+                self.peer_addresses.get(&addr).copied().or_else(|| {
+                    let (key, at) = self.introductions.get(&addr)?;
+                    (now < *at + INTRODUCTION_TIMEOUT)
+                        .then(|| self.state.ids.get_by_nodekey(key))
+                        .flatten()
+                })
+            }
+            Source::Other => None,
+        }
+    }
+
+    /// Remember that `from` proved `key`, which is no peer's yet.
+    fn introduce(&mut self, from: Source, key: NodePublicKey, now: Instant) {
+        let Source::Udp(addr) = from else {
+            return;
+        };
+        self.introductions
+            .retain(|_, (_, at)| now < *at + INTRODUCTION_TIMEOUT);
+        if self.introductions.len() >= MAX_INTRODUCTIONS {
+            let oldest = self.introductions.iter().min_by_key(|(_, (_, at))| *at);
+            if let Some((&oldest, _)) = oldest {
+                self.introductions.remove(&oldest);
+            }
+        }
+        self.introductions.insert(plain(addr), (key, now));
     }
 
     /// Starts a new handshake together with the next packets that are sent to the peer, if there is a session.
@@ -589,6 +732,18 @@ impl Endpoint {
 
             let Some(peer_id) = self.state.ids.get_by_session_id(&session_id) else {
                 tracing::debug!(?session_id, "session not found");
+                let data = packets.iter().any(|packet| {
+                    matches!(
+                        Message::try_from(packet.as_ref()),
+                        Ok(Message::TransportDataHeader(_))
+                    )
+                });
+                if data
+                    && let Some(peer_id) = self.peer_at(from, now)
+                    && let Some(peer) = self.peers.get_mut(&peer_id)
+                {
+                    peer.handshake_for_unknown_session(&mut self.state, now, &mut ret);
+                }
                 continue;
             };
             let Some(peer) = self.peers.get_mut(&peer_id) else {
@@ -629,6 +784,7 @@ impl Endpoint {
 
         let Some(peer_id) = self.state.ids.get_by_nodekey(&handshake.peer_static()) else {
             tracing::debug!(peer_key = %handshake.peer_static(), "no peer id stored for peer's key");
+            self.introduce(from, handshake.peer_static(), now);
             return;
         };
         let Some(peer) = self.peers.get_mut(&peer_id) else {
@@ -1267,6 +1423,252 @@ mod tests {
             p.recv_at_b(t.at(13));
             p.assert_received_at_b([packet(1)]);
         }
+    }
+
+    /// Connect A and B, then restart B: it has the same key and peer, and no sessions.
+    fn connected_then_b_restarts(t: &TestClock) -> EndpointPair {
+        let mut p = EndpointPair::new();
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(0));
+        p.recv_at_a(t.at(0));
+        p.recv_at_b(t.at(0));
+        p.assert_received_at_b([packet(1)]);
+        p.received_at_b.clear();
+
+        let peer = &p.b.peers[&PeerId(1)].config;
+        let config = PeerConfig::new(peer.id, peer.key, peer.psk);
+        p.b = Endpoint::new(p.b.state.my_key.clone());
+        p.b.upsert_peer(config);
+        p
+    }
+
+    /// Data for a session that the endpoint doesn't have, with a receiver ID of the sender's choice.
+    fn data_for(session: u32) -> PacketMut {
+        let mut bytes = vec![4, 0, 0, 0];
+        bytes.extend(session.to_le_bytes());
+        bytes.extend([0; 8 + 16]);
+        PacketMut::from(bytes.as_slice())
+    }
+
+    #[test]
+    fn a_restarted_endpoint_starts_the_handshake() {
+        use PacketMatcher::*;
+
+        let t = TestClock::new();
+        let address: SocketAddr = "192.0.2.1:41641".parse().unwrap();
+        let key_a = |p: &EndpointPair| p.a.state.my_key.public;
+        let sources: [fn(&EndpointPair, SocketAddr) -> Source; 2] = [
+            |p, _| Source::Derp(p.a.state.my_key.public),
+            |_, address| Source::Udp(address),
+        ];
+        for source in sources {
+            let mut p = connected_then_b_restarts(&t);
+            p.b.set_peer_addresses(HashMap::from([(address, PeerId(1))]));
+            assert_ne!(key_a(&p), p.b.state.my_key.public);
+
+            // A still has its session, and sends on it. B gives A a moment to start a handshake
+            // by itself.
+            p.send_from_a(t.at(9), [packet(2)]);
+            let data = std::mem::take(&mut p.a_to_b);
+            let almost = t.at(9) + UNKNOWN_SESSION_GRACE - Duration::from_millis(1);
+            for now in [t.at(9), almost] {
+                let acts = p.b.recv(now, source(&p, address), data.clone());
+                assert!(acts.to_peers.is_empty() && acts.to_source.is_empty());
+            }
+
+            // Then B starts one, and sends it back where the data came from.
+            p.send_from_a(t.at(10), [packet(2)]);
+            p.assert_a_to_b([TransportData]);
+            let acts =
+                p.b.recv(t.at(10), source(&p, address), std::mem::take(&mut p.a_to_b));
+            assert!(acts.to_peers.is_empty());
+            p.b_to_a.extend(acts.to_source);
+            p.assert_b_to_a([HandshakeInitiation]);
+
+            // A answers, B confirms with a keepalive, also sent back where the answer came from,
+            // and A's data gets through again.
+            p.recv_at_a(t.at(10));
+            p.assert_a_to_b([HandshakeResponse]);
+            let response = std::mem::take(&mut p.a_to_b);
+            let acts = p.b.recv(t.at(10), source(&p, address), response);
+            assert!(acts.to_peers.is_empty());
+            p.b_to_a.extend(acts.to_source);
+            p.assert_b_to_a([TransportData]);
+            p.recv_at_a(t.at(10));
+            p.send_from_a(t.at(11), [packet(3)]);
+            p.recv_at_b(t.at(11));
+            p.assert_received_at_b([packet(3)]);
+        }
+    }
+
+    /// Nobody but a known peer gets a handshake out of data for an unknown session.
+    #[test]
+    fn unknown_senders_get_no_handshake() {
+        let t = TestClock::new();
+        let mut p = connected_then_b_restarts(&t);
+        p.b.set_peer_addresses(HashMap::from([(
+            "192.0.2.1:41641".parse().unwrap(),
+            PeerId(1),
+        )]));
+        p.send_from_a(t.at(10), [packet(2)]);
+        let data = std::mem::take(&mut p.a_to_b);
+
+        for from in [
+            Source::Derp(NodeKeyPair::random().public),
+            Source::Udp("192.0.2.1:41642".parse().unwrap()),
+            Source::Udp("198.51.100.1:41641".parse().unwrap()),
+            Source::Other,
+        ] {
+            for at in [10, 11] {
+                let acts = p.b.recv(t.at(at), from, data.clone());
+                assert!(acts.to_peers.is_empty(), "{from:?}");
+                assert_no_packets(&acts.to_source);
+                assert!(acts.to_local.is_empty());
+            }
+        }
+    }
+
+    /// A flood of data for unknown sessions from a known peer, or from its address, starts one
+    /// handshake, and no more than one per interval.
+    #[test]
+    fn a_flood_from_a_peer_starts_one_handshake() {
+        let t = TestClock::new();
+        let mut p = connected_then_b_restarts(&t);
+        let from = Source::Derp(p.a.state.my_key.public);
+        let handshakes = |p: &mut EndpointPair, at: u64| -> usize {
+            let flood = (0..1000).map(|_| data_for(rand::random::<u32>() | 1));
+            let acts = p.b.recv(t.at(at), from, flood.collect::<Vec<_>>());
+            assert!(acts.to_peers.is_empty());
+            acts.to_source.len()
+        };
+
+        assert_eq!(handshakes(&mut p, 10), 0);
+        assert_eq!(handshakes(&mut p, 11), 1);
+        // While that handshake is in flight, nothing more.
+        for at in 12..15 {
+            assert_eq!(handshakes(&mut p, at), 0, "at {at} s");
+        }
+        // Even once it is given up, not before the interval of 5 s is over.
+        p.b.peers.get_mut(&PeerId(1)).unwrap().handshake.abandon();
+        assert_eq!(handshakes(&mut p, 15), 0);
+        assert_eq!(handshakes(&mut p, 16), 0);
+        assert_eq!(handshakes(&mut p, 17), 1);
+        for at in 18..40 {
+            assert_eq!(handshakes(&mut p, at), 0, "at {at} s");
+        }
+    }
+
+    /// A restarted node hears from a peer before the netmap has its key: the peer's handshake is
+    /// dropped, but its address counts as the peer's once the key is known, for 30 s.
+    #[test]
+    fn an_address_that_proved_a_key_counts_once_the_key_is_a_peers() {
+        use PacketMatcher::*;
+
+        let t = TestClock::new();
+        // A link-local address comes with the interface it arrived on.
+        let address = |port, scope| {
+            Source::Udp(SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                port,
+                0,
+                scope,
+            )))
+        };
+        for (netmap_at, handshakes) in [(11, 1), (41, 0)] {
+            let mut p = connected_then_b_restarts(&t);
+            let peer = &p.b.peers[&PeerId(1)].config;
+            let config = PeerConfig::new(peer.id, peer.key, peer.psk);
+            p.b.remove_peer(PeerId(1));
+
+            // A starts a new handshake with its data, as Go does when B's disco key changes. B
+            // doesn't know A's key yet.
+            p.a.handshake_on_next_send(PeerId(1));
+            p.send_from_a(t.at(10), [packet(2)]);
+            p.assert_a_to_b([TransportData, HandshakeInitiation]);
+            let acts =
+                p.b.recv(t.at(10), address(41641, 2), std::mem::take(&mut p.a_to_b));
+            assert!(acts.to_peers.is_empty() && acts.to_source.is_empty());
+            assert!(acts.to_local.is_empty());
+
+            // The netmap comes, and A still sends on its old session from that address.
+            p.b.upsert_peer(config);
+            p.send_from_a(t.at(netmap_at), [packet(3)]);
+            let data = std::mem::take(&mut p.a_to_b);
+
+            // Another address of A's doesn't count.
+            let acts = p.b.recv(t.at(netmap_at), address(41642, 2), data.clone());
+            assert!(acts.to_source.is_empty());
+
+            let acts = p.b.recv(t.at(netmap_at), address(41641, 3), data.clone());
+            assert!(acts.to_source.is_empty());
+            let later = t.at(netmap_at) + UNKNOWN_SESSION_GRACE;
+            let acts = p.b.recv(later, address(41641, 3), data);
+            assert!(acts.to_peers.is_empty());
+            assert_eq!(acts.to_source.len(), handshakes, "netmap at {netmap_at} s");
+            if handshakes == 0 {
+                continue;
+            }
+            p.b_to_a.extend(acts.to_source);
+            p.assert_b_to_a([HandshakeInitiation]);
+
+            p.recv_at_a(t.at(netmap_at));
+            p.recv_at_b(t.at(netmap_at));
+            p.recv_at_a(t.at(netmap_at));
+            p.send_from_a(t.at(netmap_at + 1), [packet(4)]);
+            p.recv_at_b(t.at(netmap_at + 1));
+            p.assert_received_at_b([packet(4)]);
+        }
+    }
+
+    /// A peer that sends data for its old session often starts a handshake by itself at the same
+    /// time, as Go does once it finds the path to a restarted node. A handshake of ours must not
+    /// cross it: each side would drop the other's answer, and wait 5 s to try again.
+    #[test]
+    fn a_handshake_of_the_peers_own_is_not_crossed() {
+        use PacketMatcher::*;
+
+        let t = TestClock::new();
+        let mut p = connected_then_b_restarts(&t);
+        let from = Source::Derp(p.a.state.my_key.public);
+
+        p.a.handshake_on_next_send(PeerId(1));
+        p.send_from_a(t.at(10), [packet(2)]);
+        p.assert_a_to_b([TransportData, HandshakeInitiation]);
+        // The data arrives first, on its own.
+        for sent in std::mem::take(&mut p.a_to_b) {
+            let acts = p.b.recv(t.at(10), from, [sent]);
+            p.b_to_a.extend(acts.to_source);
+            p.b_to_a.extend(acts.to_peers.into_values().flatten());
+        }
+        p.recv_at_a(t.at(10));
+        p.recv_at_b(t.at(10));
+        p.recv_at_a(t.at(10));
+        p.received_at_b.clear();
+
+        p.send_from_a(t.at(11), [packet(3)]);
+        p.recv_at_b(t.at(11));
+        p.assert_received_at_b([packet(3)]);
+    }
+
+    /// Anyone can send initiations for keys of their own: what is kept of them is bounded.
+    #[test]
+    fn introductions_are_bounded() {
+        let t = TestClock::new();
+        let mut endpoint = Endpoint::new(NodeKeyPair::random());
+        for i in 0..MAX_INTRODUCTIONS as u32 * 2 {
+            let address = SocketAddr::from((std::net::Ipv4Addr::from(i), 41641));
+            endpoint.introduce(Source::Udp(address), NodeKeyPair::random().public, t.at(0));
+            assert!(endpoint.introductions.len() <= MAX_INTRODUCTIONS);
+        }
+        endpoint.introduce(Source::Other, NodeKeyPair::random().public, t.at(1));
+        assert_eq!(endpoint.introductions.len(), MAX_INTRODUCTIONS);
+        // Old ones go.
+        endpoint.introduce(
+            Source::Udp("192.0.2.1:1".parse().unwrap()),
+            NodeKeyPair::random().public,
+            t.at(31),
+        );
+        assert_eq!(endpoint.introductions.len(), 1);
     }
 
     #[test]
