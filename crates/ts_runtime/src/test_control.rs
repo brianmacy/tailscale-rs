@@ -43,6 +43,8 @@ type Body = BoxBody<Bytes, Infallible>;
 /// What the server has been asked for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Requests {
+    /// How often the node asked to have its key expired now: signed out.
+    pub logouts: usize,
     /// How often the node asked for a stream of netmaps, so how often it connected.
     pub streams: usize,
     /// How many updates about itself it sent.
@@ -227,6 +229,10 @@ async fn http2_request(
         return Ok(response(StatusCode::BAD_REQUEST, String::new()));
     };
     if parts.uri.path() == "/machine/register" {
+        let request: Value = serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
+        if request["Expiry"] == "1970-01-01T00:02:03Z" {
+            state.requests.send_modify(|requests| requests.logouts += 1);
+        }
         let registered = json!({
             "User": {"ID": 1},
             "Login": {"ID": 1, "Provider": "", "LoginName": ""},

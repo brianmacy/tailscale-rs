@@ -145,6 +145,7 @@ fn register_request<'a>(
         auth: auth_key.map(RegisterAuth::from),
         followup,
         ephemeral: config.ephemeral,
+        old_node_key: config.old_node_key,
         ..Default::default()
     }
 }
@@ -175,25 +176,67 @@ pub async fn register(
     node_keystate: &ts_keys::NodeState,
     http2_conn: &Http2<BytesBody>,
 ) -> Result<(), RegistrationError> {
-    let node_public_key = node_keystate.node_keys.public;
     let client_name = config.format_client_name();
     let register_req = register_request(config, &client_name, auth_key, followup, node_keystate);
+    let body = send(&register_req, control_url, http2_conn).await?;
+    let register_resp: RegisterResponse = serde_json::from_str(&body)?;
+    check_register_response(&register_resp)
+}
 
-    let body = if cfg!(debug_assertions) {
-        serde_json::to_string_pretty(&register_req)?
+/// Sign this node out: ask control to expire its current node key now, as Go's `TryLogout` does,
+/// by registering it with an expiry far in the past. Peers stop accepting the key, and the node
+/// needs a new node key and a sign-in to join again.
+#[tracing::instrument(skip_all, fields(%control_url))]
+pub async fn logout(
+    config: &crate::Config,
+    control_url: &Url,
+    node_keystate: &ts_keys::NodeState,
+    http2_conn: &Http2<BytesBody>,
+) -> Result<(), RegistrationError> {
+    let client_name = config.format_client_name();
+    let logout_req = logout_request(config, &client_name, node_keystate);
+    let body = send(&logout_req, control_url, http2_conn).await?;
+    let resp: RegisterResponse = serde_json::from_str(&body)?;
+    if resp.error.is_empty() {
+        Ok(())
     } else {
-        serde_json::to_string(&register_req)?
+        Err(RegistrationError::Rejected(resp.error.to_string()))
+    }
+}
+
+/// The register request that signs out: the current node key, expiring at Go's `time.Unix(123, 0)`.
+fn logout_request<'a>(
+    config: &'a crate::Config,
+    client_name: &'a str,
+    node_keystate: &ts_keys::NodeState,
+) -> RegisterRequest<'a> {
+    RegisterRequest {
+        expiry: Some(jiff::Timestamp::from_second(123).expect("in range")),
+        ..register_request(config, client_name, None, None, node_keystate)
+    }
+}
+
+/// Post a register request and return the body of control's answer, whatever it says.
+async fn send(
+    register_req: &RegisterRequest<'_>,
+    control_url: &Url,
+    http2_conn: &Http2<BytesBody>,
+) -> Result<String, RegistrationError> {
+    let body = if cfg!(debug_assertions) {
+        serde_json::to_string_pretty(register_req)?
+    } else {
+        serde_json::to_string(register_req)?
     };
 
     let register_url = control_url.join("machine/register")?;
-    trace_request(&register_url, &register_req);
+    trace_request(&register_url, register_req);
 
     let response = http2_conn
         .post(
             &register_url,
             [(
                 LOAD_BALANCER_HEADER_KEY.parse().unwrap(),
-                node_public_key.to_string().parse().unwrap(),
+                register_req.node_key.to_string().parse().unwrap(),
             )],
             Bytes::from(body).into(),
         )
@@ -218,9 +261,7 @@ pub async fn register(
 
     tracing::trace!(registration_response_body = %body);
 
-    let register_resp: RegisterResponse = serde_json::from_str(body)?;
-
-    check_register_response(&register_resp)
+    Ok(body.to_owned())
 }
 
 /// Turn what control said into a result, checking the fields in the order that
@@ -315,6 +356,38 @@ mod tests {
             hostinfo(&config)["RequestTags"],
             serde_json::json!(["tag:db", "tag:web"])
         );
+    }
+
+    /// A node moving to a new key names its old one, and signing out expires the current key at
+    /// Go's `time.Unix(123, 0)`; in Go's field names.
+    #[test]
+    fn old_node_key_and_signing_out() {
+        let keys = ts_keys::NodeState::generate();
+        let old = ts_keys::NodeState::generate().node_keys.public;
+        let mut config = crate::Config::default();
+        let json = |request: &RegisterRequest| serde_json::to_value(request).unwrap();
+
+        let request = json(&register_request(&config, "", None, None, &keys));
+        assert_eq!(request["OldNodeKey"], serde_json::Value::Null);
+        assert_eq!(request["Expiry"], serde_json::Value::Null);
+
+        config.old_node_key = Some(old);
+        let request = json(&register_request(&config, "", None, None, &keys));
+        assert_eq!(request["OldNodeKey"], serde_json::json!(old.to_string()));
+        assert_eq!(
+            request["NodeKey"],
+            serde_json::json!(keys.node_keys.public.to_string())
+        );
+
+        config.old_node_key = None;
+        let request = json(&logout_request(&config, "", &keys));
+        assert_eq!(request["Expiry"], serde_json::json!("1970-01-01T00:02:03Z"));
+        assert_eq!(
+            request["NodeKey"],
+            serde_json::json!(keys.node_keys.public.to_string())
+        );
+        assert_eq!(request["Auth"], serde_json::Value::Null);
+        assert_eq!(request["Followup"], serde_json::Value::Null);
     }
 
     /// Check a response in the shape control sends: Go writes every field of `RegisterResponse`,

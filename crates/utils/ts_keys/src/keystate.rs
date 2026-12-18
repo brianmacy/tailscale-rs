@@ -19,6 +19,17 @@ pub struct PersistState {
     pub node_key: Export<NodeKeyPair>,
 }
 
+impl PersistState {
+    /// Replace the node key with a new one, keeping the machine and network-lock keys, as Go does
+    /// after a node key expires or the node signs out. Returns the old node key's public half, for
+    /// the next registration to name.
+    pub fn renew_node_key(&mut self) -> crate::NodePublicKey {
+        let old = self.node_key.import().public;
+        self.node_key = NodeKeyPair::random().export();
+        old
+    }
+}
+
 impl From<&NodeState> for PersistState {
     fn from(value: &NodeState) -> Self {
         Self {

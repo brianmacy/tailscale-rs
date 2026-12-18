@@ -49,6 +49,10 @@ pub enum Error {
     #[error("the node key has expired")]
     NodeKeyExpired,
 
+    /// Signing out did not happen: control could not be asked, or refused. The message says why.
+    #[error("signing out failed: {0}")]
+    Logout(String),
+
     /// An error occurred which can not be anticipated or handled by a library user.
     ///
     /// This is likely due to a bug in our code or a rare and unexpected error.

@@ -34,6 +34,12 @@ pub struct Config {
     ///
     /// Ephemeral nodes are deleted by control after a short period of inactivity.
     pub ephemeral: bool,
+
+    /// The node key this node had before its current one, when it is moving to a new key: after
+    /// its old key expired, or after it signed out. Control then asks the user to sign in, and
+    /// moves the node to the new key (`OldNodeKey` in Go's register request).
+    #[serde(default)]
+    pub old_node_key: Option<ts_keys::NodePublicKey>,
 }
 
 impl Config {
@@ -80,6 +86,7 @@ impl Default for Config {
             ssh_host_keys: Vec::new(),
             tags: Default::default(),
             ephemeral: false,
+            old_node_key: None,
         }
     }
 }

@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (Rust API): `Device::logout` signs out, as `tailscale logout` does: control expires the node key
+  at once. `PersistState::renew_node_key` makes a new node key and keeps the machine key, as Go does
+  after a key expires or the node signs out; `save_key_file` writes the key state back; and
+  `Config::old_node_key` names the old key in the next registration, so that control asks for a sign-in
+  and moves the node to its new key instead of making a new node.
 - Fixed (ts_netstack_smoltcp): the netstack answers pings to its own addresses, as the Go client does.
   Before, a node could not be pinged, although its TCP and UDP sockets worked.
 - Fixed (ts_packetfilter, ts_bart_packetfilter): as in Go, ICMP gets in from a source for which any port
