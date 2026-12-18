@@ -1,5 +1,9 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
-use std::{net::UdpSocket, sync::Arc, time::Duration};
+use std::{
+    net::UdpSocket,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures::{StreamExt, stream::BoxStream};
 use kameo::{
@@ -153,6 +157,52 @@ pub struct Params {
 
     /// The [`Env`] for this actor.
     pub(crate) env: Env,
+
+    /// The routes this node offers. Shared, so that a change outlives restarts of the actor;
+    /// `config.advertise_routes` only gives their first value.
+    pub(crate) advertise_routes: Arc<Mutex<Vec<ipnet::IpNet>>>,
+}
+
+impl Params {
+    pub(crate) fn new(config: ts_control::Config, auth_key: Option<String>, env: Env) -> Self {
+        let advertise_routes = Arc::new(Mutex::new(config.advertise_routes.clone()));
+        Self {
+            config,
+            auth_key,
+            env,
+            advertise_routes,
+        }
+    }
+
+    /// The config, with the routes as they are now.
+    fn current_config(&self) -> ts_control::Config {
+        ts_control::Config {
+            advertise_routes: lock(&self.advertise_routes).clone(),
+            ..self.config.clone()
+        }
+    }
+}
+
+/// Lock the shared routes. A writer that panicked left a whole `Vec`, so a poisoned lock is
+/// still good to read.
+pub(crate) fn lock(
+    routes: &Mutex<Vec<ipnet::IpNet>>,
+) -> std::sync::MutexGuard<'_, Vec<ipnet::IpNet>> {
+    routes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The routes this node offers have changed: tell control.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RoutesChanged;
+
+impl Message<RoutesChanged> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, _: RoutesChanged, ctx: &mut Context<Self, Self::Reply>) {
+        self.update_map_request(ctx).await;
+    }
 }
 
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("control");
@@ -210,7 +260,7 @@ impl kameo::Actor for ControlRunner {
 
                     loop {
                         let result = ts_control::register(
-                            &params.config,
+                            &params.current_config(),
                             &params.config.server_url,
                             params.auth_key.as_deref(),
                             followup.clone(),
@@ -444,7 +494,7 @@ impl ControlRunner {
             .config
             .request_tags()
             .map(|tags| tags.into_iter().map(Into::into).collect());
-        host_info.routable_ips = self.params.config.routable_ips();
+        host_info.routable_ips = self.params.current_config().routable_ips();
 
         f(request).await
     }
@@ -849,14 +899,14 @@ mod tests {
     async fn start() -> (ActorRef<Node>, Env, TestControl) {
         let control = TestControl::start().await;
         let env = Env::new(NodeState::generate());
-        let node = Node::spawn(Params {
-            config: ts_control::Config {
+        let node = Node::spawn(Params::new(
+            ts_control::Config {
                 server_url: control.url.clone(),
                 ..Default::default()
             },
-            auth_key: None,
-            env: env.clone(),
-        });
+            None,
+            env.clone(),
+        ));
         control.wait_for(|requests| requests.streams == 1).await;
         (node, env, control)
     }
@@ -1099,16 +1149,58 @@ mod tests {
         let routes: Vec<ipnet::IpNet> = ["0.0.0.0/0", "::/0"]
             .map(|route| route.parse().unwrap())
             .into();
-        let _node = Node::spawn(Params {
-            config: ts_control::Config {
+        let _node = Node::spawn(Params::new(
+            ts_control::Config {
                 server_url: control.url.clone(),
                 advertise_routes: routes,
                 ..Default::default()
             },
-            auth_key: None,
-            env: Env::new(NodeState::generate()),
-        });
+            None,
+            Env::new(NodeState::generate()),
+        ));
         control.wait_for(|requests| requests.streams == 1).await;
+        assert_eq!(
+            control.host_info()["RoutableIPs"],
+            serde_json::json!(["0.0.0.0/0", "::/0"])
+        );
+    }
+
+    #[tokio::test]
+    async fn control_hears_when_the_routes_change() {
+        let control = TestControl::start().await;
+        let env = Env::new(NodeState::generate());
+        let params = Params::new(
+            ts_control::Config {
+                server_url: control.url.clone(),
+                advertise_routes: vec!["0.0.0.0/0".parse().unwrap()],
+                ..Default::default()
+            },
+            None,
+            env.clone(),
+        );
+        let routes = params.advertise_routes.clone();
+        let _node = Node::spawn(params);
+        control.wait_for(|requests| requests.streams == 1).await;
+        let updates = control.requests().updates;
+
+        // Withdrawn: Go leaves the field out.
+        lock(&routes).clear();
+        env.tell::<ControlRunner, _>(None, RoutesChanged)
+            .await
+            .unwrap();
+        control
+            .wait_for(|requests| requests.updates == updates + 1)
+            .await;
+        assert!(control.host_info()["RoutableIPs"].is_null());
+
+        // Offered again.
+        *lock(&routes) = vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
+        env.tell::<ControlRunner, _>(None, RoutesChanged)
+            .await
+            .unwrap();
+        control
+            .wait_for(|requests| requests.updates == updates + 2)
+            .await;
         assert_eq!(
             control.host_info()["RoutableIPs"],
             serde_json::json!(["0.0.0.0/0", "::/0"])
@@ -1164,14 +1256,14 @@ mod tests {
             state: RegState::NotRegistered {
                 pending_auth_requests: Default::default(),
             },
-            params: Params {
-                config: ts_control::Config {
+            params: Params::new(
+                ts_control::Config {
                     tags: ["tag:web", "tag:db"].map(String::from).into(),
                     ..Default::default()
                 },
-                auth_key: None,
-                env: Env::new(ts_keys::NodeState::generate()),
-            },
+                None,
+                Env::new(ts_keys::NodeState::generate()),
+            ),
             endpoints: vec![],
             self_node: None,
             pending_node_requests: vec![],
