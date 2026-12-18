@@ -17,14 +17,22 @@ use crate::{DialPlan, NodeId, NodeStatus};
 /// this long. TCP does not notice by itself while there is nothing to send.
 const CONTROL_SILENCE_LIMIT: Duration = Duration::from_secs(120);
 
+/// Error sending a map request to control.
 #[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
 pub enum MapStreamError {
+    /// The request could not be serialized.
     #[error("serialization error")]
     SerDe,
+    /// Control answered with an unsuccessful status, or the connection failed.
     #[error("unsuccessful HTTP request or upgrade")]
     Http,
+    /// A network error; retrying later may help.
     #[error("Network error")]
     NetworkError,
+    /// Control asked the client to wait this long before asking again (`429`, or `503` with
+    /// `Retry-After`).
+    #[error("control asks to wait {0:?}")]
+    RateLimited(core::time::Duration),
 }
 
 impl From<serde_json::Error> for MapStreamError {
@@ -56,7 +64,7 @@ impl From<MapStreamError> for crate::Error {
             MapStreamError::Http => {
                 crate::Error::Internal(crate::InternalErrorKind::Http, crate::Operation::MapRequest)
             }
-            MapStreamError::NetworkError => {
+            MapStreamError::NetworkError | MapStreamError::RateLimited(_) => {
                 crate::Error::NetworkError(crate::Operation::MapRequest)
             }
         }
@@ -295,6 +303,12 @@ pub async fn send_map_request(
 
     let status = resp.status();
     tracing::trace!(?status, "received map response");
+
+    if super::rate_limit::is_rate_limited(status, resp.headers()) {
+        let wait = super::rate_limit::wait_for(resp.headers());
+        tracing::warn!(%status, ?wait, "control asks to wait before the next map request");
+        return Err(MapStreamError::RateLimited(wait));
+    }
 
     if !status.is_success() {
         tracing::error!(

@@ -32,6 +32,11 @@ pub enum RegistrationError {
     #[error("Network error")]
     NetworkError,
 
+    /// Control asked the client to wait this long before registering again (`429`, or `503` with
+    /// `Retry-After`).
+    #[error("control asks to wait {0:?} before registering again")]
+    RateLimited(core::time::Duration),
+
     /// An internal error occurred.
     #[error("error during registration: {0}")]
     Internal(InternalErrorKind),
@@ -104,7 +109,7 @@ impl From<RegistrationError> for crate::Error {
             RegistrationError::Internal(k) => {
                 crate::Error::Internal(k.into(), crate::Operation::Registration)
             }
-            RegistrationError::NetworkError => {
+            RegistrationError::NetworkError | RegistrationError::RateLimited(_) => {
                 crate::Error::NetworkError(crate::Operation::Registration)
             }
         }
@@ -202,6 +207,12 @@ pub async fn register(
     let status = response.status();
 
     tracing::debug!(%status, "received registration response");
+
+    if super::rate_limit::is_rate_limited(status, response.headers()) {
+        let wait = super::rate_limit::wait_for(response.headers());
+        tracing::warn!(%status, ?wait, "control asks to wait before registering again");
+        return Err(RegistrationError::RateLimited(wait));
+    }
 
     if !status.is_success() {
         // Attempt to collect the body to log the error, truncating to prevent spamming the logs.
