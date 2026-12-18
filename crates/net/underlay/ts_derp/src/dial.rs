@@ -167,9 +167,10 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
     let mut last_error = None;
 
     while let Some(task) = js.join_next().await {
-        // A JoinError is either a cancellation (not the case by inspection) or a task panic.
-        // Hence, this unwrap just forwards the inner panic, which is the behavior we want here.
-        match task.unwrap() {
+        let Some(result) = finished(task) else {
+            continue;
+        };
+        match result {
             Ok(Some(stream)) => return Ok(Some(stream)),
             Ok(None) => {
                 continue;
@@ -188,6 +189,16 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
     }
 }
 
+/// The result of a dialing task, or `None` if it was cancelled, as the runtime does with every task
+/// when it shuts down in the middle of a dial. A panic in the task is passed on.
+fn finished<T>(task: Result<T, tokio::task::JoinError>) -> Option<T> {
+    match task {
+        Ok(result) => Some(result),
+        Err(e) if e.is_cancelled() => None,
+        Err(e) => std::panic::resume_unwind(e.into_panic()),
+    }
+}
+
 #[tracing::instrument(skip_all, level = "trace")]
 async fn dial_by_ipusage(
     ip: IpUsage<impl Into<IpAddr>>,
@@ -202,5 +213,28 @@ async fn dial_by_ipusage(
             TcpStream::connect((ip, port)).await.map(Some)
         }
         IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_dial_is_no_result() {
+        let mut js = JoinSet::new();
+        js.spawn(std::future::pending::<()>());
+        js.abort_all();
+        let task = js.join_next().await.expect("the task");
+        assert_eq!(finished(task), None);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "dial went wrong")]
+    async fn a_panic_in_a_dial_is_passed_on() {
+        let mut js = JoinSet::new();
+        js.spawn(async { panic!("dial went wrong") });
+        let task = js.join_next().await.expect("the task");
+        finished::<()>(task);
     }
 }
