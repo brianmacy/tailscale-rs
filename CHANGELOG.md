@@ -20,6 +20,9 @@ Put changes for the upcoming release here!
   still answers and can be shut down, and it sends control nothing.
 - Fixed (ts_derp): a device that stops while it is dialing a DERP server no longer panics. The
   runtime cancels the dial's tasks as it shuts down, and that was taken for a panic in them.
+- Added (Rust API): `Config::advertise_routes` offers subnets, and `0.0.0.0/0` with `::/0` to be an exit
+  node, as Go's `--advertise-routes` and `--advertise-exit-node`. They go to control in
+  `HostInfo.RoutableIPs` of the register request and of every map request; an admin still approves them.
 - Fixed (ts_netstack_smoltcp): the netstack answers pings to its own addresses, as the Go client does.
   Before, a node could not be pinged, although its TCP and UDP sockets worked.
 - Fixed (ts_packetfilter, ts_bart_packetfilter): as in Go, ICMP gets in from a source for which any port
