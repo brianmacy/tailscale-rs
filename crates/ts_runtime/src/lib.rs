@@ -301,6 +301,28 @@ impl outbox::BusMessage for ts_control::RoutePrefs {
     const WAITING: outbox::Waiting = outbox::Waiting::Merge;
 }
 
+/// The port of this node's PeerAPI, which it then advertises to control as its `peerapi4` and
+/// `peerapi6` services; `None` advertises none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerApiPort(pub Option<u16>);
+
+/// Only the newest port counts.
+impl outbox::BusMessage for PeerApiPort {
+    const WAITING: outbox::Waiting = outbox::Waiting::Merge;
+}
+
+impl kameo::message::Message<PeerApiPort> for Runtime {
+    type Reply = Result<(), Error>;
+
+    async fn handle(
+        &mut self,
+        msg: PeerApiPort,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.env.publish(msg).await
+    }
+}
+
 impl kameo::message::Message<SetRoutePrefs> for Runtime {
     type Reply = Result<(), Error>;
 

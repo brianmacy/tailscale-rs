@@ -34,7 +34,7 @@ pub use node::{
     Id as NodeId, Node, NodeLastSeen, NodeStatus, NodeUpdate, RoutePrefs, StableId as StableNodeId,
     TailnetAddress, UserId, UserProfile,
 };
-pub use ts_control_serde::{Endpoint, EndpointType, MapRequest, NetInfo};
+pub use ts_control_serde::{Endpoint, EndpointType, MapRequest, NetInfo, Service, ServiceProto};
 
 /// An error which occurred while connecting to the control server or control plane.
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]
