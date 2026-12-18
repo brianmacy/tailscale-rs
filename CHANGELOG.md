@@ -20,6 +20,9 @@ Put changes for the upcoming release here!
   still answers and can be shut down, and it sends control nothing.
 - Fixed (ts_derp): a device that stops while it is dialing a DERP server no longer panics. The
   runtime cancels the dial's tasks as it shuts down, and that was taken for a panic in them.
+- Added (Rust API): `Device::set_advertised_routes` changes the offered routes while the node runs,
+  as Go's `AdvertiseRoutes` pref does, and tells control at once. An exit node withdraws its
+  default routes with it while it cannot reach the internet. The change outlives reconnects.
 - Added (Rust API): `Config::advertise_routes` offers subnets, and `0.0.0.0/0` with `::/0` to be an exit
   node, as Go's `--advertise-routes` and `--advertise-exit-node`. They go to control in
   `HostInfo.RoutableIPs` of the register request and of every map request; an admin still approves them.

@@ -312,6 +312,18 @@ impl Device {
         Ok(())
     }
 
+    /// Offer these routes to the tailnet in place of those in [`Config::advertise_routes`] or
+    /// given here before, and tell control. An empty list withdraws them all, so that clients
+    /// stop choosing this node as an exit node while it cannot forward.
+    pub async fn set_advertised_routes(&self, routes: Vec<ipnet::IpNet>) -> Result<(), Error> {
+        self.runtime
+            .ask(ts_runtime::SetAdvertisedRoutes(routes))
+            .await
+            .map_err(ts_runtime::Error::from)?;
+
+        Ok(())
+    }
+
     /// Get our node info.
     pub async fn self_node(&self) -> Result<NodeInfo, Error> {
         self.runtime
