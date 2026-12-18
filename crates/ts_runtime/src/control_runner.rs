@@ -102,6 +102,15 @@ pub enum AuthResponse {
     NodeKeyExpired,
 }
 
+/// The response to [`Logout`].
+#[derive(Debug, Clone, PartialEq, Eq, kameo::Reply)]
+pub enum LoggedOut {
+    /// Control expired the node key, or there was none to expire.
+    Yes,
+    /// Signing out failed, for this reason, written for the user.
+    Failed(String),
+}
+
 enum RegState {
     NotRegistered {
         pending_auth_requests: Vec<ReplySender<AuthResponse>>,
@@ -275,6 +284,33 @@ impl kameo::Actor for ControlRunner {
 
 #[kameo::messages]
 impl ControlRunner {
+    /// Sign out: ask control to expire this node's key now (Go's `TryLogout`). A node that is not
+    /// registered has nothing to expire.
+    #[message]
+    pub async fn logout(&mut self) -> LoggedOut {
+        let RegState::Registered(conn) = &self.state else {
+            tracing::info!("not registered, so there is no key to expire");
+            return LoggedOut::Yes;
+        };
+        let result = ts_control::logout(
+            &self.params.config,
+            &self.params.config.server_url,
+            &self.params.env.keys,
+            conn,
+        )
+        .await;
+        match result {
+            Ok(()) => {
+                tracing::info!("signed out: control expired the node key");
+                LoggedOut::Yes
+            }
+            Err(error) => {
+                tracing::warn!(%error, "signing out failed");
+                LoggedOut::Failed(error.to_string())
+            }
+        }
+    }
+
     /// Fetch the IPv4 address for this tailscale device.
     #[message(ctx)]
     pub fn ipv4(
@@ -893,6 +929,17 @@ mod tests {
             (Duration::from_secs(4)..Duration::from_secs(9)).contains(&waited),
             "the stream after {waited:?}"
         );
+    }
+
+    /// Signing out asks control, once, to expire the node key now.
+    #[tokio::test]
+    async fn signing_out_expires_the_key() {
+        let (_node, env, control) = start().await;
+        assert_eq!(control.requests().logouts, 0);
+
+        let logged_out = env.ask::<ControlRunner, _>(None, Logout, true).await;
+        assert_eq!(logged_out.unwrap(), LoggedOut::Yes);
+        assert_eq!(control.requests().logouts, 1);
     }
 
     #[tokio::test]

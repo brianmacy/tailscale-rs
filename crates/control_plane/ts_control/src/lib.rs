@@ -21,7 +21,9 @@ mod node;
 
 use std::fmt;
 
-pub use client::{FilterUpdate, PeerUpdate, RegistrationError, StateUpdate, connect, register};
+pub use client::{
+    FilterUpdate, PeerUpdate, RegistrationError, StateUpdate, connect, logout, register,
+};
 #[doc(inline)]
 pub use config::{Config, DEFAULT_CONTROL_SERVER};
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};

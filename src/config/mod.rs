@@ -75,6 +75,11 @@ pub struct Config {
     /// Only packets that peers have encrypted for this node are accepted there. The port is closed again by
     /// [`Device::shutdown`](crate::Device::shutdown), or otherwise by the router within two hours.
     pub port_mapping: bool,
+
+    /// The node key this node had before the one in [`key_state`](Config::key_state), when it is
+    /// moving to a new key, as after its old key expired: control then asks the user to sign in,
+    /// and moves the node to the new key. See [`PersistState::renew_node_key`].
+    pub old_node_key: Option<ts_keys::NodePublicKey>,
 }
 
 impl Config {
@@ -174,6 +179,24 @@ pub async fn load_key_file(
     Ok(key_file.key_state)
 }
 
+/// Save key state to a path on the filesystem, as [`load_key_file`] reads it, such as after
+/// [`PersistState::renew_node_key`]. The file is replaced whole, with permissions for this user
+/// alone (`0600` on unix).
+pub async fn save_key_file(
+    p: impl AsRef<Path>,
+    key_state: &PersistState,
+) -> Result<(), crate::Error> {
+    let p = p.as_ref();
+    tracing::trace!(key_file = %p.display(), "saving key file");
+    try_write(
+        p,
+        &KeyFile {
+            key_state: key_state.clone(),
+        },
+    )
+    .await
+}
+
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 struct KeyFile {
     key_state: PersistState,
@@ -188,6 +211,7 @@ impl From<&Config> for ts_control::Config {
             server_url: value.control_server_url.clone(),
             tags: value.requested_tags.clone(),
             ephemeral: value.ephemeral,
+            old_node_key: value.old_node_key,
         }
     }
 }
@@ -215,6 +239,7 @@ impl Default for Config {
             udp_message_count: 32,
             udp_port: 0,
             port_mapping: false,
+            old_node_key: None,
         }
     }
 }
@@ -475,6 +500,33 @@ mod test {
             loaded.key_state.node_key.as_bytes(),
             second_state.key_state.node_key.as_bytes()
         );
+    }
+
+    /// A renewed node key is saved and loaded again, with the machine and network-lock keys kept.
+    #[tokio::test]
+    async fn a_renewed_node_key_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.json");
+        let mut state = load_key_file(&path, BadFormatBehavior::Error)
+            .await
+            .unwrap();
+        let before = state.clone();
+
+        let old = state.renew_node_key();
+        save_key_file(&path, &state).await.unwrap();
+        let loaded = load_key_file(&path, BadFormatBehavior::Error)
+            .await
+            .unwrap();
+
+        assert_eq!(old, before.node_key.import().public);
+        assert_ne!(loaded.node_key.as_bytes(), before.node_key.as_bytes());
+        assert_eq!(loaded.node_key.as_bytes(), state.node_key.as_bytes());
+        assert_eq!(loaded.machine_key.as_bytes(), before.machine_key.as_bytes());
+        assert_eq!(
+            loaded.network_lock_key.as_bytes(),
+            before.network_lock_key.as_bytes()
+        );
+        assert_eq!(dir_entries(dir.path()), ["keys.json"]);
     }
 
     /// Writing must not modify the old file in place: that is what leaves a torn file when the

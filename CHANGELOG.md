@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (Rust API): `Device::logout` signs out, as `tailscale logout` does: control expires the node key
+  at once. `PersistState::renew_node_key` makes a new node key and keeps the machine key, as Go does
+  after a key expires or the node signs out; `save_key_file` writes the key state back; and
+  `Config::old_node_key` names the old key in the next registration, so that control asks for a sign-in
+  and moves the node to its new key instead of making a new node.
 - Fixed (ts_control, ts_runtime): when control asks to wait, with a `429`, or a `503` with `Retry-After`, on
   registering or on a map request, the node waits as long as asked (at most 5 minutes; 5–10 s if the
   header is missing or odd) and asks again, as Go does. This is what capability versions 137 and 147,

@@ -354,6 +354,24 @@ impl Device {
             .map_err(Into::into)
     }
 
+    /// Sign out: ask control to expire this node's key now, as `tailscale logout` does. Peers stop
+    /// accepting the key. To join again, the node needs a new node key
+    /// ([`PersistState::renew_node_key`](keys::PersistState::renew_node_key)) and a sign-in; this
+    /// device stays as it is, so it is usually shut down next.
+    ///
+    /// A device that has not registered has nothing to expire, and succeeds.
+    pub async fn logout(&self) -> Result<(), Error> {
+        let logged_out = self
+            .runtime
+            .ask(ts_runtime::control_runner::Logout)
+            .await
+            .map_err(ts_runtime::Error::from)?;
+        match logged_out {
+            ts_runtime::control_runner::LoggedOut::Yes => Ok(()),
+            ts_runtime::control_runner::LoggedOut::Failed(message) => Err(Error::Logout(message)),
+        }
+    }
+
     /// Look up the peer(s) with the most-specific route matches for `ip`.
     pub async fn peers_with_route(&self, ip: IpAddr) -> Result<Vec<NodeInfo>, Error> {
         self.runtime
