@@ -12,7 +12,7 @@ use core::{
 };
 
 use smoltcp::{
-    iface::{PollIngressSingleResult, PollResult, SocketHandle},
+    iface::{PollIngressSingleResult, PollResult},
     wire::{HardwareAddress, IpAddress},
 };
 
@@ -52,9 +52,8 @@ pub struct Netstack {
     /// completion.
     blocked_commands: VecDeque<Request>,
 
-    /// Set of TCP socket handles that are expected to close in the future, held onto for
-    /// graceful shutdown.
-    pending_tcp_closes: Vec<SocketHandle>,
+    /// TCP sockets that are expected to close in the future, held onto for graceful shutdown.
+    pending_tcp_closes: Vec<socket_impl::tcp::ClosingSocket>,
 
     /// Active TCP listeners.
     ///
@@ -112,14 +111,20 @@ impl Netstack {
 
     /// Report the next time the netstack should be polled.
     pub fn poll_at(&mut self, now: smoltcp::time::Instant) -> Option<smoltcp::time::Instant> {
-        self.iface.poll_at(now, &self.socket_set)
+        let sockets = self.iface.poll_at(now, &self.socket_set);
+
+        sockets.into_iter().chain(self.next_tcp_abort()).min()
     }
 
     /// Report the amount of time until the netstack should next be polled.
     pub fn poll_delay(&mut self, now: smoltcp::time::Instant) -> Option<core::time::Duration> {
-        self.iface
-            .poll_delay(now, &self.socket_set)
-            .map(|x| x.into())
+        let at = self.poll_at(now)?;
+
+        Some(if at > now {
+            (at - now).into()
+        } else {
+            core::time::Duration::ZERO
+        })
     }
 
     /// Process all commands available in the command queue.
@@ -200,6 +205,14 @@ impl Netstack {
     ) {
         if resp.is_disconnected() && !complete_if_channel_dropped {
             tracing::trace!("caller channel dropped, bail");
+
+            // No one else knows the socket of a connection whose caller gave up on it.
+            if let (Command::TcpStream(tcp::stream::Command::Connect { .. }), Some(handle)) =
+                (&command, handle)
+            {
+                self.abort_tcp(handle);
+            }
+
             return;
         }
 
@@ -267,6 +280,7 @@ impl Netstack {
 
         let mut changed = false;
 
+        self.drain_tcp_closes(now);
         self.pump_waiters();
 
         'outer: loop {
@@ -330,7 +344,7 @@ impl Netstack {
         }
 
         if changed {
-            self.drain_tcp_closes();
+            self.drain_tcp_closes(now);
         }
 
         changed
@@ -551,9 +565,10 @@ where
             ..
         } = self.get_mut();
 
-        stack.pump_waiters();
-
         let now = *now;
+
+        stack.drain_tcp_closes(now);
+        stack.pump_waiters();
 
         let mut ingress_pending = false;
         let mut egress_pending = false;
@@ -607,7 +622,7 @@ where
         }
 
         if progress_made {
-            stack.drain_tcp_closes();
+            stack.drain_tcp_closes(now);
             Poll::Ready(())
         } else {
             Poll::Pending

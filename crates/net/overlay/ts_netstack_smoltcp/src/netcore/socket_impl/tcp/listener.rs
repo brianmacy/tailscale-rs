@@ -1,7 +1,7 @@
 use alloc::{collections::VecDeque, vec};
 use core::net::SocketAddr;
 
-use smoltcp::{iface::SocketHandle, socket::tcp};
+use smoltcp::{iface::SocketHandle, socket::tcp, time::Duration};
 
 use crate::netcore::{
     Netstack,
@@ -19,6 +19,10 @@ use crate::netcore::{
 /// frequently enough, or we're not seeing sockets in the queue transitioning to the `CLOSED` state
 /// rapidly enough. Either is a problem; this value is a crude way of warning about it.
 const WARN_PENDING_CLOSES: usize = 10000;
+
+/// How long the remote may be silent in the middle of the handshake of a connection it opens,
+/// before the connection is given up.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Opaque handle to a TCP listener.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -107,7 +111,8 @@ impl Netstack {
 
                 // Iterate the half-open queue, re-queueing any socket handles that are still in
                 // SYN-RECEIVED. Move any sockets in ESTABLISHED or CLOSE-WAIT to the accept queue,
-                // and close any sockets that moved back to LISTEN. All other states are unexpected.
+                // and close all others: those that moved back to LISTEN, and those whose handshake
+                // timed out.
                 listener.half_open_queue.retain(|half_open| {
                     let sock = self.socket_set.get_mut::<tcp::Socket>(*half_open);
                     let state = sock.state();
@@ -137,6 +142,7 @@ impl Netstack {
                             // CLOSE-WAIT and ESTABLISHED identically. For more information, see
                             // https://www.rfc-editor.org/info/rfc9293/#section-3.6.1.
                             tracing::trace!("half-open socket ready, moving to accept queue");
+                            sock.set_timeout(None);
                             listener.accept_queue.push_back(*half_open);
                             false
                         }
@@ -154,14 +160,16 @@ impl Netstack {
                             // socket in its queues.
                             tracing::trace!("half-open socket moved to LISTEN, closing");
                             sock.close();
-                            self.pending_tcp_closes.push(*half_open);
+                            self.pending_tcp_closes.push((*half_open).into());
                             if self.pending_tcp_closes.len() > WARN_PENDING_CLOSES {
                                 tracing::warn!("large number of pending closes");
                             }
                             false
                         }
                         _ => {
-                            tracing::warn!("half-open socket in unexpected state, dropping");
+                            tracing::debug!("handshake given up or reset, closing");
+                            sock.close();
+                            self.pending_tcp_closes.push((*half_open).into());
                             false
                         }
                     }
@@ -185,7 +193,7 @@ impl Netstack {
                     if !matches!(&state, tcp::State::Established | tcp::State::CloseWait) {
                         tracing::warn!(?state, "accept socket in unexpected state, closing");
                         sock.close();
-                        self.pending_tcp_closes.push(accept);
+                        self.pending_tcp_closes.push(accept.into());
                         if self.pending_tcp_closes.len() > WARN_PENDING_CLOSES {
                             tracing::warn!("large number of pending closes");
                         }
@@ -220,7 +228,8 @@ impl Netstack {
 
                 sock.close();
 
-                self.pending_tcp_closes.push(listener.current_socket_handle);
+                self.pending_tcp_closes
+                    .push(listener.current_socket_handle.into());
 
                 let accept_handles = listener
                     .half_open_queue
@@ -231,7 +240,7 @@ impl Netstack {
                     let sock = self.socket_set.get_mut::<tcp::Socket>(pending_accept);
                     sock.close();
 
-                    self.pending_tcp_closes.push(pending_accept);
+                    self.pending_tcp_closes.push(pending_accept.into());
                 }
 
                 Response::Ok
@@ -265,6 +274,7 @@ impl Netstack {
 
                 tcp::State::SynReceived => {
                     tracing::trace!("socket pending, not yet established");
+                    sock.set_timeout(Some(HANDSHAKE_TIMEOUT));
                     listener
                         .half_open_queue
                         .push_back(listener.current_socket_handle);
@@ -286,7 +296,8 @@ impl Netstack {
                         listening_on = %listener.local_endpoint,
                         "partially-established listening socket reset or closed");
                     sock.close();
-                    self.pending_tcp_closes.push(listener.current_socket_handle);
+                    self.pending_tcp_closes
+                        .push(listener.current_socket_handle.into());
                 }
             }
 

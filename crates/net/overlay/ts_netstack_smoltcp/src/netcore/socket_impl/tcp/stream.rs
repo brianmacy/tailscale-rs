@@ -1,5 +1,9 @@
 use bytes::Bytes;
-use smoltcp::{iface::SocketHandle, socket::tcp};
+use smoltcp::{
+    iface::SocketHandle,
+    socket::tcp,
+    time::{Duration, Instant},
+};
 
 use crate::netcore::{
     Netstack,
@@ -8,6 +12,30 @@ use crate::netcore::{
         tcp::stream::{Command as TcpStreamCommand, Response as TcpStreamResponse},
     },
 };
+
+/// How long a closing socket may go without getting more of its data to the remote before it is
+/// aborted. The remote may be gone for good, or never close its side; Linux gives up on the latter
+/// (`tcp_fin_timeout`) after this time too.
+///
+/// This is not [`tcp::Socket::set_timeout`], which counts from the remote's last packet: a
+/// connection that was idle before it is closed would be aborted at once.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A TCP socket that no one holds anymore, kept until it has closed.
+pub(crate) struct ClosingSocket {
+    handle: SocketHandle,
+    /// How much data the remote had yet to acknowledge when that last changed, and when that was.
+    unsent: Option<(usize, Instant)>,
+}
+
+impl From<SocketHandle> for ClosingSocket {
+    fn from(handle: SocketHandle) -> Self {
+        Self {
+            handle,
+            unsent: None,
+        }
+    }
+}
 
 impl Netstack {
     /// Process a TCP stream command.
@@ -106,29 +134,53 @@ impl Netstack {
                 let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
                 sock.close();
 
-                self.pending_tcp_closes.push(handle);
+                self.pending_tcp_closes.push(handle.into());
 
                 Response::Ok
             }
         }
     }
 
-    /// Drop all TCP sockets that have finished closing.
+    /// Drop all TCP sockets that have finished closing, and abort those that don't get there.
     #[tracing::instrument(skip_all)]
-    pub(crate) fn drain_tcp_closes(&mut self) {
-        self.pending_tcp_closes.retain(|&handle| {
-            let state = {
-                let sock = self.socket_set.get::<tcp::Socket>(handle);
-                sock.state()
-            };
+    pub(crate) fn drain_tcp_closes(&mut self, now: Instant) {
+        self.pending_tcp_closes
+            .retain_mut(|ClosingSocket { handle, unsent }| {
+                let sock = self.socket_set.get_mut::<tcp::Socket>(*handle);
 
-            let should_remove = state == tcp::State::Closed;
-            if should_remove {
-                self.socket_set.remove(handle);
-            }
+                // An aborted socket has an endpoint until it has sent its `RST`.
+                if sock.state() == tcp::State::Closed && sock.remote_endpoint().is_none() {
+                    self.socket_set.remove(*handle);
+                    return false;
+                }
 
-            !should_remove
-        });
+                let queued = sock.send_queue();
+                match unsent {
+                    Some((last, since)) if *last == queued => {
+                        if now >= *since + CLOSE_TIMEOUT {
+                            tracing::debug!(state = %sock.state(), "socket does not close, aborting");
+                            sock.abort();
+                        }
+                    }
+                    _ => *unsent = Some((queued, now)),
+                }
+
+                true
+            });
+    }
+
+    /// When the next closing socket is to be aborted, if none of them makes progress.
+    pub(crate) fn next_tcp_abort(&self) -> Option<Instant> {
+        self.pending_tcp_closes
+            .iter()
+            .filter_map(|closing| Some(closing.unsent?.1 + CLOSE_TIMEOUT))
+            .min()
+    }
+
+    /// Reset a connection that no one holds.
+    pub(crate) fn abort_tcp(&mut self, handle: SocketHandle) {
+        self.socket_set.get_mut::<tcp::Socket>(handle).abort();
+        self.pending_tcp_closes.push(handle.into());
     }
 
     fn check_conn(&mut self, handle: SocketHandle, orig_cmd: TcpStreamCommand) -> Response {
@@ -147,7 +199,7 @@ impl Netstack {
 
             _ => {
                 tracing::warn!("connecting socket was reset or closed");
-                self.pending_tcp_closes.push(handle);
+                self.pending_tcp_closes.push(handle.into());
                 Response::Error(Error::ConnectionReset)
             }
         }

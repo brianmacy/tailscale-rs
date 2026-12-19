@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (ts_netstack_smoltcp): TCP connections that no one waits for end. A connection attempt whose
+  caller gave up, as a timeout does, kept its buffers and went on asking for good. So did a stream that
+  was dropped after its path died, and an incoming connection whose peer went away in the middle of the
+  handshake. Now the first ends at once, and the others after 60 s without progress.
 - Fixed (ts_runtime): on a Mac whose firewall blocks all incoming connections, a direct path no longer
   depends on an error from the system. macOS blocks an address for the node's UDP socket if a packet from
   there arrives before the node has sent one, and usually fails the next send, on which the node opens a
