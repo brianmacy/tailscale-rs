@@ -41,9 +41,9 @@ impl Header {
 
     /// Construct a new frame of the specified type and length.
     ///
-    /// May fail if the `len` exceeds `frame::MAX_PACKET_SIZE`.
+    /// May fail if the `len` exceeds `frame::MAX_FRAME_LEN`.
     pub const fn new(typ: frame::FrameType, len: u32) -> Result<Self, frame::Error> {
-        if len as usize > frame::MAX_PACKET_SIZE {
+        if len as usize > frame::MAX_FRAME_LEN {
             return Err(frame::Error::InvalidPacketLength(len as _));
         }
 
@@ -58,7 +58,7 @@ impl Header {
 
     /// Set the len to `new_len`.
     pub const fn set_len(&mut self, new_len: u32) -> Result<(), frame::Error> {
-        if new_len as usize > frame::MAX_PACKET_SIZE {
+        if new_len as usize > frame::MAX_FRAME_LEN {
             return Err(frame::Error::InvalidPacketLength(new_len as _));
         }
 
@@ -72,7 +72,7 @@ impl TryFrom<&RawHeader> for Header {
 
     fn try_from(&RawHeader { typ, len }: &RawHeader) -> Result<Self, Self::Error> {
         let len = len.get();
-        if len as usize > frame::MAX_PACKET_SIZE {
+        if len as usize > frame::MAX_FRAME_LEN {
             return Err(frame::Error::InvalidPacketLength(len as _));
         }
 

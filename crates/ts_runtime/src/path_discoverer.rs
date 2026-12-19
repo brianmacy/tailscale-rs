@@ -236,7 +236,7 @@ impl Message<ActivePeers> for PathDiscoverer {
         let mut any_deleted = false;
         for to_delete in self.active_peers.difference(&msg) {
             // deletions are handled by the PeerPds themselves
-            any_deleted = any_deleted || self.best_paths.remove(to_delete).is_some();
+            any_deleted |= self.best_paths.remove(to_delete).is_some();
         }
 
         if any_deleted {
@@ -253,6 +253,10 @@ impl Message<PeerBestPath> for PathDiscoverer {
     async fn handle(&mut self, path: PeerBestPath, _ctx: &mut Context<Self, Self::Reply>) {
         self.log_change(&path);
         let PeerBestPath { peer, ep, .. } = path;
+        if ep.is_some() && !self.active_peers.contains(&peer) {
+            tracing::trace!(?peer, "a path to a peer that is no longer active");
+            return;
+        }
         let changed = match ep {
             Some(ep) => {
                 let ret = self.best_paths.insert(peer, ep.clone());
@@ -518,6 +522,7 @@ impl PeerPd {
                 .publish_noretain(SendDisco {
                     ep: ep.clone(),
                     buf: cmm_pkt,
+                    asks: false,
                 })
                 .await
                 .unwrap();
@@ -576,9 +581,13 @@ impl PeerPd {
             },
         );
 
-        env.publish_noretain(SendDisco { ep, buf: ping_buf })
-            .await
-            .unwrap();
+        env.publish_noretain(SendDisco {
+            ep,
+            buf: ping_buf,
+            asks: true,
+        })
+        .await
+        .unwrap();
 
         tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&tx_id)), "sent disco ping");
 

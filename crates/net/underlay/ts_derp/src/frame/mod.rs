@@ -28,6 +28,10 @@ pub use raw::RawFrame;
 /// Equivalent to the max payload size of a [SendPacket], [ForwardPacket], or [RecvPacket] frame.
 pub const MAX_PACKET_SIZE: usize = 64 << 10;
 
+/// Maximum length (in bytes) of a frame after its header: the largest packet, and the up to two keys
+/// before it, as in [ForwardPacket].
+pub const MAX_FRAME_LEN: usize = MAX_PACKET_SIZE + 2 * 32;
+
 /// Maximum length (in bytes) of a [ClientInfo] or [ServerInfo] frame's payload, excluding the
 /// key and nonce fields, and any on-wire framing overhead.
 pub const MAX_INFO_LEN: usize = 1 << 20;

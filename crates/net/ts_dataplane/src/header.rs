@@ -82,7 +82,7 @@ impl Header {
             src: IpAddr::from(*header[12..].first_chunk::<4>()?),
             dst: IpAddr::from(*header[16..].first_chunk::<4>()?),
             proto,
-            transport: Transport::of(proto, u16_at(header, 6)? & 0x1fff, payload)?,
+            transport: Transport::of(proto, ICMP, u16_at(header, 6)? & 0x1fff, payload)?,
         })
     }
 
@@ -103,14 +103,15 @@ impl Header {
             src: IpAddr::from(*header[8..].first_chunk::<16>()?),
             dst: IpAddr::from(*header[24..].first_chunk::<16>()?),
             proto,
-            transport: Transport::of(proto, offset, payload)?,
+            transport: Transport::of(proto, ICMP_V6, offset, payload)?,
         })
     }
 }
 
 impl Transport {
-    /// Reads the transport header that `payload` starts with, unless it is a later fragment.
-    fn of(proto: u8, fragment_offset: u16, payload: &[u8]) -> Option<Self> {
+    /// Reads the transport header that `payload` starts with, unless it is a later fragment. `icmp` is
+    /// the number of ICMP for the packet's IP version: the other version's is not ICMP there.
+    fn of(proto: u8, icmp: u8, fragment_offset: u16, payload: &[u8]) -> Option<Self> {
         match fragment_offset {
             0 => {}
             1..MIN_FRAGMENT_OFFSET => return None,
@@ -127,7 +128,7 @@ impl Transport {
             return None;
         }
         Some(match proto {
-            ICMP | ICMP_V6 => Self::Icmp {
+            _ if proto == icmp => Self::Icmp {
                 reply_or_error: payload.len() >= 8
                     && match (proto, payload[0]) {
                         // Echo reply.
@@ -211,6 +212,16 @@ mod tests {
             out[13] = 0x02;
         }
         out
+    }
+
+    /// Each IP version has an ICMP of its own: the other's number is not ICMP there.
+    #[test]
+    fn icmp_of_the_other_ip_version_is_not_a_reply() {
+        let echo_reply_v6 = [129, 0, 0, 0, 0, 0, 0, 0];
+        let in_v4 = Header::of(&v4(ICMP_V6, 0, &echo_reply_v6)).unwrap();
+        assert_eq!(in_v4.transport, Transport::Other);
+        let in_v6 = Header::of(&v6(ICMP, &[0; 8])).unwrap();
+        assert_eq!(in_v6.transport, Transport::Other);
     }
 
     #[test]

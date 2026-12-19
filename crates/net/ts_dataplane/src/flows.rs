@@ -95,7 +95,7 @@ impl Flows {
 }
 
 /// Multicast and link-local addresses, which no tailnet routes.
-fn goes_nowhere(addr: IpAddr) -> bool {
+pub fn goes_nowhere(addr: IpAddr) -> bool {
     let link_local = match addr {
         IpAddr::V4(v4) => v4.is_link_local(),
         IpAddr::V6(v6) => v6.is_unicast_link_local(),

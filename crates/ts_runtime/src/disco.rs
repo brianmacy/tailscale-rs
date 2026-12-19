@@ -50,6 +50,8 @@ impl kameo::Actor for Disco {
 pub struct SendDisco {
     pub buf: Bytes,
     pub ep: DynEndpoint,
+    /// Whether an answer is due, as to a ping.
+    pub asks: bool,
 }
 
 impl BusMessage for SendDisco {
@@ -101,6 +103,7 @@ impl Message<IncomingDiscoMsg> for Disco {
                         .publish_noretain(SendDisco {
                             buf: buf.clone(),
                             ep,
+                            asks: true,
                         })
                         .await
                         .unwrap();
@@ -132,6 +135,7 @@ impl Message<IncomingDiscoMsg> for Disco {
                     .publish_noretain(SendDisco {
                         buf,
                         ep: msg.sender,
+                        asks: false,
                     })
                     .await
                     .unwrap();

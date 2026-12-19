@@ -246,6 +246,11 @@ impl DataPlane {
                         tracing::trace!("not a whole ip packet");
                         return false;
                     };
+                    // No peer has a reason to send there, and the replies below skip the rules.
+                    if flows::goes_nowhere(header.dst) {
+                        tracing::trace!("to a multicast or link-local address");
+                        return false;
+                    }
                     // Replies to what this node sent get in whatever the rules say, as in Go.
                     if flows.is_reply(&header) {
                         tracing::trace!("a reply to what this node sent");

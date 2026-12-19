@@ -5,7 +5,7 @@ use futures::{SinkExt, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
     sync::{Mutex, watch},
-    time::{Instant, timeout_at},
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
 use ts_http_util::Client as _;
@@ -26,6 +26,9 @@ pub type DefaultClient = Client<DefaultIo>;
 
 /// The connection is considered dead if the server sends nothing for this long.
 const SERVER_SILENCE_LIMIT: Duration = Duration::from_secs(2 * frame::KEEP_ALIVE as u64);
+
+/// How long the server may take to accept a frame.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Single-region DERP client.
 pub struct Client<Io> {
@@ -151,10 +154,15 @@ where
     ) -> Result<(), Error> {
         let raw = RawFrame::from_body(frame, additional_payload.len())?;
 
-        {
+        // A connection that died takes nothing more once its buffer is full, and whoever waits for that
+        // here does not notice the server's silence.
+        let send = async {
             let mut wr = self.write_conn.lock().await;
-            wr.send((raw, additional_payload)).await?;
-        }
+            wr.send((raw, additional_payload)).await
+        };
+        timeout(SEND_TIMEOUT, send)
+            .await
+            .map_err(|_| Error::ServerSilent)??;
 
         Ok(())
     }
@@ -228,7 +236,12 @@ where
                     if problem.is_empty() {
                         tracing::info!("derp server says that the connection is healthy again");
                     } else {
-                        tracing::warn!(%problem, "derp server says that the connection is unhealthy");
+                        // Quoted and cut: the server chooses the text.
+                        let problem: String = problem.chars().take(200).collect();
+                        tracing::warn!(
+                            ?problem,
+                            "derp server says that the connection is unhealthy"
+                        );
                     }
                 }
                 FrameType::Restarting => {
@@ -383,6 +396,17 @@ mod tests {
 
         assert!(matches!(error, Error::ServerSilent), "{error}");
         assert_eq!(started.elapsed(), SERVER_SILENCE_LIMIT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_reads_nothing_does_not_hold_up_sending() {
+        let (ours, _server) = tokio::io::duplex(1024);
+        let client = client(ours);
+        let started = Instant::now();
+        let key = ts_keys::NodeKeyPair::random().public;
+        let error = client.send_one(key, &[0; 4096]).await.unwrap_err();
+        assert!(matches!(error, Error::ServerSilent), "{error}");
+        assert_eq!(started.elapsed(), SEND_TIMEOUT);
     }
 
     /// An idle server sends nothing else, and nobody else gets to know of them.

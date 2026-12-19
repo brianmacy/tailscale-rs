@@ -121,7 +121,8 @@ pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResul
 
                 process_joinset_result(&mut out, ret);
             },
-            _ = &mut timeout => {},
+            // Only once: it stays ready after that.
+            _ = &mut timeout, if !timeout.is_elapsed() => {},
         }
     }
 

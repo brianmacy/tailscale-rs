@@ -177,6 +177,8 @@ impl Message<Arc<netmon::State>> for HomeRegion {
         let network = Some(Network::from(&*state));
         if self.network != network {
             self.network = network;
+            self.picker.forget_latencies();
+            self.https = None;
             self.https_at = None;
         }
     }

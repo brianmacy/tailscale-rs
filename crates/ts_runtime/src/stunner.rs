@@ -44,10 +44,13 @@ pub struct Stunner {
     /// Whether something has changed since the running report began.
     again: bool,
     timer: Option<AbortOnDropHandle<()>>,
+    /// The id of the next report.
+    next_id: u64,
 }
 
 /// A report that is being made. It has a task of its own, so that this actor always takes messages.
 struct Running {
+    id: u64,
     responses: mpsc::UnboundedSender<(TransactionId, SocketAddr)>,
     task: AbortOnDropHandle<()>,
 }
@@ -55,7 +58,8 @@ struct Running {
 /// It is time for the next report.
 struct Tick;
 
-struct Finished(Report);
+/// The report with this id is done.
+struct Finished(u64, Report);
 
 /// Sends a message unless the actor has stopped.
 async fn tell<M: Send + 'static>(actor: &WeakActorRef<Stunner>, msg: M)
@@ -109,6 +113,8 @@ impl Stunner {
             self.asked_all = Some(Instant::now());
         }
 
+        let id = self.next_id;
+        self.next_id += 1;
         let (responses, mut responses_rx) = mpsc::unbounded_channel();
         let env = self.env.clone();
         let actor = slf.downgrade();
@@ -129,9 +135,10 @@ impl Stunner {
                 &mut responses_rx,
             );
             let report = report.await;
-            tell(&actor, Finished(report)).await;
+            tell(&actor, Finished(id, report)).await;
         });
         self.running = Some(Running {
+            id,
             responses,
             task: AbortOnDropHandle::new(task),
         });
@@ -161,6 +168,7 @@ impl kameo::Actor for Stunner {
             running: None,
             again: false,
             timer: None,
+            next_id: 0,
         };
         stunner.start(&slf);
         Ok(stunner)
@@ -178,7 +186,15 @@ impl Message<Tick> for Stunner {
 impl Message<Finished> for Stunner {
     type Reply = ();
 
-    async fn handle(&mut self, Finished(report): Finished, ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(
+        &mut self,
+        Finished(id, report): Finished,
+        ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        if self.running.as_ref().is_none_or(|running| running.id != id) {
+            tracing::debug!("a stun report of another network came too late");
+            return;
+        }
         self.running = None;
         tracing::debug!(?report, "stun report");
         if !report.udp() && self.last.as_ref().is_none_or(|last| last.udp()) {
@@ -218,6 +234,9 @@ impl Message<Arc<netmon::State>> for Stunner {
         let network = Some(Network::from(&*state));
         if self.network != network {
             self.network = network;
+            // What was measured there says nothing about this one, and other regions may be near.
+            self.running = None;
+            self.asked_all = None;
             self.start(ctx.actor_ref());
         }
     }

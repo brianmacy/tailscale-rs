@@ -1,5 +1,4 @@
 use std::{
-    mem::replace,
     ops::Add,
     time::{Duration, Instant},
 };
@@ -155,57 +154,22 @@ struct SentHandshake {
 pub(crate) const HANDSHAKE_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const HANDSHAKE_FAILURE_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// The state machine portion of a handshake.
-#[derive(Default)]
-enum State {
-    /// No handshake in progress.
-    #[default]
-    None,
-    /// We are the initiator, awaiting a response.
-    Initiated(SentHandshake),
-    /// We are the responder, awaiting an initial transport
-    /// message to confirm the new session.
-    Responded(Box<BidiSession>),
-}
-
-impl State {
-    fn take_if_initiated(&mut self) -> Option<SentHandshake> {
-        match replace(self, State::None) {
-            State::Initiated(sent) => Some(sent),
-            other => {
-                *self = other;
-                None
-            }
-        }
-    }
-
-    fn take_if_responded(&mut self) -> Option<Box<BidiSession>> {
-        match replace(self, State::None) {
-            State::Responded(session) => Some(session),
-            other => {
-                *self = other;
-                None
-            }
-        }
-    }
-
-    fn as_responded_mut(&mut self) -> Option<&mut BidiSession> {
-        if let State::Responded(session) = self {
-            Some(session.as_mut())
-        } else {
-            None
-        }
-    }
-}
-
 /// The handshake state for a peer.
 ///
 /// Handshake state can be idle, or in-flight. As soon as a handshake completes, it yields a new
 /// usable [`BidiSession`] and goes back to being idle.
+///
+/// When both peers initiate at the same time, each also responds to the other, so there may be one
+/// handshake in flight in each role. Whichever completes is used; if both do, the peers may send with
+/// different sessions, which works as each still receives with both. Only one of the two sides needs to
+/// do this: Go drops its own initiation when it responds, and its response completes ours.
 pub struct Handshake {
     cookie_sender: MACSender,
     last_seen_timestamp: Option<TAI64N>,
-    state: State,
+    /// We are the initiator, awaiting a response.
+    initiated: Option<SentHandshake>,
+    /// We are the responder, awaiting an initial transport message to confirm the new session.
+    responded: Option<Box<BidiSession>>,
     /// When we last sent an initiation or a response.
     last_sent: Option<Instant>,
 }
@@ -229,14 +193,24 @@ impl Handshake {
         Self {
             cookie_sender,
             last_seen_timestamp: None,
-            state: State::None,
+            initiated: None,
+            responded: None,
             last_sent: None,
         }
     }
 
     /// Report whether a handshake is currently in flight.
     pub fn is_active(&self) -> bool {
-        !matches!(self.state, State::None)
+        self.initiated.is_some() || self.responded.is_some()
+    }
+
+    /// Report whether a handshake in flight may still complete by itself.
+    ///
+    /// An initiation is repeated until it is answered. A response isn't: if the peer doesn't use its session
+    /// soon, the response was lost, or the peer didn't want it.
+    pub fn may_complete(&self, now: Instant) -> bool {
+        let recent = |sent| now < sent + HANDSHAKE_RETRY_TIMEOUT;
+        self.initiated.is_some() || (self.responded.is_some() && self.last_sent.is_some_and(recent))
     }
 
     /// Report whether [`Handshake::initiate`] makes sense to replace a session that may be dead.
@@ -244,12 +218,13 @@ impl Handshake {
     /// It doesn't while an initiation is repeated anyway, nor shortly after the last handshake message.
     pub fn can_restart(&self, now: Instant) -> bool {
         let waits = |sent| now < sent + HANDSHAKE_RETRY_TIMEOUT;
-        !matches!(self.state, State::Initiated(_)) && !self.last_sent.is_some_and(waits)
+        self.initiated.is_none() && !self.last_sent.is_some_and(waits)
     }
 
     /// Abandon any in-flight handshake, returning to the idle state.
     pub fn abandon(&mut self) {
-        self.state = State::None;
+        self.initiated = None;
+        self.responded = None;
     }
 
     /// Return the session ID of the handshake's tentative session, if one exists.
@@ -257,15 +232,12 @@ impl Handshake {
     /// Callers wishing to use [`Handshake::confirm`] can use this method to check if it's worth
     /// attempting.
     pub fn session_id(&self) -> Option<SessionId> {
-        match &self.state {
-            State::Responded(session) => Some(session.recv_id()),
-            _ => None,
-        }
+        self.responded.as_ref().map(|session| session.recv_id())
     }
 
     /// Start a new handshake in the initiator role.
     ///
-    /// Starting a new handshake abandons any other handshake that was already in flight.
+    /// Starting a new handshake abandons any other that was already in flight in the same role.
     ///
     /// [`Handshake::initiate`] schedules an [`Event::HandshakeTimeout`] event. The caller must call
     /// [`Handshake::timeout`] when that event fires to continue advancing the handshake state machine.
@@ -291,8 +263,8 @@ impl Handshake {
         now: Instant,
     ) -> Result<PacketMut, TimeoutError> {
         let handshake = self
-            .state
-            .take_if_initiated()
+            .initiated
+            .take()
             .ok_or(TimeoutError::WrongHandshakeState)?;
 
         if now >= handshake.deadline {
@@ -359,7 +331,7 @@ impl Handshake {
         let timeout = endpoint.scheduler.add(tr, Event::HandshakeTimeout(peer.id));
 
         self.last_sent = Some(now);
-        self.state = State::Initiated(SentHandshake {
+        self.initiated = Some(SentHandshake {
             responder_to_initiator_handle: session_handle,
             noise,
             timeout,
@@ -391,7 +363,7 @@ impl Handshake {
             return None;
         }
 
-        let mut sent_handshake = self.state.take_if_initiated()?;
+        let mut sent_handshake = self.initiated.take()?;
 
         let session_keys =
             match sent_handshake
@@ -401,7 +373,7 @@ impl Handshake {
                 Ok(session_keys) => session_keys,
                 Err(handshake) => {
                     sent_handshake.noise = handshake;
-                    self.state = State::Initiated(sent_handshake);
+                    self.initiated = Some(sent_handshake);
                     return None;
                 }
             };
@@ -423,8 +395,8 @@ impl Handshake {
     /// The session must be confirmed before it can be used to communicate, by calling
     /// [`Handshake::confirm`] with valid data packets from the initiator.
     ///
-    /// Responding abandons any other handshake that was already in flight. Repeated and older
-    /// initiations are ignored.
+    /// Responding abandons any earlier response that was not confirmed, but not our own initiation.
+    /// Repeated and older initiations are ignored.
     pub fn respond(
         &mut self,
         handshake: ReceivedHandshake,
@@ -483,21 +455,8 @@ impl Handshake {
             now,
         ));
 
-        // TODO: tie-breaker for simultaneous initiation.
-        // When both peers initiate simultaneously, it's possible to get into a sticky situation
-        // where each peer completes their own initiation based on the other's response, and in
-        // so doing end up on completely different session keys that will never be confirmed.
-        // We need to resolve the conflict one way or another to avoid this race.
-        //
-        // However, in practice the race is vanishingly rare unless you somehow externally
-        // synchronize the peers to start handshaking at exactly the same time. So, the code is
-        // usable without this race avoidance logic.
-        //
-        // We may also be able to resolve this race with a 4th handshake state wherein we are
-        // simultaneously initiator and responder, and temporarily exist in quantum superposition
-        // until confirmation packets collapse the state again.
         self.last_sent = Some(now);
-        self.state = State::Responded(session);
+        self.responded = Some(session);
         Some(pkt)
     }
 
@@ -514,17 +473,16 @@ impl Handshake {
         &mut self,
         mut packets: Vec<PacketMut>,
     ) -> Option<(BidiSession, Vec<PacketMut>)> {
-        let tentative = self.state.as_responded_mut()?;
+        let tentative = self.responded.as_mut()?;
 
         packets = tentative.decrypt(packets);
         if packets.is_empty() {
             return None;
         }
 
-        // as_responded_mut above confirmed that the handshake is in the responded state.
-        let tentative = *self.state.take_if_responded().unwrap();
-
-        Some((tentative, packets))
+        // The peer uses this session, so ours isn't needed.
+        self.initiated = None;
+        self.responded.take().map(|session| (*session, packets))
     }
 
     /// Process a cookie reply packet from the peer.
@@ -537,11 +495,11 @@ impl Handshake {
 
     /// clean up expired responded handshake state, if any.
     pub fn cleanup_expired(&mut self, now: Instant) {
-        if let State::Responded(tentative) = &self.state
+        if let Some(tentative) = &self.responded
             && tentative.expired(now)
         {
             tracing::trace!("pending responded handshake expired");
-            self.state = State::None;
+            self.responded = None;
         }
     }
 }

@@ -1,5 +1,6 @@
 use std::{
     convert::Infallible,
+    io,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -238,6 +239,9 @@ struct Runner {
 
 impl Runner {
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
+    /// How long connecting may take in all: a server that accepts and then says nothing would hold it up for
+    /// good.
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
     async fn run(&mut self) -> Result<Infallible, ts_derp::Error> {
@@ -277,7 +281,10 @@ impl Runner {
     ) -> Result<impl UnderlayTransport<Error = ts_derp::Error> + 'static, ts_derp::Error> {
         tracing::trace!("establishing derp connection");
 
-        let transport = ts_derp::DefaultClient::connect(&self.region.servers, &self.keys).await?;
+        let connect = ts_derp::DefaultClient::connect(&self.region.servers, &self.keys);
+        let transport = tokio::time::timeout(Self::CONNECT_TIMEOUT, connect)
+            .await
+            .map_err(io::Error::from)??;
         *self.last_frame.lock().unwrap() = Some(transport.last_frame());
 
         if let Some((info, pending)) = pending {
@@ -324,7 +331,8 @@ impl Runner {
 
                     let Some((ep, pkts)) = from_net else {
                         tracing::warn!(parent: &span, "transport queue closed");
-                        return Ok(());
+                        // An error, so that the next attempt waits.
+                        return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
                     };
 
                     tracing::trace!(parent: &span, ?ep, packets = pkts.len(), "packets to derp server");

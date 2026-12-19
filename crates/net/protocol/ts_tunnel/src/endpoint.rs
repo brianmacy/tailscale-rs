@@ -36,8 +36,7 @@ const NO_ANSWER_TIMEOUT: Duration = KEEPALIVE_TIMEOUT.saturating_add(HANDSHAKE_R
 const UNKNOWN_SESSION_HANDSHAKE_INTERVAL: Duration = HANDSHAKE_RETRY_TIMEOUT;
 
 /// How long the peer must have been sending such data before that. It often starts a handshake by
-/// itself with the first of it, and if ours crossed that one, each side would drop the other's
-/// answer.
+/// itself with the first of it, and two that cross are one more than needed.
 const UNKNOWN_SESSION_GRACE: Duration = Duration::from_millis(250);
 
 /// How long an address that sent a handshake initiation for a key we didn't know yet counts as
@@ -368,7 +367,7 @@ impl Peer {
         now: Instant,
         out: &mut impl QueueToPeer,
     ) {
-        if self.handshake.is_active() {
+        if self.handshake.may_complete(now) {
             tracing::trace!("handshake is already in flight, bail");
             return;
         }
@@ -395,7 +394,7 @@ impl Peer {
         now: Instant,
         out: &mut RecvResult,
     ) {
-        if self.session.is_active(now) || self.handshake.is_active() {
+        if self.session.is_active(now) || self.handshake.may_complete(now) {
             return;
         }
         if self
@@ -1621,8 +1620,8 @@ mod tests {
     }
 
     /// A peer that sends data for its old session often starts a handshake by itself at the same
-    /// time, as Go does once it finds the path to a restarted node. A handshake of ours must not
-    /// cross it: each side would drop the other's answer, and wait 5 s to try again.
+    /// time, as Go does once it finds the path to a restarted node. A handshake of ours
+    /// would only cross it, and add a second session that nobody needs.
     #[test]
     fn a_handshake_of_the_peers_own_is_not_crossed() {
         use PacketMatcher::*;
@@ -1648,6 +1647,64 @@ mod tests {
         p.send_from_a(t.at(11), [packet(3)]);
         p.recv_at_b(t.at(11));
         p.assert_received_at_b([packet(3)]);
+    }
+
+    /// Both start a handshake before either hears of the other's: both get through at once.
+    #[test]
+    fn crossed_handshakes_complete() {
+        let t = TestClock::new();
+        let mut p = EndpointPair::new();
+        // Each delivery takes what is on the wire in both directions, so that they cross.
+        let cross = |p: &mut EndpointPair, at| {
+            let mut to_a = std::mem::take(&mut p.b_to_a);
+            p.recv_at_b(at);
+            std::mem::swap(&mut p.b_to_a, &mut to_a);
+            let from_b = to_a;
+            let to_b = std::mem::take(&mut p.a_to_b);
+            p.recv_at_a(at);
+            p.b_to_a = from_b;
+            p.a_to_b.splice(0..0, to_b);
+        };
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.send_from_b(t.at(0), [packet(2)]);
+        for _ in 0..3 {
+            cross(&mut p, t.at(0));
+        }
+        assert_no_packets(&p.a_to_b);
+        assert_no_packets(&p.b_to_a);
+        p.received_at_a.retain(|packet| !packet.is_empty());
+        p.received_at_b.retain(|packet| !packet.is_empty());
+        p.assert_received_at_a([packet(2)]);
+        p.assert_received_at_b([packet(1)]);
+
+        // And what they send from now on arrives too.
+        p.send_from_a(t.at(1), [packet(3)]);
+        p.send_from_b(t.at(1), [packet(4)]);
+        cross(&mut p, t.at(1));
+        p.assert_received_at_a([packet(4)]);
+        p.assert_received_at_b([packet(3)]);
+    }
+
+    /// A lost response doesn't hold up sending until its session expires.
+    #[test]
+    fn an_unused_response_gives_way_to_a_new_handshake() {
+        use PacketMatcher::*;
+
+        let t = TestClock::new();
+        let mut p = EndpointPair::new();
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(0));
+        p.assert_b_to_a([HandshakeResponse]);
+        p.drop_b_to_a();
+
+        p.send_from_b(t.at(1), [packet(2)]);
+        assert_no_packets(&p.b_to_a);
+        p.send_from_b(t.at(6), [packet(3)]);
+        p.assert_b_to_a([HandshakeInitiation]);
+        p.recv_at_a(t.at(6));
+        p.recv_at_b(t.at(6));
+        p.recv_at_a(t.at(6));
+        p.assert_received_at_a([packet(2), packet(3)]);
     }
 
     /// Anyone can send initiations for keys of their own: what is kept of them is bounded.

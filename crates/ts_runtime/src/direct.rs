@@ -100,6 +100,9 @@ const TRIAL_BACKOFF: Duration = Duration::from_secs(60);
 /// The longest pause between two trials of the same address.
 const MAX_TRIAL_BACKOFF: Duration = Duration::from_secs(600);
 
+/// The pause after an error in receiving.
+const RECEIVE_AGAIN: Duration = Duration::from_secs(1);
+
 /// The most sockets on trial at a time. They count towards [`MAX_REPAIRS`], too.
 const MAX_TRIALS: usize = 4;
 
@@ -114,8 +117,8 @@ pub struct DirectActor {
 
     sock4: Socket,
     sock6: Option<Socket>,
-    /// When we last replaced a socket.
-    rebound: Option<Instant>,
+    /// When we last replaced the IPv6 and the IPv4 socket.
+    rebound: [Option<Instant>; 2],
     /// Addresses that the system has blocked for the sockets above.
     repairs: HashMap<SocketAddr, Repair>,
     /// Addresses that have not answered our disco messages; at most [`MAX_SILENT`].
@@ -264,7 +267,10 @@ struct Silent {
     next_trial: Instant,
 }
 
-struct UdpRx(io::Result<HashMap<SocketAddr, Vec<PacketMut>>>);
+/// Packets by the address they came from.
+type ByPeerAddr = HashMap<SocketAddr, Vec<PacketMut>>;
+
+struct UdpRx(io::Result<ByPeerAddr>);
 struct UdpTx((ToUnderlay, Space));
 
 impl DirectActor {
@@ -325,7 +331,7 @@ impl DirectActor {
         // incoming connections and has got a packet from that address before we sent one there.
         let dead = (self.is_defunct)(shared);
         let last = if dead {
-            self.rebound
+            self.rebound[usize::from(addr.is_ipv4())]
         } else {
             self.repairs.get(&addr).map(|repair| repair.opened)
         };
@@ -507,7 +513,7 @@ impl DirectActor {
     ///
     /// It keeps its port, so that peers and their firewalls still know it.
     async fn rebind(&mut self, ipv4: bool, actor: &ActorRef<Self>) -> io::Result<()> {
-        self.rebound = Some(Instant::now());
+        self.rebound[usize::from(ipv4)] = Some(Instant::now());
         // They have the port that the new one needs.
         self.close_repairs(|addr, _| addr.is_ipv4() == ipv4).await;
         // The new one is blocked for nobody.
@@ -586,7 +592,7 @@ impl kameo::Actor for DirectActor {
             port,
             sock4,
             sock6,
-            rebound: None,
+            rebound: [None; 2],
             repairs: HashMap::new(),
             silent: HashMap::new(),
             is_defunct: udp::is_defunct,
@@ -638,40 +644,46 @@ fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
     // Receive buffer continuously reused for incoming packets.
     let buf = vec![0u8; REQUIRED_CAPACITY];
 
-    futures_util::stream::try_unfold((sock, buf), async |(sock, mut buf)| {
-        let mut v = vec![];
+    futures_util::stream::unfold((sock, buf, false), async |(sock, mut buf, failed)| {
+        // It goes on after an error, as when the network was gone for a moment, but not at once.
+        if failed {
+            tokio::time::sleep(RECEIVE_AGAIN).await;
+        }
+        let received = receive_batch(sock.borrow(), &mut buf).await;
+        let failed = received.is_err();
+        Some((UdpRx(received), (sock, buf, failed)))
+    })
+}
 
-        // Batch receive: wait until any packets are available from the socket, then try
-        // to read as many as possible until we exhaust the underlying buffer and see a wouldblock. It needs
-        // a limit, as packets can come faster than they are read.
-        {
-            let sock = sock.borrow();
-            sock.readable().await?;
+/// Waits until there are packets, and takes as many as there are, within limits.
+async fn receive_batch(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<ByPeerAddr> {
+    sock.readable().await?;
 
-            let mut bytes = 0;
-            while v.len() < MAX_BATCH && bytes < MAX_BATCH_BYTES {
-                let (n, who) = match sock.try_recv_from(&mut buf) {
-                    Ok((n, who)) => (n, who),
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        break;
-                    }
-                    // A connected socket reports that nobody listens there. That may change.
-                    Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-
-                bytes += n;
-                v.push((who, PacketMut::from(&buf[..n])));
+    // Batch receive: wait until any packets are available from the socket, then try
+    // to read as many as possible until we exhaust the underlying buffer and see a wouldblock. It needs
+    // a limit, as packets can come faster than they are read.
+    let mut received = vec![];
+    let mut bytes = 0;
+    while received.len() < MAX_BATCH && bytes < MAX_BATCH_BYTES {
+        let (n, who) = match sock.try_recv_from(buf) {
+            Ok((n, who)) => (n, who),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                break;
             }
+            // A connected socket reports that nobody listens there. That may change.
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                continue;
+            }
+            Err(e) => return Err(e),
         };
 
-        tracing::trace!(n_pkts = v.len(), "udp rx batch");
+        bytes += n;
+        received.push((who, PacketMut::from(&buf[..n])));
+    }
 
-        Ok(Some((v.into_iter().into_group_map(), (sock, buf))))
-    })
-    .map(UdpRx)
+    tracing::trace!(n_pkts = received.len(), "udp rx batch");
+
+    Ok(received.into_iter().into_group_map())
 }
 
 impl Message<SendDisco> for DirectActor {
@@ -679,7 +691,7 @@ impl Message<SendDisco> for DirectActor {
 
     async fn handle(
         &mut self,
-        SendDisco { ep, buf }: SendDisco,
+        SendDisco { ep, buf, asks }: SendDisco,
         ctx: &mut Context<Self, Self::Reply>,
     ) {
         let Some(ep) = ep.as_udp() else {
@@ -694,7 +706,8 @@ impl Message<SendDisco> for DirectActor {
         self.try_silent(ep, ctx.actor_ref()).await;
         let sent = self.send(&buf, ep, ctx.actor_ref()).await;
         match &sent {
-            Ok(()) => self.sent_disco(ep),
+            Ok(()) if asks => self.sent_disco(ep),
+            Ok(()) => {}
             // The system says why nothing comes back from there.
             Err(_) => drop(self.silent.remove(&ep)),
         }
@@ -1065,7 +1078,14 @@ mod tests {
         async fn send_to(&self, peer: &UdpSocket) -> Option<u16> {
             let ep = DynEndpoint::udp(peer.local_addr().unwrap());
             let buf = Bytes::from_static(b"ping");
-            self.direct.ask(SendDisco { ep, buf }).await.unwrap();
+            self.direct
+                .ask(SendDisco {
+                    ep,
+                    buf,
+                    asks: true,
+                })
+                .await
+                .unwrap();
             let (msg, from) = receive(peer).await?;
             assert_eq!(msg, b"ping");
             Some(from.port())
@@ -1268,6 +1288,7 @@ mod tests {
                 .ask(SendDisco {
                     ep: ep.clone(),
                     buf,
+                    asks: true,
                 })
                 .await;
             answer = receive(&peer).await;
@@ -1331,7 +1352,15 @@ mod tests {
         async fn ping(setup: &Setup, to: SocketAddr) {
             let ep = DynEndpoint::udp(to);
             let buf = Bytes::from_static(b"ping");
-            setup.direct.ask(SendDisco { ep, buf }).await.unwrap();
+            setup
+                .direct
+                .ask(SendDisco {
+                    ep,
+                    buf,
+                    asks: true,
+                })
+                .await
+                .unwrap();
         }
 
         async fn repaired(setup: &Setup) -> Vec<SocketAddr> {
@@ -1369,6 +1398,21 @@ mod tests {
                 assert_eq!(repaired(&setup).await, [addr(&peer)]);
                 assert_eq!(setup.send_to(&peer).await, Some(port));
             }
+        }
+
+        /// Nobody answers an answer.
+        #[tokio::test]
+        async fn an_address_that_got_only_answers_is_not_silent() {
+            let setup = Setup::new().await;
+            let ep = DynEndpoint::udp(addr(&local_peer().await));
+            let buf = Bytes::from_static(b"pong");
+            let pong = SendDisco {
+                ep,
+                buf,
+                asks: false,
+            };
+            setup.direct.ask(pong).await.unwrap();
+            assert_eq!(setup.direct.ask(Silenced).await.unwrap(), 0);
         }
 
         #[tokio::test]
@@ -1547,7 +1591,15 @@ mod tests {
             for _ in 0..5 {
                 let ep = DynEndpoint::udp(peer_addr);
                 let buf = Bytes::from_static(b"lost");
-                setup.direct.ask(SendDisco { ep, buf }).await.unwrap();
+                setup
+                    .direct
+                    .ask(SendDisco {
+                        ep,
+                        buf,
+                        asks: true,
+                    })
+                    .await
+                    .unwrap();
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let peer = UdpSocket::bind(peer_addr).await.unwrap();
@@ -1583,7 +1635,15 @@ mod tests {
             tokio::time::advance(REPAIR_TIMEOUT / 2).await;
             let ep = DynEndpoint::udp(addr(&other));
             let buf = Bytes::from_static(b"ping");
-            setup.direct.ask(SendDisco { ep, buf }).await.unwrap();
+            setup
+                .direct
+                .ask(SendDisco {
+                    ep,
+                    buf,
+                    asks: true,
+                })
+                .await
+                .unwrap();
             setup.direct.ask(CloseIdle).await.unwrap();
             assert_eq!(setup.direct.ask(Repaired).await.unwrap().len(), 2);
 

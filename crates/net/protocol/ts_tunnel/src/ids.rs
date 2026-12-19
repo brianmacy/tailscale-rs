@@ -54,7 +54,8 @@ impl IdMap {
         let mut sessions = self.sessions.lock().unwrap();
         loop {
             let ret = SessionId::random();
-            if sessions.contains_key(&ret) {
+            // Zero stands for messages without a receiver.
+            if u32::from(ret) == 0 || sessions.contains_key(&ret) {
                 continue;
             }
             sessions.insert(ret, peer);

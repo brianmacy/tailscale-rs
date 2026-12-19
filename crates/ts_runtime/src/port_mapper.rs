@@ -1,4 +1,12 @@
-use std::{net::SocketAddrV4, num::NonZeroU16, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddrV4,
+    num::NonZeroU16,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use kameo::{
     actor::ActorRef,
@@ -73,6 +81,8 @@ pub struct PortMapper {
 /// The task that has the mapping. When this is dropped, it ends the mapping and itself.
 struct Running {
     target: Option<(HomeRouter, NonZeroU16)>,
+    /// Set when the next task no longer waits for this one, which then has nothing more to say.
+    overtaken: Arc<AtomicBool>,
     stop: DropGuard,
     task: JoinHandle<()>,
 }
@@ -84,7 +94,10 @@ impl Running {
         match timeout(RELEASE_TIMEOUT, self.task).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::error!(%error, "the port mapper's task"),
-            Err(_) => tracing::debug!("the router takes too long to end a mapping"),
+            Err(_) => {
+                tracing::debug!("the router takes too long to end a mapping");
+                self.overtaken.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -108,20 +121,23 @@ impl PortMapper {
         let stop = CancellationToken::new();
         let mapper = target.map(|(router, port)| (self.connect)(router, port));
         let env = self.env.clone();
+        let overtaken = Arc::new(AtomicBool::new(false));
         let task = self.mappings.0.spawn({
             let stop = stop.clone();
+            let overtaken = overtaken.clone();
             async move {
                 // One after the other, so that the last one says what is published.
                 if let Some(old) = old {
                     old.stop().await;
                 }
                 if let Some(mapper) = mapper {
-                    keep_mapped(mapper, env, stop).await;
+                    keep_mapped(mapper, env, stop, overtaken).await;
                 }
             }
         });
         self.running = Some(Running {
             target,
+            overtaken,
             stop: stop.drop_guard(),
             task,
         });
@@ -129,8 +145,16 @@ impl PortMapper {
 }
 
 /// Keeps the port mapped until it is told to stop.
-async fn keep_mapped(mut mapper: ts_portmapper::PortMapper, env: Env, stop: CancellationToken) {
+async fn keep_mapped(
+    mut mapper: ts_portmapper::PortMapper,
+    env: Env,
+    stop: CancellationToken,
+    overtaken: Arc<AtomicBool>,
+) {
     let publish = async |mapped: PortMapped| {
+        if overtaken.load(Ordering::Relaxed) {
+            return;
+        }
         if let Err(error) = env.publish(mapped).await {
             tracing::debug!(%error, "publishing the port mapping");
         }

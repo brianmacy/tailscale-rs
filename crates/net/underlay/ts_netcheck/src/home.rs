@@ -42,6 +42,12 @@ impl HomePicker {
         self.home
     }
 
+    /// Forgets how far the regions were, as after a change of the network. The home region stays until the
+    /// next measurement.
+    pub fn forget_latencies(&mut self) {
+        self.history.clear();
+    }
+
     /// Adds a measurement and returns the region that is best now, if any is known to work.
     /// `last_heard` is when the server of the region that was chosen last has sent something.
     pub fn update(
@@ -269,6 +275,20 @@ mod tests {
         let home = async |step| home(&[first, step], None, &[1, 2]).await;
         assert_eq!(home((25, &[(1, 43), (2, 29)])).await, Some(1));
         assert_eq!(home((25, &[(1, 43), (2, 20)])).await, Some(2));
+    }
+
+    /// The best of the last minutes was measured on another network.
+    #[tokio::test(start_paused = true)]
+    async fn latencies_of_another_network_do_not_count() {
+        let map = map(&[1, 2]);
+        let ms = Duration::from_millis;
+        let there = [(id(1), ms(5)), (id(2), ms(100))];
+        let here = [(id(1), ms(100)), (id(2), ms(20))];
+        let mut picker = HomePicker::default();
+        assert_eq!(picker.update(&map, there.into(), None), Some(id(1)));
+        assert_eq!(picker.update(&map, here.into(), None), Some(id(1)));
+        picker.forget_latencies();
+        assert_eq!(picker.update(&map, here.into(), None), Some(id(2)));
     }
 
     #[tokio::test(start_paused = true)]
