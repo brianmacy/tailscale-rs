@@ -14,7 +14,8 @@
 //!
 //! If a send fails because the system has closed the socket, the actor opens it again, see
 //! [`DirectActor::rebind`]. If it only blocks the way to one address, that gets a socket of its own, see
-//! [`DirectActor::repair`].
+//! [`DirectActor::repair`]. macOS does not always report that it blocks an address, so one that leaves
+//! our disco messages unanswered gets such a socket on trial, see [`DirectActor::try_silent`].
 //!
 //! No disco concerns are directly handled by this actor; these are done in [`disco`][crate::disco]
 //! (incoming `CallMeMaybe` and `Ping`s from peers) and [`path_discoverer`][crate::path_discoverer]
@@ -84,6 +85,27 @@ const MAX_BATCH_BYTES: usize = 128 << 10;
 /// How often we look for such sockets.
 const REPAIR_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How long an address must have left our disco messages unanswered before it gets a socket of its own
+/// on trial. A pong takes far less; the next ping to the address, 5 s after the first, is usually the one
+/// that opens it.
+const SILENT_TIME: Duration = Duration::from_secs(2);
+
+/// How long a socket on trial waits for anything from its address: three more pings.
+const TRIAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The pause before an address that stayed silent gets a second trial. It doubles with each further one,
+/// up to [`MAX_TRIAL_BACKOFF`], so that an address that can't be reached costs next to nothing.
+const TRIAL_BACKOFF: Duration = Duration::from_secs(60);
+
+/// The longest pause between two trials of the same address.
+const MAX_TRIAL_BACKOFF: Duration = Duration::from_secs(600);
+
+/// The most sockets on trial at a time. They count towards [`MAX_REPAIRS`], too.
+const MAX_TRIALS: usize = 4;
+
+/// The most addresses whose silence is kept track of: peers name their own addresses.
+const MAX_SILENT: usize = 64;
+
 pub struct DirectActor {
     transport_id: UnderlayTransportId,
 
@@ -96,6 +118,8 @@ pub struct DirectActor {
     rebound: Option<Instant>,
     /// Addresses that the system has blocked for the sockets above.
     repairs: HashMap<SocketAddr, Repair>,
+    /// Addresses that have not answered our disco messages; at most [`MAX_SILENT`].
+    silent: HashMap<SocketAddr, Silent>,
     /// Tells whether the system has closed a socket. A field because tests can't make it do so.
     is_defunct: fn(&UdpSocket) -> bool,
     network: Network,
@@ -212,6 +236,9 @@ impl Socket {
 struct Repair {
     /// None if it could not be opened.
     socket: Option<Socket>,
+    /// Whether it was opened only because the address did not answer, and nothing has come from there
+    /// since.
+    trial: bool,
     opened: Instant,
     /// When we last sent something to the address.
     used: Instant,
@@ -223,6 +250,18 @@ impl Repair {
         let socket = self.socket.as_ref()?;
         (!socket.receiver.is_finished()).then_some(&*socket.sock)
     }
+}
+
+/// An address that leaves our disco messages unanswered.
+struct Silent {
+    /// When the first of them went out.
+    since: Instant,
+    /// When the last one did.
+    last: Instant,
+    /// How many sockets of its own it has had on trial.
+    trials: u32,
+    /// It gets no other one before this.
+    next_trial: Instant,
 }
 
 struct UdpRx(io::Result<HashMap<SocketAddr, Vec<PacketMut>>>);
@@ -330,10 +369,24 @@ impl DirectActor {
     /// It has the same port, so that the peer's firewall still knows it. Opening the shared one again would
     /// also help, but then the same would happen to every other peer that sends before we do.
     async fn repair(&mut self, addr: SocketAddr, actor: &ActorRef<Self>) -> io::Result<()> {
+        self.open_repair(addr, false, actor).await
+    }
+
+    /// Opens a socket for a single address, on trial or because the system blocks it for sure.
+    async fn open_repair(
+        &mut self,
+        addr: SocketAddr,
+        trial: bool,
+        actor: &ActorRef<Self>,
+    ) -> io::Result<()> {
         // Two sockets on the same port can't be connected to the same address.
         self.close_repair(addr).await;
+        // Those on trial go first, then the one that was unused for longest.
         if self.repairs.len() >= MAX_REPAIRS
-            && let Some((&oldest, _)) = self.repairs.iter().min_by_key(|(_, repair)| repair.used)
+            && let Some((&oldest, _)) = self
+                .repairs
+                .iter()
+                .min_by_key(|(_, repair)| (!repair.trial, repair.used))
         {
             self.close_repair(oldest).await;
         }
@@ -351,11 +404,81 @@ impl DirectActor {
             addr,
             Repair {
                 socket,
+                trial,
                 opened: now,
                 used: now,
             },
         );
         result
+    }
+
+    /// Gives an address a socket of its own on trial if it has left our disco messages unanswered for
+    /// [`SILENT_TIME`].
+    ///
+    /// macOS blocks an address for the shared socket if a packet from there arrives before we have sent
+    /// one. Usually the next send fails, which [`Self::send`] repairs. But sometimes it reports success
+    /// and drops the packet, time after time. Then all that shows is the silence, which an address that is
+    /// offline or out of reach has too. So the socket is only on trial: without an answer it is closed
+    /// after [`TRIAL_TIMEOUT`], and the address has to wait ever longer for the next one. At most
+    /// [`MAX_TRIALS`] are open at a time, and none takes the place of a socket that an address needs for
+    /// sure.
+    async fn try_silent(&mut self, addr: SocketAddr, actor: &ActorRef<Self>) {
+        // Other systems don't block single addresses.
+        if !cfg!(target_os = "macos") || self.repairs.contains_key(&addr) {
+            return;
+        }
+        let Some(silent) = self.silent.get_mut(&addr) else {
+            return;
+        };
+        let now = Instant::now();
+        if now < silent.since + SILENT_TIME || now < silent.next_trial {
+            return;
+        }
+        let trials = self.repairs.values().filter(|repair| repair.trial).count();
+        if trials >= MAX_TRIALS || self.repairs.len() >= MAX_REPAIRS {
+            return;
+        }
+
+        let pause = TRIAL_BACKOFF
+            .saturating_mul(1 << silent.trials.min(16))
+            .min(MAX_TRIAL_BACKOFF);
+        silent.trials += 1;
+        silent.next_trial = now + TRIAL_TIMEOUT + pause;
+        tracing::debug!(%addr, trial = silent.trials, "opening a udp socket for an address that does not answer");
+        if let Err(error) = self.open_repair(addr, true, actor).await {
+            tracing::debug!(%addr, %error, "no udp socket for an address that does not answer");
+        }
+    }
+
+    /// Notes a disco message that the system took for an address, which now has to answer.
+    fn sent_disco(&mut self, addr: SocketAddr) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let now = Instant::now();
+        if !self.silent.contains_key(&addr)
+            && self.silent.len() >= MAX_SILENT
+            && let Some((&oldest, _)) = self.silent.iter().min_by_key(|(_, silent)| silent.last)
+        {
+            self.silent.remove(&oldest);
+        }
+        let silent = self.silent.entry(addr).or_insert(Silent {
+            since: now,
+            last: now,
+            trials: 0,
+            next_trial: now,
+        });
+        silent.last = now;
+    }
+
+    /// Notes that something has come from an address: it is not blocked, or no longer.
+    fn heard_from(&mut self, addr: SocketAddr) {
+        self.silent.remove(&addr);
+        if let Some(repair) = self.repairs.get_mut(&addr)
+            && core::mem::take(&mut repair.trial)
+        {
+            tracing::info!(%addr, "an address that did not answer does from a udp socket of its own");
+        }
     }
 
     async fn close_repair(&mut self, addr: SocketAddr) {
@@ -387,6 +510,8 @@ impl DirectActor {
         self.rebound = Some(Instant::now());
         // They have the port that the new one needs.
         self.close_repairs(|addr, _| addr.is_ipv4() == ipv4).await;
+        // The new one is blocked for nobody.
+        self.silent.retain(|addr, _| addr.is_ipv4() != ipv4);
         let (sock, ip, addrs): (_, IpAddr, _) = if ipv4 {
             let ip = Ipv4Addr::UNSPECIFIED.into();
             (Some(&mut self.sock4), ip, &mut self.addrs_v4)
@@ -463,6 +588,7 @@ impl kameo::Actor for DirectActor {
             sock6,
             rebound: None,
             repairs: HashMap::new(),
+            silent: HashMap::new(),
             is_defunct: udp::is_defunct,
             network: Network::default(),
             env,
@@ -565,7 +691,14 @@ impl Message<SendDisco> for DirectActor {
             return;
         }
 
-        match self.send(&buf, ep, ctx.actor_ref()).await {
+        self.try_silent(ep, ctx.actor_ref()).await;
+        let sent = self.send(&buf, ep, ctx.actor_ref()).await;
+        match &sent {
+            Ok(()) => self.sent_disco(ep),
+            // The system says why nothing comes back from there.
+            Err(_) => drop(self.silent.remove(&ep)),
+        }
+        match sent {
             Ok(()) => tracing::trace!(?ep, "sent disco msg"),
             // Peers usually have addresses that can't be reached from here, and we try them every few seconds.
             Err(e)
@@ -590,6 +723,8 @@ impl Message<Arc<netmon::State>> for DirectActor {
             self.network = network;
             // A connected socket keeps the address from which it sends.
             self.close_repairs(|_, _| true).await;
+            // What did not answer may do so from here.
+            self.silent.clear();
         }
 
         self.addrs_v4.clear();
@@ -688,8 +823,11 @@ impl Message<CloseIdle> for DirectActor {
     type Reply = ();
 
     async fn handle(&mut self, _: CloseIdle, _: &mut Context<Self, Self::Reply>) {
-        self.close_repairs(|_, repair| repair.used.elapsed() >= REPAIR_TIMEOUT)
-            .await;
+        self.close_repairs(|_, repair| {
+            repair.used.elapsed() >= REPAIR_TIMEOUT
+                || (repair.trial && repair.opened.elapsed() >= TRIAL_TIMEOUT)
+        })
+        .await;
     }
 }
 
@@ -791,6 +929,7 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
             Ok(mp) => {
                 for (ep, pkts) in mp {
                     tracing::trace!(who = %ep, n_pkts = pkts.len(), "udp rx batch (by sender)");
+                    self.heard_from(ep);
 
                     // If the dataplane is busy, the system keeps or drops what comes meanwhile.
                     self.tx
@@ -1165,6 +1304,210 @@ mod tests {
 
         fn addr(sock: &UdpSocket) -> SocketAddr {
             sock.local_addr().unwrap()
+        }
+
+        /// How many addresses are kept track of because they have not answered.
+        struct Silenced;
+
+        impl Message<Silenced> for DirectActor {
+            type Reply = usize;
+
+            async fn handle(
+                &mut self,
+                _: Silenced,
+                _: &mut Context<Self, Self::Reply>,
+            ) -> Self::Reply {
+                self.silent.len()
+            }
+        }
+
+        /// Lets time pass for the actor, but not while the test waits for packets.
+        async fn later(time: Duration) {
+            tokio::time::pause();
+            tokio::time::advance(time).await;
+            tokio::time::resume();
+        }
+
+        async fn ping(setup: &Setup, to: SocketAddr) {
+            let ep = DynEndpoint::udp(to);
+            let buf = Bytes::from_static(b"ping");
+            setup.direct.ask(SendDisco { ep, buf }).await.unwrap();
+        }
+
+        async fn repaired(setup: &Setup) -> Vec<SocketAddr> {
+            let mut repaired = setup.direct.ask(Repaired).await.unwrap();
+            repaired.sort();
+            repaired
+        }
+
+        /// macOS can drop what we send to an address that it blocks without any error. All that shows
+        /// then is that the address never answers, although no local peer does that here either.
+        #[tokio::test]
+        async fn a_silent_address_gets_its_own_socket() {
+            let peers = [
+                local_peer().await,
+                UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap(),
+            ];
+            for peer in peers {
+                let mut setup = Setup::new().await;
+                let port = setup.send_to(&peer).await.unwrap();
+                // Not at once: it had no time to answer.
+                assert_eq!(setup.send_to(&peer).await, Some(port));
+                assert!(repaired(&setup).await.is_empty());
+
+                // The next message goes out from a socket of its own, on the same port.
+                later(SILENT_TIME).await;
+                assert_eq!(setup.send_to(&peer).await, Some(port));
+                assert_eq!(repaired(&setup).await, [addr(&peer)]);
+
+                // Then it answers, so the socket stays for as long as it is used.
+                let us = SocketAddr::new(addr(&peer).ip(), port);
+                assert!(setup.receives_from(&peer, us).await);
+                assert_eq!(setup.direct.ask(Silenced).await.unwrap(), 0);
+                later(TRIAL_TIMEOUT).await;
+                setup.direct.ask(CloseIdle).await.unwrap();
+                assert_eq!(repaired(&setup).await, [addr(&peer)]);
+                assert_eq!(setup.send_to(&peer).await, Some(port));
+            }
+        }
+
+        #[tokio::test]
+        async fn an_address_that_answers_stays_with_the_shared_socket() {
+            let mut setup = Setup::new().await;
+            let peer = local_peer().await;
+            let port = setup.send_to(&peer).await.unwrap();
+            let us = (Ipv4Addr::LOCALHOST, port).into();
+            for _ in 0..3 {
+                assert!(setup.receives_from(&peer, us).await);
+                later(SILENT_TIME).await;
+                assert_eq!(setup.send_to(&peer).await, Some(port));
+            }
+            assert!(repaired(&setup).await.is_empty());
+        }
+
+        /// A peer that is offline or can't be reached at an address looks the same as a blocked one.
+        #[tokio::test]
+        async fn an_address_that_stays_silent_is_tried_ever_more_rarely() {
+            let setup = Setup::new().await;
+            let peer = addr(&setup.peer);
+            let on_trial = async || {
+                ping(&setup, peer).await;
+                !repaired(&setup).await.is_empty()
+            };
+            let given_up = async || {
+                later(TRIAL_TIMEOUT).await;
+                setup.direct.ask(CloseIdle).await.unwrap();
+                repaired(&setup).await.is_empty()
+            };
+
+            assert!(!on_trial().await);
+            later(SILENT_TIME).await;
+            assert!(on_trial().await);
+            // The trial ends without an answer, and the next one has to wait.
+            assert!(given_up().await);
+            assert!(!on_trial().await);
+            later(TRIAL_BACKOFF - Duration::from_secs(1)).await;
+            assert!(!on_trial().await);
+            later(Duration::from_secs(1)).await;
+            assert!(on_trial().await);
+
+            // The one after that waits twice as long.
+            assert!(given_up().await);
+            later(TRIAL_BACKOFF).await;
+            assert!(!on_trial().await);
+            later(TRIAL_BACKOFF).await;
+            assert!(on_trial().await);
+
+            // But never longer than the longest pause.
+            for _ in 0..6 {
+                assert!(given_up().await);
+                later(MAX_TRIAL_BACKOFF).await;
+                assert!(on_trial().await);
+            }
+        }
+
+        #[tokio::test]
+        async fn only_some_silent_addresses_are_on_trial() {
+            let setup = Setup::new().await;
+            let mut peers = vec![];
+            for _ in 0..=MAX_TRIALS {
+                peers.push(local_peer().await);
+            }
+            for _ in 0..2 {
+                for peer in &peers {
+                    ping(&setup, addr(peer)).await;
+                }
+                later(SILENT_TIME).await;
+            }
+            assert_eq!(repaired(&setup).await.len(), MAX_TRIALS);
+        }
+
+        /// A socket on trial never takes the place of one that an address needs for sure, but gives way
+        /// to it.
+        #[tokio::test]
+        async fn sockets_on_trial_give_way_to_those_of_blocked_addresses() {
+            let setup = Setup::new().await;
+            let mut blocked = vec![];
+            for _ in 0..MAX_REPAIRS - 1 {
+                let peer = local_peer().await;
+                setup.direct.ask(RepairNow(addr(&peer))).await.unwrap();
+                blocked.push(addr(&peer));
+            }
+            let silent: Vec<_> = [local_peer().await, local_peer().await]
+                .iter()
+                .map(addr)
+                .collect();
+            for _ in 0..2 {
+                for &peer in &silent {
+                    ping(&setup, peer).await;
+                }
+                later(SILENT_TIME).await;
+            }
+            // There was room for one.
+            let all = repaired(&setup).await;
+            assert_eq!(all.len(), MAX_REPAIRS);
+            assert!(blocked.iter().all(|addr| all.contains(addr)));
+
+            let peer = local_peer().await;
+            setup.direct.ask(RepairNow(addr(&peer))).await.unwrap();
+            blocked.push(addr(&peer));
+            blocked.sort();
+            assert_eq!(repaired(&setup).await, blocked);
+        }
+
+        /// The system says so if it can't send to an address. That is not the silence of a blocked one.
+        #[tokio::test]
+        async fn an_address_that_cant_be_sent_to_is_not_silent() {
+            let setup = Setup::new().await;
+            // Not allowed without asking for it.
+            let broadcast = SocketAddr::from((Ipv4Addr::BROADCAST, 9));
+            for _ in 0..2 {
+                ping(&setup, broadcast).await;
+                later(SILENT_TIME).await;
+            }
+            assert_eq!(setup.direct.ask(Silenced).await.unwrap(), 0);
+            assert!(repaired(&setup).await.is_empty());
+        }
+
+        /// Peers name their own addresses, so what is kept of them has a limit.
+        #[tokio::test]
+        async fn the_silent_addresses_kept_track_of_are_bounded() {
+            let setup = Setup::new().await;
+            let peers: Vec<_> = (0..MAX_SILENT as u16 + 10)
+                .map(|i| SocketAddr::from((Ipv4Addr::LOCALHOST, 20000 + i)))
+                .collect();
+            for &peer in &peers {
+                ping(&setup, peer).await;
+            }
+            assert_eq!(setup.direct.ask(Silenced).await.unwrap(), MAX_SILENT);
+
+            // A change of network forgets them: the new one may reach them.
+            let mut state = test_util::network(&[]);
+            setup.direct.ask(Arc::new(state.clone())).await.unwrap();
+            let interface = state.interfaces.keys().next().cloned();
+            state.default_route_interface_v4 = interface;
+            setup.direct.ask(Arc::new(state)).await.unwrap();
+            assert_eq!(setup.direct.ask(Silenced).await.unwrap(), 0);
         }
 
         #[tokio::test]
