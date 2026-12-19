@@ -6,6 +6,17 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (ts_runtime): on a Mac whose firewall blocks all incoming connections, a direct path no longer
+  depends on an error from the system. macOS blocks an address for the node's UDP socket if a packet from
+  there arrives before the node has sent one, and usually fails the next send, on which the node opens a
+  socket of its own for the address. But at times it reports success and drops the packet, again and
+  again, and the path stayed on the relay. Now an address that has left the node's disco messages
+  unanswered for 2 s gets such a socket on trial. If nothing comes from the address within 15 s, the
+  socket is closed, and the address waits 60 s for its next trial, then twice as long each time, up to
+  10 minutes. At most 4 sockets are on trial at a time, they count towards the 8 sockets for blocked
+  addresses and give way to those, and the node keeps track of at most 64 silent addresses. An address
+  that the system refuses to send to is not tried. Nothing listens, and no firewall setting is involved.
+  Go does not have this: Tailscale's own app is not blocked in this way.
 - Fixed (ts_runtime): opening a socket for a blocked address right after closing one for the same address
   could fail with "address in use", as macOS keeps the old one for some microseconds. The node now tries
   again for up to 2 ms.
