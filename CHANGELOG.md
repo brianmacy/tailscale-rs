@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (ts_runtime): opening a socket for a blocked address right after closing one for the same address
+  could fail with "address in use", as macOS keeps the old one for some microseconds. The node now tries
+  again for up to 2 ms.
 - Added (ts_tunnel, ts_runtime): a node that restarts gets traffic back sooner. When a peer keeps sending
   data for a session the node no longer has, the node starts a handshake with it after 250 ms, unless the
   peer starts one itself. The handshake goes back to where the data came from, as right after a restart

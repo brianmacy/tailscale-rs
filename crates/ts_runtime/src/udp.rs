@@ -98,6 +98,14 @@ pub fn is_defunct(_: &UdpSocket) -> bool {
     true
 }
 
+/// How often [`connect_from`] tries to connect while the system says that the address is in use.
+#[cfg(target_os = "macos")]
+const CONNECT_TRIES: u32 = 8;
+
+/// The pause between two such tries. Ten microseconds were enough when it was seen.
+#[cfg(target_os = "macos")]
+const CONNECT_PAUSE: std::time::Duration = std::time::Duration::from_micros(250);
+
 /// Opens a socket for one peer on the port of a shared one. From then on, it gets the peer's packets, and
 /// the shared one all others.
 #[cfg(target_os = "macos")]
@@ -115,7 +123,16 @@ pub fn connect_from(shared: &UdpSocket, peer: SocketAddr) -> io::Result<UdpSocke
     shared.set_reuse_port(false)?;
     bound?;
 
-    sock.connect(&peer.into())?;
+    // If a socket to the same peer was closed a moment ago, on another thread's watch the system may still
+    // have it for some microseconds, and refuses a second one.
+    let mut tries = 0;
+    while let Err(error) = sock.connect(&peer.into()) {
+        tries += 1;
+        if error.kind() != io::ErrorKind::AddrInUse || tries == CONNECT_TRIES {
+            return Err(error);
+        }
+        std::thread::sleep(CONNECT_PAUSE);
+    }
     UdpSocket::from_std(sock.into())
 }
 
