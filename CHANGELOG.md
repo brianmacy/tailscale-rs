@@ -74,6 +74,10 @@ Put changes for the upcoming release here!
   feature, so that an embedder can refuse to build without it.
 - Added (Rust API): `tailscale::POST_QUANTUM_ONLY` says whether the classical handshake was left out
   (it is, unless `classical-fallback` is on), so that an embedder can refuse to build with it.
+- Added (Rust API): `Device::peers` lists every peer with its status, addresses and routes.
+- Added (Rust API): `Device::peers` lists every peer with its status, addresses and routes; `NodeStatus` and `NodeLastSeen` are re-exported to read the status.
+- Added (ts_control, tailscale): `Node::os`, `Node::os_version` and `Node::app`, from what each node says about
+  itself in its Hostinfo.
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error

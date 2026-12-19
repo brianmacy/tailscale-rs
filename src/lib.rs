@@ -139,6 +139,8 @@ pub use ts_control::{DnsConfig, DnsRecord, DnsResolver, DnsResolverAddr};
 #[doc(inline)]
 pub use ts_control::{Node as NodeInfo, UserProfile};
 #[doc(inline)]
+pub use ts_control::{NodeLastSeen, NodeStatus};
+#[doc(inline)]
 pub use ts_control::{RoutePrefs, StableNodeId};
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 /// Whether the classical WireGuard handshake was left out, as it is unless the `classical-fallback`
@@ -416,6 +418,18 @@ impl Device {
             .await
             .map_err(ts_runtime::Error::from)?
             .ok_or(Error::Internal(InternalErrorKind::Actor))
+    }
+
+    /// All peers in the tailnet that this device can see, sorted by name, with their status
+    /// (online, last seen), addresses and routes.
+    ///
+    /// Waits until the control server has sent the first list of peers.
+    pub async fn peers(&self) -> Result<Vec<NodeInfo>, Error> {
+        Ok(self
+            .runtime
+            .ask(ts_runtime::AllPeers)
+            .await
+            .map_err(ts_runtime::Error::from)?)
     }
 
     /// Look up a peer by name.
