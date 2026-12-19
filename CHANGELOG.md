@@ -9,6 +9,9 @@ Put changes for the upcoming release here!
 - Added (Rust API): `Device::exit_node_dns_allows` tells an exit node's DNS proxy which names it may
   answer: not those in the netmap's `DNSConfig.ExitNodeFilteredSet`, as Go's
   `allowExitNodeDNSProxyToServeName`. `StateUpdate::exit_node_filtered_set` carries the set.
+- Added (Rust API): the `test-util` feature gives `tailscale::testing`, a control server and whole nodes
+  for the tests of programs built on this crate. It is for tests only: the control server is plain
+  HTTP, and the feature allows fetching control's key that way.
 - Fixed (ts_runtime): a task that the runtime cancels as it shuts down no longer counts as a panic of its
   actor. Before, a device that stopped together with its runtime could end with a panic report.
 - Added (Rust API): `Device::logout` signs out, as `tailscale logout` does: control expires the node key

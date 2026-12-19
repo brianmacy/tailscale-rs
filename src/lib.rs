@@ -142,6 +142,12 @@ pub use ts_control::{RoutePrefs, StableNodeId};
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 use ts_runtime::{Spawn, control_runner::AuthResponse};
 
+/// A control server and whole nodes, for tests of programs built on this crate (feature `test-util`).
+/// Never for a program.
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub use ts_runtime::testing;
+
 #[cfg(feature = "axum")]
 pub mod axum;
 pub mod config;

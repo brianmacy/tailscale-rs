@@ -57,6 +57,16 @@ jiff.workspace = true
 zerocopy.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 
+# For the `test-util` feature only.
+base64 = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, optional = true, features = ["tokio"] }
+serde_json = { workspace = true, optional = true }
+ts_capabilityversion = { workspace = true, optional = true }
+ts_control_noise = { workspace = true, optional = true }
+ts_noise = { workspace = true, optional = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
@@ -78,6 +88,21 @@ tokio-test = "0.4"
 tracing-subscriber = "0.3"
 
 [features]
+# A control server and whole nodes for other crates' tests: the `testing` module. Never for a program:
+# the control server is plain HTTP, and fetching control's key that way is allowed with it.
+test-util = [
+    "dep:base64",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:serde_json",
+    "dep:ts_capabilityversion",
+    "dep:ts_control_noise",
+    "dep:ts_noise",
+    "ts_control/insecure-keyfetch",
+    "tokio-util/codec",
+    "tokio-util/io",
+]
 console = ["kameo/console"]
 otel = ["kameo/otel", "kameo/tracing"]
 # Also build WireGuard's classical handshake, for peers without the hybrid post-quantum one.

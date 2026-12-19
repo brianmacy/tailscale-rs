@@ -26,6 +26,7 @@ use crate::{
     test_control::TestControl,
 };
 
+/// The UDP port on which [`TestNode::echo`] answers.
 pub const ECHO_PORT: u16 = 7;
 
 /// Asks a runtime for its environment.
@@ -87,13 +88,17 @@ impl Relay {
 /// A node with a control server of its own.
 pub struct TestNode {
     id: u8,
+    /// Its keys.
     pub keys: NodeState,
+    /// Its UDP port for peers, on the loopback.
     pub port: u16,
     control: TestControl,
+    /// Its runtime.
     pub runtime: ActorRef<Runtime>,
 }
 
 impl TestNode {
+    /// Starts node `id`, `100.64.0.<id>`, with a control server of its own, connected to `relay`.
     pub async fn start(id: u8, keys: NodeState, port: u16, relay: &Relay) -> Self {
         let control = TestControl::start().await;
         let runtime = Runtime::spawn(Config {
@@ -119,16 +124,18 @@ impl TestNode {
         }
     }
 
+    /// Its tailnet IPv4 address.
     pub fn address(&self) -> Ipv4Addr {
         Ipv4Addr::new(100, 64, 0, self.id)
     }
 
+    /// Its tailnet IPv6 address.
     pub fn address_v6(&self) -> Ipv6Addr {
         Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, self.id.into())
     }
 
     /// The node as the control server describes it.
-    fn describe(&self) -> Value {
+    pub fn describe(&self) -> Value {
         let addresses = [
             format!("{}/32", self.address()),
             format!("{}/128", self.address_v6()),
@@ -155,10 +162,16 @@ impl TestNode {
 
     /// Tells the node of a peer, with which only `ports` are open.
     pub fn knows_with_ports(&self, peer: &Self, ports: RangeInclusive<u16>) {
+        self.knows_described(peer.describe(), ports);
+    }
+
+    /// Tells the node of a peer that is not a test node, as control describes it, with which only
+    /// `ports` are open.
+    pub fn knows_described(&self, peer: Value, ports: RangeInclusive<u16>) {
         let ports = json!({"First": ports.start(), "Last": ports.end()});
         self.control.send(&json!({
             "Node": self.describe(),
-            "Peers": [peer.describe()],
+            "Peers": [peer],
             "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": ports}]}],
         }));
     }
@@ -168,12 +181,26 @@ impl TestNode {
         self.control.send(response);
     }
 
+    /// A UDP socket on `port` of its IPv4 address, on its netstack.
     pub async fn bind(&self, port: u16) -> ts_netstack_smoltcp::netsock::UdpSocket {
         let (channel,) = self.runtime.ask(GetChannel).await.unwrap();
         channel
             .udp_bind((self.address(), port).into())
             .await
             .unwrap()
+    }
+
+    /// Connects from `port` of this node to `remote` over TCP. Until the peers have found each other,
+    /// the connection is refused.
+    pub async fn tcp_connect(
+        &self,
+        port: u16,
+        remote: std::net::SocketAddr,
+    ) -> Result<ts_netstack_smoltcp::netsock::TcpStream, ts_netstack_smoltcp::netcore::Error> {
+        let (channel,) = self.runtime.ask(GetChannel).await.unwrap();
+        channel
+            .tcp_connect((self.address(), port).into(), remote)
+            .await
     }
 
     /// Answers every packet with itself.
@@ -187,7 +214,59 @@ impl TestNode {
     }
 }
 
+/// A UDP port that is free now.
 pub async fn free_port() -> u16 {
     let sock = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await.unwrap();
     sock.local_addr().unwrap().port()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
+
+    use super::*;
+
+    /// What the `test-util` feature gives other crates' tests: control knows the node's disco key, so a
+    /// peer that is not a test node can be described, and a test node can open a TCP connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn control_has_the_disco_key_and_tcp_gets_through() {
+        let relay = Relay::default();
+        let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+        let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+        assert_eq!(a.control.disco_key(), json!(a.keys.disco_keys.public));
+        a.knows(&b);
+        b.knows(&a);
+
+        let (channel,) = b.runtime.ask(GetChannel).await.unwrap();
+        let listener = channel.tcp_listen((b.address(), 80).into()).await.unwrap();
+        let accepted = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            let mut word = [0; 5];
+            stream.read_exact(&mut word).await.unwrap();
+            word
+        });
+        let patience = Duration::from_secs(30);
+        let to = (b.address(), 80).into();
+        let connected = async {
+            let mut port = 1234;
+            loop {
+                match a.tcp_connect(port, to).await {
+                    Ok(stream) => return stream,
+                    // Until the peers have found each other. Another port each time, as a closed
+                    // connection's port is not free at once.
+                    Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                }
+                port += 1;
+            }
+        };
+        let mut stream = timeout(patience, connected).await.unwrap();
+        stream.write_all(b"hello").await.unwrap();
+        let word = timeout(patience, accepted).await.unwrap().unwrap();
+        assert_eq!(&word, b"hello");
+    }
 }
