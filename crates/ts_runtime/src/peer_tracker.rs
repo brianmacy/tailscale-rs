@@ -335,6 +335,10 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
             if msg.control_time.is_some() {
                 self.check_expiry(ctx.actor_ref(), None).await;
             }
+            // The first netmap of a tailnet without other devices says nothing of peers.
+            if msg.node.is_some() {
+                self.service_pending_requests();
+            }
             return;
         };
 

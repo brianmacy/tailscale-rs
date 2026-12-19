@@ -17,6 +17,13 @@ Put changes for the upcoming release here!
 - Fixed (ts_derp, ts_runtime): a DERP server that accepts a connection and then says or reads nothing no longer
   holds up its region: connecting ends after 15 s, and sending after 10 s. The largest packets are no longer
   refused.
+- Fixed (ts_runtime, tailscale): a lost connection to control no longer makes the node forget its own address,
+  its DNS settings, its PeerAPI and what it knows of its network. While control can't be reached, the node
+  still answers and can be shut down, and `Device::new` no longer waits for control. Requests to control end
+  after 30 s, and a server that ends each connection at once is asked ever less often.
+- Fixed (Rust API): `Device::logout` fails while control is not connected or the node waits for approval,
+  instead of reporting success without having asked control. `Device::peers` and the other questions about
+  peers are answered in a tailnet without other devices.
 - Added (Rust API): `Config::ssh_host_keys` announces the keys of an SSH server that the application runs, so
   that `tailscale ssh` can verify it. `Config::udp_buffer_size` and `Config::udp_message_count` set how much
   each UDP socket holds.

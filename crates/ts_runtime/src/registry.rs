@@ -228,6 +228,8 @@ where
                 .actors
                 .get(&msg.id)
                 .map(|x| x.downcast_ref::<WeakActorRef<A>>().unwrap())
+                // Who waits needs one that answers, not one that has just stopped.
+                .filter(|x| !msg.wait || x.upgrade().is_some_and(|actor| actor.is_alive()))
                 .cloned();
 
             match (&aref, msg.wait) {

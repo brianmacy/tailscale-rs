@@ -23,7 +23,8 @@ impl Backoff {
         tokio::time::sleep(self.next_delay(worked_for)).await;
     }
 
-    fn next_delay(&mut self, worked_for: Duration) -> Duration {
+    /// The delay before the next attempt, see [`Self::wait`].
+    pub fn next_delay(&mut self, worked_for: Duration) -> Duration {
         if worked_for > LONGEST {
             *self = Self::default();
         }

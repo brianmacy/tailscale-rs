@@ -184,9 +184,9 @@ where
         self.outboxes.retain(|_, outbox| outbox.is_open());
         let state = entry_or_default::<M>(&mut self.subscriptions);
 
-        if let Some(retained) = &state.retained
-            && !state.recipients.contains_key(&recip.id())
-        {
+        // Also to one that we know already: an actor that was restarted has the same id, and has
+        // forgotten what it got before.
+        if let Some(retained) = &state.retained {
             let outbox = self.outboxes.entry(recip.id()).or_insert_with(Outbox::new);
             outbox.push(retained.clone(), &recip, None);
         }

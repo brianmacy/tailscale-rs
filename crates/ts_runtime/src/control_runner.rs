@@ -1,7 +1,7 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
 use std::{
     net::UdpSocket,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -33,15 +33,12 @@ use crate::{
     port_mapper::PortMapped,
 };
 
-/// Pause before reconnecting when control was reached but a request failed.
-const RETRY_DELAY: Duration = Duration::from_secs(1);
-
 /// How often to ask control again while the node waits for an admin to approve it. Go learns of the
 /// approval from the map poll; registering again gets the same answer without a netmap.
 const APPROVAL_POLL: Duration = Duration::from_secs(10);
 
-/// How long to wait for control to answer an update about this node.
-const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long to wait for control to answer a request.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Actor responsible for maintaining the connection to control.
 ///
@@ -51,9 +48,6 @@ pub struct ControlRunner {
     state: RegState,
 
     endpoints: Vec<Endpoint>,
-
-    self_node: Option<Node>,
-    pending_node_requests: Vec<PendingNodeRequest>,
 
     /// The stream of updates from control, if we have asked for it.
     updates: Option<Updates>,
@@ -67,8 +61,19 @@ pub struct ControlRunner {
     waiting: Option<AbortOnDropHandle<()>>,
     /// The port of this node's PeerAPI, advertised as its services.
     peerapi_port: Option<u16>,
+}
+
+/// What outlives a restart of the [`ControlRunner`], which is how it reconnects.
+#[derive(Default)]
+struct Kept {
+    self_node: Option<Node>,
     /// The last DNS configuration control sent: a map response without one leaves it as it was.
     dns_config: Option<ts_control::DnsConfig>,
+    pending_node_requests: Vec<PendingNodeRequest>,
+    /// What we have told others last, see [`ControlConnected`].
+    connected: Option<bool>,
+    /// The delays between connections that don't bring an update.
+    backoff: Backoff,
 }
 
 /// The number of a stream of updates. It tells whether the end of a stream that is reported is that of
@@ -173,6 +178,8 @@ pub struct Params {
     /// The routes this node offers. Shared, so that a change outlives restarts of the actor;
     /// `config.advertise_routes` only gives their first value.
     pub(crate) advertise_routes: Arc<Mutex<Vec<ipnet::IpNet>>>,
+
+    kept: Arc<Mutex<Kept>>,
 }
 
 impl Params {
@@ -183,7 +190,20 @@ impl Params {
             auth_key,
             env,
             advertise_routes,
+            kept: Default::default(),
         }
+    }
+
+    fn kept(&self) -> MutexGuard<'_, Kept> {
+        lock(&self.kept)
+    }
+
+    /// Tells the others whether control is connected, if they don't know.
+    async fn tell_connected(&self, connected: bool) -> Result<(), crate::Error> {
+        if self.kept().connected.replace(connected) == Some(connected) {
+            return Ok(());
+        }
+        self.env.publish(ControlConnected(connected)).await
     }
 
     /// The config, with the routes as they are now.
@@ -195,14 +215,10 @@ impl Params {
     }
 }
 
-/// Lock the shared routes. A writer that panicked left a whole `Vec`, so a poisoned lock is
+/// Lock what outlives the actor. A writer that panicked left whole values, so a poisoned lock is
 /// still good to read.
-pub(crate) fn lock(
-    routes: &Mutex<Vec<ipnet::IpNet>>,
-) -> std::sync::MutexGuard<'_, Vec<ipnet::IpNet>> {
-    routes
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+pub(crate) fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The routes this node offers have changed: tell control.
@@ -277,32 +293,20 @@ impl kameo::Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        params.env.publish(ControlConnected(false)).await?;
-        let mut backoff = Backoff::default();
-        let client = loop {
-            let dial = DialNext {
-                url: params.config.server_url.clone(),
-            };
+        params.tell_connected(false).await?;
 
-            match params.env.ask::<DialerActor, _>(None, dial, true).await {
-                Ok(client) => break client,
-                Err(e) => tracing::error!(error = %e, "could not reach control, will retry"),
-            }
-
-            backoff.wait(Duration::ZERO).await;
-        };
-
+        // In a task, also the dialing: until this function is done, the actor neither answers nor can be
+        // stopped.
         Task::supervise_with(&slf, {
             let aref = slf.downgrade();
-            let client = client.clone();
             let params = params.clone();
 
             move || {
                 let aref = aref.clone();
-                let client = client.clone();
                 let params = params.clone();
 
                 async move {
+                    let client = dial(&params).await;
                     let mut followup = None;
                     let mut backoff = Backoff::default();
 
@@ -396,41 +400,65 @@ impl kameo::Actor for ControlRunner {
             },
             params,
             endpoints: Default::default(),
-            self_node: None,
-            pending_node_requests: Default::default(),
             updates: None,
             net_info: Default::default(),
             derp_latency: vec![],
             waiting: None,
             peerapi_port: None,
-            dns_config: None,
         })
+    }
+}
+
+/// Connects to control, however many attempts it takes.
+async fn dial(params: &Params) -> HttpConn {
+    let mut backoff = Backoff::default();
+    loop {
+        let dial = DialNext {
+            url: params.config.server_url.clone(),
+        };
+        match params.env.ask::<DialerActor, _>(None, dial, true).await {
+            Ok(client) => return client,
+            Err(e) => tracing::error!(error = %e, "could not reach control, will retry"),
+        }
+        backoff.wait(Duration::ZERO).await;
     }
 }
 
 #[kameo::messages]
 impl ControlRunner {
-    /// Sign out: ask control to expire this node's key now (Go's `TryLogout`). A node that is not
-    /// registered has nothing to expire.
+    /// Sign out: ask control to expire this node's key now (Go's `TryLogout`). A node whose key
+    /// control does not accept has nothing to expire. This fails while control is not connected, as
+    /// the key may well be good then.
     #[message]
     pub async fn logout(&mut self) -> LoggedOut {
-        let RegState::Registered(conn) = &self.state else {
-            tracing::info!("not registered, so there is no key to expire");
-            return LoggedOut::Yes;
+        let conn = match &self.state {
+            RegState::Registered(conn) => conn,
+            RegState::NotRegistered { .. } => {
+                let why = "there is no connection to the control server";
+                return LoggedOut::Failed(why.to_owned());
+            }
+            RegState::AwaitingApproval => {
+                let why = "an admin has not approved this device yet";
+                return LoggedOut::Failed(why.to_owned());
+            }
+            RegState::AuthRequired(_) | RegState::AuthKeyRejected | RegState::Failed(_) => {
+                tracing::info!("not registered, so there is no key to expire");
+                return LoggedOut::Yes;
+            }
         };
-        let result = ts_control::logout(
+        let logout = ts_control::logout(
             &self.params.config,
             &self.params.config.server_url,
             &self.params.env.keys,
             conn,
-        )
-        .await;
-        match result {
-            Ok(()) => {
+        );
+        match tokio::time::timeout(ANSWER_TIMEOUT, logout).await {
+            Ok(Ok(())) => {
                 tracing::info!("signed out: control expired the node key");
                 LoggedOut::Yes
             }
-            Err(error) => {
+            Err(_) => LoggedOut::Failed("the control server did not answer".to_owned()),
+            Ok(Err(error)) => {
                 tracing::warn!(%error, "signing out failed");
                 LoggedOut::Failed(error.to_string())
             }
@@ -443,13 +471,15 @@ impl ControlRunner {
         &mut self,
         ctx: &mut Context<Self, DelegatedReply<Option<Ipv4Addr>>>,
     ) -> DelegatedReply<Option<Ipv4Addr>> {
-        if let Some(node) = &self.self_node {
+        if let Some(node) = &self.params.kept().self_node {
             return ctx.reply(Some(node.tailnet_address.ipv4.addr()));
         }
 
         let (deleg, replier) = ctx.reply_sender();
         if let Some(replier) = replier {
-            self.pending_node_requests
+            self.params
+                .kept()
+                .pending_node_requests
                 .push(PendingNodeRequest::Ipv4(replier));
         }
 
@@ -462,13 +492,15 @@ impl ControlRunner {
         &mut self,
         ctx: &mut Context<Self, DelegatedReply<Option<Ipv6Addr>>>,
     ) -> DelegatedReply<Option<Ipv6Addr>> {
-        if let Some(node) = &self.self_node {
+        if let Some(node) = &self.params.kept().self_node {
             return ctx.reply(Some(node.tailnet_address.ipv6.addr()));
         }
 
         let (deleg, replier) = ctx.reply_sender();
         if let Some(replier) = replier {
-            self.pending_node_requests
+            self.params
+                .kept()
+                .pending_node_requests
                 .push(PendingNodeRequest::Ipv6(replier));
         }
 
@@ -481,13 +513,15 @@ impl ControlRunner {
         &mut self,
         ctx: &mut Context<Self, DelegatedReply<Option<Node>>>,
     ) -> DelegatedReply<Option<Node>> {
-        if let Some(node) = &self.self_node {
+        if let Some(node) = &self.params.kept().self_node {
             return ctx.reply(Some(node.clone()));
         }
 
         let (deleg, replier) = ctx.reply_sender();
         if let Some(replier) = replier {
-            self.pending_node_requests
+            self.params
+                .kept()
+                .pending_node_requests
                 .push(PendingNodeRequest::SelfNode(replier));
         }
 
@@ -497,7 +531,7 @@ impl ControlRunner {
     /// The tailnet's DNS configuration, if control has sent one yet.
     #[message]
     pub fn dns_config(&mut self) -> Option<ts_control::DnsConfig> {
-        self.dns_config.clone()
+        self.params.kept().dns_config.clone()
     }
 
     /// Wait for a report of whether interactive auth is needed, and if so, what the URL is.
@@ -630,11 +664,11 @@ impl ControlRunner {
             .await
         });
 
-        match tokio::time::timeout(UPDATE_TIMEOUT, update).await {
+        match tokio::time::timeout(ANSWER_TIMEOUT, update).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 tracing::error!(error = %e, "could not update control, will reconnect");
-                self.reconnect_after(&e, ctx).await;
+                self.reconnect_after(&e, ctx);
             }
             Err(_) => {
                 tracing::error!("control did not answer an update, will reconnect");
@@ -643,25 +677,38 @@ impl ControlRunner {
         }
     }
 
-    /// Reconnects after a map request failed, by stopping the actor: after a pause, or after as
-    /// long as control asked to wait.
+    /// Reconnects after a map request failed: after a pause, or after as long as control asked to
+    /// wait.
+    fn reconnect_after(&mut self, error: &MapStreamError, ctx: &mut Context<Self, ()>) {
+        match *error {
+            MapStreamError::RateLimited(wait) => self.reconnect_in(wait, ctx),
+            _ => self.reconnect(ctx),
+        }
+    }
+
+    /// Reconnects after a pause, which gets longer while connections bring no update.
+    fn reconnect(&mut self, ctx: &mut Context<Self, ()>) {
+        if self.waiting.is_none() {
+            let pause = self.params.kept().backoff.next_delay(Duration::ZERO);
+            self.reconnect_in(pause, ctx);
+        }
+    }
+
+    /// Reconnects after this time, by stopping the actor.
     ///
     /// That can be minutes, which the actor does not sleep through: it could neither answer nor be
     /// stopped meanwhile.
-    async fn reconnect_after(&mut self, error: &MapStreamError, ctx: &mut Context<Self, ()>) {
-        let MapStreamError::RateLimited(wait) = *error else {
-            tokio::time::sleep(RETRY_DELAY).await;
-            ctx.stop();
-            return;
-        };
+    fn reconnect_in(&mut self, wait: Duration, ctx: &mut Context<Self, ()>) {
         if self.waiting.is_some() {
             return;
         }
         let actor = ctx.actor_ref().downgrade();
         self.waiting = Some(AbortOnDropHandle::new(tokio::spawn(async move {
             tokio::time::sleep(wait).await;
-            if let Some(actor) = actor.upgrade() {
-                drop(actor.tell(Reconnect).await);
+            if let Some(actor) = actor.upgrade()
+                && let Err(error) = actor.tell(Reconnect).await
+            {
+                tracing::debug!(%error, "the control runner has stopped");
             }
         })));
     }
@@ -747,8 +794,7 @@ impl Message<RegisterResult> for ControlRunner {
             }
             Err(e) => {
                 tracing::error!(error = %e, "unable to register with control server, will retry");
-                tokio::time::sleep(RETRY_DELAY).await;
-                ctx.stop();
+                self.reconnect(ctx);
                 return;
             }
         };
@@ -760,14 +806,20 @@ impl Message<RegisterResult> for ControlRunner {
             .with_map_request(true, async |req| {
                 let map_url = self.params.config.server_url.join("machine/map").unwrap();
 
-                send_map_request(req, &map_url, &conn).await
+                let request = send_map_request(req, &map_url, &conn);
+                tokio::time::timeout(ANSWER_TIMEOUT, request).await
             })
             .await;
         let reader = match reader {
-            Ok(reader) => reader,
-            Err(e) => {
+            Ok(Ok(reader)) => reader,
+            Ok(Err(e)) => {
                 tracing::error!(error = %e, "could not get the netmap, will reconnect");
-                self.reconnect_after(&e, ctx).await;
+                self.reconnect_after(&e, ctx);
+                return;
+            }
+            Err(_) => {
+                tracing::error!("control did not send the netmap, will reconnect");
+                self.reconnect(ctx);
                 return;
             }
         };
@@ -780,7 +832,7 @@ impl Message<RegisterResult> for ControlRunner {
             id,
             _forwarder: AbortOnDropHandle::new(forwarder),
         });
-        let connected = self.params.env.publish(ControlConnected(true)).await;
+        let connected = self.params.tell_connected(true).await;
         if let Err(error) = connected {
             tracing::error!(%error, "could not tell that control is connected");
         }
@@ -811,10 +863,15 @@ impl Message<UpdateMessage> for ControlRunner {
                     return;
                 }
                 tracing::error!("state update stream terminated, will reconnect");
-                ctx.stop();
+                if let Err(error) = self.params.tell_connected(false).await {
+                    tracing::error!(%error, "could not tell that control is gone");
+                }
+                self.reconnect(ctx);
                 return;
             }
         };
+
+        self.params.kept().backoff = Backoff::default();
 
         if let RegState::Registered(conn) = &self.state {
             let _ = handle_ping(&msg, &self.params.config.server_url, conn).await;
@@ -838,11 +895,11 @@ impl Message<UpdateMessage> for ControlRunner {
         }
 
         if let Some(dns_config) = &msg.dns_config {
-            self.dns_config = Some(dns_config.clone());
+            self.params.kept().dns_config = Some(dns_config.clone());
         }
 
         if let Some(node) = msg.node.as_ref() {
-            self.self_node = Some(node.clone());
+            self.params.kept().self_node = Some(node.clone());
         }
 
         if let Some(derp_map) = &msg.derp {
@@ -858,8 +915,9 @@ impl Message<UpdateMessage> for ControlRunner {
             tracing::error!(error = %e, "publishing netmap update");
         }
 
-        if let Some(node) = &self.self_node {
-            for req in self.pending_node_requests.drain(..) {
+        let kept = &mut *self.params.kept();
+        if let Some(node) = &kept.self_node {
+            for req in kept.pending_node_requests.drain(..) {
                 match req {
                     PendingNodeRequest::Ipv4(sender) => {
                         sender.send(Some(node.tailnet_address.ipv4.addr()));
@@ -989,6 +1047,16 @@ impl DialerActor {
     #[message]
     fn update_dial_plan(&mut self, dial_plan: DialPlan) -> bool {
         self.dialer.update_dial_plan(&dial_plan)
+    }
+}
+
+#[cfg(test)]
+#[kameo::messages]
+impl ControlRunner {
+    /// The PeerAPI port that control is told.
+    #[message]
+    fn advertised_peer_api(&self) -> Option<u16> {
+        self.peerapi_port
     }
 }
 
@@ -1166,6 +1234,41 @@ mod tests {
             waited >= Duration::from_secs(7),
             "a fourth try after {waited:?}"
         );
+    }
+
+    /// A control server that can't be reached doesn't hold up the node, and signing out doesn't
+    /// pretend to have worked.
+    #[tokio::test]
+    async fn without_control_the_node_answers_and_stops() {
+        let env = Env::new(NodeState::generate());
+        let config = ts_control::Config {
+            // Nobody listens there.
+            server_url: "http://127.0.0.1:9".parse().unwrap(),
+            ..Default::default()
+        };
+        let node = Node::spawn(Params::new(config, None, env.clone()));
+        let soon = Duration::from_secs(5);
+        let asked = env.ask::<ControlRunner, _>(None, Logout, true);
+        let answer = tokio::time::timeout(soon, asked).await.unwrap().unwrap();
+        assert!(matches!(answer, LoggedOut::Failed(_)), "{answer:?}");
+
+        node.stop_gracefully().await.unwrap();
+        tokio::time::timeout(soon, node.wait_for_shutdown())
+            .await
+            .expect("the node did not stop while it dials");
+    }
+
+    /// Control must hear of the PeerAPI also after a reconnect, when nobody says it again.
+    #[tokio::test]
+    async fn a_reconnect_keeps_what_the_bus_has_said() {
+        let (_node, env, control) = start().await;
+        env.publish(crate::PeerApiPort(Some(4242))).await.unwrap();
+        control.wait_for(|requests| requests.updates == 1).await;
+        control.end_stream();
+        control.wait_for(|requests| requests.streams == 2).await;
+        // The first request of the new connection or an update after it has the port.
+        let port = env.ask::<ControlRunner, _>(None, AdvertisedPeerApi, true);
+        assert_eq!(port.await.unwrap(), Some(4242));
     }
 
     /// Signing out asks control, once, to expire the node key now.
@@ -1501,14 +1604,11 @@ mod tests {
                 Env::new(ts_keys::NodeState::generate()),
             ),
             endpoints: vec![],
-            self_node: None,
-            pending_node_requests: vec![],
             updates: None,
             net_info: Default::default(),
             derp_latency: vec![],
             waiting: None,
             peerapi_port: None,
-            dns_config: None,
         };
 
         for stream in [false, true] {

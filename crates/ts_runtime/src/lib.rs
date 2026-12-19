@@ -402,9 +402,10 @@ impl kameo::message::Message<NewPacketTunnel> for Runtime {
         // The tunnel before this one gets nothing more, so its receiver ends.
         if let Some(id) = self.packet_tunnel.replace(id) {
             let remove = dataplane::RemoveOverlayTransport { id };
-            self.env
-                .ask::<DataplaneActor, _>(None, remove, true)
-                .await?;
+            // The new one works all the same.
+            if let Err(error) = self.env.ask::<DataplaneActor, _>(None, remove, true).await {
+                tracing::error!(%error, "removing the packet tunnel before this one");
+            }
         }
 
         Ok((id, up, down))
