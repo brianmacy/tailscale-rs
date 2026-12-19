@@ -137,7 +137,7 @@ pub use error::{Error, InternalErrorKind};
 pub use packet_tunnel::{PacketReceiver, PacketSender, PacketTunnel};
 pub use ts_control::{DnsConfig, DnsRecord, DnsResolver, DnsResolverAddr};
 #[doc(inline)]
-pub use ts_control::{Node as NodeInfo, UserProfile};
+pub use ts_control::{Node as NodeInfo, UserId, UserProfile};
 #[doc(inline)]
 pub use ts_control::{NodeLastSeen, NodeStatus};
 #[doc(inline)]
@@ -447,6 +447,16 @@ impl Device {
     pub async fn peer_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<NodeInfo>, Error> {
         self.runtime
             .ask(ts_runtime::peer_tracker::PeerByTailnetIp { ip })
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// The profile of a user, by id, such as [`NodeInfo::user_id`] of this node or a peer.
+    /// `None` if control has not told us about the user.
+    pub async fn user(&self, id: UserId) -> Result<Option<UserProfile>, Error> {
+        self.runtime
+            .ask(ts_runtime::peer_tracker::UserById { id })
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)

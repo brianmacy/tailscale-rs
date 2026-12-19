@@ -295,6 +295,7 @@ forward!(
     peer_tracker::PeerByAcceptedRoute,
     peer_tracker::UserByTailnetIp,
     peer_tracker::AllPeers,
+    peer_tracker::UserById,
 );
 
 /// Offer these routes to the tailnet in place of those offered so far, as Go's

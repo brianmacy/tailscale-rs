@@ -285,6 +285,13 @@ mod msg_impl {
 
             deleg
         }
+
+        /// The profile of a user, if control has told us about it. Unlike
+        /// [`UserByTailnetIp`], this also finds this node's own user.
+        #[message]
+        pub fn user_by_id(&mut self, id: UserId) -> Option<UserProfile> {
+            self.users.get(&id).cloned()
+        }
     }
 }
 
@@ -744,6 +751,17 @@ mod tests {
         us.update(None, Some(PeerUpdate::Full(peers))).await;
         assert!(valid.await.unwrap().is_some());
         assert!(expired.await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn users_by_id() {
+        let mut us = Us::start().await;
+        us.update(None, Some(PeerUpdate::Full(vec![us.node(1, None)])))
+            .await;
+        us.expect([true, false, false]).await;
+        let found = us.tracker.ask(UserById { id: 1 }).await.unwrap();
+        assert_eq!(found, Some(user(1)));
+        assert_eq!(us.tracker.ask(UserById { id: 7 }).await.unwrap(), None);
     }
 
     #[tokio::test]

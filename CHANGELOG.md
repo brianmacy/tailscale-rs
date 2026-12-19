@@ -80,6 +80,8 @@ Put changes for the upcoming release here!
   itself in its Hostinfo.
 - Changed (ts_runtime): UDP sockets ask for 7 MB receive and send buffers, as Go does. The system's
   defaults are smaller (786 kB to receive on macOS), so a burst that arrives while we are busy was lost.
+- Added (tailscale): `Device::user` gives a user's profile by id, also this node's own user, which
+  `Device::user_by_tailnet_ip` does not find.
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
