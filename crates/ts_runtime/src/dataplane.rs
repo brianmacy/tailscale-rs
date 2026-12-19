@@ -1,7 +1,9 @@
 use std::{
     collections::HashMap,
     fmt::{Debug, Formatter},
+    net::SocketAddr,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use futures_util::{Stream, StreamExt};
@@ -13,13 +15,15 @@ use ts_dataplane::async_tokio::{
     ActivePeers, DiscoBatch, FromOverlay, FromUnderlay, Rx, Space, StunBatch, ToOverlay,
     ToUnderlay, Tx,
 };
-use ts_disco_protocol::{Packet, Plaintext};
-use ts_keys::DiscoPublicKey;
+use ts_disco_protocol::{Packet, Ping, Plaintext, Pong};
+use ts_keys::{DiscoPublicKey, NodePublicKey};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
+use ts_tunnel::Source;
 
 use crate::{
     Error, Task,
+    disco::{Disco, SendDisco},
     env::Env,
     outbox::{BusMessage, Waiting},
     packetfilter::PacketFilterState,
@@ -39,6 +43,8 @@ pub struct DataplaneActor {
     peer_api_port: Option<u16>,
     /// This node's own tailnet addresses.
     self_addresses: Vec<core::net::IpAddr>,
+    /// The addresses that have to show that a peer is there; at most [`MAX_CHALLENGES`].
+    challenges: Vec<Challenge>,
 }
 
 #[kameo::messages]
@@ -95,6 +101,100 @@ impl DataplaneActor {
             })
             .unwrap_or(false)
     }
+
+    /// Finds out whether a peer that pings us is at the address it seems to ping from, and tells
+    /// WireGuard if it is.
+    ///
+    /// The netmap doesn't have all addresses that peers send from, such as the link-local ones in
+    /// the same LAN. The ping alone proves nothing: anyone who has seen it can send it again from
+    /// elsewhere. So we ping back, and only the answer to that counts. A disco key that several peers
+    /// claim tells none of them.
+    async fn check_address(&mut self, pkt: &Packet<Plaintext>, ep: &DynEndpoint) {
+        let Some(address) = ep.as_udp() else {
+            return;
+        };
+        let now = Instant::now();
+        self.challenges
+            .retain(|challenge| now - challenge.sent < CHALLENGE_INTERVAL);
+        let sender = pkt.sender_pubkey();
+
+        if let Some(pong) = pkt.as_msg::<Pong>() {
+            let answered = self.challenges.iter().any(|challenge| {
+                challenge.tx_id == pong.tx_id
+                    && challenge.address == address
+                    && challenge.disco_key == *sender
+            });
+            if answered && let Some((key, _)) = self.only_peer(sender, address) {
+                let mut dp = self.dataplane.inner().await;
+                dp.wireguard.introduce(Source::Udp(address), key, now);
+            }
+            return;
+        }
+
+        let is_due = self.challenges.len() < MAX_CHALLENGES
+            && self.challenges.iter().all(|c| c.address != address);
+        if pkt.as_msg::<Ping>().is_none()
+            || !is_due
+            || self
+                .only_peer(sender, address)
+                .is_none_or(|(_, is_known)| is_known)
+        {
+            return;
+        }
+        let tx_id = rand::random();
+        let keys = &self.env.keys;
+        let buf = Disco::mk_pkt::<Ping>(
+            Ping::size_with_padding(0),
+            &keys.disco_keys,
+            sender,
+            |ping| {
+                ping.node_key = keys.node_keys.public;
+                ping.tx_id = tx_id;
+            },
+        );
+        self.challenges.push(Challenge {
+            address,
+            disco_key: *sender,
+            tx_id,
+            sent: now,
+        });
+        let ping = SendDisco {
+            ep: ep.clone(),
+            buf,
+            asks: true,
+        };
+        self.env.publish_noretain(ping).await.unwrap();
+    }
+
+    /// The node key of the only peer with a disco key, and whether the netmap has the address for it.
+    fn only_peer(
+        &self,
+        disco_key: &DiscoPublicKey,
+        address: SocketAddr,
+    ) -> Option<(NodePublicKey, bool)> {
+        let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
+        let peer = peers.indexes().disco_key.with(disco_key, |peers| {
+            let mut peers = peers
+                .filter(|(_, node)| !node.expired)
+                .map(|(_, node)| (node.node_key, node.underlay_addresses.contains(&address)));
+            peers.next().filter(|_| peers.next().is_none())
+        });
+        peer.flatten()
+    }
+}
+
+/// How long we wait for the answer to a [`Challenge`], and until the address gets the next one.
+const CHALLENGE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The most addresses that are checked at a time.
+const MAX_CHALLENGES: usize = 64;
+
+/// A ping that only whoever is at the address can answer.
+struct Challenge {
+    address: SocketAddr,
+    disco_key: DiscoPublicKey,
+    tx_id: [u8; 12],
+    sent: Instant,
 }
 
 pub type DiscoPacket = yoke::Yoke<&'static Packet<Plaintext>, ts_packet::Packet>;
@@ -191,6 +291,7 @@ impl kameo::Actor for DataplaneActor {
             disco_keys: HashMap::new(),
             peer_api_port: None,
             self_addresses: Vec::new(),
+            challenges: Vec::new(),
         })
     }
 }
@@ -303,6 +404,7 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
             });
 
             if let Some(pkt) = pkt {
+                self.check_address(pkt.packet.get(), &ep).await;
                 self.env.publish_noretain(pkt).await.unwrap();
             }
         }
@@ -497,11 +599,10 @@ mod tests {
 
     use tracing_subscriber::fmt::MakeWriter;
     use ts_capabilityversion::CapabilityVersion;
-    use ts_disco_protocol::{Header, Ping};
+    use ts_disco_protocol::Header;
     use ts_keys::{DiscoKeyPair, Export, NodeKeyPair, NodeState};
 
     use super::*;
-    use crate::disco::Disco;
 
     /// Anyone can send us such packets, as many as they like.
     #[tokio::test]
@@ -569,6 +670,7 @@ mod tests {
             disco_keys: HashMap::new(),
             peer_api_port: None,
             self_addresses: Vec::new(),
+            challenges: Vec::new(),
         };
 
         let (valid, valid_key) = peer_with_disco_key(1, false);
@@ -590,6 +692,133 @@ mod tests {
         assert!(actor.is_from_peer(&valid_key, &ep));
         assert!(!actor.is_from_peer(&expired_key, &ep));
         assert!(!actor.is_from_peer(&DiscoKeyPair::random().public, &ep));
+    }
+
+    /// Passes on what is sent to peers' disco.
+    struct Pinged(tokio::sync::mpsc::UnboundedSender<SendDisco>);
+
+    impl kameo::Actor for Pinged {
+        type Args = Self;
+        type Error = Error;
+
+        async fn on_start(args: Self, _: ActorRef<Self>) -> Result<Self, Error> {
+            Ok(args)
+        }
+    }
+
+    impl Message<SendDisco> for Pinged {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: SendDisco, _: &mut Context<Self, Self::Reply>) {
+            self.0.send(msg).unwrap();
+        }
+    }
+
+    /// What the dataplane sends after data for an unknown session has come from `address` for long enough.
+    /// Before that, a peer pings from there with each of `pings`, and the peers have `disco_keys`. If it
+    /// `answers`, it is really there, and the pings are not only repeated by someone else.
+    async fn answers_after_restart(
+        address: &str,
+        pings: &[&DiscoKeyPair],
+        disco_keys: &[DiscoPublicKey],
+        answers: bool,
+    ) -> Vec<DynEndpoint> {
+        let env = Env::new(NodeState::generate());
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (id, mut sent, tx) = dataplane.ask(NewUnderlayTransport).await.unwrap();
+
+        let mut change = PeerState::default();
+        let mut txn = env
+            .kv_store()
+            .begin_transaction(crate::peer_tracker::KV_OWNER);
+        for (id, disco_key) in (1..).zip(disco_keys) {
+            let mut node = crate::test_util::node(id);
+            node.node_key = NodeKeyPair::random().public;
+            node.disco_key = Some(*disco_key);
+            node.capability_version = CapabilityVersion::V152;
+            txn.Peers.insert(PeerId(id.into()), node);
+            change.upserts.insert(PeerId(id.into()));
+        }
+        txn.commit().unwrap();
+        dataplane.ask(Arc::new(change)).await.unwrap();
+
+        let from = DynEndpoint::udp(address.parse().unwrap());
+        let (pinged_tx, mut pinged) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = Pinged::spawn(Pinged(pinged_tx));
+        env.subscribe::<SendDisco>(&recorder).await.unwrap();
+        for keys in pings {
+            let ping = Disco::mk_pkt::<Ping>(
+                Ping::size_with_padding(0),
+                keys,
+                &env.keys.disco_keys.public,
+                |_| (),
+            );
+            tx.send((id, from.clone(), vec![PacketMut::from(&ping[..])]))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while answers && let Ok(SendDisco { buf, .. }) = pinged.try_recv() {
+            let mut buf = PacketMut::from(&buf[..]);
+            let packet = Packet::from_encrypted_bytes_mut(buf.as_mut()).unwrap();
+            let ping = packet.decrypt_in_place(&pings[0].private).unwrap();
+            let Some(tx_id) = ping.as_msg::<Ping>().map(|ping| ping.tx_id) else {
+                continue;
+            };
+            let us = &env.keys.disco_keys.public;
+            let pong = Disco::mk_pkt::<Pong>(Pong::size(), pings[0], us, |pong| pong.tx_id = tx_id);
+            tx.send((id, from.clone(), vec![PacketMut::from(&pong[..])]))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut data = vec![4, 0, 0, 0, 7, 0, 0, 0];
+        data.resize(64, 0);
+        for _ in 0..2 {
+            tx.send((id, from.clone(), vec![PacketMut::from(&data[..])]))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+
+        let mut to = vec![];
+        while let Ok(Some((endpoint, _))) =
+            tokio::time::timeout(Duration::from_millis(100), sent.recv()).await
+        {
+            to.push(endpoint);
+        }
+        to
+    }
+
+    /// A peer in the same LAN may send from an address that the netmap doesn't have, such as its
+    /// link-local one. Its disco messages tell that it is there.
+    #[tokio::test]
+    async fn after_a_restart_peers_are_known_by_their_disco_messages() {
+        let [peer, other] = [DiscoKeyPair::random(), DiscoKeyPair::random()];
+        let address = "[fe80::1%2]:41641";
+        let keys = [peer.public, other.public];
+
+        let to = answers_after_restart(address, &[&peer], &keys, true).await;
+        assert_eq!(to, [DynEndpoint::udp(address.parse().unwrap())]);
+
+        // Someone else has repeated the peer's ping, and can't answer ours.
+        let to = answers_after_restart(address, &[&peer], &keys, false).await;
+        assert_eq!(to, []);
+
+        // Nobody has told whose address it is, or only a stranger.
+        assert_eq!(answers_after_restart(address, &[], &keys, true).await, []);
+        let stranger = DiscoKeyPair::random();
+        assert_eq!(
+            answers_after_restart(address, &[&stranger], &keys, true).await,
+            []
+        );
+        // A disco key that two peers claim tells neither.
+        let shared = [peer.public, peer.public];
+        assert_eq!(
+            answers_after_restart(address, &[&peer], &shared, true).await,
+            []
+        );
     }
 
     /// The beginning of a classical handshake, from the node with the private key `[2; 32]` to the one with `[1; 32]`.

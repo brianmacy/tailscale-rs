@@ -6,6 +6,20 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (ts_tunnel): two peers that start a handshake at the same moment now both get a session. Each used
+  to drop its own attempt for the other's, and nothing went through for up to 3 minutes.
+- Fixed (ts_dataplane): the packet filter drops what peers send to multicast and link-local addresses, and
+  takes ICMP for a reply only in packets of its own IP version. A stray fragment no longer stops the
+  netstack from putting other packets together.
+- Fixed (ts_runtime): after a change of the network, the node measures all DERP regions anew and no longer
+  compares them with what it measured before. A late report, port mapping or path from before the change no
+  longer replaces a newer one, and each UDP socket is opened again on its own.
+- Fixed (ts_derp, ts_runtime): a DERP server that accepts a connection and then says or reads nothing no longer
+  holds up its region: connecting ends after 15 s, and sending after 10 s. The largest packets are no longer
+  refused.
+- Added (Rust API): `Config::ssh_host_keys` announces the keys of an SSH server that the application runs, so
+  that `tailscale ssh` can verify it. `Config::udp_buffer_size` and `Config::udp_message_count` set how much
+  each UDP socket holds.
 - Fixed (ts_netstack_smoltcp): TCP connections that no one waits for end. A connection attempt whose
   caller gave up, as a timeout does, kept its buffers and went on asking for good. So did a stream that
   was dropped after its path died, and an incoming connection whose peer went away in the middle of the
@@ -24,6 +38,10 @@ Put changes for the upcoming release here!
 - Fixed (ts_runtime): opening a socket for a blocked address right after closing one for the same address
   could fail with "address in use", as macOS keeps the old one for some microseconds. The node now tries
   again for up to 2 ms.
+- Fixed (ts_tunnel, ts_runtime): a node that restarts also gets traffic back sooner from a peer whose
+  address the netmap doesn't have, such as a link-local one in the same LAN. The node now pings
+  an address from which a peer pings it, and the answer tells for 30 s whose address it is, unless several
+  peers claim the disco key.
 - Added (ts_tunnel, ts_runtime): a node that restarts gets traffic back sooner. When a peer keeps sending
   data for a session the node no longer has, the node starts a handshake with it after 250 ms, unless the
   peer starts one itself. The handshake goes back to where the data came from, as right after a restart
@@ -98,11 +116,8 @@ Put changes for the upcoming release here!
   **Breaking** (Rust API): `AuthState` has a new variant.
 - Added (tailscale, ts_runtime): `Device::peer_paths` says how each peer with recent traffic is
   reached: directly at an address, or through a DERP region (`PeerPath`), as Go's status shows.
-- Added (Rust API): `tailscale::POST_QUANTUM_ONLY` says whether the build has the `post-quantum-only`
-  feature, so that an embedder can refuse to build without it.
 - Added (Rust API): `tailscale::POST_QUANTUM_ONLY` says whether the classical handshake was left out
   (it is, unless `classical-fallback` is on), so that an embedder can refuse to build with it.
-- Added (Rust API): `Device::peers` lists every peer with its status, addresses and routes.
 - Added (Rust API): `Device::peers` lists every peer with its status, addresses and routes; `NodeStatus` and `NodeLastSeen` are re-exported to read the status.
 - Added (ts_control, tailscale): `Node::os`, `Node::os_version` and `Node::app`, from what each node says about
   itself in its Hostinfo.

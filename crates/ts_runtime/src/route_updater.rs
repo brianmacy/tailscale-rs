@@ -132,10 +132,8 @@ impl RouteUpdater {
             .filter_map(|(address, id)| Some((address, id?)))
             .collect();
 
-        let reachable = peers
-            .iter()
-            .filter(|(id, _)| routes.underlay_routes.contains_key(id));
-        for (route, id) in routes_in_use(reachable, &self.prefs) {
+        // Also to those without an underlay route yet, as replies are accepted from nobody else.
+        for (route, id) in routes_in_use(peers.iter(), &self.prefs) {
             routes
                 .overlay_out_routes
                 .insert(route, OutboundRouteAction::Wireguard(id));

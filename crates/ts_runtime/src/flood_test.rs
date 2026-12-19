@@ -33,14 +33,19 @@ fn ping(from: &DiscoKeyPair, to: &DiscoPublicKey) -> Bytes {
 async fn answers(sock: &UdpSocket, node: SocketAddr, peer: &DiscoKeyPair, us: &NodeState) -> bool {
     let ping = ping(peer, &us.disco_keys.public);
     sock.send_to(&ping, node).await.unwrap();
-    let mut buf = [0; 2048];
-    let Ok(answer) = timeout(WAIT, sock.recv_from(&mut buf)).await else {
-        return false;
+    let pong = async {
+        let mut buf = [0; 2048];
+        loop {
+            let (len, _) = sock.recv_from(&mut buf).await.unwrap();
+            let packet = Packet::from_encrypted_bytes_mut(&mut buf[..len]).unwrap();
+            let packet = packet.decrypt_in_place(&peer.private).unwrap();
+            // The node also pings us, to see whether we are here.
+            if packet.as_msg::<Pong>().is_some() {
+                break;
+            }
+        }
     };
-    let (len, _) = answer.unwrap();
-    let packet = Packet::from_encrypted_bytes_mut(&mut buf[..len]).unwrap();
-    let packet = packet.decrypt_in_place(&peer.private).unwrap();
-    packet.as_msg::<Pong>().is_some()
+    timeout(WAIT, pong).await.is_ok()
 }
 
 /// Sends the packet again and again while the node gets pings of a peer.

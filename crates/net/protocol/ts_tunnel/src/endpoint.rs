@@ -474,8 +474,8 @@ pub struct Endpoint {
     peers: HashMap<PeerId, Peer>,
     /// The peers' UDP addresses, to tell which peer sent data for a session that we don't have.
     peer_addresses: HashMap<SocketAddr, PeerId>,
-    /// Addresses that sent a valid handshake initiation for a key that was no peer's, with the key
-    /// and when; at most [`MAX_INTRODUCTIONS`].
+    /// Addresses that proved to have a key, see [`Self::introduce`], with the key and when; at most
+    /// [`MAX_INTRODUCTIONS`].
     introductions: HashMap<SocketAddr, (NodePublicKey, Instant)>,
 }
 
@@ -618,8 +618,8 @@ impl Endpoint {
     /// DERP from a peer's key, starts a handshake with that peer: it still has a session with us
     /// from before we restarted. Data from anywhere else is dropped, as before.
     ///
-    /// So does an address that sent a valid handshake initiation, which proves the key, in the
-    /// last 30 s, for a key that is a peer's by now.
+    /// So does an address that proved in the last 30 s to have a key that is a peer's by now: with a
+    /// valid handshake initiation, or as [`Self::introduce`] was told.
     pub fn set_peer_addresses(&mut self, addresses: HashMap<SocketAddr, PeerId>) {
         self.peer_addresses = addresses
             .into_iter()
@@ -645,20 +645,26 @@ impl Endpoint {
         }
     }
 
-    /// Remember that `from` proved `key`, which is no peer's yet.
-    fn introduce(&mut self, from: Source, key: NodePublicKey, now: Instant) {
+    /// Remember that whoever sends from `from` proved to have `key`, with a handshake initiation
+    /// before the key was a peer's, or in another way that the caller has checked.
+    ///
+    /// For 30 s, data from there for a session that this endpoint doesn't have counts as that
+    /// peer's, see [`Self::set_peer_addresses`]. Only UDP addresses are remembered.
+    pub fn introduce(&mut self, from: Source, key: NodePublicKey, now: Instant) {
         let Source::Udp(addr) = from else {
             return;
         };
         self.introductions
             .retain(|_, (_, at)| now < *at + INTRODUCTION_TIMEOUT);
-        if self.introductions.len() >= MAX_INTRODUCTIONS {
+        let addr = plain(addr);
+        if self.introductions.len() >= MAX_INTRODUCTIONS && !self.introductions.contains_key(&addr)
+        {
             let oldest = self.introductions.iter().min_by_key(|(_, (_, at))| *at);
             if let Some((&oldest, _)) = oldest {
                 self.introductions.remove(&oldest);
             }
         }
-        self.introductions.insert(plain(addr), (key, now));
+        self.introductions.insert(addr, (key, now));
     }
 
     /// Starts a new handshake together with the next packets that are sent to the peer, if there is a session.

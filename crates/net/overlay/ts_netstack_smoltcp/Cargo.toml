@@ -44,6 +44,8 @@ features = [
     "socket-udp",
     "socket-icmp",
     "socket-raw",
+    # With one only, a single stray fragment stops all reassembly until it times out.
+    "reassembly-buffer-count-32",
 ]
 
 [dev-dependencies]
