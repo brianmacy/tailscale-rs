@@ -28,6 +28,8 @@ Put changes for the upcoming release here!
   sent a valid handshake initiation for the peer's key in the last 30 s, before the netmap was there (at
   most 256 such addresses are kept). It does so at most once per peer every 5 s, and only without a
   session or a handshake in flight. Go waits for the peer's own retry instead: 5 s, or more.
+- Fixed (ts_runtime): while waiting on a sign-in URL keeps failing, the node asks for a new one after a
+  delay that grows from 1 s to 30 s, as Go does. Before, it asked again every second.
 - Added (Rust API): `Device::exit_node_dns_allows` tells an exit node's DNS proxy which names it may
   answer: not those in the netmap's `DNSConfig.ExitNodeFilteredSet`, as Go's
   `allowExitNodeDNSProxyToServeName`. `StateUpdate::exit_node_filtered_set` carries the set.
