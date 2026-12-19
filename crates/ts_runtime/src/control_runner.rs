@@ -304,9 +304,11 @@ impl kameo::Actor for ControlRunner {
 
                 async move {
                     let mut followup = None;
+                    let mut backoff = Backoff::default();
 
                     loop {
                         let waited = followup.is_some();
+                        let asked = tokio::time::Instant::now();
                         let result = ts_control::register(
                             &params.current_config(),
                             &params.config.server_url,
@@ -359,7 +361,9 @@ impl kameo::Actor for ControlRunner {
                                     "waiting for the sign-in failed; registering again"
                                 );
                                 followup = None;
-                                tokio::time::sleep(RETRY_DELAY).await;
+                                // Control holds the request while it waits, so one that lasted
+                                // worked, and the delay starts over.
+                                backoff.wait(asked.elapsed()).await;
                                 continue;
                             }
                         }
@@ -1135,6 +1139,32 @@ mod tests {
         assert!(
             (Duration::from_secs(4)..Duration::from_secs(9)).contains(&waited),
             "the stream after {waited:?}"
+        );
+    }
+
+    /// While waiting on the sign-in URL keeps failing, the node asks for a new one ever less often.
+    #[tokio::test]
+    async fn failing_sign_ins_are_tried_less_and_less_often() {
+        let control = TestControl::start().await;
+        control.fail_sign_ins();
+        let _node = Node::spawn(Params::new(
+            ts_control::Config {
+                server_url: control.url.clone(),
+                ..Default::default()
+            },
+            None,
+            Env::new(NodeState::generate()),
+        ));
+
+        // Each try is two requests: for the URL, and the wait on it.
+        control.wait_for(|requests| requests.registers == 1).await;
+        let started = tokio::time::Instant::now();
+        control.wait_for(|requests| requests.registers == 7).await;
+        let waited = started.elapsed();
+        // 1 s, 2 s, then 4 s.
+        assert!(
+            waited >= Duration::from_secs(7),
+            "a fourth try after {waited:?}"
         );
     }
 

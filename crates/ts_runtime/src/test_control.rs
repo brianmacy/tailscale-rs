@@ -6,7 +6,10 @@
 use std::{
     convert::Infallible,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -72,6 +75,8 @@ struct State {
     netmaps: Mutex<Option<mpsc::UnboundedSender<Bytes>>>,
     /// How many registrations, then requests for a stream, to answer by asking to wait, and how.
     limited: Mutex<Limited>,
+    /// Whether registrations are sent to a sign-in URL that is gone when the node waits on it.
+    sign_ins_fail: AtomicBool,
 }
 
 /// Asking the node to wait: `429` for registrations, `503` with `Retry-After` for streams.
@@ -120,6 +125,7 @@ impl TestControl {
             endpoints: Default::default(),
             netmaps: Default::default(),
             limited: Default::default(),
+            sign_ins_fail: Default::default(),
         });
 
         tokio::spawn({
@@ -184,6 +190,12 @@ impl TestControl {
             streams,
             retry_after: retry_after.into(),
         };
+    }
+
+    /// From now on, asks for a sign-in on each registration, and answers `410` when the node waits on
+    /// the sign-in URL.
+    pub fn fail_sign_ins(&self) {
+        self.state.sign_ins_fail.store(true, Ordering::Relaxed);
     }
 
     /// Answers the next update with an error.
@@ -306,12 +318,20 @@ async fn http2_request(
         if request["Expiry"] == "1970-01-01T00:02:03Z" {
             state.requests.send_modify(|requests| requests.logouts += 1);
         }
+        let sign_in = state.sign_ins_fail.load(Ordering::Relaxed);
+        if sign_in
+            && request["Followup"]
+                .as_str()
+                .is_some_and(|url| !url.is_empty())
+        {
+            return Ok(response(StatusCode::GONE, "no such sign-in".into()));
+        }
         let registered = json!({
             "User": {"ID": 1},
             "Login": {"ID": 1, "Provider": "", "LoginName": ""},
             "NodeKeyExpired": false,
-            "MachineAuthorized": true,
-            "AuthURL": "",
+            "MachineAuthorized": !sign_in,
+            "AuthURL": if sign_in { "http://127.0.0.1/a/made-up" } else { "" },
             "Error": "",
         });
         return Ok(response(StatusCode::OK, registered.to_string()));
