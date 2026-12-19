@@ -68,6 +68,8 @@ Put changes for the upcoming release here!
   reported as "auth key rejected" and stayed so. A failed wait on the sign-in URL (control answers
   `410 Gone` once the URL is used) now registers again instead of restarting the control runner.
   **Breaking** (Rust API): `AuthState` has a new variant.
+- Added (tailscale, ts_runtime): `Device::peer_paths` says how each peer with recent traffic is
+  reached: directly at an address, or through a DERP region (`PeerPath`), as Go's status shows.
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
