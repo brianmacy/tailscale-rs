@@ -373,6 +373,13 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
 
         dp.ur_out.table = msg.inner.underlay_routes.clone();
         dp.ur_out.handshake_retries = msg.inner.handshake_retry_routes.clone();
+        dp.wireguard.set_peer_addresses(
+            msg.inner
+                .peer_addresses
+                .iter()
+                .map(|(address, id)| (*address, ts_tunnel::PeerId(id.0)))
+                .collect(),
+        );
     }
 }
 

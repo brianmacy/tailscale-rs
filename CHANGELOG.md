@@ -6,6 +6,14 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (ts_tunnel, ts_runtime): a node that restarts gets traffic back sooner. When a peer keeps sending
+  data for a session the node no longer has, the node starts a handshake with it after 250 ms, unless the
+  peer starts one itself. The handshake goes back to where the data came from, as right after a restart
+  there may be no route to the peer yet. The node does this only for a peer it knows: by the key that DERP
+  vouches for, by an address that the netmap or a direct path gives for one peer, or by an address that
+  sent a valid handshake initiation for the peer's key in the last 30 s, before the netmap was there (at
+  most 256 such addresses are kept). It does so at most once per peer every 5 s, and only without a
+  session or a handshake in flight. Go waits for the peer's own retry instead: 5 s, or more.
 - Added (Rust API): `Device::exit_node_dns_allows` tells an exit node's DNS proxy which names it may
   answer: not those in the netmap's `DNSConfig.ExitNodeFilteredSet`, as Go's
   `allowExitNodeDNSProxyToServeName`. `StateUpdate::exit_node_filtered_set` carries the set.
