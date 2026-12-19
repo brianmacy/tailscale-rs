@@ -74,7 +74,7 @@ pub struct Config<'a> {
 }
 
 /// Configuration for one DNS resolver.
-#[derive(serde::Deserialize, serde::Serialize, Debug, Clone)]
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Resolver {
     /// The address of the DNS resolver, as described by [`ResolverAddr`].
@@ -98,7 +98,7 @@ pub struct Resolver {
 }
 
 /// The address of a DNS resolver.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolverAddr {
     /// Classic plaintext DNS on the given address.
     Plaintext(SocketAddr),

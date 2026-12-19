@@ -122,6 +122,8 @@ pub struct StateUpdate {
     /// `ExitNodeFilteredSet`), lowercase: exact names, and suffixes that start with a dot.
     /// `None` if the response had no DNS config, which leaves the last one in force, as in Go.
     pub exit_node_filtered_set: Option<Vec<String>>,
+    /// New DNS configuration. `None` means it has not changed.
+    pub dns_config: Option<crate::DnsConfig>,
 }
 
 /// The largest map response that we accept. As in Go (`maxCompressedMapResponseSize`).
@@ -258,6 +260,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                         .map(|name| name.to_lowercase())
                         .collect()
                 }),
+                dns_config: map_response.dns_config.as_ref().map(Into::into),
             },
             reader,
         ))
@@ -458,5 +461,27 @@ mod test {
         let mut updates = core::pin::pin!(map_stream(ours));
         let next = tokio::time::timeout(core::time::Duration::from_secs(1), updates.next());
         assert!(next.await.expect("waits for the message").is_none());
+    }
+
+    fn frame(json: &str) -> Vec<u8> {
+        let mut out = (json.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(json.as_bytes());
+        out
+    }
+
+    #[tokio::test]
+    async fn dns_config_only_when_sent() {
+        let mut input =
+            frame(r#"{"DNSConfig": {"Proxied": true, "Domains": ["example.ts.net."]}}"#);
+        input.extend(frame("{}"));
+
+        let updates: Vec<StateUpdate> = map_stream(input.as_slice()).collect().await;
+        assert_eq!(updates.len(), 2);
+
+        let dns = updates[0].dns_config.as_ref().unwrap();
+        assert!(dns.magic_dns);
+        assert_eq!(dns.search_domains, ["example.ts.net"]);
+        // A map response without DNSConfig leaves the last one as it was.
+        assert!(updates[1].dns_config.is_none());
     }
 }

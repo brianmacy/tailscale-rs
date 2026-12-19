@@ -183,6 +183,8 @@ Put changes for the upcoming release here!
 - Fixed (ts_runtime): the first answer to a ping makes the direct path, as in Go. Before, it was used only
   from the next search on, so that traffic to a peer went through DERP for up to 5 more seconds after each
   idle time. A path replaces another one only if it is better by Go's rules.
+- Added (Rust API): `Device::dns_config()` gives the tailnet's DNS configuration (MagicDNS, split DNS,
+  resolvers, search domains, extra records), which was parsed and dropped before.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 

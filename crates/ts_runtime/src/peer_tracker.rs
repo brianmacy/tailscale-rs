@@ -597,6 +597,7 @@ mod tests {
             self.env
                 .publish(Arc::new(StateUpdate {
                     derp: None,
+                    dns_config: None,
                     node: None,
                     peer_update: peers,
                     ping: None,
@@ -772,6 +773,7 @@ mod tests {
         for (i, update) in updates.into_iter().enumerate() {
             env.publish(Arc::new(StateUpdate {
                 derp: None,
+                dns_config: None,
                 node: None,
                 peer_update: Some(update),
                 ping: None,

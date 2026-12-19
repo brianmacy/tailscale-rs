@@ -63,6 +63,8 @@ pub struct ControlRunner {
     waiting: Option<AbortOnDropHandle<()>>,
     /// The port of this node's PeerAPI, advertised as its services.
     peerapi_port: Option<u16>,
+    /// The last DNS configuration control sent: a map response without one leaves it as it was.
+    dns_config: Option<ts_control::DnsConfig>,
 }
 
 /// The number of a stream of updates. It tells whether the end of a stream that is reported is that of
@@ -330,6 +332,7 @@ impl kameo::Actor for ControlRunner {
             derp_latency: vec![],
             waiting: None,
             peerapi_port: None,
+            dns_config: None,
         })
     }
 }
@@ -418,6 +421,12 @@ impl ControlRunner {
         }
 
         deleg
+    }
+
+    /// The tailnet's DNS configuration, if control has sent one yet.
+    #[message]
+    pub fn dns_config(&mut self) -> Option<ts_control::DnsConfig> {
+        self.dns_config.clone()
     }
 
     /// Wait for a report of whether interactive auth is needed, and if so, what the URL is.
@@ -742,6 +751,10 @@ impl Message<UpdateMessage> for ControlRunner {
                 .unwrap()
         {
             tracing::trace!(new_dial_plan = ?dial_plan);
+        }
+
+        if let Some(dns_config) = &msg.dns_config {
+            self.dns_config = Some(dns_config.clone());
         }
 
         if let Some(node) = msg.node.as_ref() {
@@ -1334,6 +1347,7 @@ mod tests {
             derp_latency: vec![],
             waiting: None,
             peerapi_port: None,
+            dns_config: None,
         };
 
         for stream in [false, true] {

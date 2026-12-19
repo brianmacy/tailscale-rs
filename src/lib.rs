@@ -135,6 +135,7 @@ pub use config::Config;
 #[doc(inline)]
 pub use error::{Error, InternalErrorKind};
 pub use packet_tunnel::{PacketReceiver, PacketSender, PacketTunnel};
+pub use ts_control::{DnsConfig, DnsRecord, DnsResolver, DnsResolverAddr};
 #[doc(inline)]
 pub use ts_control::{Node as NodeInfo, UserProfile};
 #[doc(inline)]
@@ -385,6 +386,16 @@ impl Device {
             .map_err(ts_runtime::Error::from)?;
 
         Ok(PacketTunnel::new(channels))
+    }
+
+    /// The tailnet's DNS configuration: MagicDNS, split DNS and resolvers. `None` until control
+    /// has sent one.
+    pub async fn dns_config(&self) -> Result<Option<DnsConfig>, Error> {
+        self.runtime
+            .ask(ts_runtime::DnsConfig)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
     }
 
     /// Get our node info.
