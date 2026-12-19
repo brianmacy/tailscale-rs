@@ -22,7 +22,11 @@ use crate::{
 };
 
 pub struct RouteUpdater {
+    /// Where packets for this node's own addresses go: the netstack, or the embedder's packet
+    /// tunnel once it has asked for one.
     default_overlay_transport: OverlayTransportId,
+    /// This node's own routes, as control last sent them.
+    self_routes: Vec<ipnet::IpNet>,
     /// Map of all available DERP regions to the ID of the underlay transport that handles that
     /// region.
     derp_transport_map: DerpTransportMap,
@@ -154,6 +158,7 @@ impl kameo::Actor for RouteUpdater {
 
         Ok(Self {
             default_overlay_transport: default_transport,
+            self_routes: Vec::new(),
             derp_transport_map: Default::default(),
             best_paths: Default::default(),
             prefs: Default::default(),
@@ -248,27 +253,56 @@ impl Message<Arc<ts_control::StateUpdate>> for RouteUpdater {
             return;
         };
 
-        let mut out = ts_bart::Table::default();
-
         tracing::debug!(accepted_routes = ?node.accepted_routes, "populating accepted routes");
 
-        for &accepted_route in &node.accepted_routes {
-            out.insert(
-                accepted_route,
-                InboundRouteAction::ToOverlay(self.default_overlay_transport),
-            );
-        }
+        self.self_routes = node.accepted_routes.clone();
+        self.publish_self_routes().await;
+    }
+}
+
+/// Send the packets for this node's own addresses to another overlay transport from now on.
+#[derive(Debug, Copy, Clone)]
+pub struct SetSelfOverlay(pub OverlayTransportId);
+
+impl Message<SetSelfOverlay> for RouteUpdater {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SetSelfOverlay, _ctx: &mut Context<Self, Self::Reply>) {
+        tracing::debug!(overlay = ?msg.0, "own addresses go to a new overlay transport");
+
+        self.default_overlay_transport = msg.0;
+        self.publish_self_routes().await;
+    }
+}
+
+impl RouteUpdater {
+    async fn publish_self_routes(&self) {
+        let routes = self_routes(&self.self_routes, self.default_overlay_transport);
 
         if let Err(e) = self
             .env
             .publish(SelfRouteUpdate {
-                overlay_in_routes: Arc::new(out),
+                overlay_in_routes: Arc::new(routes),
             })
             .await
         {
             tracing::error!(error = %e, "publishing self route update");
         }
     }
+}
+
+/// The inbound routes for this node's own addresses: all to one overlay transport.
+fn self_routes(
+    routes: &[ipnet::IpNet],
+    overlay: OverlayTransportId,
+) -> ts_bart::Table<InboundRouteAction> {
+    let mut out = ts_bart::Table::default();
+
+    for &route in routes {
+        out.insert(route, InboundRouteAction::ToOverlay(overlay));
+    }
+
+    out
 }
 
 impl Message<BestPaths> for RouteUpdater {
@@ -452,6 +486,28 @@ mod tests {
                 let accepted = tokio::time::timeout(limit, sources.wait_for(accepted_from)).await;
                 assert!(accepted.is_ok(), "{prefs:?}: {far} comes from another peer");
             }
+        }
+    }
+
+    #[test]
+    fn own_addresses_go_to_the_chosen_overlay() {
+        let routes: Vec<ipnet::IpNet> = vec![
+            "100.64.0.1/32".parse().unwrap(),
+            "fd7a:115c:a1e0::1/128".parse().unwrap(),
+        ];
+
+        for overlay in [OverlayTransportId(0), OverlayTransportId(7)] {
+            let table = self_routes(&routes, overlay);
+            for addr in ["100.64.0.1", "fd7a:115c:a1e0::1"] {
+                assert!(
+                    matches!(
+                        table.lookup(addr.parse().unwrap()),
+                        Some(InboundRouteAction::ToOverlay(id)) if *id == overlay
+                    ),
+                    "{addr}"
+                );
+            }
+            assert!(table.lookup("100.64.0.2".parse().unwrap()).is_none());
         }
     }
 }

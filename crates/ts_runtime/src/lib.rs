@@ -36,6 +36,8 @@ mod multiderp;
 mod netmon;
 mod netstack_actor;
 mod outbox;
+#[cfg(test)]
+mod packet_tunnel_test;
 mod packetfilter;
 mod path_discoverer;
 #[cfg(test)]
@@ -74,6 +76,8 @@ pub struct Runtime {
     mappings: Mappings,
     /// The routes this node offers, shared with the [`ControlRunner`].
     advertise_routes: Arc<std::sync::Mutex<Vec<ipnet::IpNet>>>,
+    /// The overlay transport of the embedder's packet tunnel, if it has asked for one.
+    packet_tunnel: Option<ts_transport::OverlayTransportId>,
 }
 
 /// Configuration for starting a [`Runtime`].
@@ -206,6 +210,7 @@ impl kameo::Actor for Runtime {
             env,
             mappings,
             advertise_routes,
+            packet_tunnel: None,
         })
     }
 
@@ -342,5 +347,47 @@ impl kameo::message::Message<SetRoutePrefs> for Runtime {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         self.env.publish(msg.0).await
+    }
+}
+
+/// Create an overlay transport for raw IP packets, and send the packets for this node's own
+/// addresses to it from now on instead of to the netstack. Meant for an embedder with a TUN
+/// device or a platform packet tunnel. A second request replaces the first.
+#[derive(Debug, Copy, Clone)]
+pub struct NewPacketTunnel;
+
+/// The reply to [`NewPacketTunnel`]: the transport's id, where to send packets from the
+/// embedder, and where packets for it arrive.
+pub type PacketTunnelChannels = (
+    ts_transport::OverlayTransportId,
+    ts_dataplane::async_tokio::Tx<ts_dataplane::async_tokio::FromOverlay>,
+    ts_dataplane::async_tokio::Rx<ts_dataplane::async_tokio::ToOverlay>,
+);
+
+impl kameo::message::Message<NewPacketTunnel> for Runtime {
+    type Reply = Result<PacketTunnelChannels, Error>;
+
+    async fn handle(
+        &mut self,
+        _msg: NewPacketTunnel,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        let (id, up, down) = self
+            .env
+            .ask::<DataplaneActor, _>(None, dataplane::NewOverlayTransport, true)
+            .await?;
+        self.env
+            .ask::<route_updater::RouteUpdater, _>(None, route_updater::SetSelfOverlay(id), true)
+            .await?;
+
+        // The tunnel before this one gets nothing more, so its receiver ends.
+        if let Some(id) = self.packet_tunnel.replace(id) {
+            let remove = dataplane::RemoveOverlayTransport { id };
+            self.env
+                .ask::<DataplaneActor, _>(None, remove, true)
+                .await?;
+        }
+
+        Ok((id, up, down))
     }
 }

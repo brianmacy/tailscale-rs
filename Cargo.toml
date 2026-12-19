@@ -219,6 +219,9 @@ ts_runtime.workspace = true
 ts_control.workspace = true
 ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
 ts_keys.workspace = true
+ts_dataplane.workspace = true
+ts_packet.workspace = true
+ts_transport.workspace = true
 
 axum = { version = "0.8", optional = true }
 bytes = { workspace = true, optional = true }
@@ -241,6 +244,7 @@ windows = { version = "0.101", features = ["Win32_Foundation", "Win32_Security",
 [dev-dependencies]
 # Dependencies for examples
 clap = { workspace = true, features = ["derive", "env", "string"] }
+etherparse = "0.19"
 include_dir = "0.7"
 itertools.workspace = true
 jiff.workspace = true

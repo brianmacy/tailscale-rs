@@ -134,6 +134,7 @@ use std::{
 pub use config::Config;
 #[doc(inline)]
 pub use error::{Error, InternalErrorKind};
+pub use packet_tunnel::{PacketReceiver, PacketSender, PacketTunnel};
 #[doc(inline)]
 pub use ts_control::{Node as NodeInfo, UserProfile};
 #[doc(inline)]
@@ -145,6 +146,7 @@ use ts_runtime::{Spawn, control_runner::AuthResponse};
 pub mod axum;
 pub mod config;
 mod error;
+mod packet_tunnel;
 #[cfg(feature = "ssh")]
 pub mod ssh;
 
@@ -361,6 +363,22 @@ impl Device {
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)
+    }
+
+    /// Carry this device's tailnet traffic as raw IP packets, for a TUN device or a platform's
+    /// packet tunnel, instead of through the netstack.
+    ///
+    /// From then on, packets for this device's own tailnet addresses arrive at the returned
+    /// [`PacketReceiver`], and sockets of the netstack ([`Device::udp_bind`] and others) no longer
+    /// receive anything. Calling it again replaces the earlier tunnel.
+    pub async fn packet_tunnel(&self) -> Result<PacketTunnel, Error> {
+        let channels = self
+            .runtime
+            .ask(ts_runtime::NewPacketTunnel)
+            .await
+            .map_err(ts_runtime::Error::from)?;
+
+        Ok(PacketTunnel::new(channels))
     }
 
     /// Get our node info.

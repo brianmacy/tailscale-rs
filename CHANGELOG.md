@@ -57,6 +57,9 @@ Put changes for the upcoming release here!
   node's `0.0.0.0/0` went into one table, and one of them won.
 - Fixed (ts_runtime): if several peers offer the same route, packets go to one, always the same, and
   replies from it are accepted. Before, they could go to one and be accepted only from another.
+- Added (Rust API): `Device::packet_tunnel` carries the device's tailnet traffic as raw IP packets,
+  for a TUN device or a platform's packet tunnel, instead of through the netstack.
+  Its `PacketSender::send` waits while the tailnet's side is full; `send_or_drop` drops the batch.
 - **Breaking** (Rust API): key state files' permissions are restricted to 0600 on unix and a
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error

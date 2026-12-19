@@ -48,7 +48,8 @@ pub struct Config {
     /// and both `0.0.0.0/0` and `::/0` to offer itself as an exit node
     /// (`--advertise-exit-node`). An admin of the tailnet still has to approve them.
     ///
-    /// Only the offer is made here: forwarding the packets is up to the application.
+    /// Only the offer is made here: forwarding the packets is up to the application, which gets
+    /// them from [`Device::packet_tunnel`](crate::Device::packet_tunnel).
     pub advertise_routes: Vec<ipnet::IpNet>,
 
     /// Whether this node should register itself as ephemeral.

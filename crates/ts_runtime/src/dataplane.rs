@@ -50,6 +50,12 @@ impl DataplaneActor {
         self.dataplane.new_overlay_transport().await
     }
 
+    /// Forget an overlay transport, which ends its receiver.
+    #[message]
+    pub async fn remove_overlay_transport(&self, id: OverlayTransportId) {
+        self.dataplane.remove_overlay_transport(id).await
+    }
+
     #[message]
     pub async fn new_underlay_transport(
         &self,

@@ -198,6 +198,11 @@ impl DataPlane {
         (id, self.overlay_up.clone(), rx)
     }
 
+    /// Forget an overlay transport: its receiver ends, and packets routed to it are dropped.
+    pub async fn remove_overlay_transport(&self, id: OverlayTransportId) {
+        self.core_state.lock().await.overlay_transports.remove(&id);
+    }
+
     /// Send packets directly to an underlay transport by id.
     ///
     /// This is typically used to bypass the routing layer in order to directly send e.g. disco
