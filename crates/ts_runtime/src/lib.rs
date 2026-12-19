@@ -36,6 +36,8 @@ mod multiderp;
 mod netmon;
 mod netstack_actor;
 mod outbox;
+#[cfg(test)]
+mod packet_tunnel_test;
 mod packetfilter;
 mod path_discoverer;
 #[cfg(test)]
@@ -74,6 +76,8 @@ pub struct Runtime {
     mappings: Mappings,
     /// The routes this node offers, shared with the [`ControlRunner`].
     advertise_routes: Arc<std::sync::Mutex<Vec<ipnet::IpNet>>>,
+    /// The overlay transport of the embedder's packet tunnel, if it has asked for one.
+    packet_tunnel: Option<ts_transport::OverlayTransportId>,
 }
 
 /// Configuration for starting a [`Runtime`].
@@ -206,6 +210,7 @@ impl kameo::Actor for Runtime {
             env,
             mappings,
             advertise_routes,
+            packet_tunnel: None,
         })
     }
 
@@ -374,6 +379,14 @@ impl kameo::message::Message<NewPacketTunnel> for Runtime {
         self.env
             .ask::<route_updater::RouteUpdater, _>(None, route_updater::SetSelfOverlay(id), true)
             .await?;
+
+        // The tunnel before this one gets nothing more, so its receiver ends.
+        if let Some(id) = self.packet_tunnel.replace(id) {
+            let remove = dataplane::RemoveOverlayTransport { id };
+            self.env
+                .ask::<DataplaneActor, _>(None, remove, true)
+                .await?;
+        }
 
         Ok((id, up, down))
     }
