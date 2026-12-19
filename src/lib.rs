@@ -180,6 +180,10 @@ pub enum AuthState {
     /// if the node's authorization has expired, or if it was registered as ephemeral and has been
     /// offline long enough to be deleted.
     NotAuthorized(url::Url),
+
+    /// The user signed in, and the node now waits for an admin of the tailnet to approve it (Go's
+    /// `NeedsMachineAuth`). The device keeps asking control and registers once approved.
+    NeedsApproval,
 }
 
 impl TryFrom<AuthResponse> for AuthState {
@@ -192,6 +196,7 @@ impl TryFrom<AuthResponse> for AuthState {
             AuthResponse::KeyRejected => Err(Error::AuthKeyRejected),
             AuthResponse::Rejected(message) => Err(Error::RegistrationRejected(message)),
             AuthResponse::NodeKeyExpired => Err(Error::NodeKeyExpired),
+            AuthResponse::ApprovalRequired => Ok(AuthState::NeedsApproval),
         }
     }
 }
@@ -538,6 +543,14 @@ mod tests {
         assert!(matches!(
             AuthState::try_from(AuthResponse::KeyRejected),
             Err(Error::AuthKeyRejected)
+        ));
+    }
+
+    #[test]
+    fn waiting_for_approval_is_a_state_not_an_error() {
+        assert!(matches!(
+            AuthState::try_from(AuthResponse::ApprovalRequired),
+            Ok(AuthState::NeedsApproval)
         ));
     }
 }

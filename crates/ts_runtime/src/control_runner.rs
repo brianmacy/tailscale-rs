@@ -36,6 +36,10 @@ use crate::{
 /// Pause before reconnecting when control was reached but a request failed.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
+/// How often to ask control again while the node waits for an admin to approve it. Go learns of the
+/// approval from the map poll; registering again gets the same answer without a netmap.
+const APPROVAL_POLL: Duration = Duration::from_secs(10);
+
 /// How long to wait for control to answer an update about this node.
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -111,6 +115,8 @@ pub enum AuthResponse {
     Rejected(String),
     /// Control says the node key has expired.
     NodeKeyExpired,
+    /// The user signed in; the node waits for an admin to approve it.
+    ApprovalRequired,
 }
 
 /// The response to [`Logout`].
@@ -129,6 +135,8 @@ enum RegState {
     AuthRequired(url::Url),
     Registered(HttpConn),
     AuthKeyRejected,
+    /// Waiting for an admin to approve the node.
+    AwaitingApproval,
     /// Registration failed for a reason that control gave. Always an [`AuthResponse`] error.
     Failed(AuthResponse),
 }
@@ -229,6 +237,41 @@ struct RegisterResult(Result<HttpConn, RegistrationError>);
 /// The time that control asked to wait is over.
 struct Reconnect;
 
+/// Control knows the node but an admin has not approved it yet.
+struct ApprovalRequired;
+
+/// What the registration task does after a register request.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Tell the runner, and stop registering.
+    Report,
+    /// Interactive auth is needed: tell the runner, then wait on this URL.
+    Followup(url::Url),
+    /// Signed in, waiting for an admin (Go's `NeedsMachineAuth`): tell the runner, then ask again.
+    AwaitApproval,
+    /// Waiting on a sign-in URL failed, as when control drops the URL (`410 Gone`): start over.
+    Afresh,
+    /// Control asked to wait this long (`429`, or `503` with `Retry-After`): then ask the same again.
+    Wait(Duration),
+}
+
+/// Decides what follows a register request. `waited` says it was a followup on a sign-in URL.
+fn next_step<T>(result: &Result<T, RegistrationError>, waited: bool, auth_key: bool) -> Next {
+    match result {
+        Ok(_) => Next::Report,
+        Err(RegistrationError::MachineNotAuthorized(Some(u))) => Next::Followup(u.clone()),
+        // Without an auth key, control says neither yes nor where to sign in only while it waits
+        // for an admin. With one, the key was refused.
+        Err(RegistrationError::MachineNotAuthorized(None)) if !auth_key => Next::AwaitApproval,
+        Err(RegistrationError::MachineNotAuthorized(None))
+        | Err(RegistrationError::Rejected(_))
+        | Err(RegistrationError::NodeKeyExpired) => Next::Report,
+        Err(RegistrationError::RateLimited(wait)) => Next::Wait(*wait),
+        Err(_) if waited => Next::Afresh,
+        Err(_) => Next::Report,
+    }
+}
+
 impl kameo::Actor for ControlRunner {
     type Args = Params;
     type Error = ControlRunnerError;
@@ -263,6 +306,7 @@ impl kameo::Actor for ControlRunner {
                     let mut followup = None;
 
                     loop {
+                        let waited = followup.is_some();
                         let result = ts_control::register(
                             &params.current_config(),
                             &params.config.server_url,
@@ -273,28 +317,51 @@ impl kameo::Actor for ControlRunner {
                         )
                         .await;
 
-                        if let Err(RegistrationError::MachineNotAuthorized(Some(u))) = result {
-                            tracing::warn!(auth_url = %u, "machine not authorized");
-                            followup = Some(u.clone());
+                        let step = next_step(&result, waited, params.auth_key.is_some());
+                        match step {
+                            Next::Report => {}
+                            Next::Followup(u) => {
+                                tracing::warn!(auth_url = %u, "machine not authorized");
+                                followup = Some(u.clone());
 
-                            let Some(aref) = aref.upgrade() else {
-                                // if the control runner is dead, we should die shortly, no reason
-                                // to keep running.
-                                return;
-                            };
+                                let Some(aref) = aref.upgrade() else {
+                                    // if the control runner is dead, we should die shortly, no reason
+                                    // to keep running.
+                                    return;
+                                };
 
-                            if let Err(e) = aref.tell(AuthRequired(u)).await {
-                                tracing::error!(error = %e, "failed to tell control runner required auth");
+                                if let Err(e) = aref.tell(AuthRequired(u)).await {
+                                    tracing::error!(error = %e, "failed to tell control runner required auth");
+                                }
+
+                                continue;
                             }
-
-                            continue;
-                        }
-
-                        // Control asked to wait (`429`, or `503` with `Retry-After`): then ask the
-                        // same again, still waiting on the sign-in URL if there is one.
-                        if let Err(RegistrationError::RateLimited(wait)) = result {
-                            tokio::time::sleep(wait).await;
-                            continue;
+                            Next::AwaitApproval => {
+                                let Some(aref) = aref.upgrade() else {
+                                    return;
+                                };
+                                if let Err(e) = aref.tell(ApprovalRequired).await {
+                                    tracing::error!(error = %e, "failed to tell control runner approval is needed");
+                                }
+                                drop(aref);
+                                followup = None;
+                                tokio::time::sleep(APPROVAL_POLL).await;
+                                continue;
+                            }
+                            // Still waiting on the sign-in URL, if there is one.
+                            Next::Wait(wait) => {
+                                tokio::time::sleep(wait).await;
+                                continue;
+                            }
+                            Next::Afresh => {
+                                tracing::warn!(
+                                    error = ?result.err(),
+                                    "waiting for the sign-in failed; registering again"
+                                );
+                                followup = None;
+                                tokio::time::sleep(RETRY_DELAY).await;
+                                continue;
+                            }
                         }
 
                         let Some(aref) = aref.upgrade() else {
@@ -451,6 +518,7 @@ impl ControlRunner {
                 deleg
             }
             RegState::AuthKeyRejected => ctx.reply(AuthResponse::KeyRejected),
+            RegState::AwaitingApproval => ctx.reply(AuthResponse::ApprovalRequired),
             RegState::Failed(response) => ctx.reply(response.clone()),
         }
     }
@@ -622,6 +690,18 @@ impl Message<AuthRequired> for ControlRunner {
         for req in pending_auth_requests.into_iter() {
             req.send(AuthResponse::InteractiveAuthRequired(auth_url.clone()));
         }
+    }
+}
+
+impl Message<ApprovalRequired> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, _: ApprovalRequired, _ctx: &mut Context<Self, Self::Reply>) {
+        if !matches!(self.state, RegState::AwaitingApproval) {
+            tracing::warn!("this node waits for an admin to approve it");
+        }
+        self.state
+            .update(RegState::AwaitingApproval, AuthResponse::ApprovalRequired);
     }
 }
 
@@ -1155,6 +1235,57 @@ mod tests {
         let last = tokio::time::timeout(Duration::from_secs(10), last).await;
         last.expect("the bus waits").unwrap();
         control.wait_for_endpoint(CHANGES + 1).await;
+    }
+
+    #[test]
+    fn what_follows_a_register_request() {
+        let url: url::Url = "https://login.example/a/1".parse().unwrap();
+        let not_authorized =
+            |u: Option<url::Url>| Err::<(), _>(RegistrationError::MachineNotAuthorized(u));
+        let http = || Err::<(), _>(RegistrationError::NetworkError);
+
+        assert_eq!(next_step(&Ok(()), true, false), Next::Report);
+        assert_eq!(
+            next_step(&not_authorized(Some(url.clone())), false, false),
+            Next::Followup(url)
+        );
+        // Signed in without a key, not yet approved; with a key, the key was refused.
+        assert_eq!(
+            next_step(&not_authorized(None), true, false),
+            Next::AwaitApproval
+        );
+        assert_eq!(next_step(&not_authorized(None), false, true), Next::Report);
+        // A failed wait on a sign-in URL starts over; a failed first request is reported.
+        // Asked to wait, it waits, keeping a sign-in URL it waits on.
+        for waited in [false, true] {
+            assert_eq!(
+                next_step(
+                    &Err::<(), _>(RegistrationError::RateLimited(Duration::from_secs(3))),
+                    waited,
+                    false
+                ),
+                Next::Wait(Duration::from_secs(3))
+            );
+        }
+        assert_eq!(next_step(&http(), true, false), Next::Afresh);
+        assert_eq!(next_step(&http(), false, false), Next::Report);
+        // What control said stands, waiting or not.
+        assert_eq!(
+            next_step(
+                &Err::<(), _>(RegistrationError::NodeKeyExpired),
+                true,
+                false
+            ),
+            Next::Report
+        );
+        assert_eq!(
+            next_step(
+                &Err::<(), _>(RegistrationError::Rejected("no".into())),
+                true,
+                false
+            ),
+            Next::Report
+        );
     }
 
     #[tokio::test]
