@@ -1,7 +1,14 @@
-use alloc::{collections::VecDeque, vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec,
+};
 use core::net::SocketAddr;
 
-use smoltcp::{iface::SocketHandle, socket::tcp, time::Duration};
+use smoltcp::{
+    iface::{SocketHandle, SocketSet},
+    socket::tcp,
+    time::Duration,
+};
 
 use crate::netcore::{
     Netstack,
@@ -23,6 +30,10 @@ const WARN_PENDING_CLOSES: usize = 10000;
 /// How long the remote may be silent in the middle of the handshake of a connection it opens,
 /// before the connection is given up.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many connections may wait in a listener, half-open and not yet accepted together. Each has
+/// buffers, and anyone who may reach the port can open them.
+const MAX_WAITING: usize = 128;
 
 /// Opaque handle to a TCP listener.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -63,6 +74,40 @@ pub struct TcpListenerState {
     ///
     /// [`TcpStream`]: [::ts_netstack_smoltcp_socket::tcp::stream::TcpStream]
     accept_queue: VecDeque<SocketHandle>,
+}
+
+impl TcpListenerState {
+    /// Takes out a connection if more than [`MAX_WAITING`] wait: the oldest half-open one of the
+    /// address that has the most of them, so that one that only starts connections doesn't keep the
+    /// others out. Without a half-open one it is the newest, as the application doesn't keep up.
+    fn take_excess(&mut self, sockets: &SocketSet<'_>) -> Option<SocketHandle> {
+        if self.half_open_queue.len() + self.accept_queue.len() <= MAX_WAITING {
+            return None;
+        }
+
+        // Those that are established by now stay in this queue until the next accept.
+        let half_open = |handle: SocketHandle| {
+            let sock = sockets.get::<tcp::Socket>(handle);
+            let remote = sock.remote_endpoint()?;
+            (sock.state() == tcp::State::SynReceived).then_some(remote.addr)
+        };
+        let mut counts = BTreeMap::new();
+        for addr in self.half_open_queue.iter().filter_map(|&it| half_open(it)) {
+            *counts.entry(addr).or_insert(0) += 1;
+        }
+        let busiest = counts.into_iter().max_by_key(|&(_, count)| count);
+        let oldest = busiest.and_then(|(addr, _)| {
+            let mut queue = self.half_open_queue.iter();
+            queue.position(|&it| half_open(it) == Some(addr))
+        });
+        match oldest {
+            Some(at) => self.half_open_queue.remove(at),
+            None => self
+                .accept_queue
+                .pop_back()
+                .or_else(|| self.half_open_queue.pop_back()),
+        }
+    }
 }
 
 impl Netstack {
@@ -299,6 +344,12 @@ impl Netstack {
                     self.pending_tcp_closes
                         .push(listener.current_socket_handle.into());
                 }
+            }
+
+            if let Some(excess) = listener.take_excess(&self.socket_set) {
+                tracing::debug!(listening_on = %listener.local_endpoint, "too many connections wait, resetting one");
+                self.socket_set.get_mut::<tcp::Socket>(excess).abort();
+                self.pending_tcp_closes.push(excess.into());
             }
 
             // fallthrough: socket has either closed or been established -- create a new listen

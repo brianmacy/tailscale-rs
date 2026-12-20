@@ -10,4 +10,4 @@ pub use derp_latency::{Config, RegionResult, latency_map_key, measure_derp_map};
 pub use home::{HomePicker, can_be_home};
 #[doc(inline)]
 pub use https::measure_https_latency;
-pub use report::{IpVersions, Latencies, Report, report};
+pub use report::{IpVersions, Latencies, Report, Response, report};

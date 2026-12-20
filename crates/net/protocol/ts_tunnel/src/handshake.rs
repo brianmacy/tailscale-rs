@@ -165,7 +165,7 @@ pub(crate) const HANDSHAKE_FAILURE_TIMEOUT: Duration = Duration::from_secs(90);
 /// do this: Go drops its own initiation when it responds, and its response completes ours.
 pub struct Handshake {
     cookie_sender: MACSender,
-    last_seen_timestamp: Option<TAI64N>,
+    pub(crate) last_seen_timestamp: Option<TAI64N>,
     /// We are the initiator, awaiting a response.
     initiated: Option<SentHandshake>,
     /// We are the responder, awaiting an initial transport message to confirm the new session.

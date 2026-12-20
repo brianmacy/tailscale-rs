@@ -1,4 +1,4 @@
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use kameo::{
     actor::{ActorRef, WeakActorRef},
@@ -6,10 +6,7 @@ use kameo::{
 };
 use tokio::{sync::mpsc, time::Instant};
 use tokio_util::task::AbortOnDropHandle;
-use ts_netcheck::{
-    IpVersions, Report,
-    stun::{self, TransactionId},
-};
+use ts_netcheck::{IpVersions, Report, Response, stun};
 
 use crate::{
     dataplane::IncomingStunMsg,
@@ -25,6 +22,9 @@ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("stunner");
 
 /// How often all regions are asked, and not only the nearest ones. As in Go (`fullReportInterval`).
 const ALL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// How many answers may wait for the report. Anybody can send what looks like one.
+const MAX_RESPONSES: usize = 256;
 
 /// The time from one report to the next. As in Go: at random, and always below the 30 seconds after
 /// which many routers forget a connection.
@@ -51,7 +51,7 @@ pub struct Stunner {
 /// A report that is being made. It has a task of its own, so that this actor always takes messages.
 struct Running {
     id: u64,
-    responses: mpsc::UnboundedSender<(TransactionId, SocketAddr)>,
+    responses: mpsc::Sender<Response>,
     task: AbortOnDropHandle<()>,
 }
 
@@ -115,7 +115,7 @@ impl Stunner {
 
         let id = self.next_id;
         self.next_id += 1;
-        let (responses, mut responses_rx) = mpsc::unbounded_channel();
+        let (responses, mut responses_rx) = mpsc::channel(MAX_RESPONSES);
         let env = self.env.clone();
         let actor = slf.downgrade();
         let task = tokio::spawn(async move {
@@ -216,13 +216,16 @@ impl Message<IncomingStunMsg> for Stunner {
 
     async fn handle(&mut self, msg: IncomingStunMsg, _ctx: &mut Context<Self, Self::Reply>) {
         // Anybody can send these, so there is no more than a debug message.
-        let Some(response) = stun::try_decode(&msg.pkt) else {
+        let response = msg.sender.as_udp().zip(stun::try_decode(&msg.pkt));
+        let Some((from, (txn, addr))) = response else {
             tracing::debug!(sender = ?msg.sender, "not a stun response");
             return;
         };
         if let Some(running) = &self.running {
-            // This fails if the report has just been finished.
-            let _finished = running.responses.send(response);
+            // This fails if the report has just been finished, or if too many wait.
+            if let Err(error) = running.responses.try_send(Response { from, txn, addr }) {
+                tracing::debug!(%error, "dropping a stun response");
+            }
         }
     }
 }
@@ -266,6 +269,8 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use std::{
         net::Ipv4Addr,
         sync::{

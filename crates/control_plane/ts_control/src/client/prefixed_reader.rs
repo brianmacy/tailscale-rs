@@ -1,7 +1,7 @@
 use core::task::Context;
 use std::{io, pin::Pin, task::Poll};
 
-use bytes::{BufMut, Bytes};
+use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pin_project_lite::pin_project! {
@@ -34,7 +34,8 @@ impl<T: AsyncRead> AsyncRead for PrefixedReader<T> {
             return slf.inner.poll_read(cx, buf);
         }
 
-        buf.put(slf.prefix);
+        let len = slf.prefix.len().min(buf.remaining());
+        buf.put_slice(&slf.prefix.split_to(len));
         Poll::Ready(Ok(()))
     }
 }
@@ -54,5 +55,27 @@ impl<T: AsyncWrite> AsyncWrite for PrefixedReader<T> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.project().inner.poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncReadExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn small_reads() {
+        let mut reader = PrefixedReader::new(&b"inner"[..], Bytes::from_static(b"prefix"));
+        let mut read = Vec::<u8>::new();
+        let mut buf = [0; 4];
+        loop {
+            let len = reader.read(&mut buf).await.unwrap();
+            if len == 0 {
+                break;
+            }
+            read.extend(&buf[..len]);
+        }
+        assert_eq!(read, b"prefixinner");
     }
 }

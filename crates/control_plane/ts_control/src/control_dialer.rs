@@ -11,7 +11,9 @@ use ts_capabilityversion::CapabilityVersion;
 use ts_http_util::{BytesBody, Http2};
 use url::Url;
 
-use crate::{DialCandidate, DialMode, DialPlan, Error, InternalErrorKind, Operation};
+use crate::{
+    DialCandidate, DialMode, DialPlan, Error, InternalErrorKind, Operation, client::SETUP_TIMEOUT,
+};
 
 /// Manages state for control dial plan and handles selection of successive dial candidates.
 pub struct ControlDialer {
@@ -80,7 +82,11 @@ impl Debug for ControlTcpDialer<'_> {
 impl TcpDialer for ControlTcpDialer<'_> {
     async fn dial(self, host: &str, port: u16) -> tokio::io::Result<TcpStream> {
         match self {
-            ControlTcpDialer::UseDns => TcpStream::connect(format!("{host}:{port}")).await,
+            ControlTcpDialer::UseDns => {
+                TcpStream::connect(format!("{host}:{port}"))
+                    .timeout(SETUP_TIMEOUT)
+                    .await?
+            }
             ControlTcpDialer::Planned {
                 candidate,
                 attempted: used,
@@ -218,8 +224,24 @@ impl ControlDialer {
 ///
 /// Establishes an http1 connection over `stream`, wrapping it in a TLS connection if
 /// `url`'s scheme is `https`. Then upgrades the connection over ts2021 and establishes an
-/// inner http2 connection.
+/// inner http2 connection. Takes 30 s at most, so that a server that accepts the connection and then
+/// says nothing doesn't hold the caller up forever.
 pub async fn complete_connection<Io>(
+    url: &Url,
+    machine_keys: &ts_keys::MachineKeyPair,
+    stream: Io,
+) -> Result<Http2<BytesBody>, Error>
+where
+    Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let connection = complete_connection_inner(url, machine_keys, stream);
+    connection.timeout(SETUP_TIMEOUT).await.unwrap_or_else(|_| {
+        tracing::error!("control did not finish setting up the connection in time");
+        Err(Error::NetworkError(Operation::ConnectToControlServer))
+    })
+}
+
+async fn complete_connection_inner<Io>(
     url: &Url,
     machine_keys: &ts_keys::MachineKeyPair,
     stream: Io,
@@ -263,4 +285,20 @@ where
     tracing::debug!("http2 connection to control established");
 
     Ok(h2_conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_is_given_up() {
+        let url = "https://control.example.com".parse().unwrap();
+        let keys = ts_keys::MachineKeyPair::random();
+        let (near, _far) = tokio::io::duplex(1 << 16);
+        let start = tokio::time::Instant::now();
+        let result = complete_connection(&url, &keys, near).await;
+        assert!(matches!(result, Err(Error::NetworkError(_))));
+        assert_eq!(start.elapsed(), SETUP_TIMEOUT);
+    }
 }

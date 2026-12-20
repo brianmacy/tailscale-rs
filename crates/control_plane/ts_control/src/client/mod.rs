@@ -14,6 +14,7 @@ pub mod rate_limit;
 mod register;
 mod ssh;
 
+pub(crate) use connect::SETUP_TIMEOUT;
 pub use connect::{
     CONTROL_PROTOCOL_VERSION, connect, fetch_control_key, read_challenge_packet, upgrade_ts2021,
 };

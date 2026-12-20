@@ -1,5 +1,5 @@
 use alloc::string::String;
-use core::{fmt, str::FromStr};
+use core::{fmt, str::FromStr, time::Duration};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -14,6 +14,9 @@ use crate::client::prefixed_reader::PrefixedReader;
 const CHALLENGE_MAGIC: [u8; 5] = [0xFF, 0xFF, 0xFF, b'T', b'S'];
 const HANDSHAKE_HEADER_KEY: &str = "X-Tailscale-Handshake";
 const MAX_CHALLENGE_LENGTH: usize = 1024;
+/// How long each part of setting up a connection to control may take: opening it, and all that comes
+/// before the first request.
+pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const UPGRADE_HEADER_VALUE: &str = "tailscale-control-protocol";
 
 lazy_static::lazy_static! {
@@ -157,8 +160,21 @@ impl fmt::Display for ControlPublicKeys {
 ///
 /// Does not make use of use [`ControlDialer`][crate::ControlDialer] and so should not be used for
 /// long-duration connections that may need to reconnect (e.g. listening for netmap changes).
+/// Takes 30 s at most.
 #[tracing::instrument(skip_all, fields(%control_url), err)]
 pub async fn connect(
+    control_url: &Url,
+    machine_keys: &MachineKeyPair,
+) -> Result<Http2<BytesBody>, ConnectionError> {
+    tokio::time::timeout(SETUP_TIMEOUT, connect_inner(control_url, machine_keys))
+        .await
+        .unwrap_or_else(|_| {
+            tracing::error!("control did not finish setting up the connection in time");
+            Err(ConnectionError::NetworkError)
+        })
+}
+
+async fn connect_inner(
     control_url: &Url,
     machine_keys: &MachineKeyPair,
 ) -> Result<Http2<BytesBody>, ConnectionError> {

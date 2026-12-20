@@ -277,6 +277,23 @@ async fn stun_addr(server: &ServerConnInfo, ipv4: bool) -> Option<SocketAddr> {
     }
 }
 
+/// An answer of a STUN server, or what somebody sent as one.
+#[derive(Debug, Clone, Copy)]
+pub struct Response {
+    /// Where it came from.
+    pub from: SocketAddr,
+    /// The transaction that it is for.
+    pub txn: TransactionId,
+    /// Our address, as the server sees it.
+    pub addr: SocketAddr,
+}
+
+/// An address without what a socket adds to it: the form for IPv4 of an IPv6 socket, and the
+/// interface.
+fn plain(addr: SocketAddr) -> (IpAddr, u16) {
+    (addr.ip().to_canonical(), addr.port())
+}
+
 /// What happens next with a probe.
 enum Step {
     /// It is time to send it.
@@ -294,14 +311,15 @@ type Steps<'a> =
 ///
 /// This asks all regions, or only the home region and the nearest ones if there is a `last` report.
 /// It takes 3 seconds at most. The requests leave through `send`, and what comes back has to arrive
-/// in `responses`, which may have others too.
+/// in `responses`, which may have others too: only an answer to one of the requests from where it was
+/// sent to counts.
 pub async fn report<F>(
     map: &DerpMap,
     has: IpVersions,
     last: Option<&Report>,
     home: Option<RegionId>,
     send: impl Fn(BytesMut, SocketAddr) -> F,
-    responses: &mut mpsc::UnboundedReceiver<(TransactionId, SocketAddr)>,
+    responses: &mut mpsc::Receiver<Response>,
 ) -> Report
 where
     F: Future<Output = io::Result<()>> + Send,
@@ -338,7 +356,7 @@ where
                     }
                     Step::Resolved(addr) => {
                         let (txn, request) = stun::new_txn();
-                        sent.insert(txn, (key, Instant::now()));
+                        sent.insert(txn, (key, plain(addr), Instant::now()));
                         steps.push(send(request, addr).map(move |result| {
                             if let Err(error) = result {
                                 tracing::debug!(%addr, %error, "sending a stun request");
@@ -350,14 +368,19 @@ where
                 }
             }
             response = responses.recv() => {
-                let Some((txn, addr)) = response else {
+                let Some(Response { from, txn, addr }) = response else {
                     break;
                 };
-                // Nobody else knows the transaction.
-                let Some((key, at)) = sent.remove(&txn) else {
+                // Nobody else on the way knows the transaction, but another server may.
+                let Some(&(key, server, at)) = sent.get(&txn) else {
                     tracing::debug!("stun response to a request that we don't know");
                     continue;
                 };
+                if plain(from) != server {
+                    tracing::debug!(%from, "stun response from another address than we asked");
+                    continue;
+                }
+                sent.remove(&txn);
                 let regions = report.latency().len();
                 report.answered(key.0, addr, at.elapsed());
                 waiting.remove(&key);
@@ -608,13 +631,13 @@ mod tests {
     async fn run_from(ip: Ipv4Addr, map: &DerpMap, has: IpVersions) -> (Report, SocketAddr) {
         let sock = Arc::new(UdpSocket::bind((ip, 0)).await.unwrap());
         let us = sock.local_addr().unwrap();
-        let (responses_tx, mut responses) = mpsc::unbounded_channel();
+        let (responses_tx, mut responses) = mpsc::channel(16);
         let receive = sock.clone();
         tokio::spawn(async move {
             let mut buf = [0; 1500];
-            while let Ok((len, _)) = receive.recv_from(&mut buf).await {
-                if let Some(response) = stun::try_decode(&buf[..len]) {
-                    let _stopped = responses_tx.send(response);
+            while let Ok((len, from)) = receive.recv_from(&mut buf).await {
+                if let Some((txn, addr)) = stun::try_decode(&buf[..len]) {
+                    let _stopped = responses_tx.send(Response { from, txn, addr }).await;
                 }
             }
         });
@@ -624,6 +647,22 @@ mod tests {
         };
         let report = report(map, has, None, None, send, &mut responses).await;
         (report, us)
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_another_address_does_not_count() {
+        // Both know the transaction, and the wrong one is first.
+        let other = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let wrong: SocketAddr = "192.0.2.66:666".parse().unwrap();
+        let region = serve(move |_, txn, from| {
+            let sent = other.try_send_to(&stun::response(txn, wrong), from);
+            sent.unwrap();
+            vec![stun::response(txn, from)]
+        })
+        .await
+        .0;
+        let (report, us) = run(vec![region]).await;
+        assert_eq!(report.global_addrs().collect::<Vec<_>>(), [us]);
     }
 
     #[tracing_test::traced_test]

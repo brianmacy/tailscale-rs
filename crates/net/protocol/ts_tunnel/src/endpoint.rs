@@ -15,8 +15,8 @@ use crate::{
     macs::MACReceiver,
     messages::{HandshakeHeader, Message, MessageMut, ResponseMut, SessionId},
     queue::Queue,
-    session::Session,
-    time::TAI64NClock,
+    session::{SESSION_LIFETIME, Session},
+    time::{TAI64N, TAI64NClock},
 };
 
 /// If an endpoint hasn't sent any packets to a peer for `KEEPALIVE_TIMEOUT` after receiving a
@@ -47,6 +47,9 @@ const INTRODUCTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most such addresses kept: anyone can send initiations for keys of their own.
 const MAX_INTRODUCTIONS: usize = 256;
 
+/// The most removed peers of which the time of the last handshake is kept.
+const MAX_REMOVED_PEERS: usize = 4096;
+
 /// An address as a peer's, without what differs between where it comes from and the netmap: an
 /// IPv6 link-local address arrives with the interface it came in on.
 fn plain(addr: SocketAddr) -> SocketAddr {
@@ -66,6 +69,8 @@ struct Peer {
     /// Runs since the first data that we have sent after the peer's last packet.
     no_answer: Option<Handle<Event>>,
     handshake_on_next_send: bool,
+    /// When the peer was added. It can only have a session from before that for so long.
+    added: Instant,
     /// When a handshake was last started because the peer sent data for a session we don't know.
     unknown_session_handshake: Option<Instant>,
     /// Since when the peer has been sending such data without a handshake.
@@ -88,6 +93,7 @@ impl From<PeerConfig> for Peer {
             send_another_keepalive: false,
             no_answer: None,
             handshake_on_next_send: false,
+            added: Instant::now(),
             unknown_session_handshake: None,
             unknown_session_since: None,
             answer_at_source: false,
@@ -382,7 +388,8 @@ impl Peer {
 
     /// Start a handshake because the peer sends data for a session that we don't have: we have
     /// restarted, and it doesn't know yet. Not in Go, where the peer only notices after its own
-    /// timeouts, which takes 5 s or more. Only without a session of our own, nor a handshake in
+    /// timeouts, which takes 5 s or more. Only as long as the peer's session from before can last, so
+    /// that who sends from the peer's address can't cause it forever. Only without a session of our own, nor a handshake in
     /// flight, at most once per [`UNKNOWN_SESSION_HANDSHAKE_INTERVAL`], and only once the peer has
     /// sent such data for [`UNKNOWN_SESSION_GRACE`].
     ///
@@ -395,6 +402,10 @@ impl Peer {
         out: &mut RecvResult,
     ) {
         if self.session.is_active(now) || self.handshake.may_complete(now) {
+            return;
+        }
+        if now >= self.added + SESSION_LIFETIME {
+            tracing::trace!("the peer can have no session from before any more, bail");
             return;
         }
         if self
@@ -477,6 +488,9 @@ pub struct Endpoint {
     /// Addresses that proved to have a key, see [`Self::introduce`], with the key and when; at most
     /// [`MAX_INTRODUCTIONS`].
     introductions: HashMap<SocketAddr, (NodePublicKey, Instant)>,
+    /// The times in the last handshakes of removed peers, so that older ones can't be repeated once
+    /// a peer is back; at most [`MAX_REMOVED_PEERS`]. As in WireGuard, a restart forgets them.
+    removed: HashMap<NodePublicKey, TAI64N>,
 }
 
 pub struct EndpointState {
@@ -554,6 +568,7 @@ impl Endpoint {
             peers: HashMap::new(),
             peer_addresses: HashMap::new(),
             introductions: HashMap::new(),
+            removed: HashMap::new(),
         }
     }
 
@@ -581,35 +596,47 @@ impl Endpoint {
             Some(_) => {
                 // A new key is a different remote: nothing negotiated with the old key may survive
                 // (MAC keys, sessions, cookies, timers, queued packets), so start from scratch.
-                let old = self.peers.remove(&cfg.id).map(|mut old| {
-                    old.shutdown();
-                    self.state.ids.remove_peer(&old.config.key);
-                    old.config
-                });
-                self.state.ids.add_peer(cfg.id, &cfg.key);
-                self.peers.insert(cfg.id, Peer::from(cfg));
+                let old = self.take_peer(cfg.id);
+                self.add_peer(cfg);
                 old
             }
             None => {
-                self.state.ids.add_peer(cfg.id, &cfg.key);
-                self.peers.insert(cfg.id, Peer::from(cfg));
+                self.add_peer(cfg);
                 None
             }
         }
+    }
+
+    fn add_peer(&mut self, cfg: PeerConfig) {
+        self.state.ids.add_peer(cfg.id, &cfg.key);
+        let (id, last_seen) = (cfg.id, self.removed.remove(&cfg.key));
+        let mut peer = Peer::from(cfg);
+        peer.handshake.last_seen_timestamp = last_seen;
+        self.peers.insert(id, peer);
+    }
+
+    fn take_peer(&mut self, id: PeerId) -> Option<PeerConfig> {
+        let mut peer = self.peers.remove(&id)?;
+        peer.shutdown();
+        let key = peer.config.key;
+        self.state.ids.remove_peer(&key);
+        if let Some(last_seen) = peer.handshake.last_seen_timestamp {
+            if self.removed.len() >= MAX_REMOVED_PEERS {
+                let oldest = self.removed.iter().min_by_key(|(_, at)| **at);
+                if let Some((&oldest, _)) = oldest {
+                    self.removed.remove(&oldest);
+                }
+            }
+            self.removed.insert(key, last_seen);
+        }
+        Some(peer.config)
     }
 
     /// Remove the given peer.
     ///
     /// Returns whether the peer in question existed.
     pub fn remove_peer(&mut self, peer: PeerId) -> bool {
-        match self.peers.remove(&peer) {
-            None => false,
-            Some(mut peer) => {
-                peer.shutdown();
-                self.state.ids.remove_peer(&peer.config.key);
-                true
-            }
-        }
+        self.take_peer(peer).is_some()
     }
 
     /// Set the UDP addresses that peers send from, as the netmap and the paths found to them tell.
@@ -950,7 +977,6 @@ mod tests {
         handshake::{HANDSHAKE_FAILURE_TIMEOUT, HANDSHAKE_RETRY_TIMEOUT},
         load::MAX_WAITING_HANDSHAKES,
         messages::{HybridInitiation, HybridResponse, TransportDataHeader},
-        session::SESSION_LIFETIME,
     };
 
     /// Matches different shapes of packets.
@@ -1561,6 +1587,48 @@ mod tests {
         for at in 18..40 {
             assert_eq!(handshakes(&mut p, at), 0, "at {at} s");
         }
+    }
+
+    /// Once the peer can have no session from before any more, whoever sends from its address gets
+    /// no handshake out of it.
+    #[test]
+    fn data_for_unknown_sessions_starts_no_handshake_later() {
+        let t = TestClock::new();
+        let mut p = connected_then_b_restarts(&t);
+        let from = Source::Derp(p.a.state.my_key.public);
+        let later = SESSION_LIFETIME.as_secs() + 1;
+        for at in later..later + 20 {
+            let acts = p.b.recv(t.at(at), from, [data_for(1)]);
+            assert!(acts.to_peers.is_empty());
+            assert_no_packets(&acts.to_source);
+        }
+    }
+
+    /// Removing a peer and adding it again doesn't let anyone repeat its old handshakes.
+    #[test]
+    fn a_handshake_is_not_repeated_for_a_peer_that_is_back() {
+        let t = TestClock::new();
+        let mut p = EndpointPair::new();
+        p.send_from_a(t.at(0), [packet(1)]);
+        let initiation = p.a_to_b.clone();
+        p.recv_at_b(t.at(0));
+        assert_eq!(p.b_to_a.len(), 1);
+        p.drop_b_to_a();
+
+        let PeerConfig { id, key, psk, .. } = p.b.peers[&PeerId(1)].config;
+        assert!(p.b.remove_peer(id));
+        // With another id too.
+        p.b.upsert_peer(PeerConfig::new(PeerId(2), key, psk));
+        let acts = p.b.recv(t.at(1), Source::Other, initiation);
+        assert!(acts.to_peers.is_empty());
+        assert_no_packets(&acts.to_source);
+
+        // A new one is answered.
+        p.a_to_b.clear();
+        p.event_a(t.at(10));
+        let acts =
+            p.b.recv(t.at(10), Source::Other, std::mem::take(&mut p.a_to_b));
+        assert_eq!(acts.to_peers[&PeerId(2)].len(), 1);
     }
 
     /// A restarted node hears from a peer before the netmap has its key: the peer's handshake is

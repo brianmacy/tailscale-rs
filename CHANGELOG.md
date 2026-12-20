@@ -25,6 +25,14 @@ Put changes for the upcoming release here!
   that are gone are forgotten.
 - Changed (Rust API): `load_key_file` refuses a file of another user on Unix, as it does on Windows, and a path without
   a file name is an error. A saved key file also survives a crash right after.
+- Fixed (ts_netstack_smoltcp): at most 128 connections wait in a TCP listener. Beyond that, the address with the most
+  unfinished ones loses its oldest.
+- Fixed (ts_netcheck, ts_runtime): an answer to a STUN request counts only from the server that was asked, and at most
+  256 wait.
+- Fixed (ts_tunnel): old handshakes of a peer can't be repeated after it was removed and added again. Data for a session
+  that the node doesn't have starts a handshake only in the first 3 minutes after the peer was added.
+- Fixed (ts_control): setting up a connection to control gives up after 30 s, and no longer panics if the first bytes
+  are read in small pieces.
 - Fixed (ts_http_util): a request to control that takes long to be answered no longer holds up the others.
 - Added (Rust API): `Device::network_report` says what the node knows about its network: whether UDP works, its
   outside addresses, port mappings and the latency to the DERP regions.

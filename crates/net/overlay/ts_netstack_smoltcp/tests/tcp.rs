@@ -3,7 +3,11 @@
 use core::{net::SocketAddr, time::Duration};
 
 use futures_util::FutureExt;
-use smoltcp::{phy::Medium, time::Instant};
+use smoltcp::{
+    phy::{ChecksumCapabilities, Medium},
+    time::Instant,
+    wire::{IpProtocol, Ipv4Address, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr},
+};
 use ts_netstack_smoltcp::{
     Netstack, WakingPipe, WakingPipeDev,
     netcore::{self, Channel, HasChannel, NetstackControl, Pipe, PipeDev},
@@ -200,4 +204,78 @@ fn a_stream_dropped_on_a_dead_path_ends() {
     client.sent(far, 11, 120);
     assert_eq!(client.sent(far, 131, 600), 0);
     assert_eq!(client.stack.poll_delay(Instant::from_secs(731)), None);
+}
+
+/// A packet that asks to open a connection.
+fn syn(from: (Ipv4Address, u16), to: (Ipv4Address, u16)) -> Vec<u8> {
+    let tcp = TcpRepr {
+        src_port: from.1,
+        dst_port: to.1,
+        control: TcpControl::Syn,
+        seq_number: Default::default(),
+        ack_number: None,
+        window_len: 1024,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None; 3],
+        timestamp: None,
+        payload: &[],
+    };
+    let ip = Ipv4Repr {
+        src_addr: from.0,
+        dst_addr: to.0,
+        next_header: IpProtocol::Tcp,
+        payload_len: tcp.buffer_len(),
+        hop_limit: 64,
+    };
+    let checksums = ChecksumCapabilities::default();
+    let mut bytes = vec![0; ip.buffer_len() + tcp.buffer_len()];
+    ip.emit(&mut Ipv4Packet::new_unchecked(&mut bytes), &checksums);
+    tcp.emit(
+        &mut TcpPacket::new_unchecked(&mut bytes[ip.buffer_len()..]),
+        &from.0.into(),
+        &to.0.into(),
+        &checksums,
+    );
+    bytes
+}
+
+/// A peer that starts connections and never finishes them neither fills the memory nor keeps the
+/// others out, not even one whose handshake was in progress before.
+#[test]
+fn half_open_connections_are_limited() {
+    const FLOOD: u16 = 1000;
+    let client_ep: SocketAddr = "100.64.0.2:32768".parse().unwrap();
+    let server_ep: SocketAddr = "100.64.0.1:80".parse().unwrap();
+    let (near, far) = Pipe::unbounded();
+    let mut client = Polled::new(client_ep, near);
+    let mut server = Polled::new(server_ep, far);
+    let listener = server.listen(server_ep);
+    let mut accept = Box::pin(listener.accept());
+    assert!((&mut accept).now_or_never().is_none());
+
+    let channel = client.stack.command_channel();
+    let mut connect = Box::pin(channel.tcp_connect(client_ep, server_ep));
+    assert!((&mut connect).now_or_never().is_none());
+    client.poll(0);
+    server.poll(0);
+
+    let flooder = Ipv4Address::new(100, 64, 0, 9);
+    for port in 1..=FLOOD {
+        let packet = syn((flooder, port), (Ipv4Address::new(100, 64, 0, 1), 80));
+        client.dev.pipe.tx.send(packet.into()).unwrap();
+        server.poll(0);
+    }
+
+    for _ in 0..4 {
+        client.poll(0);
+        server.poll(0);
+    }
+    let stream = accept.now_or_never().expect("it is connected").unwrap();
+    assert_eq!(stream.remote_addr(), client_ep);
+
+    // What is still half-open asks again.
+    let repeated = server.sent(&client.dev.pipe, 1, 1);
+    assert!((1..=128).contains(&repeated), "{repeated}");
 }
