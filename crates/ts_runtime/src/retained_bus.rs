@@ -579,6 +579,7 @@ mod test {
                 derp: None,
                 dns_config: None,
                 ssh_policy: None,
+                tailnet_lock: None,
                 node: None,
                 peer_update: None,
                 ping: None,

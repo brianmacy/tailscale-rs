@@ -9,6 +9,10 @@ Put changes for the upcoming release here!
 - Added (Rust API): `Device::ssh_policy` gives the tailnet's rules for incoming SSH connections, and
   `Device::ssh_action` asks control to decide about one, for check mode. An application can apply them in its own
   SSH server.
+- Added (Rust API): `Device::tailnet_lock` says whether the tailnet uses Tailnet Lock, whose signatures the node still
+  does not check.
+- Fixed (ts_runtime): an exit node or subnet router can no longer send packets with the address of a peer whose key has
+  expired.
 - Fixed (ts_http_util): a request to control that takes long to be answered no longer holds up the others.
 - Added (Rust API): `Device::network_report` says what the node knows about its network: whether UDP works, its
   outside addresses, port mappings and the latency to the DERP regions.

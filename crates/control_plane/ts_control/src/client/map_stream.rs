@@ -126,6 +126,9 @@ pub struct StateUpdate {
     pub dns_config: Option<crate::DnsConfig>,
     /// New rules for incoming SSH connections. `None` means they have not changed.
     pub ssh_policy: Option<ts_control_serde::SshPolicy>,
+
+    /// Whether the tailnet uses Tailnet Lock. `None` if that has not changed.
+    pub tailnet_lock: Option<bool>,
 }
 
 /// The largest map response that we accept. As in Go (`maxCompressedMapResponseSize`).
@@ -264,6 +267,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                 }),
                 dns_config: map_response.dns_config.as_ref().map(Into::into),
                 ssh_policy: map_response.ssh_policy,
+                tailnet_lock: map_response.tka_info.as_ref().map(|info| !info.disabled),
             },
             reader,
         ))
@@ -498,5 +502,16 @@ mod test {
         let rules = |i: usize| updates[i].ssh_policy.as_ref().map(|p| p.rules.len());
         // The last one takes all rules away.
         assert_eq!([rules(0), rules(1), rules(2)], [Some(1), None, Some(0)]);
+    }
+
+    #[tokio::test]
+    async fn tailnet_lock_only_when_sent() {
+        let mut input = frame(r#"{"TKAInfo": {"Head": "EXAMPLE"}}"#);
+        input.extend(frame("{}"));
+        input.extend(frame(r#"{"TKAInfo": {"Disabled": true}}"#));
+
+        let updates: Vec<StateUpdate> = map_stream(input.as_slice()).collect().await;
+        let locked: Vec<_> = updates.iter().map(|u| u.tailnet_lock).collect();
+        assert_eq!(locked, [Some(true), None, Some(false)]);
     }
 }

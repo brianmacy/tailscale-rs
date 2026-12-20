@@ -425,6 +425,18 @@ impl Device {
             .map_err(Into::into)
     }
 
+    /// Whether the tailnet uses Tailnet Lock. `None` until control has sent a first map.
+    ///
+    /// This node does not check the signatures that Tailnet Lock requires of peers, so a tailnet that relies on them
+    /// is not protected here. An application should then stop.
+    pub async fn tailnet_lock(&self) -> Result<Option<bool>, Error> {
+        self.runtime
+            .ask(ts_runtime::control_runner::TailnetLock)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
     /// Ask control for the next action of an SSH connection, at an [`SshAction::hold_and_delegate`] with its
     /// variables filled in. Control answers once the user has signed in again, which may take minutes. Go
     /// asks again when this fails.

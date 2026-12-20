@@ -76,6 +76,13 @@ impl SourceFilterUpdater {
         for (route, id) in routes_in_use(peers.iter(), &self.prefs) {
             src_filter.insert(route, id);
         }
+        // Their addresses stay theirs. Left out, they would belong to an exit node or a subnet router whose route
+        // has them, which could then pass for the peer.
+        for (id, node) in peers.iter().filter(|(_, node)| node.expired) {
+            let address = &node.tailnet_address;
+            src_filter.insert(address.ipv4.into(), *id);
+            src_filter.insert(address.ipv6.into(), *id);
+        }
         src_filter
     }
 
@@ -91,5 +98,41 @@ impl SourceFilterUpdater {
         {
             tracing::error!(error = %e, "publishing source filter state");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ts_keys::NodeState;
+
+    use super::*;
+    use crate::test_util;
+
+    /// An exit node may send from anywhere but from another peer's address, also of one that has expired.
+    #[tokio::test]
+    async fn an_expired_peer_keeps_its_address() {
+        let env = Env::new(NodeState::generate());
+        let mut exit_node = test_util::node(1);
+        exit_node.accepted_routes.push("0.0.0.0/0".parse().unwrap());
+        exit_node.accepted_routes.push("::/0".parse().unwrap());
+        let mut expired = test_util::node(2);
+        expired.expired = true;
+        let prefs = ts_control::RoutePrefs {
+            exit_node: Some(exit_node.stable_id.clone()),
+            ..Default::default()
+        };
+        let mut txn = env
+            .kv_store()
+            .begin_transaction(crate::peer_tracker::KV_OWNER);
+        txn.Peers.insert(PeerId(1), exit_node);
+        txn.Peers.insert(PeerId(2), expired.clone());
+        txn.commit().unwrap();
+
+        let filter = SourceFilterUpdater { prefs, env }.build();
+        let owner = |ip: std::net::IpAddr| filter.lookup(ip).copied();
+        assert_eq!(owner("192.0.2.1".parse().unwrap()), Some(PeerId(1)));
+        let address = &expired.tailnet_address;
+        assert_eq!(owner(address.ipv4.addr().into()), Some(PeerId(2)));
+        assert_eq!(owner(address.ipv6.addr().into()), Some(PeerId(2)));
     }
 }

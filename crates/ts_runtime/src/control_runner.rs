@@ -71,11 +71,27 @@ struct Kept {
     dns_config: Option<ts_control::DnsConfig>,
     /// The last rules for SSH connections that control sent, likewise.
     ssh_policy: Option<ts_control::SshPolicy>,
+    /// Whether the tailnet uses Tailnet Lock, once control has sent a map.
+    tailnet_lock: Option<bool>,
     pending_node_requests: Vec<PendingNodeRequest>,
     /// What we have told others last, see [`ControlConnected`].
     connected: Option<bool>,
     /// The delays between connections that don't bring an update.
     backoff: Backoff,
+}
+
+impl Kept {
+    /// A first map that says nothing means that Tailnet Lock is off. After a reconnect one that was on stays on, to
+    /// be safe.
+    fn note_tailnet_lock(&mut self, sent: Option<bool>) {
+        let locked = sent.or(self.tailnet_lock).unwrap_or(false);
+        if locked && self.tailnet_lock != Some(true) {
+            tracing::warn!(
+                "the tailnet uses Tailnet Lock, whose signatures this node does not check"
+            );
+        }
+        self.tailnet_lock = Some(locked);
+    }
 }
 
 /// The number of a stream of updates. It tells whether the end of a stream that is reported is that of
@@ -541,6 +557,12 @@ impl ControlRunner {
         self.params.kept().ssh_policy.clone()
     }
 
+    /// Whether the tailnet uses Tailnet Lock, if control has sent a map yet.
+    #[message]
+    pub fn tailnet_lock(&mut self) -> Option<bool> {
+        self.params.kept().tailnet_lock
+    }
+
     /// The connection with control and its URL, while the node is registered. For requests that may take
     /// minutes, which must not hold up this actor.
     #[message]
@@ -921,6 +943,8 @@ impl Message<UpdateMessage> for ControlRunner {
             self.params.kept().ssh_policy = Some(ssh_policy.clone());
         }
 
+        self.params.kept().note_tailnet_lock(msg.tailnet_lock);
+
         if let Some(node) = msg.node.as_ref() {
             self.params.kept().self_node = Some(node.clone());
         }
@@ -1292,6 +1316,31 @@ mod tests {
         // The first request of the new connection or an update after it has the port.
         let port = env.ask::<ControlRunner, _>(None, AdvertisedPeerApi, true);
         assert_eq!(port.await.unwrap(), Some(4242));
+    }
+
+    /// Whether the tailnet is locked stays known until control says otherwise.
+    #[tokio::test]
+    async fn tailnet_lock_is_told() {
+        let (_node, env, control) = start().await;
+        let locked = async || {
+            let locked = env.ask::<ControlRunner, _>(None, TailnetLock, true);
+            locked.await.unwrap()
+        };
+        let becomes = async |expected| {
+            let waited = tokio::time::timeout(Duration::from_secs(10), async {
+                while locked().await != expected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            waited.await.expect("control's word did not arrive");
+        };
+        control.send(&serde_json::json!({}));
+        becomes(Some(false)).await;
+        control.send(&serde_json::json!({"TKAInfo": {"Head": "EXAMPLE"}}));
+        becomes(Some(true)).await;
+        control.send(&serde_json::json!({}));
+        control.send(&serde_json::json!({"TKAInfo": {"Disabled": true}}));
+        becomes(Some(false)).await;
     }
 
     /// The rules for SSH stay until control sends others, also when the node reconnects. Control may take
