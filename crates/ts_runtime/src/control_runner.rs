@@ -437,11 +437,10 @@ impl ControlRunner {
                 let why = "there is no connection to the control server";
                 return LoggedOut::Failed(why.to_owned());
             }
-            RegState::AwaitingApproval => {
-                let why = "an admin has not approved this device yet";
-                return LoggedOut::Failed(why.to_owned());
-            }
-            RegState::AuthRequired(_) | RegState::AuthKeyRejected | RegState::Failed(_) => {
+            RegState::AuthRequired(_)
+            | RegState::AwaitingApproval
+            | RegState::AuthKeyRejected
+            | RegState::Failed(_) => {
                 tracing::info!("not registered, so there is no key to expire");
                 return LoggedOut::Yes;
             }

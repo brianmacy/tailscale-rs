@@ -490,7 +490,8 @@ impl Device {
     /// ([`PersistState::renew_node_key`](keys::PersistState::renew_node_key)) and a sign-in; this
     /// device stays as it is, so it is usually shut down next.
     ///
-    /// A device that has not registered has nothing to expire, and succeeds.
+    /// A device whose key control has not accepted, such as one that waits for a sign-in or an admin's
+    /// approval, has nothing to expire, and succeeds. While control can't be reached, this fails.
     pub async fn logout(&self) -> Result<(), Error> {
         let logged_out = self
             .runtime
