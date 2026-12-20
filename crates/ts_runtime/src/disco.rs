@@ -50,7 +50,8 @@ impl kameo::Actor for Disco {
 pub struct SendDisco {
     pub buf: Bytes,
     pub ep: DynEndpoint,
-    /// Whether an answer is due, as to a ping.
+    /// Whether an answer is due from an address where a peer is known to be, as to a ping. The direct
+    /// transport takes silence after such a message for a sign that the system blocks the address.
     pub asks: bool,
 }
 

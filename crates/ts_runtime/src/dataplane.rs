@@ -161,7 +161,9 @@ impl DataplaneActor {
         let ping = SendDisco {
             ep: ep.clone(),
             buf,
-            asks: true,
+            // It asks, but not at an address where a peer is known to be: whoever has seen a ping can
+            // choose it. And one that has just sent to us is not blocked.
+            asks: false,
         };
         self.env.publish_noretain(ping).await.unwrap();
     }
@@ -789,6 +791,43 @@ mod tests {
             to.push(endpoint);
         }
         to
+    }
+
+    /// The ping that checks an address goes to wherever a message came from, which anyone can choose
+    /// who has seen one. The direct transport must not take silence there for a blocked peer.
+    #[tokio::test]
+    async fn the_ping_that_checks_an_address_does_not_count_as_one_to_a_peer() {
+        let env = Env::new(NodeState::generate());
+        let dataplane = DataplaneActor::spawn(env.clone());
+        let (id, _sent, tx) = dataplane.ask(NewUnderlayTransport).await.unwrap();
+
+        let peer = DiscoKeyPair::random();
+        let mut node = crate::test_util::node(1);
+        node.disco_key = Some(peer.public);
+        node.capability_version = CapabilityVersion::V152;
+        let mut txn = env
+            .kv_store()
+            .begin_transaction(crate::peer_tracker::KV_OWNER);
+        txn.Peers.insert(PeerId(1), node);
+        txn.commit().unwrap();
+        let mut change = PeerState::default();
+        change.upserts.insert(PeerId(1));
+        dataplane.ask(Arc::new(change)).await.unwrap();
+
+        let (pinged_tx, mut pinged) = tokio::sync::mpsc::unbounded_channel();
+        let recorder = Pinged::spawn(Pinged(pinged_tx));
+        env.subscribe::<SendDisco>(&recorder).await.unwrap();
+        let from = DynEndpoint::udp("[fe80::1%2]:41641".parse().unwrap());
+        let us = &env.keys.disco_keys.public;
+        let ping = Disco::mk_pkt::<Ping>(Ping::size_with_padding(0), &peer, us, |_| ());
+        tx.send((id, from.clone(), vec![PacketMut::from(&ping[..])]))
+            .await
+            .unwrap();
+
+        let check = tokio::time::timeout(Duration::from_secs(1), pinged.recv());
+        let check = check.await.unwrap().unwrap();
+        assert_eq!(check.ep, from);
+        assert!(!check.asks);
     }
 
     /// A peer in the same LAN may send from an address that the netmap doesn't have, such as its
