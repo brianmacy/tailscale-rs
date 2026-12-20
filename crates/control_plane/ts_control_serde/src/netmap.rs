@@ -414,11 +414,11 @@ pub struct MapResponse<'a> {
     // prior display messages before processing the other map entries.
     //DisplayMessages map[DisplayMessageID]*DisplayMessage `json:",omitempty"`
 
-    // SSHPolicy, if non-nil, updates the SSH policy for how incoming
-    // SSH connections should be handled.
-    //SSHPolicy *SSHPolicy `json:",omitempty"`
-
     // --------------------------------------------------------------------------------------------
+    /// If populated, the new rules for incoming SSH connections.
+    #[serde(rename = "SSHPolicy")]
+    pub ssh_policy: Option<crate::SshPolicy>,
+
     /// The current timestamp according to the control server; otherwise, `None`.
     pub control_time: Option<Timestamp>,
 

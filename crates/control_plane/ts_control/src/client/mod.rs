@@ -12,6 +12,7 @@ mod ping;
 mod prefixed_reader;
 pub mod rate_limit;
 mod register;
+mod ssh;
 
 pub use connect::{
     CONTROL_PROTOCOL_VERSION, connect, fetch_control_key, read_challenge_packet, upgrade_ts2021,
@@ -21,6 +22,7 @@ pub use map_stream::{
 };
 pub use ping::handle_ping;
 pub use register::{RegistrationError, logout, register};
+pub use ssh::{SshActionError, ssh_action};
 
 /// Type of the underlying http2 connection to the control server.
 pub type HttpConn = Http2<BytesBody>;

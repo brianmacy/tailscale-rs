@@ -53,6 +53,10 @@ pub enum Error {
     #[error("signing out failed: {0}")]
     Logout(String),
 
+    /// Control gave no answer about an SSH connection. The message says why; asking again may help.
+    #[error("asking control about an SSH connection failed: {0}")]
+    SshAction(String),
+
     /// An error occurred which can not be anticipated or handled by a library user.
     ///
     /// This is likely due to a bug in our code or a rare and unexpected error.

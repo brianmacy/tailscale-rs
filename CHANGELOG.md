@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (Rust API): `Device::ssh_policy` gives the tailnet's rules for incoming SSH connections, and
+  `Device::ssh_action` asks control to decide about one, for check mode. An application can apply them in its own
+  SSH server.
+- Fixed (ts_http_util): a request to control that takes long to be answered no longer holds up the others.
 - Added (Rust API): `Device::network_report` says what the node knows about its network: whether UDP works, its
   outside addresses, port mappings and the latency to the DERP regions.
 - Changed (ts_noise): the keys that a handshake derives, and the ML-KEM shared secret, are wiped from memory after use.

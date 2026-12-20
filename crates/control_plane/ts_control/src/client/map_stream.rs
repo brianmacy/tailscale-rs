@@ -124,6 +124,8 @@ pub struct StateUpdate {
     pub exit_node_filtered_set: Option<Vec<String>>,
     /// New DNS configuration. `None` means it has not changed.
     pub dns_config: Option<crate::DnsConfig>,
+    /// New rules for incoming SSH connections. `None` means they have not changed.
+    pub ssh_policy: Option<ts_control_serde::SshPolicy>,
 }
 
 /// The largest map response that we accept. As in Go (`maxCompressedMapResponseSize`).
@@ -261,6 +263,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                         .collect()
                 }),
                 dns_config: map_response.dns_config.as_ref().map(Into::into),
+                ssh_policy: map_response.ssh_policy,
             },
             reader,
         ))
@@ -483,5 +486,17 @@ mod test {
         assert_eq!(dns.search_domains, ["example.ts.net"]);
         // A map response without DNSConfig leaves the last one as it was.
         assert!(updates[1].dns_config.is_none());
+    }
+
+    #[tokio::test]
+    async fn ssh_policy_only_when_sent() {
+        let mut input = frame(r#"{"SSHPolicy": {"rules": [{"action": {"accept": true}}]}}"#);
+        input.extend(frame("{}"));
+        input.extend(frame(r#"{"SSHPolicy": {"rules": null}}"#));
+
+        let updates: Vec<StateUpdate> = map_stream(input.as_slice()).collect().await;
+        let rules = |i: usize| updates[i].ssh_policy.as_ref().map(|p| p.rules.len());
+        // The last one takes all rules away.
+        assert_eq!([rules(0), rules(1), rules(2)], [Some(1), None, Some(0)]);
     }
 }

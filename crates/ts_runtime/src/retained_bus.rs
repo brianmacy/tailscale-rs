@@ -578,6 +578,7 @@ mod test {
             Arc::new(StateUpdate {
                 derp: None,
                 dns_config: None,
+                ssh_policy: None,
                 node: None,
                 peer_update: None,
                 ping: None,

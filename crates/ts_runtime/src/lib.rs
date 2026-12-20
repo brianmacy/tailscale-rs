@@ -286,6 +286,8 @@ forward!(
     control_runner::SelfNode,
     control_runner::AuthUrl,
     control_runner::DnsConfig,
+    control_runner::SshPolicy,
+    control_runner::ControlConnection,
     control_runner::Logout,
 );
 forward!(packetfilter::PacketfilterUpdater, packetfilter::AllowsTcp);

@@ -293,6 +293,14 @@ async fn http2_request(
     req: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
     let (parts, body) = req.into_parts();
+    if let Some(who) = parts.uri.path().strip_prefix("/machine/ssh/action/") {
+        // As if the user first had to sign in again.
+        let mut answer = state.answer.subscribe();
+        answer.wait_for(|&answer| answer).await.unwrap();
+        let query = parts.uri.query().unwrap_or_default();
+        let action = json!({"accept": true, "message": format!("{who}?{query}")});
+        return Ok(response(StatusCode::OK, action.to_string()));
+    }
     let Ok(body) = body.collect().await else {
         return Ok(response(StatusCode::BAD_REQUEST, String::new()));
     };

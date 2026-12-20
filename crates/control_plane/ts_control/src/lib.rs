@@ -23,7 +23,8 @@ mod node;
 use std::fmt;
 
 pub use client::{
-    FilterUpdate, PeerUpdate, RegistrationError, StateUpdate, connect, logout, register,
+    FilterUpdate, PeerUpdate, RegistrationError, SshActionError, StateUpdate, connect, logout,
+    register, ssh_action,
 };
 #[doc(inline)]
 pub use config::{Config, DEFAULT_CONTROL_SERVER};
@@ -36,7 +37,10 @@ pub use node::{
     Id as NodeId, Node, NodeLastSeen, NodeStatus, NodeUpdate, RoutePrefs, StableId as StableNodeId,
     TailnetAddress, UserId, UserProfile,
 };
-pub use ts_control_serde::{Endpoint, EndpointType, MapRequest, NetInfo, Service, ServiceProto};
+pub use ts_control_serde::{
+    Endpoint, EndpointType, MapRequest, NetInfo, Service, ServiceProto, SshAction, SshPolicy,
+    SshPrincipal, SshRule,
+};
 
 /// An error which occurred while connecting to the control server or control plane.
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]

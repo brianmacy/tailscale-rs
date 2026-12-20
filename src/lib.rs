@@ -142,6 +142,7 @@ pub use ts_control::{Node as NodeInfo, UserId, UserProfile};
 pub use ts_control::{NodeLastSeen, NodeStatus};
 #[doc(inline)]
 pub use ts_control::{RoutePrefs, StableNodeId};
+pub use ts_control::{SshAction, SshPolicy, SshPrincipal, SshRule};
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 /// Whether the classical WireGuard handshake was left out, as it is unless the `classical-fallback`
 /// feature is on: then only peers with hybrid post-quantum handshakes can connect. An embedder that must
@@ -411,6 +412,36 @@ impl Device {
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)
+    }
+
+    /// The tailnet's rules for incoming SSH connections (the `ssh` section of its policy). `None` until control
+    /// has sent them, which it does for a node that announces SSH host keys
+    /// ([`Config::ssh_host_keys`](config::Config::ssh_host_keys)). An SSH server has to apply them itself.
+    pub async fn ssh_policy(&self) -> Result<Option<SshPolicy>, Error> {
+        self.runtime
+            .ask(ts_runtime::control_runner::SshPolicy)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// Ask control for the next action of an SSH connection, at an [`SshAction::hold_and_delegate`] with its
+    /// variables filled in. Control answers once the user has signed in again, which may take minutes. Go
+    /// asks again when this fails.
+    pub async fn ssh_action(&self, url: &url::Url) -> Result<SshAction, Error> {
+        let connection = self
+            .runtime
+            .ask(ts_runtime::control_runner::ControlConnection)
+            .await
+            .map_err(ts_runtime::Error::from)?;
+        let Some((conn, control_url)) = connection else {
+            return Err(Error::SshAction(
+                "there is no connection to the control server".to_owned(),
+            ));
+        };
+        ts_control::ssh_action(url, &control_url, &conn)
+            .await
+            .map_err(|error| Error::SshAction(error.to_string()))
     }
 
     /// Get our node info.

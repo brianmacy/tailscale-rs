@@ -648,6 +648,7 @@ mod tests {
                 .publish(Arc::new(StateUpdate {
                     derp: None,
                     dns_config: None,
+                    ssh_policy: None,
                     node: None,
                     peer_update: peers,
                     ping: None,
@@ -835,6 +836,7 @@ mod tests {
             env.publish(Arc::new(StateUpdate {
                 derp: None,
                 dns_config: None,
+                ssh_policy: None,
                 node: None,
                 peer_update: Some(update),
                 ping: None,

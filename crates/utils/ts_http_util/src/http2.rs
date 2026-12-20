@@ -43,10 +43,11 @@ where
     B::Error: Send + Sync + 'static,
 {
     async fn send(&self, req: Request<B>) -> Result<Response<Incoming>, Error> {
-        let mut client = self.inner.client.lock().await;
+        // The lock ends before the answer is there: HTTP/2 carries other requests meanwhile, and control
+        // takes minutes to answer some.
+        let response = self.inner.client.lock().await.send_request(req);
 
-        client
-            .send_request(req)
+        response
             .await
             .inspect_err(|e| {
                 tracing::error!(error = %e, "sending request");

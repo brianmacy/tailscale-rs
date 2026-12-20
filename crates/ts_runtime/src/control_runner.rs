@@ -69,6 +69,8 @@ struct Kept {
     self_node: Option<Node>,
     /// The last DNS configuration control sent: a map response without one leaves it as it was.
     dns_config: Option<ts_control::DnsConfig>,
+    /// The last rules for SSH connections that control sent, likewise.
+    ssh_policy: Option<ts_control::SshPolicy>,
     pending_node_requests: Vec<PendingNodeRequest>,
     /// What we have told others last, see [`ControlConnected`].
     connected: Option<bool>,
@@ -533,6 +535,24 @@ impl ControlRunner {
         self.params.kept().dns_config.clone()
     }
 
+    /// The tailnet's rules for incoming SSH connections, if control has sent any yet.
+    #[message]
+    pub fn ssh_policy(&mut self) -> Option<ts_control::SshPolicy> {
+        self.params.kept().ssh_policy.clone()
+    }
+
+    /// The connection with control and its URL, while the node is registered. For requests that may take
+    /// minutes, which must not hold up this actor.
+    #[message]
+    pub fn control_connection(&mut self) -> Option<(HttpConn, url::Url)> {
+        match &self.state {
+            RegState::Registered(conn) => {
+                Some((conn.clone(), self.params.config.server_url.clone()))
+            }
+            _ => None,
+        }
+    }
+
     /// Wait for a report of whether interactive auth is needed, and if so, what the URL is.
     #[message(ctx)]
     pub fn auth_url(
@@ -895,6 +915,10 @@ impl Message<UpdateMessage> for ControlRunner {
 
         if let Some(dns_config) = &msg.dns_config {
             self.params.kept().dns_config = Some(dns_config.clone());
+        }
+
+        if let Some(ssh_policy) = &msg.ssh_policy {
+            self.params.kept().ssh_policy = Some(ssh_policy.clone());
         }
 
         if let Some(node) = msg.node.as_ref() {
@@ -1268,6 +1292,47 @@ mod tests {
         // The first request of the new connection or an update after it has the port.
         let port = env.ask::<ControlRunner, _>(None, AdvertisedPeerApi, true);
         assert_eq!(port.await.unwrap(), Some(4242));
+    }
+
+    /// The rules for SSH stay until control sends others, also when the node reconnects. Control may take
+    /// long to decide about a connection, and answers other requests meanwhile.
+    #[tokio::test]
+    async fn ssh_rules_are_kept_and_control_can_be_asked() {
+        let (_node, env, control) = start().await;
+        let rules = async || {
+            let policy = env.ask::<ControlRunner, _>(None, SshPolicy, true);
+            policy.await.unwrap().map(|policy| policy.rules.len())
+        };
+        assert_eq!(rules().await, None);
+        control.send(&serde_json::json!({"SSHPolicy": {"rules": [{}, {}]}}));
+        control.send(&serde_json::json!({}));
+        let waited = tokio::time::timeout(Duration::from_secs(10), async {
+            while rules().await != Some(2) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        waited.await.expect("the rules did not arrive");
+        control.end_stream();
+        control.wait_for(|requests| requests.streams == 2).await;
+        assert_eq!(rules().await, Some(2));
+
+        let connection = env.ask::<ControlRunner, _>(None, ControlConnection, true);
+        let (conn, control_url) = connection.await.unwrap().expect("connected");
+        control.answer_updates(false);
+        let url = "https://unused/machine/ssh/action/7?user=root"
+            .parse()
+            .unwrap();
+        let mut action = Box::pin(ts_control::ssh_action(&url, &control_url, &conn));
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut action);
+        assert!(early.await.is_err(), "control had not decided yet");
+        let logout = env.ask::<ControlRunner, _>(None, Logout, true);
+        let logout = tokio::time::timeout(Duration::from_secs(10), logout);
+        assert_eq!(logout.await.unwrap().unwrap(), LoggedOut::Yes);
+
+        control.answer_updates(true);
+        let action = action.await.unwrap();
+        assert!(action.accept);
+        assert_eq!(action.message, "7?user=root");
     }
 
     /// Signing out asks control, once, to expire the node key now.
