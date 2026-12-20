@@ -12,6 +12,27 @@ use zerocopy::{FromBytes, IntoBytes, KnownLayout, TryFromBytes};
 
 use crate::{Error, Header, Message, message_type::MessageType};
 
+/// What encrypts all packets between two nodes, in both directions.
+///
+/// Computing it costs far more than a packet, so keep it for a peer that sends many.
+pub struct SharedKey(crypto_box::SalsaBox);
+
+impl SharedKey {
+    /// The key for packets between the node with this `secret` and the one with the key `peer`.
+    pub fn new(secret: &DiscoPrivateKey, peer: &DiscoPublicKey) -> Self {
+        Self(crypto_box::SalsaBox::new(
+            &peer.to_crypto_box(),
+            &secret.to_crypto_box(),
+        ))
+    }
+}
+
+impl Debug for SharedKey {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SharedKey")
+    }
+}
+
 /// Marker type indicating that a [`Packet`] is in an encrypted state.
 pub enum Encrypted {}
 
@@ -193,11 +214,24 @@ impl Packet<Plaintext> {
         receiver: &DiscoPublicKey,
         nonce: [u8; Header::NONCE_LEN],
     ) -> Result<&mut Packet<Encrypted>, Error> {
-        let bx = crypto_box::SalsaBox::new(&receiver.to_crypto_box(), &secret.to_crypto_box());
+        self.encrypt_with(
+            &SharedKey::new(secret, receiver),
+            secret.public_key(),
+            nonce,
+        )
+    }
 
-        self.header = Header::new(secret.public_key(), nonce);
+    /// As [`Self::encrypt_in_place`], from the node with the key `sender`.
+    pub fn encrypt_with(
+        &mut self,
+        key: &SharedKey,
+        sender: DiscoPublicKey,
+        nonce: [u8; Header::NONCE_LEN],
+    ) -> Result<&mut Packet<Encrypted>, Error> {
+        self.header = Header::new(sender, nonce);
 
-        let tag = bx
+        let tag = key
+            .0
             .encrypt_in_place_detached(&GenericArray::from(nonce), &[], &mut self.payload.payload)
             .map_err(|_e| Error::CryptoFailed)?;
 
@@ -334,17 +368,19 @@ impl Packet<Encrypted> {
         &mut self,
         secret: &DiscoPrivateKey,
     ) -> Result<&mut Packet<Plaintext>, Error> {
-        crypto_box::SalsaBox::new(
-            &self.header.sender_pub.to_crypto_box(),
-            &secret.to_crypto_box(),
-        )
-        .decrypt_in_place_detached(
-            &self.header.nonce.into(),
-            &[],
-            &mut self.payload.payload,
-            Tag::from_slice(&self.payload.tag),
-        )
-        .map_err(|_e| Error::CryptoFailed)?;
+        self.decrypt_with(&SharedKey::new(secret, &self.header.sender_pub))
+    }
+
+    /// As [`Self::decrypt_in_place`], with the key for packets from [`Self::sender_pubkey`].
+    pub fn decrypt_with(&mut self, key: &SharedKey) -> Result<&mut Packet<Plaintext>, Error> {
+        key.0
+            .decrypt_in_place_detached(
+                &self.header.nonce.into(),
+                &[],
+                &mut self.payload.payload,
+                Tag::from_slice(&self.payload.tag),
+            )
+            .map_err(|_e| Error::CryptoFailed)?;
 
         let bs = self.as_mut_bytes();
         let ret = Packet::mut_from_bytes(bs)?;

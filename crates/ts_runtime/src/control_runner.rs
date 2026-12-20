@@ -7,12 +7,16 @@ use std::{
 
 use futures::{StreamExt, stream::BoxStream};
 use kameo::{
-    actor::{ActorRef, Spawn},
+    actor::{ActorRef, Spawn, WeakActorRef},
     error::SendError,
     message::{Context, StreamMessage},
     prelude::{Message, ReplySender},
     reply::DelegatedReply,
     supervision::RestartPolicy,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
 };
 use tokio_util::task::AbortOnDropHandle;
 use ts_control::{
@@ -40,6 +44,9 @@ const APPROVAL_POLL: Duration = Duration::from_secs(10);
 /// How long to wait for control to answer a request.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Why signing out fails just when the sign-in has finished.
+const SIGN_IN_ENDS: &str = "the sign-in has just finished; try again";
+
 /// Actor responsible for maintaining the connection to control.
 ///
 /// This actor is responsible for proxying the map response stream onto the message bus.
@@ -61,6 +68,10 @@ pub struct ControlRunner {
     waiting: Option<AbortOnDropHandle<()>>,
     /// The port of this node's PeerAPI, advertised as its services.
     peerapi_port: Option<u16>,
+    /// When this connection brought its first update.
+    updates_since: Option<Instant>,
+    /// Reaches the task that signs in, until it has finished.
+    signing_in: mpsc::Sender<SignOut>,
 }
 
 /// What outlives a restart of the [`ControlRunner`], which is how it reconnects.
@@ -271,6 +282,13 @@ struct RegisterResult(Result<HttpConn, RegistrationError>);
 /// The time that control asked to wait is over.
 struct Reconnect;
 
+/// Ends the task that signs in, so that a sign-in in the browser that is finished later has no effect here.
+struct SignOut {
+    /// Whether control knows the node's key already, which then has to expire.
+    expire: bool,
+    done: oneshot::Sender<LoggedOut>,
+}
+
 /// Control knows the node but an admin has not approved it yet.
 struct ApprovalRequired;
 
@@ -315,6 +333,8 @@ impl kameo::Actor for ControlRunner {
 
         // In a task, also the dialing: until this function is done, the actor neither answers nor can be
         // stopped.
+        let (signing_in, sign_outs) = mpsc::channel::<SignOut>(1);
+        let sign_outs = Arc::new(tokio::sync::Mutex::new(sign_outs));
         Task::supervise_with(&slf, {
             let aref = slf.downgrade();
             let params = params.clone();
@@ -322,80 +342,40 @@ impl kameo::Actor for ControlRunner {
             move || {
                 let aref = aref.clone();
                 let params = params.clone();
+                let sign_outs = sign_outs.clone();
 
                 async move {
                     let client = dial(&params).await;
-                    let mut followup = None;
-                    let mut backoff = Backoff::default();
-
-                    loop {
-                        let waited = followup.is_some();
-                        let asked = tokio::time::Instant::now();
-                        let result = ts_control::register(
-                            &params.current_config(),
-                            &params.config.server_url,
-                            params.auth_key.as_deref(),
-                            followup.clone(),
-                            &params.env.keys,
-                            &client,
-                        )
-                        .await;
-
-                        let step = next_step(&result, waited, params.auth_key.is_some());
-                        match step {
-                            Next::Report => {}
-                            Next::Followup(u) => {
-                                tracing::warn!(auth_url = %u, "machine not authorized");
-                                followup = Some(u.clone());
-
-                                let Some(aref) = aref.upgrade() else {
-                                    // if the control runner is dead, we should die shortly, no reason
-                                    // to keep running.
-                                    return;
-                                };
-
-                                if let Err(e) = aref.tell(AuthRequired(u)).await {
-                                    tracing::error!(error = %e, "failed to tell control runner required auth");
-                                }
-
-                                continue;
-                            }
-                            Next::AwaitApproval => {
-                                let Some(aref) = aref.upgrade() else {
-                                    return;
-                                };
-                                if let Err(e) = aref.tell(ApprovalRequired).await {
-                                    tracing::error!(error = %e, "failed to tell control runner approval is needed");
-                                }
-                                drop(aref);
-                                followup = None;
-                                tokio::time::sleep(APPROVAL_POLL).await;
-                                continue;
-                            }
-                            // Still waiting on the sign-in URL, if there is one.
-                            Next::Wait(wait) => {
-                                tokio::time::sleep(wait).await;
-                                continue;
-                            }
-                            Next::Afresh => {
-                                tracing::warn!(
-                                    error = ?result.err(),
-                                    "waiting for the sign-in failed; registering again"
-                                );
-                                followup = None;
-                                // Control holds the request while it waits, so one that lasted
-                                // worked, and the delay starts over.
-                                backoff.wait(asked.elapsed()).await;
-                                continue;
-                            }
-                        }
-
-                        let Some(aref) = aref.upgrade() else {
-                            return;
+                    let mut sign_outs = sign_outs.lock().await;
+                    let result = loop {
+                        let sign_out = tokio::select! {
+                            biased;
+                            Some(sign_out) = sign_outs.recv() => sign_out,
+                            result = sign_in(&params, &client, &aref) => break result,
                         };
-                        drop(aref.tell(RegisterResult(result.map(|_| client))).await);
+                        tracing::info!("signing out, which ends the sign-in");
+                        let answer = if sign_out.expire {
+                            expire_key(&params, &client).await
+                        } else {
+                            LoggedOut::Yes
+                        };
+                        let signed_out = answer == LoggedOut::Yes;
+                        if sign_out.done.send(answer).is_err() {
+                            tracing::debug!("nobody waits for the sign-out any more");
+                        }
+                        if signed_out {
+                            return;
+                        }
+                        // The node still waits for the admin, so that goes on.
+                    };
+                    // From here on it is too late. Those that just came hear that, as `done` is dropped.
+                    sign_outs.close();
+                    while sign_outs.try_recv().is_ok() {}
 
-                        break;
+                    if let Some(result) = result
+                        && let Some(aref) = aref.upgrade()
+                    {
+                        drop(aref.tell(RegisterResult(result.map(|()| client))).await);
                     }
                 }
             }
@@ -423,7 +403,79 @@ impl kameo::Actor for ControlRunner {
             derp_latency: vec![],
             waiting: None,
             peerapi_port: None,
+            updates_since: None,
+            signing_in,
         })
+    }
+}
+
+/// Has control expire the node key now.
+async fn expire_key(params: &Params, conn: &HttpConn) -> LoggedOut {
+    let config = &params.config;
+    let logout = ts_control::logout(config, &config.server_url, &params.env.keys, conn);
+    match tokio::time::timeout(ANSWER_TIMEOUT, logout).await {
+        Ok(Ok(())) => {
+            tracing::info!("signed out: control expired the node key");
+            LoggedOut::Yes
+        }
+        Err(_) => LoggedOut::Failed("the control server did not answer".to_owned()),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "signing out failed");
+            LoggedOut::Failed(error.to_string())
+        }
+    }
+}
+
+/// Registers the node, and waits as long as the user or an admin takes. `None` if the runner is gone.
+async fn sign_in(
+    params: &Params,
+    client: &HttpConn,
+    runner: &WeakActorRef<ControlRunner>,
+) -> Option<Result<(), RegistrationError>> {
+    let mut followup = None;
+    let mut backoff = Backoff::default();
+
+    loop {
+        let waited = followup.is_some();
+        let asked = Instant::now();
+        let result = ts_control::register(
+            &params.current_config(),
+            &params.config.server_url,
+            params.auth_key.as_deref(),
+            followup.clone(),
+            &params.env.keys,
+            client,
+        )
+        .await;
+
+        match next_step(&result, waited, params.auth_key.is_some()) {
+            Next::Report => return Some(result.map(|_| ())),
+            Next::Followup(u) => {
+                tracing::warn!(auth_url = %u, "machine not authorized");
+                followup = Some(u.clone());
+                if let Err(e) = runner.upgrade()?.tell(AuthRequired(u)).await {
+                    tracing::error!(error = %e, "failed to tell control runner required auth");
+                }
+            }
+            Next::AwaitApproval => {
+                if let Err(e) = runner.upgrade()?.tell(ApprovalRequired).await {
+                    tracing::error!(error = %e, "failed to tell control runner approval is needed");
+                }
+                followup = None;
+                tokio::time::sleep(APPROVAL_POLL).await;
+            }
+            // Still waiting on the sign-in URL, if there is one.
+            Next::Wait(wait) => tokio::time::sleep(wait).await,
+            Next::Afresh => {
+                tracing::warn!(
+                    error = ?result.err(),
+                    "waiting for the sign-in failed; registering again"
+                );
+                followup = None;
+                // Control holds the request while it waits, so one that lasted worked, and the delay starts over.
+                backoff.wait(asked.elapsed()).await;
+            }
+        }
     }
 }
 
@@ -455,31 +507,26 @@ impl ControlRunner {
                 let why = "there is no connection to the control server";
                 return LoggedOut::Failed(why.to_owned());
             }
-            RegState::AuthRequired(_)
-            | RegState::AwaitingApproval
-            | RegState::AuthKeyRejected
-            | RegState::Failed(_) => {
+            RegState::AuthRequired(_) | RegState::AwaitingApproval => {
+                let expire = matches!(self.state, RegState::AwaitingApproval);
+                let (done, answer) = oneshot::channel();
+                let asked = self.signing_in.try_send(SignOut { expire, done });
+                let Some(answer) = asked.ok().map(|()| answer) else {
+                    return LoggedOut::Failed(SIGN_IN_ENDS.to_owned());
+                };
+                let answer = answer.await;
+                let answer = answer.unwrap_or_else(|_| LoggedOut::Failed(SIGN_IN_ENDS.to_owned()));
+                if answer == LoggedOut::Yes {
+                    self.state = RegState::Failed(AuthResponse::NodeKeyExpired);
+                }
+                return answer;
+            }
+            RegState::AuthKeyRejected | RegState::Failed(_) => {
                 tracing::info!("not registered, so there is no key to expire");
                 return LoggedOut::Yes;
             }
         };
-        let logout = ts_control::logout(
-            &self.params.config,
-            &self.params.config.server_url,
-            &self.params.env.keys,
-            conn,
-        );
-        match tokio::time::timeout(ANSWER_TIMEOUT, logout).await {
-            Ok(Ok(())) => {
-                tracing::info!("signed out: control expired the node key");
-                LoggedOut::Yes
-            }
-            Err(_) => LoggedOut::Failed("the control server did not answer".to_owned()),
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "signing out failed");
-                LoggedOut::Failed(error.to_string())
-            }
-        }
+        expire_key(&self.params, conn).await
     }
 
     /// Fetch the IPv4 address for this tailscale device.
@@ -650,21 +697,23 @@ impl ControlRunner {
             host_info.ssh_host_keys = Some(ssh_host_keys.iter().map(Into::into).collect());
         }
         if let Some(port) = self.peerapi_port {
-            // With the DNS proxy, version 1, which Go's clients look for when they use this
-            // node as their exit node, as Go's `peerAPIServicesLocked` adds on Linux and macOS.
-            host_info.services = Some(
-                [
-                    (ServiceProto::PeerApi4, port),
-                    (ServiceProto::PeerApi6, port),
-                    (ServiceProto::PeerApiDnsProxy, 1),
-                ]
-                .map(|(proto, port)| Service {
-                    proto,
-                    port,
-                    description: Default::default(),
-                })
-                .into(),
-            );
+            let mut services = vec![
+                (ServiceProto::PeerApi4, port),
+                (ServiceProto::PeerApi6, port),
+            ];
+            // The DNS proxy, version 1, which Go's clients look for when they use a node as their exit node. Go
+            // (`peerAPIServicesLocked`) always adds it on Linux and macOS, also where it would answer nobody.
+            let routes = lock(&self.params.advertise_routes);
+            if routes.iter().any(|route| route.prefix_len() == 0) {
+                services.push((ServiceProto::PeerApiDnsProxy, 1));
+            }
+            drop(routes);
+            let services = services.into_iter().map(|(proto, port)| Service {
+                proto,
+                port,
+                description: Default::default(),
+            });
+            host_info.services = Some(services.collect());
         }
         host_info.request_tags = self
             .params
@@ -727,10 +776,11 @@ impl ControlRunner {
         }
     }
 
-    /// Reconnects after a pause, which gets longer while connections bring no update.
+    /// Reconnects after a pause, which gets longer while connections bring no update or soon end.
     fn reconnect(&mut self, ctx: &mut Context<Self, ()>) {
         if self.waiting.is_none() {
-            let pause = self.params.kept().backoff.next_delay(Duration::ZERO);
+            let worked_for = self.updates_since.map_or(Duration::ZERO, |at| at.elapsed());
+            let pause = self.params.kept().backoff.next_delay(worked_for);
             self.reconnect_in(pause, ctx);
         }
     }
@@ -912,10 +962,15 @@ impl Message<UpdateMessage> for ControlRunner {
             }
         };
 
-        self.params.kept().backoff = Backoff::default();
+        self.updates_since.get_or_insert_with(Instant::now);
 
         if let RegState::Registered(conn) = &self.state {
-            let _ = handle_ping(&msg, &self.params.config.server_url, conn).await;
+            let pong = handle_ping(&msg, &self.params.config.server_url, conn);
+            match tokio::time::timeout(ANSWER_TIMEOUT, pong).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "answering a ping of control"),
+                Err(_) => tracing::warn!("control did not take the answer to its ping"),
+            }
         }
 
         if let Some(dial_plan) = &msg.dial_plan
@@ -1395,6 +1450,37 @@ mod tests {
         assert_eq!(control.requests().logouts, 1);
     }
 
+    /// Signing out while the user could still sign in ends that: the node does not ask control again.
+    #[tokio::test]
+    async fn signing_out_ends_a_sign_in() {
+        let control = TestControl::start().await;
+        control.fail_sign_ins();
+        let env = Env::new(NodeState::generate());
+        let config = ts_control::Config {
+            server_url: control.url.clone(),
+            ..Default::default()
+        };
+        let _node = Node::spawn(Params::new(config, None, env.clone()));
+        control.wait_for(|requests| requests.registers >= 2).await;
+        let state = async || {
+            env.ask::<ControlRunner, _>(None, AuthUrl, true)
+                .await
+                .unwrap()
+        };
+        assert!(matches!(
+            state().await,
+            AuthResponse::InteractiveAuthRequired(_)
+        ));
+
+        let logged_out = env.ask::<ControlRunner, _>(None, Logout, true).await;
+        assert_eq!(logged_out.unwrap(), LoggedOut::Yes);
+        assert_eq!(state().await, AuthResponse::NodeKeyExpired);
+        let registers = control.requests().registers;
+        // Without that, it would have asked again after 1 to 1.5 s.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(control.requests().registers, registers);
+    }
+
     /// While the node waits as long as control asked, it still answers, sends control nothing and
     /// can be stopped.
     #[tokio::test]
@@ -1536,20 +1622,45 @@ mod tests {
 
     #[tokio::test]
     async fn control_hears_of_the_peerapi_port() {
-        let (_node, env, control) = start().await;
+        let control = TestControl::start().await;
+        let env = Env::new(NodeState::generate());
+        let config = ts_control::Config {
+            server_url: control.url.clone(),
+            ..Default::default()
+        };
+        let params = Params::new(config, None, env.clone());
+        let advertise_routes = params.advertise_routes.clone();
+        let _node = Node::spawn(params);
+        control.wait_for(|requests| requests.streams == 1).await;
         let mut updates = control.requests().updates;
 
-        for (port, services) in [
+        // The DNS proxy is only for those who may use this node as their exit node.
+        for (port, exit_node, services) in [
             (
                 Some(4321),
+                false,
                 serde_json::json!([
                     {"Proto": "peerapi4", "Port": 4321},
                     {"Proto": "peerapi6", "Port": 4321},
+                ]),
+            ),
+            (
+                Some(4322),
+                true,
+                serde_json::json!([
+                    {"Proto": "peerapi4", "Port": 4322},
+                    {"Proto": "peerapi6", "Port": 4322},
                     {"Proto": "peerapi-dns-proxy", "Port": 1},
                 ]),
             ),
-            (None, serde_json::Value::Null),
+            (None, true, serde_json::Value::Null),
         ] {
+            let routes = if exit_node {
+                vec!["0.0.0.0/0".parse().unwrap()]
+            } else {
+                vec![]
+            };
+            *lock(&advertise_routes) = routes;
             env.publish(crate::PeerApiPort(port)).await.unwrap();
             updates += 1;
             control
@@ -1722,6 +1833,8 @@ mod tests {
             derp_latency: vec![],
             waiting: None,
             peerapi_port: None,
+            updates_since: None,
+            signing_in: mpsc::channel(1).0,
         };
 
         for stream in [false, true] {

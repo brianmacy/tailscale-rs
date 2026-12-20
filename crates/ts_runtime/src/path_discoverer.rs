@@ -286,6 +286,9 @@ const TRUST_DURATION: Duration = Duration::from_millis(6_500);
 /// Duration after which peers' "seen endpoints" are cleaned up if they haven't sent traffic.
 const SEEN_ENDPOINTS_TIMEOUT: Duration = Duration::from_millis(30_000);
 
+/// How many endpoints are remembered as those a peer was seen at.
+const MAX_SEEN_ENDPOINTS: usize = 16;
+
 /// The path that we have published for a peer.
 struct Best {
     transport: UnderlayTransportId,
@@ -503,9 +506,8 @@ impl PeerPd {
         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
         // already filtered at reception-time by Endpoint::is_disco_coordinator.
         for ep in &self.coord_endpoints_ctrl {
-            let cmm_pkt = Disco::mk_pkt::<CallMeMaybe>(
+            let cmm_pkt = self.env.disco_packet::<CallMeMaybe>(
                 CallMeMaybe::size_for_endpoint_count(self.this_node_endpoints.len()),
-                &self.env.keys.disco_keys,
                 &disco_key,
                 |cmm| {
                     for (tgt, ep) in cmm
@@ -523,6 +525,7 @@ impl PeerPd {
                     ep: ep.clone(),
                     buf: cmm_pkt,
                     asks: false,
+                    peer: Some(disco_key),
                 })
                 .await
                 .unwrap();
@@ -571,20 +574,16 @@ impl PeerPd {
         tracing::Span::current()
             .record("tx_id", tracing::field::debug(IterFmt::contiguous(&tx_id)));
 
-        let ping_buf = Disco::mk_pkt::<Ping>(
-            Ping::size_with_padding(0),
-            &env.keys.disco_keys,
-            &disco_key,
-            |msg| {
-                msg.node_key = env.keys.node_keys.public;
-                msg.tx_id = tx_id;
-            },
-        );
+        let ping_buf = env.disco_packet::<Ping>(Ping::size_with_padding(0), &disco_key, |msg| {
+            msg.node_key = env.keys.node_keys.public;
+            msg.tx_id = tx_id;
+        });
 
         env.publish_noretain(SendDisco {
             ep,
             buf: ping_buf,
             asks: true,
+            peer: Some(disco_key),
         })
         .await
         .unwrap();
@@ -592,6 +591,22 @@ impl PeerPd {
         tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&tx_id)), "sent disco ping");
 
         tx_id
+    }
+
+    /// Remembers where a disco message of the peer came from.
+    ///
+    /// Whoever has seen one can send it again from anywhere, so this is no proof that the peer is there. The limit
+    /// is for how many others such a one can have us ping.
+    fn note_seen(&mut self, ep: DynEndpoint) {
+        if self.seen_peer_endpoints.len() >= MAX_SEEN_ENDPOINTS
+            && !self.seen_peer_endpoints.contains_key(&ep)
+        {
+            let seen = self.seen_peer_endpoints.iter();
+            if let Some(oldest) = seen.min_by_key(|(_, at)| **at).map(|(ep, _)| ep.clone()) {
+                self.seen_peer_endpoints.remove(&oldest);
+            }
+        }
+        self.seen_peer_endpoints.insert(ep, Instant::now());
     }
 
     fn gc_seen_endpoints(&mut self) {
@@ -818,7 +833,7 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             return;
         }
 
-        self.seen_peer_endpoints.insert(msg.sender, Instant::now());
+        self.note_seen(msg.sender);
 
         let Some(pong) = pkt.as_msg::<Pong>() else {
             return;

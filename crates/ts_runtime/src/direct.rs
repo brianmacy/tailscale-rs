@@ -509,6 +509,21 @@ impl DirectActor {
         }
     }
 
+    /// Opens the sockets again that the system has closed, but not all the time.
+    async fn rebind_dead(&mut self, actor: &ActorRef<Self>) {
+        for ipv4 in [true, false] {
+            let dead = self.sock(ipv4).is_some_and(self.is_defunct);
+            let last = self.rebound[usize::from(ipv4)];
+            if !dead || last.is_some_and(|last| last.elapsed() < REBIND_INTERVAL) {
+                continue;
+            }
+            tracing::info!(ipv4, "opening a new udp socket");
+            if let Err(error) = self.rebind(ipv4, actor).await {
+                tracing::error!(%error, "opening a new udp socket");
+            }
+        }
+    }
+
     /// Opens a socket again, as the Go client does.
     ///
     /// It keeps its port, so that peers and their firewalls still know it.
@@ -691,7 +706,7 @@ impl Message<SendDisco> for DirectActor {
 
     async fn handle(
         &mut self,
-        SendDisco { ep, buf, asks }: SendDisco,
+        SendDisco { ep, buf, asks, .. }: SendDisco,
         ctx: &mut Context<Self, Self::Reply>,
     ) {
         let Some(ep) = ep.as_udp() else {
@@ -922,7 +937,7 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
     async fn handle(
         &mut self,
         msg: StreamMessage<UdpRx, (), ()>,
-        _ctx: &mut Context<Self, Self::Reply>,
+        ctx: &mut Context<Self, Self::Reply>,
     ) {
         let msg = match msg {
             StreamMessage::Next(msg) => msg.0,
@@ -945,18 +960,22 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                     self.heard_from(ep);
 
                     // If the dataplane is busy, the system keeps or drops what comes meanwhile.
-                    self.tx
-                        .send((self.transport_id, DynEndpoint::udp(ep), pkts))
-                        .await
-                        .unwrap();
+                    let pkts = (self.transport_id, DynEndpoint::udp(ep), pkts);
+                    if self.tx.send(pkts).await.is_err() {
+                        // Started again, this actor gets the new one.
+                        tracing::error!("the dataplane is gone, starting again");
+                        ctx.stop();
+                        return;
+                    }
                 }
             }
             Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {
                 tracing::error!(error = %e, "udp receive error");
             }
+            // Receiving goes on after a moment. That helps unless the socket itself is done for.
             Err(e) => {
-                tracing::error!(error = %e, "unrecoverable error, die");
-                panic!()
+                tracing::error!(error = %e, "unexpected udp receive error");
+                self.rebind_dead(ctx.actor_ref()).await;
             }
         }
     }
@@ -1083,6 +1102,7 @@ mod tests {
                     ep,
                     buf,
                     asks: true,
+                    peer: None,
                 })
                 .await
                 .unwrap();
@@ -1289,6 +1309,7 @@ mod tests {
                     ep: ep.clone(),
                     buf,
                     asks: true,
+                    peer: None,
                 })
                 .await;
             answer = receive(&peer).await;
@@ -1358,6 +1379,7 @@ mod tests {
                     ep,
                     buf,
                     asks: true,
+                    peer: None,
                 })
                 .await
                 .unwrap();
@@ -1410,6 +1432,7 @@ mod tests {
                 ep,
                 buf,
                 asks: false,
+                peer: None,
             };
             setup.direct.ask(pong).await.unwrap();
             assert_eq!(setup.direct.ask(Silenced).await.unwrap(), 0);
@@ -1597,6 +1620,7 @@ mod tests {
                         ep,
                         buf,
                         asks: true,
+                        peer: None,
                     })
                     .await
                     .unwrap();
@@ -1641,6 +1665,7 @@ mod tests {
                     ep,
                     buf,
                     asks: true,
+                    peer: None,
                 })
                 .await
                 .unwrap();

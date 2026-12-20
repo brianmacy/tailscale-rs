@@ -409,6 +409,7 @@ mod test {
             buf: Bytes::from_owner(Counted(memory.clone())),
             ep: DynEndpoint::udp(([192, 0, 2, 1], number).into()),
             asks: true,
+            peer: None,
         }
     }
 
@@ -421,6 +422,28 @@ mod test {
 
     /// The most that may wait for one actor: in the queue for it, in its mailbox, and on the way between.
     const MOST: usize = 256 + 64 + 2;
+
+    /// When too many wait, those of the peer with the most are dropped, and others' are not.
+    #[tokio::test]
+    async fn a_peer_with_many_packets_does_not_crowd_out_others() {
+        let env = env();
+        let stuck = Got::start(false);
+        let mut healthy = Got::start(true);
+        env.subscribe::<SendDisco>(&stuck.actor).await.unwrap();
+        env.subscribe::<SendDisco>(&healthy.actor).await.unwrap();
+
+        let [many, few] = [1, 2].map(|id| Some(ts_keys::DiscoPublicKey::from_bytes([id; 32])));
+        let (loud, quiet) = (Arc::new(()), Arc::new(()));
+        for number in 0..2000 {
+            let of_few = number == 400;
+            let mut packet = packet(if of_few { &quiet } else { &loud }, number);
+            packet.peer = if of_few { few } else { many };
+            env.publish_noretain(packet).await.unwrap();
+            healthy.next::<SendDisco>().await;
+        }
+        assert_eq!(Arc::strong_count(&quiet), 2, "it still waits");
+        assert!(Arc::strong_count(&loud) <= MOST + 1);
+    }
 
     #[tokio::test]
     async fn a_flood_takes_limited_memory_and_holds_up_nobody_else() {

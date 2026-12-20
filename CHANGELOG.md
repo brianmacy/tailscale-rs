@@ -13,6 +13,18 @@ Put changes for the upcoming release here!
   does not check.
 - Fixed (ts_runtime): an exit node or subnet router can no longer send packets with the address of a peer whose key has
   expired.
+- Fixed (ts_runtime): what a peer sends in disco messages has limits. Its `CallMeMaybe` can name 32 addresses, none of
+  them this node's own, the tailnet's or multicast; 16 addresses that it was seen at are remembered; and when too many
+  messages wait, those of the peer with the most are dropped. The key shared with a peer is computed once.
+- Fixed (ts_tunnel): under load, the limit for handshakes counts an IPv6 /64 network as one sender.
+- Fixed (ts_runtime, ts_control): signing out during a sign-in ends it, so that finishing it in the browser later has no
+  effect. A control server that stops in the middle of a message, sends no answer to a pong, or keeps ending connections
+  no longer holds the node up or is asked every second. The delays between attempts vary by chance.
+- Changed (ts_runtime): the peer API's DNS proxy is advertised only by nodes that offer to be an exit node.
+- Fixed (ts_runtime): an unexpected error of the UDP socket no longer restarts the part that receives. Users of peers
+  that are gone are forgotten.
+- Changed (Rust API): `load_key_file` refuses a file of another user on Unix, as it does on Windows, and a path without
+  a file name is an error. A saved key file also survives a crash right after.
 - Fixed (ts_http_util): a request to control that takes long to be answered no longer holds up the others.
 - Added (Rust API): `Device::network_report` says what the node knows about its network: whether UDP works, its
   outside addresses, port mappings and the latency to the DERP regions.

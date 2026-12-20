@@ -23,7 +23,7 @@ use ts_tunnel::Source;
 
 use crate::{
     Error, Task,
-    disco::{Disco, SendDisco},
+    disco::SendDisco,
     env::Env,
     outbox::{BusMessage, Waiting},
     packetfilter::PacketFilterState,
@@ -143,15 +143,12 @@ impl DataplaneActor {
         }
         let tx_id = rand::random();
         let keys = &self.env.keys;
-        let buf = Disco::mk_pkt::<Ping>(
-            Ping::size_with_padding(0),
-            &keys.disco_keys,
-            sender,
-            |ping| {
+        let buf = self
+            .env
+            .disco_packet::<Ping>(Ping::size_with_padding(0), sender, |ping| {
                 ping.node_key = keys.node_keys.public;
                 ping.tx_id = tx_id;
-            },
-        );
+            });
         self.challenges.push(Challenge {
             address,
             disco_key: *sender,
@@ -164,6 +161,7 @@ impl DataplaneActor {
             // It asks, but not at an address where a peer is known to be: whoever has seen a ping can
             // choose it. And one that has just sent to us is not blocked.
             asks: false,
+            peer: Some(*sender),
         };
         self.env.publish_noretain(ping).await.unwrap();
     }
@@ -210,6 +208,10 @@ pub struct IncomingDiscoMsg {
 
 impl BusMessage for IncomingDiscoMsg {
     const WAITING: Waiting = Waiting::Drop;
+
+    fn peer(&self) -> Option<DiscoPublicKey> {
+        Some(*self.packet.get().sender_pubkey())
+    }
 }
 
 impl Debug for IncomingDiscoMsg {
@@ -382,7 +384,7 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                     return None;
                 }
 
-                if let Err(e) = pkt.decrypt_in_place(&self.env.keys.disco_keys.private) {
+                if let Err(e) = pkt.decrypt_with(&self.env.disco_shared(pkt.sender_pubkey())) {
                     tracing::debug!(error = %e, "decrypting disco message");
                     return None;
                 };
@@ -605,6 +607,7 @@ mod tests {
     use ts_keys::{DiscoKeyPair, Export, NodeKeyPair, NodeState};
 
     use super::*;
+    use crate::disco::Disco;
 
     /// Anyone can send us such packets, as many as they like.
     #[tokio::test]

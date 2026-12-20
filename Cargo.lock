@@ -4857,6 +4857,7 @@ dependencies = [
  "rand 0.10.4",
  "ratatui",
  "russh",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

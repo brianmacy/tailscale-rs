@@ -5,7 +5,8 @@ use std::time::Duration;
 const FIRST: Duration = Duration::from_secs(1);
 const LONGEST: Duration = Duration::from_secs(30);
 
-/// Doubles the delay after each failure, up to a limit.
+/// Doubles the delay after each failure, up to a limit. Each is up to a half longer, by chance, so that nodes that
+/// lost the same server do not all come back at once.
 pub struct Backoff {
     next: Duration,
 }
@@ -31,7 +32,7 @@ impl Backoff {
 
         let delay = self.next;
         self.next = (delay * 2).min(LONGEST);
-        delay
+        delay.mul_f64(rand::random_range(1.0..1.5))
     }
 }
 
@@ -45,9 +46,13 @@ mod test {
         let mut delays = |worked_for, n| -> Vec<_> {
             (0..n)
                 .map(|_| {
-                    backoff
-                        .next_delay(Duration::from_secs(worked_for))
-                        .as_secs()
+                    let delay = backoff.next_delay(Duration::from_secs(worked_for));
+                    let expected = delay.as_secs_f64() / 1.5;
+                    let steps = [1_u32, 2, 4, 8, 16, 30];
+                    let step = steps.into_iter().find(|&step| f64::from(step) > expected);
+                    let step = step.unwrap();
+                    assert!(delay >= Duration::from_secs(step.into()), "{delay:?}");
+                    step
                 })
                 .collect()
         };

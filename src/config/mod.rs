@@ -279,12 +279,14 @@ where
 {
     let path = path.as_ref();
 
-    tokio::fs::create_dir_all(path.parent().unwrap())
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "creating parent dirs for key file");
-            crate::Error::KeyFileWrite
-        })?;
+    let Some(folder) = path.parent() else {
+        tracing::error!("the key file's path names no file");
+        return Err(crate::Error::KeyFileRead);
+    };
+    tokio::fs::create_dir_all(folder).await.map_err(|e| {
+        tracing::error!(error = %e, "creating parent dirs for key file");
+        crate::Error::KeyFileWrite
+    })?;
 
     match read_file(path).await {
         Ok(contents) => match serde_json::from_slice::<KeyState>(&contents) {
@@ -323,6 +325,11 @@ async fn read_file(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
 
     cfg_if::cfg_if! {
         if #[cfg(unix)] {
+            // As on Windows below: whoever made the file may still have it open.
+            if !unix::is_ours(&f).await? {
+                tracing::error!("key file is owned by another user, refusing to load");
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
             // TODO(npry): bail with std::io::Error::other, see
             //  https://github.com/tailscale/tailscale-rs/issues/510
             if !unix::check_perms(&mut f).await? {
@@ -446,7 +453,16 @@ async fn write_and_rename(tmp_path: &Path, path: &Path, contents: &[u8]) -> std:
     // Windows can't rename a file that is still open.
     drop(f);
 
-    tokio::fs::rename(tmp_path, path).await
+    tokio::fs::rename(tmp_path, path).await?;
+
+    // Without this the old file may be back after a crash, with keys that control no longer knows.
+    #[cfg(unix)]
+    {
+        let folder = path.parent().filter(|path| !path.as_os_str().is_empty());
+        let folder = folder.unwrap_or(Path::new("."));
+        tokio::fs::File::open(folder).await?.sync_all().await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

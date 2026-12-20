@@ -71,6 +71,7 @@ async fn pings_are_answered_during(flood: impl Fn(&NodeState, &NodeState) -> Vec
         ep: DynEndpoint::udp(sock.local_addr().unwrap()),
         buf: Bytes::from_static(b"hello"),
         asks: true,
+        peer: None,
     };
     direct.ask(hello).await.unwrap();
     let (_, node) = sock.recv_from(&mut [0; 64]).await.unwrap();

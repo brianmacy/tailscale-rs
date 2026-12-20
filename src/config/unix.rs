@@ -9,7 +9,12 @@
 //! rights are masked out for all users other than the owner, regardless of what ACL is set.
 //! This is desired behavior.
 
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+/// Whether the file belongs to the user that this program runs as.
+pub async fn is_ours(f: &tokio::fs::File) -> std::io::Result<bool> {
+    Ok(f.metadata().await?.uid() == rustix::process::geteuid().as_raw())
+}
 
 /// Check perms on the given file, emitting a warning (and returning `false`) if not `0600`.
 pub async fn check_perms(f: &mut tokio::fs::File) -> std::io::Result<bool> {
@@ -38,6 +43,23 @@ pub async fn fix_perms(f: &mut tokio::fs::File) -> std::io::Result<()> {
 mod test {
     use super::*;
     use crate::config::try_write;
+
+    #[tokio::test]
+    async fn only_our_own_file_is_ours() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let ours = tokio::fs::File::from_std(tmp.into_file());
+        assert!(is_ours(&ours).await.unwrap());
+        if !rustix::process::geteuid().is_root() {
+            let of_root = tokio::fs::File::open("/").await.unwrap();
+            assert!(!is_ours(&of_root).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_path_without_a_file_is_an_error() {
+        let loaded = crate::config::load_key_file("/", Default::default()).await;
+        assert!(loaded.is_err());
+    }
 
     #[tokio::test]
     async fn verify_perms() {

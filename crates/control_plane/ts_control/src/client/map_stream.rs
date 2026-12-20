@@ -1,12 +1,11 @@
 use alloc::collections::BTreeMap;
 use core::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use ts_control_serde::{MapRequest, MapResponse, PingRequest};
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt};
-use ts_packet::PacketMut;
 use ts_packetfilter as pf;
 use ts_packetfilter_state as pf_state;
 use url::Url;
@@ -134,6 +133,19 @@ pub struct StateUpdate {
 /// The largest map response that we accept. As in Go (`maxCompressedMapResponseSize`).
 const MAX_MAP_RESPONSE_SIZE: u32 = 256 << 20;
 
+/// Read a message of `len` bytes. The memory for it grows with what arrives, and control may not go silent in between.
+async fn read_body(reader: impl AsyncRead + Unpin, len: usize) -> std::io::Result<BytesMut> {
+    let mut reader = reader.take(len as u64);
+    let mut buf = BytesMut::new();
+    while buf.len() < len {
+        let read = tokio::time::timeout(CONTROL_SILENCE_LIMIT, reader.read_buf(&mut buf));
+        if read.await?? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(buf)
+}
+
 /// Read a stream of netmap responses from `reader`, converting them into `StateUpdate`s.
 ///
 /// Ends if the connection fails or control goes silent.
@@ -155,18 +167,15 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
             return None;
         }
 
-        let mut buf = PacketMut::new(msg_len as usize);
         tracing::trace!(?msg_len, "reading netmap");
-
-        reader
-            .read_exact(buf.as_mut())
+        let buf = read_body(&mut reader, msg_len as usize)
             .await
             .inspect_err(|e| {
                 tracing::error!(error = %e, "could not read netmap");
             })
             .ok()?;
 
-        let map_response: MapResponse = serde_json::from_slice(buf.as_ref())
+        let map_response: MapResponse = serde_json::from_slice(&buf)
             .inspect_err(|e| {
                 tracing::error!(error = %e, "deserializing netmap");
             })
@@ -468,6 +477,26 @@ mod test {
         let mut updates = core::pin::pin!(map_stream(ours));
         let next = tokio::time::timeout(core::time::Duration::from_secs(1), updates.next());
         assert!(next.await.expect("waits for the message").is_none());
+    }
+
+    /// Control may take its time with a message, but not stop in the middle of one.
+    #[tokio::test(start_paused = true)]
+    async fn a_message_that_stops_halfway_ends_the_stream() {
+        let (ours, mut control) = tokio::io::duplex(1024);
+        let message = frame(r#"{"ControlTime": "2026-12-14T00:00:00Z"}"#);
+        let mut updates = core::pin::pin!(map_stream(ours));
+        let slowly = async {
+            for part in message.chunks(8) {
+                tokio::time::sleep(CONTROL_SILENCE_LIMIT / 2).await;
+                control.write_all(part).await.unwrap();
+            }
+        };
+        let (update, ()) = tokio::join!(updates.next(), slowly);
+        assert!(update.unwrap().control_time.is_some());
+
+        control.write_all(&message[..10]).await.unwrap();
+        let waited = tokio::time::timeout(CONTROL_SILENCE_LIMIT * 2, updates.next());
+        assert!(waited.await.expect("waits for good").is_none());
     }
 
     fn frame(json: &str) -> Vec<u8> {

@@ -1,6 +1,10 @@
 use core::any::Any;
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
+use bytes::Bytes;
 use kameo::{
     Reply,
     actor::{ActorRef, Spawn, WeakActorRef},
@@ -11,10 +15,14 @@ use kameo::{
 use kameo_actors::scheduler::Scheduler;
 use smol_str::SmolStr;
 use tokio::sync::mpsc;
+use ts_disco_protocol::SharedKey;
+use ts_keys::DiscoPublicKey;
 use ts_kv_store::Owner;
+use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 use crate::{
     Error, ErrorKind,
+    disco::Disco,
     error::ResultExt,
     kv,
     outbox::{BusMessage, Waiting},
@@ -23,6 +31,9 @@ use crate::{
     retained_bus::{Publish, RetainedBus},
 };
 
+/// How many shared keys are kept: more than the peers of all but the largest tailnets.
+const MAX_DISCO_SHARED: usize = 4096;
+
 #[derive(Clone)]
 pub struct Env {
     pub bus: ActorRef<RetainedBus>,
@@ -30,6 +41,8 @@ pub struct Env {
     pub registry: ActorRef<Registry>,
 
     pub keys: Arc<ts_keys::NodeState>,
+    /// The [`SharedKey`] with each peer that disco messages came from or went to.
+    disco_shared: Arc<Mutex<HashMap<DiscoPublicKey, Arc<SharedKey>>>>,
 
     notifier: ts_kv_store_kameo::Notifier<kv::KvStore>,
 }
@@ -42,8 +55,46 @@ impl Env {
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
+            disco_shared: Default::default(),
             notifier,
         }
+    }
+
+    /// What encrypts disco messages from and to a peer. Only ask for peers: it is kept.
+    pub fn disco_shared(&self, peer: &DiscoPublicKey) -> Arc<SharedKey> {
+        let mut known = self
+            .disco_shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(key) = known.get(peer) {
+            return key.clone();
+        }
+        // Every start of a peer has a new key, and nobody says when the old one is done.
+        if known.len() >= MAX_DISCO_SHARED {
+            known.clear();
+        }
+        let key = Arc::new(SharedKey::new(&self.keys.disco_keys.private, peer));
+        known.insert(*peer, key.clone());
+        key
+    }
+
+    /// A disco message of ours to a peer.
+    pub fn disco_packet<Msg>(
+        &self,
+        payload_size: usize,
+        peer: &DiscoPublicKey,
+        f: impl FnOnce(&mut Msg),
+    ) -> Bytes
+    where
+        Msg: ?Sized
+            + ts_disco_protocol::Message
+            + Immutable
+            + TryFromBytes
+            + IntoBytes
+            + KnownLayout,
+    {
+        let ours = self.keys.disco_keys.public;
+        Disco::seal(payload_size, ours, &self.disco_shared(peer), f)
     }
 
     pub fn kv_store(&self) -> &Arc<kv::KvStore> {

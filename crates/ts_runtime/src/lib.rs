@@ -287,6 +287,7 @@ forward!(
     control_runner::AuthUrl,
     control_runner::DnsConfig,
     control_runner::SshPolicy,
+    control_runner::TailnetLock,
     control_runner::ControlConnection,
     control_runner::Logout,
 );

@@ -32,6 +32,8 @@ use crate::{
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
     users: HashMap<UserId, UserProfile>,
+    /// The user of this node.
+    self_user: Option<UserId>,
     seen_state_update: bool,
     pending_requests: Vec<Pending>,
     env: Env,
@@ -119,6 +121,7 @@ impl kameo::Actor for PeerTracker {
         Ok(Self {
             users: HashMap::default(),
             pending_requests: Default::default(),
+            self_user: None,
             seen_state_update: false,
             env,
             expiry: Default::default(),
@@ -323,6 +326,9 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         msg: Arc<ts_control::StateUpdate>,
         ctx: &mut Context<Self, Self::Reply>,
     ) {
+        if let Some(node) = &msg.node {
+            self.self_user = Some(node.user_id);
+        }
         for user in &msg.user_profiles {
             self.users.insert(user.id, user.clone());
         }
@@ -411,6 +417,18 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                         };
                     }
                 }
+            }
+
+            if matches!(peer_update, ts_control::PeerUpdate::Full(_)) {
+                // Nobody asks for the users of nodes that are gone.
+                let mut used = HashSet::<UserId>::new();
+                txn.Peers.retain(|_, peer| {
+                    used.insert(peer.user_id);
+                    true
+                });
+                used.extend(self.self_user);
+                used.extend(msg.user_profiles.iter().map(|user| user.id));
+                self.users.retain(|id, _| used.contains(id));
             }
 
             let peer_count = txn.Peers.len();
@@ -563,13 +581,18 @@ mod tests {
         [100, 64, 0, id].into()
     }
 
+    /// In the network behind that peer. An expired peer keeps its own address, so that no other can use it.
+    fn behind(id: u8) -> IpAddr {
+        [10, 0, 0, id].into()
+    }
+
     impl Message<SourceFilterState> for Recorder {
         type Reply = ();
 
         async fn handle(&mut self, filter: SourceFilterState, _: &mut Context<Self, Self::Reply>) {
             self.accepted.send_replace(
                 [1, 2, 3]
-                    .map(|id| filter.0.lookup(address(id)).is_some())
+                    .map(|id| filter.0.lookup(behind(id)).is_some())
                     .into(),
             );
         }
@@ -638,7 +661,7 @@ mod tests {
             let mut node = test_util::node(id);
             node.node_key = self.keys[usize::from(id) - 1];
             node.node_key_expiry = expiry;
-            node.accepted_routes = vec![ipnet::IpNet::from(address(id))];
+            node.accepted_routes = [address(id), behind(id)].map(ipnet::IpNet::from).into();
             node.derp_region = Some(ts_derp::RegionId(1.try_into().unwrap()));
             node
         }

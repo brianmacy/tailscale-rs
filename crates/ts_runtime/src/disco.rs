@@ -6,8 +6,10 @@ use kameo::{
     actor::ActorRef,
     message::{Context, Message},
 };
-use ts_disco_protocol::{CallMeMaybe, MessageType, Ping, Pong};
-use ts_keys::{DiscoKeyPair, DiscoPublicKey};
+use ts_disco_protocol::{CallMeMaybe, MessageType, Ping, Pong, SharedKey};
+#[cfg(test)]
+use ts_keys::DiscoKeyPair;
+use ts_keys::DiscoPublicKey;
 use ts_transport::DynEndpoint;
 use ts_util::fmt::IterFmt;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
@@ -53,10 +55,16 @@ pub struct SendDisco {
     /// Whether an answer is due from an address where a peer is known to be, as to a ping. The direct
     /// transport takes silence after such a message for a sign that the system blocks the address.
     pub asks: bool,
+    /// The disco key of the peer it is for.
+    pub peer: Option<DiscoPublicKey>,
 }
 
 impl BusMessage for SendDisco {
     const WAITING: Waiting = Waiting::Drop;
+
+    fn peer(&self) -> Option<DiscoPublicKey> {
+        self.peer
+    }
 }
 
 impl Message<IncomingDiscoMsg> for Disco {
@@ -83,9 +91,8 @@ impl Message<IncomingDiscoMsg> for Disco {
 
                     let tx_id = rand::random();
 
-                    let buf = Self::mk_pkt::<Ping>(
+                    let buf = self.env.disco_packet::<Ping>(
                         Ping::size_with_padding(0),
-                        &self.env.keys.disco_keys,
                         pkt.sender_pubkey(),
                         |ping| {
                             ping.node_key = self.env.keys.node_keys.public;
@@ -105,6 +112,7 @@ impl Message<IncomingDiscoMsg> for Disco {
                             buf: buf.clone(),
                             ep,
                             asks: true,
+                            peer: Some(*pkt.sender_pubkey()),
                         })
                         .await
                         .unwrap();
@@ -122,21 +130,19 @@ impl Message<IncomingDiscoMsg> for Disco {
                     .as_udp()
                     .unwrap_or_else(|| derp_address(self.env.kv_store()));
 
-                let buf = Self::mk_pkt::<Pong>(
-                    Pong::size(),
-                    &self.env.keys.disco_keys,
-                    pkt.sender_pubkey(),
-                    |pong| {
-                        pong.tx_id = ping.tx_id;
-                        pong.src = sender.into();
-                    },
-                );
+                let buf =
+                    self.env
+                        .disco_packet::<Pong>(Pong::size(), pkt.sender_pubkey(), |pong| {
+                            pong.tx_id = ping.tx_id;
+                            pong.src = sender.into();
+                        });
 
                 self.env
                     .publish_noretain(SendDisco {
                         buf,
                         ep: msg.sender,
                         asks: false,
+                        peer: Some(*pkt.sender_pubkey()),
                     })
                     .await
                     .unwrap();
@@ -154,20 +160,58 @@ impl Message<IncomingDiscoMsg> for Disco {
     }
 }
 
+/// The most endpoints of a [`CallMeMaybe`] that are pinged. A node with that many addresses has far fewer that count.
+const MAX_ENDPOINTS: usize = 32;
+
+/// Whether a peer may be at this address. This leaves out what reaches this node itself, many nodes or the tailnet.
+fn may_be_peer(ip: IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        // 100.64.0.0/10 has the tailnet's addresses.
+        IpAddr::V4(ip) => !ip.is_broadcast() && !matches!(ip.octets(), [100, 64..=127, ..]),
+        // Like Go, ignore link-local ones: we don't know on which interface to ping them. The last is the tailnet's.
+        IpAddr::V6(ip) => {
+            !ip.is_unicast_link_local() && !matches!(ip.segments(), [0xfd7a, 0x115c, 0xa1e0, ..])
+        }
+    }
+}
+
 impl Disco {
-    /// The endpoints in the message that can be pinged.
+    /// The endpoints in the message that can be pinged, up to [`MAX_ENDPOINTS`]: the peer can put anything there.
     pub fn endpoints(cmm: &CallMeMaybe) -> impl Iterator<Item = SocketAddr> {
         let addrs = cmm.endpoints.iter().copied().map(SocketAddr::from);
-        // Like Go, ignore these: we don't know on which interface to ping them.
         addrs
             .unique()
-            .filter(|addr| !matches!(addr.ip(), IpAddr::V6(ip) if ip.is_unicast_link_local()))
+            .filter(|addr| addr.port() != 0 && may_be_peer(addr.ip().to_canonical()))
+            .take(MAX_ENDPOINTS)
     }
 
+    /// A packet from any node. Our own come from [`Env::disco_packet`].
+    #[cfg(test)]
     pub fn mk_pkt<Msg>(
         payload_size: usize,
         disco_keys: &DiscoKeyPair,
         rcpt_key: &DiscoPublicKey,
+        f: impl FnOnce(&mut Msg),
+    ) -> Bytes
+    where
+        Msg: ?Sized
+            + ts_disco_protocol::Message
+            + Immutable
+            + TryFromBytes
+            + IntoBytes
+            + KnownLayout,
+    {
+        let shared = SharedKey::new(&disco_keys.private, rcpt_key);
+        Self::seal(payload_size, disco_keys.public, &shared, f)
+    }
+
+    pub fn seal<Msg>(
+        payload_size: usize,
+        sender: DiscoPublicKey,
+        shared: &SharedKey,
         f: impl FnOnce(&mut Msg),
     ) -> Bytes
     where
@@ -183,8 +227,7 @@ impl Disco {
 
         let resp = ts_disco_protocol::Packet::init_from_bytes::<Msg>(&mut buf, f).unwrap();
 
-        resp.encrypt_in_place(&disco_keys.private, rcpt_key, rand::random())
-            .unwrap();
+        resp.encrypt_with(shared, sender, rand::random()).unwrap();
 
         buf.freeze()
     }
@@ -387,5 +430,36 @@ mod tests {
         us.receive(&derp, &peer.disco_keys, MessageType::CallMeMaybe, &cmm);
         us.answers(&["192.0.2.2:1", "192.0.2.3:1"]).await;
         assert_eq!(cmm.len(), CallMeMaybe::size_for_endpoint_count(4));
+    }
+
+    /// A peer can't have us ping ourselves, the tailnet or any number of others.
+    #[tokio::test]
+    async fn a_peer_does_not_choose_freely_whom_we_ping() {
+        let mut us = Us::start().await;
+        let peer = us.peers[0].clone();
+        let derp = DynEndpoint::derp(peer.node_keys.public);
+
+        let cmm = call_me_maybe(&[
+            "127.0.0.1:1",
+            "[::ffff:127.0.0.1]:1",
+            "[::1]:1",
+            "0.0.0.0:1",
+            "224.0.0.1:1",
+            "[ff02::1]:1",
+            "255.255.255.255:1",
+            "100.64.0.1:1",
+            "[fd7a:115c:a1e0::1]:1",
+            "192.0.2.2:0",
+            "192.0.2.2:1",
+        ]);
+        us.receive(&derp, &peer.disco_keys, MessageType::CallMeMaybe, &cmm);
+        us.answers(&["192.0.2.2:1"]).await;
+
+        let many = (1..=60).map(|port| format!("192.0.2.2:{port}"));
+        let many = many.collect::<Vec<_>>();
+        let many = many.iter().map(String::as_str).collect::<Vec<_>>();
+        let cmm = call_me_maybe(&many);
+        us.receive(&derp, &peer.disco_keys, MessageType::CallMeMaybe, &cmm);
+        us.answers(&many[..MAX_ENDPOINTS]).await;
     }
 }

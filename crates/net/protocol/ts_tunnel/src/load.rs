@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     time::{Duration, Instant},
 };
 
@@ -47,7 +47,16 @@ impl Source {
     /// The same address, without the parts that a single sender can choose freely.
     fn host(self) -> Self {
         match self {
-            Self::Udp(addr) => Self::Udp(SocketAddr::new(addr.ip(), 0)),
+            Self::Udp(addr) => {
+                let ip = match addr.ip() {
+                    // A network of this size is the least that a single host or site gets.
+                    IpAddr::V6(ip) => {
+                        Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).into()
+                    }
+                    ip => ip,
+                };
+                Self::Udp(SocketAddr::new(ip, 0))
+            }
             Self::Derp(_) | Self::Other => self,
         }
     }
@@ -181,6 +190,18 @@ mod tests {
             .filter(|ms| limiter.allow(udp("192.0.2.1:1"), start + Duration::from_millis(*ms)))
             .count();
         assert_eq!(allowed, HANDSHAKES_PER_SECOND as usize);
+    }
+
+    #[test]
+    fn test_rate_limit_per_ipv6_network() {
+        let mut limiter = RateLimiter::default();
+        let start = Instant::now();
+
+        for host in 0..HANDSHAKES_BURSTABLE {
+            assert!(limiter.allow(udp(&format!("[2001:db8:0:1::{host}]:1")), start));
+        }
+        assert!(!limiter.allow(udp("[2001:db8:0:1:ffff::1]:1"), start));
+        assert!(limiter.allow(udp("[2001:db8:0:2::1]:1"), start));
     }
 
     #[test]

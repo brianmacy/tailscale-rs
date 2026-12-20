@@ -15,9 +15,11 @@ use std::{
 };
 
 use futures::future::BoxFuture;
+use itertools::Itertools;
 use kameo::actor::Recipient;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::task::AbortOnDropHandle;
+use ts_keys::DiscoPublicKey;
 
 /// How many packets of a type can wait for an actor, in addition to the 64 messages in its mailbox.
 ///
@@ -35,7 +37,7 @@ pub enum Waiting {
     ///
     /// This is for states, of which only the newest counts, and for changes that can be combined.
     Merge,
-    /// They wait in line. If there are too many, the oldest is dropped.
+    /// They wait in line. If there are too many, the oldest of the [peer][BusMessage::peer] with the most is dropped.
     ///
     /// This is for packets, which can also get lost on the network.
     Drop,
@@ -50,6 +52,11 @@ pub enum Waiting {
 pub trait BusMessage: Clone + Send + 'static {
     /// What happens if it has to wait.
     const WAITING: Waiting;
+
+    /// With [`Waiting::Drop`]: the peer it comes from or is for, so that one with many does not crowd out the others.
+    fn peer(&self) -> Option<DiscoPublicKey> {
+        None
+    }
 
     /// With [`Waiting::Merge`]: whether `newer` can be merged into this one.
     fn can_merge(&self, _newer: &Self) -> bool {
@@ -169,9 +176,14 @@ impl Outbox {
                 }
             }
             Waiting::Drop => {
-                let is_same = |entry| downcast::<M>(entry).is_some();
-                if entries.iter_mut().filter_map(downcast::<M>).count() >= MAX_PACKETS {
-                    let oldest = entries.iter_mut().position(is_same);
+                let same = entries.iter_mut().filter_map(downcast::<M>);
+                let peers = same.map(|entry| entry.message.peer()).collect::<Vec<_>>();
+                if peers.len() >= MAX_PACKETS {
+                    let most = peers.into_iter().counts().into_iter().max_by_key(|x| x.1);
+                    let oldest = entries.iter_mut().position(|entry| {
+                        let entry = downcast::<M>(entry);
+                        entry.is_some_and(|entry| most.is_some_and(|x| x.0 == entry.message.peer()))
+                    });
                     dropped = oldest.and_then(|at| entries.remove(at));
                 }
             }
@@ -193,7 +205,7 @@ impl Outbox {
                     actor = %recipient.id(),
                     message = core::any::type_name::<M>(),
                     dropped = self.dropped,
-                    "an actor gets more packets than it can handle, dropping the oldest"
+                    "an actor gets more packets than it can handle, dropping some"
                 );
             }
         }
