@@ -21,27 +21,29 @@ use ml_kem::{
     ml_kem_768::{DecapsulationKey, EncapsulationKey},
 };
 use zerocopy::IntoBytes;
-use zeroize::ZeroizeOnDrop;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Use HKDF to derive N 32-byte values.
 ///
 /// # Panics
 ///
 /// If you request more bytes than the KDF can provide. Never panics for N <= 3.
-fn must_hkdf<const N: usize>(chaining_key: &[u8; 32], key: &[u8]) -> [[u8; 32]; N] {
+fn must_hkdf<const N: usize>(chaining_key: &[u8; 32], key: &[u8]) -> Zeroizing<[[u8; 32]; N]> {
     let kdf = SimpleHkdf::<Blake2s256>::new(Some(chaining_key), key);
-    let mut ret = [[0; 32]; N];
+    let mut ret = Zeroizing::new([[0; 32]; N]);
     kdf.expand(&[], ret.as_flattened_mut()).unwrap();
     ret
 }
 
 /// A symmetric session.
+#[derive(ZeroizeOnDrop)]
 pub struct Session {
     /// The key to send data.
     pub initiator_to_responder: chacha20poly1305::Key,
     /// The key to receive data.
     pub responder_to_initiator: chacha20poly1305::Key,
     /// Local endpoint's role in the handshake.
+    #[zeroize(skip)]
     pub role: Role,
 }
 
@@ -56,9 +58,9 @@ struct Aead {
 }
 
 impl Aead {
-    fn new(key: [u8; 32]) -> Self {
+    fn new(key: &[u8; 32]) -> Self {
         Self {
-            cipher: ChaCha20Poly1305::new(&key.into()),
+            cipher: ChaCha20Poly1305::new(key.into()),
             nonce: 0,
         }
     }
@@ -140,8 +142,9 @@ impl State {
     ///
     /// This is the MixKey() operation in the Noise spec.
     fn mix_key(mut self, key: &[u8]) -> State {
-        let [ck, k] = must_hkdf(&self.chaining_key, key);
-        self.chaining_key = ck;
+        let keys = must_hkdf(&self.chaining_key, key);
+        let [ck, k] = &*keys;
+        self.chaining_key = *ck;
         self.cipher = Some(Aead::new(k));
         self
     }
@@ -174,10 +177,11 @@ impl State {
     ///
     /// This is the MixKeyAndHash() operation in the Noise spec.
     pub fn mix_psk(mut self, psk: &Psk) -> State {
-        let [ck, h, k] = must_hkdf(&self.chaining_key, psk);
-        self.chaining_key = ck;
+        let keys = must_hkdf(&self.chaining_key, psk);
+        let [ck, h, k] = &*keys;
+        self.chaining_key = *ck;
         self.cipher = Some(Aead::new(k));
-        self.mix_hash(&h)
+        self.mix_hash(h)
     }
 
     /// Encapsulate a shared secret to the given KEM key.
@@ -207,6 +211,7 @@ impl State {
             Some(_) => panic!("cannot provide random bits for KEM encapsulation outside of tests"),
             None => key.encapsulate(),
         };
+        let s = Zeroizing::new(s);
         ciphertext.copy_from_slice(ct.as_ref());
         self.seal(ciphertext, tag).mix_key(s.as_ref())
     }
@@ -224,7 +229,7 @@ impl State {
         tag: &AeadTag,
     ) -> Option<State> {
         let ret = self.open(ciphertext, tag)?;
-        let s = key.decapsulate_slice(ciphertext).ok()?;
+        let s = Zeroizing::new(key.decapsulate_slice(ciphertext).ok()?);
         Some(ret.mix_key(s.as_ref()))
     }
 
@@ -284,7 +289,8 @@ impl State {
     ///
     /// This is the Split() operation in the Noise spec.
     pub fn finish(self, role: Role) -> Session {
-        let [initiator_to_responder, responder_to_initiator] = must_hkdf(&self.chaining_key, &[]);
+        let keys = must_hkdf(&self.chaining_key, &[]);
+        let [initiator_to_responder, responder_to_initiator] = *keys;
         Session {
             initiator_to_responder: initiator_to_responder.into(),
             responder_to_initiator: responder_to_initiator.into(),
