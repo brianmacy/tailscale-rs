@@ -1,6 +1,10 @@
 //! Chooses the DERP region through which peers reach us.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    net::{SocketAddr, SocketAddrV4},
+    sync::Arc,
+    time::Duration,
+};
 
 use kameo::{
     actor::{ActorRef, WeakActorRef},
@@ -21,6 +25,7 @@ use crate::{
     multiderp::{LastHeard, Uniderp},
     netmon::{self, Network},
     path_discoverer::LOG_TARGET,
+    port_mapper::PortMapped,
 };
 
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("home region");
@@ -41,6 +46,41 @@ pub(crate) fn region_code(store: &kv::KvStore, owner: ts_kv_store::Owner, id: Re
     code.unwrap_or_else(|| id.0.to_string())
 }
 
+/// What this node last found out about the network it is in, as [`GetNetworkReport`] answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, kameo::Reply)]
+pub struct NetworkReport {
+    /// Whether a STUN server answered. If none did, UDP is blocked, or nothing has been measured yet.
+    pub udp: bool,
+    /// Our outside addresses, as the STUN servers see them.
+    pub addresses: Vec<SocketAddr>,
+    /// Whether the router uses another outside port for each destination, which makes direct paths
+    /// hard to find. `None` if fewer than two servers answered.
+    pub mapping_varies_by_dest_ip: Option<bool>,
+    /// The router's outside address and port from which packets come to us, if it maps one.
+    pub port_mapping: Option<SocketAddrV4>,
+    /// The protocols for port mappings that the router speaks: NAT-PMP, PCP and UPnP.
+    pub port_mapping_protocols: Vec<&'static str>,
+    /// The DERP regions that answered, nearest first.
+    pub regions: Vec<RegionLatency>,
+}
+
+/// A DERP region and how far away it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionLatency {
+    /// Its short name, such as `nyc`, or its number if control gave none.
+    pub code: String,
+    /// Its name.
+    pub name: String,
+    /// The round trip to it.
+    pub latency: Duration,
+    /// Whether peers reach us through it.
+    pub is_home: bool,
+}
+
+/// Asks what this node last found out about its network.
+#[derive(Debug, Clone, Copy)]
+pub struct GetNetworkReport;
+
 /// Chooses the home region again after each [`Report`], and puts it into the store.
 ///
 /// If no STUN server answers, this measures over HTTPS, in a task of its own.
@@ -52,6 +92,11 @@ pub struct HomeRegion {
     https: Option<AbortOnDropHandle<()>>,
     /// When the last measurement over HTTPS began.
     https_at: Option<Instant>,
+    /// The last report of this network.
+    report: Arc<Report>,
+    /// What was last measured, by STUN or over HTTPS.
+    latency: Latencies,
+    port_mapped: PortMapped,
 }
 
 /// What we measured over HTTPS.
@@ -98,6 +143,7 @@ impl HomeRegion {
     }
 
     async fn choose(&mut self, map: &DerpMap, latency: Latencies) {
+        self.latency.clone_from(&latency);
         let last_heard = self.last_heard().await;
         let best = self.picker.update(map, latency.clone(), last_heard);
 
@@ -149,6 +195,7 @@ impl kameo::Actor for HomeRegion {
         env.subscribe::<ControlConnected>(&slf).await?;
         env.subscribe::<Arc<netmon::State>>(&slf).await?;
         env.subscribe::<Arc<Report>>(&slf).await?;
+        env.subscribe::<PortMapped>(&slf).await?;
         env.register(None, &slf).await?;
 
         Ok(Self {
@@ -158,6 +205,9 @@ impl kameo::Actor for HomeRegion {
             network: None,
             https: None,
             https_at: None,
+            report: Default::default(),
+            latency: Default::default(),
+            port_mapped: Default::default(),
         })
     }
 }
@@ -180,6 +230,61 @@ impl Message<Arc<netmon::State>> for HomeRegion {
             self.picker.forget_latencies();
             self.https = None;
             self.https_at = None;
+            self.report = Default::default();
+            self.latency.clear();
+        }
+    }
+}
+
+impl Message<PortMapped> for HomeRegion {
+    type Reply = ();
+
+    async fn handle(&mut self, mapped: PortMapped, _: &mut Context<Self, Self::Reply>) {
+        self.port_mapped = mapped;
+    }
+}
+
+impl Message<GetNetworkReport> for HomeRegion {
+    type Reply = NetworkReport;
+
+    async fn handle(
+        &mut self,
+        _: GetNetworkReport,
+        _: &mut Context<Self, Self::Reply>,
+    ) -> NetworkReport {
+        let store = self.env.kv_store();
+        let home = home_region(store, KV_OWNER);
+        let map = self.derp_map();
+        let mut regions: Vec<_> = self
+            .latency
+            .iter()
+            .filter_map(|(id, &latency)| {
+                let info = &map.get(id)?.info;
+                Some(RegionLatency {
+                    code: region_code(store, KV_OWNER, *id),
+                    name: info.name.clone(),
+                    latency,
+                    is_home: home == Some(*id),
+                })
+            })
+            .collect();
+        regions.sort_by_key(|region| region.latency);
+        let PortMapped {
+            external,
+            protocols,
+        } = self.port_mapped;
+        let spoken = [
+            (protocols.nat_pmp, "NAT-PMP"),
+            (protocols.pcp, "PCP"),
+            (protocols.upnp, "UPnP"),
+        ];
+        NetworkReport {
+            udp: self.report.udp(),
+            addresses: self.report.global_addrs().collect(),
+            mapping_varies_by_dest_ip: self.report.mapping_varies_by_dest_ip,
+            port_mapping: external,
+            port_mapping_protocols: spoken.iter().filter(|p| p.0).map(|p| p.1).collect(),
+            regions,
         }
     }
 }
@@ -188,6 +293,7 @@ impl Message<Arc<Report>> for HomeRegion {
     type Reply = ();
 
     async fn handle(&mut self, report: Arc<Report>, ctx: &mut Context<Self, Self::Reply>) {
+        self.report = report.clone();
         let offline = IpVersions {
             ipv4: false,
             ipv6: false,
@@ -328,6 +434,45 @@ mod tests {
             lines[0].contains("region=tor rtt=Some(10ms) before=nyc rtt_before=Some(90ms)"),
             "{lines:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_network_report_is_of_this_network() {
+        let setup = Setup::new(true).await;
+        let report = async || setup.actor.ask(GetNetworkReport).await.unwrap();
+        assert_eq!(report().await, NetworkReport::default());
+
+        setup.measured(&[(1, 50), (2, 20)]).await;
+        let external = "192.0.2.1:41641".parse().unwrap();
+        let mapped = PortMapped {
+            external: Some(external),
+            protocols: ts_portmapper::Protocols {
+                nat_pmp: true,
+                pcp: false,
+                upnp: true,
+            },
+        };
+        setup.actor.ask(mapped).await.unwrap();
+        let region = |code: &str, ms, is_home| RegionLatency {
+            code: code.into(),
+            name: code.into(),
+            latency: Duration::from_millis(ms),
+            is_home,
+        };
+        let known = NetworkReport {
+            udp: true,
+            port_mapping: Some(external),
+            port_mapping_protocols: vec!["NAT-PMP", "UPnP"],
+            regions: vec![region("tor", 20, true), region("nyc", 50, false)],
+            ..Default::default()
+        };
+        assert_eq!(report().await, known);
+
+        // In another network, nothing of that is known.
+        let state = Arc::new(test_util::network(&["192.0.2.2/24"]));
+        setup.actor.ask(state).await.unwrap();
+        setup.actor.ask(PortMapped::default()).await.unwrap();
+        assert_eq!(report().await, NetworkReport::default());
     }
 
     /// Peers learn from control where we are, so they would go on sending to the old one.

@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (Rust API): `Device::network_report` says what the node knows about its network: whether UDP works, its
+  outside addresses, port mappings and the latency to the DERP regions.
+- Changed (ts_noise): the keys that a handshake derives, and the ML-KEM shared secret, are wiped from memory after use.
 - Fixed (ts_tunnel): two peers that start a handshake at the same moment now both get a session. Each used
   to drop its own attempt for the other's, and nothing went through for up to 3 minutes.
 - Fixed (ts_dataplane): the packet filter drops what peers send to multicast and link-local addresses, and

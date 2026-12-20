@@ -277,6 +277,8 @@ macro_rules! forward {
 forward!(NetstackActor, netstack_actor::GetChannel);
 forward!(path_discoverer::PathDiscoverer, path_discoverer::PeerPaths);
 pub use path_discoverer::PeerPath;
+forward!(home_region::HomeRegion, home_region::GetNetworkReport);
+pub use home_region::{NetworkReport, RegionLatency};
 forward!(
     ControlRunner,
     control_runner::Ipv4,

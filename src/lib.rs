@@ -149,6 +149,8 @@ use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 pub use ts_runtime::POST_QUANTUM_ONLY;
 #[doc(inline)]
 pub use ts_runtime::PeerPath;
+#[doc(inline)]
+pub use ts_runtime::{NetworkReport, RegionLatency};
 use ts_runtime::{Spawn, control_runner::AuthResponse};
 
 /// A control server and whole nodes, for tests of programs built on this crate (feature `test-util`).
@@ -467,6 +469,17 @@ impl Device {
     pub async fn peer_paths(&self) -> Result<Vec<(keys::NodePublicKey, PeerPath)>, Error> {
         self.runtime
             .ask(ts_runtime::PeerPaths)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// What this node last found out about the network it is in, as `tailscale netcheck` shows: whether
+    /// UDP works, our outside addresses, port mappings and the latency to the DERP regions. The node
+    /// measures this by itself all the time, so this only reads the result.
+    pub async fn network_report(&self) -> Result<NetworkReport, Error> {
+        self.runtime
+            .ask(ts_runtime::GetNetworkReport)
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)
