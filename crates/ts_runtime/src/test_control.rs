@@ -56,6 +56,15 @@ pub struct Requests {
     pub streams: usize,
     /// How many updates about itself it sent.
     pub updates: usize,
+    /// How many Tailnet Lock requests it sent: bootstraps and syncs.
+    pub tailnet_lock: usize,
+}
+
+/// Tailnet Lock as control keeps it: the chain, with a real authority.
+struct Tka {
+    authority: ts_tka::Authority,
+    storage: ts_tka::MemChonk,
+    genesis: Vec<u8>,
 }
 
 struct State {
@@ -79,6 +88,12 @@ struct State {
     sign_ins_fail: AtomicBool,
     /// The DNS records the node asked for, as it sent them.
     dns_records: Mutex<Vec<Value>>,
+    /// Tailnet Lock, while it is on.
+    tka: Mutex<Option<Tka>>,
+    /// The secret that turns Tailnet Lock off, which control hands out once it is off.
+    tka_secret: Mutex<Vec<u8>>,
+    /// The head of the node's chain, from its last map request.
+    node_tka_head: Mutex<Value>,
 }
 
 /// Asking the node to wait: `429` for registrations, `503` with `Retry-After` for streams.
@@ -129,6 +144,9 @@ impl TestControl {
             limited: Default::default(),
             sign_ins_fail: Default::default(),
             dns_records: Default::default(),
+            tka: Default::default(),
+            tka_secret: Default::default(),
+            node_tka_head: Default::default(),
         });
 
         tokio::spawn({
@@ -220,6 +238,48 @@ impl TestControl {
     pub fn send(&self, netmap: &Value) {
         let netmaps = self.state.netmaps.lock().unwrap();
         netmaps.as_ref().unwrap().send(message(netmap)).unwrap();
+    }
+
+    /// Turns Tailnet Lock on from `genesis`, a checkpoint, with `secret` to turn it off again.
+    pub fn lock_tailnet(&self, genesis: &[u8], secret: &[u8]) {
+        let mut storage = ts_tka::MemChonk::default();
+        let aum = ts_tka::Aum::decode(genesis).unwrap();
+        let authority = ts_tka::Authority::bootstrap(&mut storage, &aum).unwrap();
+        *self.state.tka.lock().unwrap() = Some(Tka {
+            authority,
+            storage,
+            genesis: genesis.to_vec(),
+        });
+        *self.state.tka_secret.lock().unwrap() = secret.to_vec();
+    }
+
+    /// Adds `updates` to control's chain.
+    pub fn update_tailnet_lock(&self, updates: &[Vec<u8>]) {
+        let updates: Vec<_> = updates
+            .iter()
+            .map(|u| ts_tka::Aum::decode(u).unwrap())
+            .collect();
+        let mut tka = self.state.tka.lock().unwrap();
+        let Tka {
+            authority, storage, ..
+        } = tka.as_mut().unwrap();
+        authority.inform(storage, &updates).unwrap();
+    }
+
+    /// Turns Tailnet Lock off.
+    pub fn unlock_tailnet(&self) {
+        self.state.tka.lock().unwrap().take();
+    }
+
+    /// The head of control's chain, while Tailnet Lock is on.
+    pub fn tailnet_lock_head(&self) -> Option<String> {
+        let tka = self.state.tka.lock().unwrap();
+        tka.as_ref().map(|tka| tka.authority.head().to_string())
+    }
+
+    /// The head of the node's chain, as its last map request said.
+    pub fn node_tailnet_lock_head(&self) -> Value {
+        self.state.node_tka_head.lock().unwrap().clone()
     }
 
     /// Ends the stream of netmaps, so that the node has to connect again.
@@ -322,6 +382,20 @@ async fn http2_request(
         state.dns_records.lock().unwrap().push(request);
         return Ok(response(StatusCode::OK, "{}".into()));
     }
+    if let Some(rpc) = parts.uri.path().strip_prefix("/machine/tka/") {
+        state
+            .requests
+            .send_modify(|requests| requests.tailnet_lock += 1);
+        // Go's client sends these as GET, with a body.
+        if parts.method != hyper::Method::GET {
+            return Ok(response(StatusCode::METHOD_NOT_ALLOWED, String::new()));
+        }
+        let request: Value = serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
+        return Ok(match tka_request(&state, rpc, &request) {
+            Ok(answer) => response(StatusCode::OK, answer.to_string()),
+            Err(error) => response(StatusCode::BAD_REQUEST, error),
+        });
+    }
     if parts.uri.path() == "/machine/register" {
         state
             .requests
@@ -365,6 +439,7 @@ async fn http2_request(
 
     let body: Value = serde_json::from_slice(&body.to_bytes()).unwrap();
     *state.host_info.lock().unwrap() = body["Hostinfo"].clone();
+    *state.node_tka_head.lock().unwrap() = body["TKAHead"].clone();
     *state.disco_key.lock().unwrap() = body["DiscoKey"].clone();
     if body["Stream"] == true {
         let wait = {
@@ -408,4 +483,57 @@ async fn http2_request(
     let mut answer = state.answer.subscribe();
     answer.wait_for(|&answer| answer).await.unwrap();
     Ok(response(StatusCode::OK, String::new()))
+}
+
+/// Answers a Tailnet Lock request, as Go's control does (`tailcfg.TKA*`).
+fn tka_request(state: &State, rpc: &str, request: &Value) -> Result<Value, String> {
+    let mut tka = state.tka.lock().unwrap();
+    let aums = |list: &Value| -> Result<Vec<ts_tka::Aum>, String> {
+        let list = list.as_array().map(Vec::as_slice).unwrap_or_default();
+        let decode = |aum: &Value| {
+            let aum = STANDARD.decode(aum.as_str().unwrap_or_default());
+            ts_tka::Aum::decode(&aum.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        };
+        list.iter().map(decode).collect()
+    };
+    let hash = |hash: &Value| ts_tka::AumHash::parse(hash.as_str().unwrap_or_default());
+    match (rpc, tka.as_mut()) {
+        ("bootstrap", Some(tka)) => Ok(json!({"GenesisAUM": STANDARD.encode(&tka.genesis)})),
+        ("bootstrap", None) => {
+            let secret = state.tka_secret.lock().unwrap();
+            Ok(json!({"DisablementSecret": STANDARD.encode(&*secret)}))
+        }
+        ("sync/offer", Some(tka)) => {
+            let node = ts_tka::SyncOffer {
+                head: hash(&request["Head"]).map_err(|e| e.to_string())?,
+                ancestors: request["Ancestors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(hash)
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| e.to_string())?,
+            };
+            let ours = tka.authority.sync_offer(&tka.storage).unwrap();
+            let missing = tka.authority.missing_aums(&tka.storage, &node);
+            let missing = missing.map_err(|e| e.to_string())?;
+            let ancestors: Vec<_> = ours.ancestors.iter().map(ToString::to_string).collect();
+            let missing: Vec<_> = missing
+                .iter()
+                .map(|a| STANDARD.encode(a.encode()))
+                .collect();
+            Ok(
+                json!({"Head": ours.head.to_string(), "Ancestors": ancestors, "MissingAUMs": missing}),
+            )
+        }
+        ("sync/send", Some(tka)) => {
+            let updates = aums(&request["MissingAUMs"])?;
+            if !updates.is_empty() {
+                let informed = tka.authority.inform(&mut tka.storage, &updates);
+                informed.map_err(|e| e.to_string())?;
+            }
+            Ok(json!({"Head": tka.authority.head().to_string()}))
+        }
+        _ => Err(format!("no Tailnet Lock for {rpc}")),
+    }
 }

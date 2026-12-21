@@ -18,6 +18,7 @@ ignored = ["tokio-test"]
 ts_bart.workspace = true
 ts_bart_packetfilter.workspace = true
 ts_control.workspace = true
+ts_tka.workspace = true
 ts_dataplane.workspace = true
 ts_disco_protocol.workspace = true
 ts_keys.workspace = true
@@ -84,6 +85,7 @@ hyper-util = { workspace = true, features = ["tokio"] }
 itertools.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3.27"
 tokio-test = "0.4"
 tracing-subscriber = "0.3"
 

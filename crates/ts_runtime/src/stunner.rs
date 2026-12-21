@@ -269,10 +269,8 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
-
     use std::{
-        net::Ipv4Addr,
+        net::{Ipv4Addr, SocketAddr},
         sync::{
             Mutex,
             atomic::{AtomicUsize, Ordering::Relaxed},

@@ -17,7 +17,10 @@ use ts_keys::{DiscoKeyPair, DiscoPublicKey, NodeState};
 use ts_transport::{DynEndpoint, PeerId};
 
 use crate::{
-    Env, dataplane::DataplaneActor, direct::DirectActor, disco::Disco, disco::SendDisco,
+    Env,
+    dataplane::DataplaneActor,
+    direct::DirectActor,
+    disco::{Disco, SendDisco},
     peer_tracker, test_util,
 };
 

@@ -55,6 +55,7 @@ mod src_filter;
 #[cfg(test)]
 mod stranger_test;
 mod stunner;
+mod tailnet_lock;
 mod task;
 #[cfg(any(test, feature = "test-util"))]
 mod test_control;
@@ -279,6 +280,7 @@ forward!(path_discoverer::PathDiscoverer, path_discoverer::PeerPaths);
 pub use path_discoverer::PeerPath;
 forward!(home_region::HomeRegion, home_region::GetNetworkReport);
 pub use home_region::{NetworkReport, RegionLatency};
+pub use tailnet_lock::{FilteredPeer, TailnetLockState, TrustedKey};
 forward!(
     ControlRunner,
     control_runner::Ipv4,
@@ -288,6 +290,7 @@ forward!(
     control_runner::DnsConfig,
     control_runner::SshPolicy,
     control_runner::TailnetLock,
+    control_runner::TailnetLockStatus,
     control_runner::ControlConnection,
     control_runner::Logout,
 );

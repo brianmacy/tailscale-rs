@@ -20,8 +20,8 @@ use tokio::{
 };
 use tokio_util::task::AbortOnDropHandle;
 use ts_control::{
-    ControlDialer, DialPlan, Endpoint, Error as ControlError, NetInfo, Node, RegistrationError,
-    Service, ServiceProto, StateUpdate,
+    ControlDialer, DialPlan, Endpoint, Error as ControlError, NetInfo, Node, PeerUpdate,
+    RegistrationError, Service, ServiceProto, StateUpdate,
     client::{HttpConn, MapStreamError, handle_ping, map_stream, send_map_request},
 };
 use ts_netcheck::Report;
@@ -35,6 +35,7 @@ use crate::{
     kv,
     outbox::{BusMessage, Waiting},
     port_mapper::PortMapped,
+    tailnet_lock,
 };
 
 /// How often to ask control again while the node waits for an admin to approve it. Go learns of the
@@ -92,16 +93,15 @@ struct Kept {
 }
 
 impl Kept {
-    /// A first map that says nothing means that Tailnet Lock is off. After a reconnect one that was on stays on, to
-    /// be safe.
-    fn note_tailnet_lock(&mut self, sent: Option<bool>) {
+    /// A first map that says nothing means that Tailnet Lock is off. After a reconnect one that was on stays on, until
+    /// control says otherwise.
+    fn note_tailnet_lock(&mut self, sent: Option<bool>) -> bool {
         let locked = sent.or(self.tailnet_lock).unwrap_or(false);
         if locked && self.tailnet_lock != Some(true) {
-            tracing::warn!(
-                "the tailnet uses Tailnet Lock, whose signatures this node does not check"
-            );
+            tracing::info!("the tailnet uses Tailnet Lock");
         }
         self.tailnet_lock = Some(locked);
+        locked
     }
 }
 
@@ -209,17 +209,22 @@ pub struct Params {
     pub(crate) advertise_routes: Arc<Mutex<Vec<ipnet::IpNet>>>,
 
     kept: Arc<Mutex<Kept>>,
+
+    /// Tailnet Lock: the chain, and the peers it lets in. Held across requests to control.
+    tailnet_lock: Arc<tokio::sync::Mutex<tailnet_lock::TailnetLock>>,
 }
 
 impl Params {
     pub(crate) fn new(config: ts_control::Config, auth_key: Option<String>, env: Env) -> Self {
         let advertise_routes = Arc::new(Mutex::new(config.advertise_routes.clone()));
+        let tailnet_lock = tailnet_lock::TailnetLock::open(config.tailnet_lock_dir.clone());
         Self {
             config,
             auth_key,
             env,
             advertise_routes,
             kept: Default::default(),
+            tailnet_lock: Arc::new(tokio::sync::Mutex::new(tailnet_lock)),
         }
     }
 
@@ -610,6 +615,12 @@ impl ControlRunner {
         self.params.kept().tailnet_lock
     }
 
+    /// What Tailnet Lock is doing on this node.
+    #[message]
+    pub async fn tailnet_lock_status(&mut self) -> tailnet_lock::TailnetLockState {
+        self.params.tailnet_lock.lock().await.status()
+    }
+
     /// The connection with control and its URL, while the node is registered. For requests that may take
     /// minutes, which must not hold up this actor.
     #[message]
@@ -687,8 +698,11 @@ impl ControlRunner {
         }
 
         let client_name = self.params.config.format_client_name();
+        let tka_head = self.params.tailnet_lock.lock().await.head();
+        let tka_head = tka_head.map(|head| head.to_string()).unwrap_or_default();
 
         let mut request = mrb.build();
+        request.tka_head = &tka_head;
         let host_info = request.host_info.get_or_insert_default();
         host_info.app = client_name.into();
         host_info.ipn_version = ts_control::PKG_VERSION.into();
@@ -998,11 +1012,14 @@ impl Message<UpdateMessage> for ControlRunner {
             self.params.kept().ssh_policy = Some(ssh_policy.clone());
         }
 
-        self.params.kept().note_tailnet_lock(msg.tailnet_lock);
+        let locked = self.params.kept().note_tailnet_lock(msg.tailnet_lock);
 
         if let Some(node) = msg.node.as_ref() {
             self.params.kept().self_node = Some(node.clone());
         }
+
+        let mut msg = msg;
+        let head_changed = self.apply_tailnet_lock(&mut msg, locked).await;
 
         if let Some(derp_map) = &msg.derp {
             let mut txn = self.params.env.kv_store().begin_transaction(KV_OWNER);
@@ -1015,6 +1032,11 @@ impl Message<UpdateMessage> for ControlRunner {
 
         if let Err(e) = self.params.env.publish(msg).await {
             tracing::error!(error = %e, "publishing netmap update");
+        }
+
+        if head_changed {
+            // Control learns of our head from map requests.
+            self.update_map_request(ctx).await;
         }
 
         let kept = &mut *self.params.kept();
@@ -1033,6 +1055,43 @@ impl Message<UpdateMessage> for ControlRunner {
                 }
             }
         }
+    }
+}
+
+impl ControlRunner {
+    /// Bring Tailnet Lock in step with what `msg` says, and leave out of it the peers that the lock does not let
+    /// in. Returns whether the head of the chain changed, which control must be told of.
+    async fn apply_tailnet_lock(&self, msg: &mut Arc<StateUpdate>, locked: bool) -> bool {
+        let Some(update) = Arc::get_mut(msg) else {
+            // The stream hands each update to this actor alone.
+            unreachable!("a state update from control is shared before it is checked");
+        };
+        let self_node = self.params.kept().self_node.clone();
+        let mut tka = self.params.tailnet_lock.lock().await;
+        let mut head_changed = false;
+        // As in Go, every netmap is a chance to sync: a full one, or one that says something of the lock.
+        let netmap = matches!(update.peer_update, Some(PeerUpdate::Full(_)))
+            || update.tailnet_lock.is_some();
+        if let Some(head) = &update.tailnet_lock_head {
+            tka.control_head = Some(head.clone());
+        }
+        if !locked {
+            tka.control_head = None;
+        }
+        if netmap && let RegState::Registered(conn) = &self.state {
+            let control = tailnet_lock::Control {
+                node_key: self.params.env.keys.node_keys.public,
+                url: &self.params.config.server_url,
+                conn,
+            };
+            let control_head = tka.control_head.clone();
+            head_changed = tka
+                .sync(locked, control_head.as_deref(), self_node.as_ref(), control)
+                .await;
+        }
+        tka.check_self(self_node.as_ref());
+        update.peer_update = tka.filter(update.peer_update.take());
+        head_changed
     }
 }
 
@@ -1396,6 +1455,127 @@ mod tests {
         control.send(&serde_json::json!({}));
         control.send(&serde_json::json!({"TKAInfo": {"Disabled": true}}));
         becomes(Some(false)).await;
+    }
+
+    /// Tailnet Lock end to end: the node takes the chain from control, keeps it in step and on disk, leaves out
+    /// peers without a good signature, and turns the lock off only with control's secret.
+    #[tokio::test]
+    async fn tailnet_lock_checks_peers() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../control_plane/ts_tka/tests/fixtures/go_vectors.json"
+        ))
+        .unwrap();
+        let unhex = |s: &serde_json::Value| {
+            let s = s.as_str().unwrap();
+            let byte = |i| u8::from_str_radix(&s[i..i + 2], 16).unwrap();
+            (0..s.len()).step_by(2).map(byte).collect::<Vec<u8>>()
+        };
+        let linear = &vectors["inform"][0];
+        let direct = vectors["sigs"].as_array().unwrap().iter();
+        let direct = direct.clone().find(|s| s["name"] == "direct").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let chain = dir.path().join("tka");
+        let control = TestControl::start().await;
+        control.lock_tailnet(&unhex(&linear["genesis"]), b"secret-one");
+        let env = Env::new(NodeState::generate());
+        let _node = Node::spawn(Params::new(
+            ts_control::Config {
+                server_url: control.url.clone(),
+                tailnet_lock_dir: Some(chain.clone()),
+                ..Default::default()
+            },
+            None,
+            env.clone(),
+        ));
+        control.wait_for(|requests| requests.streams == 1).await;
+
+        let node = |id: u8, key: String, sig: Option<String>| {
+            let addresses = [
+                format!("100.64.0.{id}/32"),
+                format!("fd7a:115c:a1e0::{id}/128"),
+            ];
+            serde_json::json!({
+                "ID": id,
+                "StableID": format!("n{id}"),
+                "Name": format!("node{id}.example.ts.net."),
+                "User": 1,
+                "Key": key,
+                "KeySignature": sig,
+                "Addresses": addresses,
+                "AllowedIPs": addresses,
+                "CapMap": {"https://tailscale.com/cap/tailnet-lock": []},
+            })
+        };
+        let signed_key = format!("nodekey:{}", &direct["node_key"].as_str().unwrap()[4..]);
+        let signature = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            unhex(&direct["sig"]),
+        );
+        let other_key = format!("nodekey:{}", "77".repeat(32));
+        let us = serde_json::to_value(env.keys.node_keys.public).unwrap();
+        let us = us.as_str().unwrap().to_owned();
+        control.send(&serde_json::json!({
+            "Node": node(1, us, None),
+            "Peers": [node(2, signed_key, Some(signature)), node(3, other_key, None)],
+            "TKAInfo": {"Head": control.tailnet_lock_head()},
+        }));
+
+        let status = async || {
+            let status = env.ask::<ControlRunner, _>(None, TailnetLockStatus, true);
+            status.await.unwrap()
+        };
+        let until = async |what: &str, wanted: &dyn Fn(&tailnet_lock::TailnetLockState) -> bool| {
+            let waited = tokio::time::timeout(Duration::from_secs(10), async {
+                while !wanted(&status().await) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            if waited.await.is_err() {
+                panic!("{what} did not come: {:?}", status().await);
+            }
+        };
+        let head = control.tailnet_lock_head();
+        until("the chain", &|s| s.enabled && s.head == head).await;
+        let now = status().await;
+        assert_eq!(now.trusted_keys.len(), 2);
+        let filtered: Vec<_> = now.filtered_peers.iter().map(|p| p.id).collect();
+        assert_eq!(filtered, [3]);
+        assert_eq!(now.filtered_peers[0].reason, "missing signature");
+        assert!(now.locked_out, "our own key is not signed");
+        assert!(chain.join("aums").read_dir().unwrap().count() > 0);
+
+        // Control's chain moves on: the node follows, and tells control its head.
+        let step = &linear["steps"][0];
+        let updates: Vec<_> = step["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(unhex)
+            .collect();
+        control.update_tailnet_lock(&updates);
+        let head = control.tailnet_lock_head();
+        assert_eq!(head.as_deref(), step["head"].as_str());
+        control.send(&serde_json::json!({"TKAInfo": {"Head": head}}));
+        until("the next head", &|s| {
+            s.head == head && s.trusted_keys.len() == 3
+        })
+        .await;
+        let told =
+            control.wait_for(|_| control.node_tailnet_lock_head() == head.as_deref().unwrap());
+        tokio::time::timeout(Duration::from_secs(10), told)
+            .await
+            .unwrap();
+
+        // Control turns the lock off, and gives its secret.
+        control.unlock_tailnet();
+        control.send(&serde_json::json!({"TKAInfo": {"Disabled": true}}));
+        until("the lock off", &|s| {
+            !s.enabled && s.filtered_peers.is_empty()
+        })
+        .await;
+        assert!(!chain.exists());
+        assert!(control.requests().tailnet_lock >= 4);
     }
 
     /// The rules for SSH stay until control sends others, also when the node reconnects. Control may take

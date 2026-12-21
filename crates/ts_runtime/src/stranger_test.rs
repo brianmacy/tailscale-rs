@@ -14,7 +14,6 @@ use tokio::{net::UdpSocket, time::timeout};
 use ts_disco_protocol::{Packet, Ping};
 use ts_keys::{DiscoKeyPair, NodeState};
 use ts_packet::PacketMut;
-
 use ts_tunnel::{Endpoint, PeerConfig, PeerId};
 
 use crate::{Config, Runtime, test_control::TestControl};
