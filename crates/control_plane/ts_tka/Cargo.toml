@@ -1,0 +1,29 @@
+[package]
+name = "ts_tka"
+version.workspace = true
+description = "Tailnet Lock (Tailnet Key Authority) signature checking for tailscale"
+categories = ["cryptography", "network-programming"]
+keywords = ["tailscale", "tailnet-lock", "tka"]
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+blake2.workspace = true
+curve25519-dalek = "5.1"
+data-encoding = "2.11"
+sha2 = "0.11"
+subtle = "2.6"
+thiserror.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile = "3.27"
+
+[lints]
+workspace = true
