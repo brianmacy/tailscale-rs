@@ -128,6 +128,10 @@ pub struct StateUpdate {
 
     /// Whether the tailnet uses Tailnet Lock. `None` if that has not changed.
     pub tailnet_lock: Option<bool>,
+
+    /// The head of control's Tailnet Lock chain, in base32, when control says Tailnet Lock is on.
+    /// `None` if that has not changed, or the lock is off.
+    pub tailnet_lock_head: Option<String>,
 }
 
 /// The largest map response that we accept. As in Go (`maxCompressedMapResponseSize`).
@@ -277,6 +281,11 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                 dns_config: map_response.dns_config.as_ref().map(Into::into),
                 ssh_policy: map_response.ssh_policy,
                 tailnet_lock: map_response.tka_info.as_ref().map(|info| !info.disabled),
+                tailnet_lock_head: map_response
+                    .tka_info
+                    .as_ref()
+                    .filter(|info| !info.disabled && !info.head.is_empty())
+                    .map(|info| info.head.to_owned()),
             },
             reader,
         ))

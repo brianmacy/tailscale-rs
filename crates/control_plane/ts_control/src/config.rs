@@ -46,6 +46,12 @@ pub struct Config {
     /// moves the node to the new key (`OldNodeKey` in Go's register request).
     #[serde(default)]
     pub old_node_key: Option<ts_keys::NodePublicKey>,
+
+    /// The directory where this node keeps the chain of Tailnet Lock updates that it has verified,
+    /// so that after a restart it goes on from them rather than trusting control afresh. `None`
+    /// keeps them in memory only.
+    #[serde(default)]
+    pub tailnet_lock_dir: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -100,6 +106,7 @@ impl Default for Config {
             advertise_routes: Vec::new(),
             ephemeral: false,
             old_node_key: None,
+            tailnet_lock_dir: None,
         }
     }
 }

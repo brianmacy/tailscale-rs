@@ -88,6 +88,12 @@ pub struct Config {
     /// moving to a new key, as after its old key expired: control then asks the user to sign in,
     /// and moves the node to the new key. See [`PersistState::renew_node_key`].
     pub old_node_key: Option<ts_keys::NodePublicKey>,
+
+    /// The directory where this node keeps the chain of Tailnet Lock updates that it has verified,
+    /// one directory per node. With it, a restarted node goes on checking peers against the keys it
+    /// already trusts; without it (`None`, the default), the chain is kept in memory only, and after a
+    /// restart the node trusts what control sends it first, as Go does without a state directory.
+    pub tailnet_lock_dir: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -221,6 +227,7 @@ impl From<&Config> for ts_control::Config {
             advertise_routes: value.advertise_routes.clone(),
             ephemeral: value.ephemeral,
             old_node_key: value.old_node_key,
+            tailnet_lock_dir: value.tailnet_lock_dir.clone(),
         }
     }
 }
@@ -250,6 +257,7 @@ impl Default for Config {
             udp_port: 0,
             port_mapping: false,
             old_node_key: None,
+            tailnet_lock_dir: None,
         }
     }
 }

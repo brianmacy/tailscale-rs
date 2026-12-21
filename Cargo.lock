@@ -5618,6 +5618,7 @@ dependencies = [
 name = "ts_control"
 version = "0.8.0+brianmacy.26"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "futures-util",
  "gethostname",
@@ -6077,6 +6078,7 @@ dependencies = [
  "smallvec",
  "smol_str",
  "socket2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
@@ -6103,6 +6105,7 @@ dependencies = [
  "ts_packetfilter",
  "ts_packetfilter_state",
  "ts_portmapper",
+ "ts_tka",
  "ts_transport",
  "ts_tunnel",
  "ts_util",

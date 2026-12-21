@@ -23,8 +23,9 @@ mod node;
 use std::fmt;
 
 pub use client::{
-    FilterUpdate, PeerUpdate, RegistrationError, SetDnsError, SshActionError, StateUpdate, connect,
-    logout, register, set_dns, ssh_action,
+    FilterUpdate, PeerUpdate, RegistrationError, SetDnsError, SshActionError, StateUpdate,
+    TkaBootstrap, TkaOffer, TkaRequestError, connect, logout, register, set_dns, ssh_action,
+    tka_bootstrap, tka_sync_offer, tka_sync_send,
 };
 #[doc(inline)]
 pub use config::{Config, DEFAULT_CONTROL_SERVER};

@@ -14,6 +14,7 @@ pub mod rate_limit;
 mod register;
 mod set_dns;
 mod ssh;
+mod tka;
 
 pub(crate) use connect::SETUP_TIMEOUT;
 pub use connect::{
@@ -26,6 +27,9 @@ pub use ping::handle_ping;
 pub use register::{RegistrationError, logout, register};
 pub use set_dns::{SetDnsError, set_dns};
 pub use ssh::{SshActionError, ssh_action};
+pub use tka::{
+    TkaBootstrap, TkaOffer, TkaRequestError, tka_bootstrap, tka_sync_offer, tka_sync_send,
+};
 
 /// Type of the underlying http2 connection to the control server.
 pub type HttpConn = Http2<BytesBody>;

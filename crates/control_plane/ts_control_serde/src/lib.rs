@@ -22,6 +22,7 @@ mod register;
 mod service;
 mod set_dns;
 mod ssh;
+mod tka;
 mod tka_info;
 mod tpm;
 mod user;
@@ -45,6 +46,10 @@ pub use register::{RegisterAuth, RegisterRequest, RegisterResponse, SignatureTyp
 pub use service::{Service, ServiceProto};
 pub use set_dns::SetDnsRequest;
 pub use ssh::{SshAction, SshPolicy, SshPrincipal, SshRule};
+pub use tka::{
+    TkaBootstrapRequest, TkaBootstrapResponse, TkaSyncOfferRequest, TkaSyncOfferResponse,
+    TkaSyncSendRequest, TkaSyncSendResponse,
+};
 pub use tka_info::TkaInfo;
 pub use tpm::TpmInfo;
 pub use user::{Login, LoginId, User, UserId, UserProfile};

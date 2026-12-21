@@ -603,6 +603,7 @@ mod test {
                 dns_config: None,
                 ssh_policy: None,
                 tailnet_lock: None,
+                tailnet_lock_head: None,
                 node: None,
                 peer_update: None,
                 ping: None,

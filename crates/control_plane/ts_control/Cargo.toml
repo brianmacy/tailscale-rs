@@ -27,6 +27,7 @@ ts_packetfilter_state.workspace = true
 ts_tls_util.workspace = true
 
 # Unconditionally required dependencies.
+base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 gethostname.workspace = true
