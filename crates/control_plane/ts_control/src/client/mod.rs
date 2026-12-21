@@ -12,6 +12,7 @@ mod ping;
 mod prefixed_reader;
 pub mod rate_limit;
 mod register;
+mod set_dns;
 mod ssh;
 
 pub(crate) use connect::SETUP_TIMEOUT;
@@ -23,6 +24,7 @@ pub use map_stream::{
 };
 pub use ping::handle_ping;
 pub use register::{RegistrationError, logout, register};
+pub use set_dns::{SetDnsError, set_dns};
 pub use ssh::{SshActionError, ssh_action};
 
 /// Type of the underlying http2 connection to the control server.

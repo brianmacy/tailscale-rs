@@ -23,8 +23,8 @@ mod node;
 use std::fmt;
 
 pub use client::{
-    FilterUpdate, PeerUpdate, RegistrationError, SshActionError, StateUpdate, connect, logout,
-    register, ssh_action,
+    FilterUpdate, PeerUpdate, RegistrationError, SetDnsError, SshActionError, StateUpdate, connect,
+    logout, register, set_dns, ssh_action,
 };
 #[doc(inline)]
 pub use config::{Config, DEFAULT_CONTROL_SERVER};

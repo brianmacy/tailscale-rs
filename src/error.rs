@@ -57,6 +57,10 @@ pub enum Error {
     #[error("asking control about an SSH connection failed: {0}")]
     SshAction(String),
 
+    /// Control did not add a DNS record. The message says why; asking again may help.
+    #[error("asking control to add a DNS record failed: {0}")]
+    SetDns(String),
+
     /// An error occurred which can not be anticipated or handled by a library user.
     ///
     /// This is likely due to a bug in our code or a rare and unexpected error.

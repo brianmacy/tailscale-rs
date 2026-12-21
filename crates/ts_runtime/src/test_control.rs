@@ -77,6 +77,8 @@ struct State {
     limited: Mutex<Limited>,
     /// Whether registrations are sent to a sign-in URL that is gone when the node waits on it.
     sign_ins_fail: AtomicBool,
+    /// The DNS records the node asked for, as it sent them.
+    dns_records: Mutex<Vec<Value>>,
 }
 
 /// Asking the node to wait: `429` for registrations, `503` with `Retry-After` for streams.
@@ -126,6 +128,7 @@ impl TestControl {
             netmaps: Default::default(),
             limited: Default::default(),
             sign_ins_fail: Default::default(),
+            dns_records: Default::default(),
         });
 
         tokio::spawn({
@@ -165,6 +168,11 @@ impl TestControl {
     /// The disco key in the node's last map request, as control would put it in peers' netmaps.
     pub fn disco_key(&self) -> Value {
         self.state.disco_key.lock().unwrap().clone()
+    }
+
+    /// The DNS records the node asked for at `/machine/set-dns`, as it sent them.
+    pub fn dns_records(&self) -> Vec<Value> {
+        self.state.dns_records.lock().unwrap().clone()
     }
 
     /// Waits until the requests are as wanted.
@@ -304,6 +312,16 @@ async fn http2_request(
     let Ok(body) = body.collect().await else {
         return Ok(response(StatusCode::BAD_REQUEST, String::new()));
     };
+    if parts.uri.path() == "/machine/set-dns" {
+        // As the real server, only for an ACME challenge.
+        let request: Value = serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
+        let name = request["Name"].as_str().unwrap_or_default();
+        if !name.starts_with("_acme-challenge.") {
+            return Ok(response(StatusCode::BAD_REQUEST, "not allowed".into()));
+        }
+        state.dns_records.lock().unwrap().push(request);
+        return Ok(response(StatusCode::OK, "{}".into()));
+    }
     if parts.uri.path() == "/machine/register" {
         state
             .requests

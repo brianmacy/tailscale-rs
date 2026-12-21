@@ -1439,6 +1439,53 @@ mod tests {
         assert_eq!(action.message, "7?user=root");
     }
 
+    /// The cert domains arrive with the DNS settings, and control can be asked to publish the record of an ACME
+    /// challenge for one, as `tailscale cert` does.
+    #[tokio::test]
+    async fn control_publishes_an_acme_record() {
+        let (_node, env, control) = start().await;
+        control.send(&serde_json::json!({"DNSConfig": {"CertDomains": ["node.example.ts.net"]}}));
+        let waited = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let config = env.ask::<ControlRunner, _>(None, DnsConfig, true);
+                if let Some(config) = config.await.unwrap() {
+                    return config.cert_domains;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let domains = waited.await.expect("the DNS settings did not arrive");
+        assert_eq!(domains, ["node.example.ts.net"]);
+
+        let connection = env.ask::<ControlRunner, _>(None, ControlConnection, true);
+        let (conn, control_url) = connection.await.unwrap().expect("connected");
+        let node_key = ts_keys::NodeState::generate().node_keys.public;
+        let name = format!("_acme-challenge.{}", domains[0]);
+        ts_control::set_dns(node_key, &name, "TXT", "digest", &control_url, &conn)
+            .await
+            .unwrap();
+        let records = control.dns_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["Name"], name.as_str());
+        assert_eq!(records[0]["Type"], "TXT");
+        assert_eq!(records[0]["Value"], "digest");
+        assert_eq!(records[0]["NodeKey"], node_key.to_string());
+
+        let refused = ts_control::set_dns(
+            node_key,
+            "node.example.ts.net",
+            "TXT",
+            "x",
+            &control_url,
+            &conn,
+        );
+        match refused.await {
+            Err(ts_control::SetDnsError::Status(400, body)) => assert_eq!(body, "not allowed"),
+            other => panic!("control should refuse a name that is no challenge: {other:?}"),
+        }
+        assert_eq!(control.dns_records().len(), 1);
+    }
+
     /// Signing out asks control, once, to expire the node key now.
     #[tokio::test]
     async fn signing_out_expires_the_key() {

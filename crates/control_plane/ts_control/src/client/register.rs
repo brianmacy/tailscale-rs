@@ -6,7 +6,7 @@ use ts_control_serde::{HostInfo, RegisterAuth, RegisterRequest, RegisterResponse
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt};
 use url::Url;
 
-const LOAD_BALANCER_HEADER_KEY: &str = "Ts-Lb";
+pub(super) const LOAD_BALANCER_HEADER_KEY: &str = "Ts-Lb";
 
 /// Error registering this node with the control server.
 #[derive(Debug, thiserror::Error, Clone, Eq, PartialEq)]

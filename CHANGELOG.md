@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (Rust API): `Device::set_dns` asks control to publish a DNS record, such as the TXT record of an ACME DNS-01
+  challenge, as Go's `tailscale cert` does; `DnsConfig::cert_domains` names the domains it can be used for. With an
+  ACME client, an application can get a TLS certificate for its own `*.ts.net` name.
 - Added (Rust API): `Device::ssh_policy` gives the tailnet's rules for incoming SSH connections, and
   `Device::ssh_action` asks control to decide about one, for check mode. An application can apply them in its own
   SSH server.

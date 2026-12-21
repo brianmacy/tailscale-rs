@@ -456,6 +456,30 @@ impl Device {
             .map_err(|error| Error::SshAction(error.to_string()))
     }
 
+    /// Ask control to add a DNS record for this node, as `tailscale cert` does to get a TLS
+    /// certificate: for an ACME DNS-01 challenge, `name` is `_acme-challenge.` and one of
+    /// [`DnsConfig::cert_domains`], `ty` is `TXT` and `value` is the challenge's key authorization
+    /// digest. Control answers once the record is published, which can take a while.
+    ///
+    /// The tailnet has to have HTTPS certificates turned on, or there are no cert domains and control
+    /// refuses.
+    pub async fn set_dns(&self, name: &str, ty: &str, value: &str) -> Result<(), Error> {
+        let node_key = self.self_node().await?.node_key;
+        let connection = self
+            .runtime
+            .ask(ts_runtime::control_runner::ControlConnection)
+            .await
+            .map_err(ts_runtime::Error::from)?;
+        let Some((conn, control_url)) = connection else {
+            return Err(Error::SetDns(
+                "there is no connection to the control server".to_owned(),
+            ));
+        };
+        ts_control::set_dns(node_key, name, ty, value, &control_url, &conn)
+            .await
+            .map_err(|error| Error::SetDns(error.to_string()))
+    }
+
     /// Get our node info.
     pub async fn self_node(&self) -> Result<NodeInfo, Error> {
         self.runtime

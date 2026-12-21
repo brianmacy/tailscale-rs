@@ -23,6 +23,9 @@ pub struct DnsConfig {
     pub extra_records: Vec<DnsRecord>,
     /// Domains whose answers an exit node does not give.
     pub exit_node_filtered_set: Vec<String>,
+    /// Names that control helps this node get TLS certificates for, through
+    /// [`set_dns`](crate::set_dns) and an ACME DNS-01 challenge. Without the final dot.
+    pub cert_domains: Vec<String>,
 }
 
 /// An extra record. Only addresses are kept; control sends no other kind today.
@@ -84,6 +87,7 @@ impl From<&ts_control_serde::DnsConfig<'_>> for DnsConfig {
                 .iter()
                 .map(|d| domain(d))
                 .collect(),
+            cert_domains: value.cert_domains.iter().map(|d| domain(d)).collect(),
         }
     }
 }
@@ -107,7 +111,8 @@ mod tests {
             {"Name": "printer.example.ts.net.", "Value": "100.64.0.9"},
             {"Name": "v6.example.ts.net", "Type": "AAAA", "Value": "fd7a:115c:a1e0::9"}
         ],
-        "ExitNodeFilteredSet": [".internal."]
+        "ExitNodeFilteredSet": [".internal."],
+        "CertDomains": ["node.example.ts.net"]
     }"#;
 
     #[test]
@@ -159,5 +164,6 @@ mod tests {
             ]
         );
         assert_eq!(config.exit_node_filtered_set, [".internal"]);
+        assert_eq!(config.cert_domains, ["node.example.ts.net"]);
     }
 }
