@@ -30,6 +30,8 @@ Put changes for the upcoming release here!
 - Changed (ts_runtime, ts_control): Tailnet Lock's requests to control run apart from the processing of updates, which
   no longer wait up to 90 s for them. An answer over 4 MiB (`ts_control::TKA_MAX_ANSWER`, was 512 MiB) is refused.
   `StateUpdate` implements `Default`.
+- Fixed (ts_tka): when Tailnet Lock is turned off, only the chain's own files are removed from its directory, and the
+  directory only if nothing else is left in it.
 - Fixed (ts_control_serde): a node's `KeySignature` is read from base64, as Go writes it; `MarshaledSignature` is now
   the decoded bytes.
 - Fixed (ts_runtime): an exit node or subnet router can no longer send packets with the address of a peer whose key has

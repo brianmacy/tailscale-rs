@@ -199,12 +199,57 @@ impl Chonk for DirChonk {
         self.mem.last_active_ancestor()
     }
 
+    /// Remove what this storage wrote, and its directory if nothing else is left there: an
+    /// embedder may have pointed it at a directory that holds other things too.
     fn remove_all(&mut self) -> Result<(), Error> {
-        match fs::remove_dir_all(&self.dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_error("removing", &self.dir, e)),
+        let not_found = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+        let aum_dir = self.dir.join(AUM_DIR);
+        match fs::remove_dir_all(&aum_dir) {
+            Err(e) if !not_found(&e) => return Err(io_error("removing", &aum_dir, e)),
+            _ => {}
+        }
+        let ancestor = self.dir.join(ANCESTOR_FILE);
+        for path in [ancestor.with_extension("tmp"), ancestor] {
+            match fs::remove_file(&path) {
+                Err(e) if !not_found(&e) => return Err(io_error("removing", &path, e)),
+                _ => {}
+            }
+        }
+        let empty = match fs::read_dir(&self.dir) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(e) if not_found(&e) => false,
+            Err(e) => return Err(io_error("reading", &self.dir, e)),
+        };
+        if empty {
+            fs::remove_dir(&self.dir).map_err(|e| io_error("removing", &self.dir, e))?;
         }
         self.mem.remove_all()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Removing the chain leaves what else is in its directory (brianmacy/tailscale-rs#24).
+    #[test]
+    fn removing_the_chain_keeps_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut chonk = DirChonk::open(dir.path()).unwrap();
+        fs::write(dir.path().join(AUM_DIR).join("left-over"), b"x").unwrap();
+        fs::write(dir.path().join(ANCESTOR_FILE), b"x").unwrap();
+        fs::write(dir.path().join("other-state"), b"keep").unwrap();
+        chonk.remove_all().unwrap();
+        assert!(!dir.path().join(AUM_DIR).exists());
+        assert!(!dir.path().join(ANCESTOR_FILE).exists());
+        assert_eq!(fs::read(dir.path().join("other-state")).unwrap(), b"keep");
+
+        // A directory of its own goes.
+        let own = dir.path().join("tka");
+        let mut chonk = DirChonk::open(&own).unwrap();
+        chonk.remove_all().unwrap();
+        assert!(!own.exists());
+        // Removing again is no error.
+        chonk.remove_all().unwrap();
     }
 }
