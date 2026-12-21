@@ -32,6 +32,11 @@ Put changes for the upcoming release here!
   `StateUpdate` implements `Default`.
 - Fixed (ts_tka): when Tailnet Lock is turned off, only the chain's own files are removed from its directory, and the
   directory only if nothing else is left in it.
+- Fixed (ts_dataplane): the packet filter lets in before its rules only packets of a flow that this node sent, tracked by
+  protocol, addresses and ports: TCP as well as UDP and SCTP, echo replies to its requests, ICMP errors about a packet it
+  sent, and later fragments of a packet whose first fragment got in. Before, as in Go, every TCP segment but a first SYN,
+  every ICMP reply and error and every later fragment got in, whatever its destination, so a peer could send them
+  through an exit node or subnet router to anywhere. 16384 flows are remembered.
 - Fixed (ts_control_serde): a node's `KeySignature` is read from base64, as Go writes it; `MarshaledSignature` is now
   the decoded bytes.
 - Fixed (ts_runtime): an exit node or subnet router can no longer send packets with the address of a peer whose key has

@@ -29,13 +29,14 @@ fn net(text: &str) -> IpNet {
 }
 
 /// Sets up `dp` as `me`, with one peer: `them`, which also routes `beyond`, as an exit node or a
-/// subnet router does.
+/// subnet router does. `dp` itself takes in packets for `forwards` too, as an exit node does.
 /// The packet filter's rules let in only UDP from `them`.
 async fn configure(
     dp: &DataPlane,
     me: [IpNet; 2],
     them: [IpNet; 2],
     beyond: &[IpNet],
+    forwards: &[IpNet],
     their_key: &NodeKeyPair,
     underlay: ts_transport::UnderlayTransportId,
 ) -> Node {
@@ -54,7 +55,7 @@ async fn configure(
         src.insert(addr, peer);
     }
     let mut inb = ts_bart::Table::default();
-    for addr in me {
+    for &addr in me.iter().chain(forwards) {
         inb.insert(addr, inbound::RouteAction::ToOverlay(overlay_id));
     }
     inner.or_out.swap(out);
@@ -97,6 +98,11 @@ fn addr(text: &str) -> IpAddr {
 
 /// Connects this node to a peer that routes `beyond`, and returns once their session is up.
 async fn connect(beyond: &[IpNet]) -> (Node, Node) {
+    connect_forwarding(beyond, &[]).await
+}
+
+/// As [`connect`], where this node also forwards packets for `forwards`.
+async fn connect_forwarding(beyond: &[IpNet], forwards: &[IpNet]) -> (Node, Node) {
     let (a_key, b_key) = (NodeKeyPair::random(), NodeKeyPair::random());
     let (a, ..) = DataPlane::new(a_key.clone());
     let (b, ..) = DataPlane::new(b_key.clone());
@@ -120,8 +126,9 @@ async fn connect(beyond: &[IpNet]) -> (Node, Node) {
     });
 
     let (me, them) = (ME.map(|a| addr(a).into()), THEM.map(|a| addr(a).into()));
-    let a_node = configure(&a, me, them, beyond, &b_key, a_under).await;
-    let mut b_node = configure(&b, them, me, &[], &a_key, b_under).await;
+    let a_node = configure(&a, me, them, beyond, forwards, &b_key, a_under).await;
+    // The peer sends there through this node, as through an exit node or subnet router.
+    let mut b_node = configure(&b, them, me, forwards, &[], &a_key, b_under).await;
     for dp in [a, b] {
         tokio::spawn(async move { dp.run().await });
     }
@@ -188,8 +195,13 @@ fn udp(src: &str, dst: &str, ports: (u16, u16)) -> Vec<u8> {
     bytes
 }
 
+/// A TCP segment from port 443 to port 50000.
 fn tcp(src: &str, dst: &str, syn: bool, ack: bool) -> Vec<u8> {
-    let mut builder = ip(src, dst).tcp(443, 50000, 1, 1000);
+    tcp_ports(src, dst, (443, 50000), syn, ack)
+}
+
+fn tcp_ports(src: &str, dst: &str, ports: (u16, u16), syn: bool, ack: bool) -> Vec<u8> {
+    let mut builder = ip(src, dst).tcp(ports.0, ports.1, 1, 1000);
     if syn {
         builder = builder.syn();
     }
@@ -259,15 +271,48 @@ async fn udp_gets_in_only_as_a_reply() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tcp_gets_in_unless_it_opens_a_connection() {
+async fn tcp_gets_in_only_on_a_connection_this_node_opened() {
     for (route, far, family) in BEYOND {
         let (mut a, b) = connect(&[net(route)]).await;
         let me = ME[family];
         let opens = tcp(far, me, true, false);
         assert!(!a.gets(&b, &opens).await, "{route}: a connection to us");
         let answers = tcp(far, me, true, true);
+        assert!(!a.gets(&b, &answers).await, "{route}: nobody asked for it");
+        a.send(tcp_ports(me, far, (50000, 443), true, false)).await;
         assert!(a.gets(&b, &answers).await, "{route}: an answer to ours");
         assert!(a.gets(&b, &tcp(far, me, false, true)).await, "{route}");
+        let other = tcp_ports(far, me, (443, 50001), false, true);
+        assert!(!a.gets(&b, &other).await, "{route}: another connection");
+    }
+}
+
+/// Through this node as an exit node or subnet router, a peer that the rules let send nothing
+/// there can't send TCP segments other than a SYN, an ICMP error, or a later fragment either
+/// (brianmacy/tailscale-rs#25).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_cannot_send_through_this_node_by_the_shape_of_a_packet() {
+    for (route, far, family) in BEYOND {
+        let (mut a, b) = connect_forwarding(&[], &[net(route)]).await;
+        let them = THEM[family];
+        let ack = tcp_ports(them, far, (50000, 443), false, true);
+        assert!(!a.gets(&b, &ack).await, "{route}: an ACK");
+        let reset = tcp_ports(them, far, (50000, 443), false, false);
+        assert!(!a.gets(&b, &reset).await, "{route}: a segment without SYN");
+        let [_, second] = fragments(them, far, (40000, 53));
+        assert!(!a.gets(&b, &second).await, "{route}: a later fragment");
+        if family == 1 {
+            let mut too_big = Vec::new();
+            ip(them, far)
+                .icmpv6(Icmpv6Type::PacketTooBig { mtu: 1280 })
+                .write(&mut too_big, &udp(far, them, (443, 40000)))
+                .unwrap();
+            assert!(!a.gets(&b, &too_big).await, "{route}: an ICMP error");
+        }
+        // On a connection from beyond that this node passed on to the peer, the peer's segments get
+        // through.
+        a.send(tcp_ports(far, them, (443, 50000), true, true)).await;
+        assert!(a.gets(&b, &ack).await, "{route}: an ACK on a connection");
     }
 }
 
@@ -287,11 +332,14 @@ async fn a_fragmented_reply_gets_in_whole() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_router_beyond_can_say_that_a_packet_is_too_big() {
     let (mut a, b) = connect(&[net("::/0")]).await;
+    let sent = udp(ME[1], "2620:fe::fe", (40000, 443));
     let mut too_big = Vec::new();
     ip("2001:db8::1", ME[1])
         .icmpv6(Icmpv6Type::PacketTooBig { mtu: 1280 })
-        .write(&mut too_big, &udp(ME[1], "2620:fe::fe", (40000, 443)))
+        .write(&mut too_big, &sent)
         .unwrap();
+    assert!(!a.gets(&b, &too_big).await, "about nothing this node sent");
+    a.send(sent).await;
     assert!(a.gets(&b, &too_big).await);
 }
 

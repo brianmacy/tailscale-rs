@@ -251,29 +251,32 @@ impl DataPlane {
                         tracing::trace!("to a multicast or link-local address");
                         return false;
                     }
-                    // Replies to what this node sent get in whatever the rules say, as in Go.
-                    if flows.is_reply(&header) {
+                    // Replies to what this node sent get in whatever the rules say.
+                    let verdict = if flows.is_reply(&header) {
                         tracing::trace!("a reply to what this node sent");
-                        return true;
-                    }
-                    if opens_peer_api(&header, peer_api) {
+                        true
+                    } else if opens_peer_api(&header, peer_api) {
                         tracing::trace!("a connection to the peer API");
-                        return true;
-                    }
+                        true
+                    } else {
+                        let info = ts_packetfilter::PacketInfo {
+                            ip_proto: IpProto::new(header.proto.into()),
+                            port: header.dst_port(),
+                            src: header.src,
+                            dst: header.dst,
+                        };
 
-                    let info = ts_packetfilter::PacketInfo {
-                        ip_proto: IpProto::new(header.proto.into()),
-                        port: header.dst_port(),
-                        src: header.src,
-                        dst: header.dst,
+                        // TODO(npry): wire in nodecaps
+                        let caps = [];
+                        let verdict = self.packet_filter.can_access(&info, caps);
+
+                        tracing::trace!(?info, ?caps, verdict);
+
+                        verdict
                     };
-
-                    // TODO(npry): wire in nodecaps
-                    let caps = [];
-                    let verdict = self.packet_filter.can_access(&info, caps);
-
-                    tracing::trace!(?info, ?caps, verdict);
-
+                    if verdict {
+                        flows.let_in(&header);
+                    }
                     verdict
                 });
 
@@ -449,6 +452,7 @@ mod peer_api_tests {
                 dst_port,
                 first_syn: true,
             },
+            fragment: None,
         }
     }
 

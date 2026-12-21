@@ -27,14 +27,13 @@ pub struct Header {
     /// The number of its transport protocol.
     pub proto: u8,
     pub transport: Transport,
+    /// The identification of the packet it is a fragment of, if it is one.
+    pub fragment: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Transport {
-    Icmp {
-        /// Go's `IsEchoResponse() || IsError()`.
-        reply_or_error: bool,
-    },
+    Icmp(Icmp),
     Tcp {
         src_port: u16,
         dst_port: u16,
@@ -49,6 +48,35 @@ pub enum Transport {
     /// A fragment other than the first, which has no transport header.
     LaterFragment,
     Other,
+}
+
+/// What an ICMP message is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Icmp {
+    /// An echo request, with its identifier.
+    Request {
+        id: u16,
+    },
+    /// An echo reply, with the identifier of the request.
+    Reply {
+        id: u16,
+    },
+    /// An error about a packet, which it quotes the start of. `None` if that can't be read.
+    Error {
+        quoted: Option<Quoted>,
+    },
+    Other,
+}
+
+/// The start of the packet that an ICMP error is about: as it was sent, before the error.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Quoted {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    pub proto: u8,
+    /// The ports, or the identifier twice for an echo request.
+    pub src_port: u16,
+    pub dst_port: u16,
 }
 
 impl Header {
@@ -78,11 +106,15 @@ impl Header {
         }
         let payload = packet.get(start..u16_at(header, 2)?.into())?;
         let proto = header[9];
+        let flags = u16_at(header, 6)?;
+        let (more, offset) = (flags & 0x2000 != 0, flags & 0x1fff);
+        let fragment = (more || offset != 0).then(|| u16_at(header, 4).map(u32::from));
         Some(Self {
             src: IpAddr::from(*header[12..].first_chunk::<4>()?),
             dst: IpAddr::from(*header[16..].first_chunk::<4>()?),
             proto,
-            transport: Transport::of(proto, ICMP, u16_at(header, 6)? & 0x1fff, payload)?,
+            transport: Transport::of(proto, ICMP, offset, payload)?,
+            fragment: fragment.flatten(),
         })
     }
 
@@ -92,11 +124,16 @@ impl Header {
         let mut payload = packet.get(header.len()..end)?;
         let mut proto = header[6];
         let mut offset = 0;
+        let mut id = None;
         // Like Go, look behind no other extension header.
         if proto == FRAGMENT_V6 {
             let (fragment, rest) = payload.split_first_chunk::<8>()?;
             proto = fragment[0];
-            offset = u16_at(fragment, 2)? >> 3;
+            let field = u16_at(fragment, 2)?;
+            offset = field >> 3;
+            if field & 1 != 0 || offset != 0 {
+                id = Some(u32::from_be_bytes(*fragment[4..].first_chunk()?));
+            }
             payload = rest;
         }
         Some(Self {
@@ -104,6 +141,7 @@ impl Header {
             dst: IpAddr::from(*header[24..].first_chunk::<16>()?),
             proto,
             transport: Transport::of(proto, ICMP_V6, offset, payload)?,
+            fragment: id,
         })
     }
 }
@@ -128,19 +166,7 @@ impl Transport {
             return None;
         }
         Some(match proto {
-            _ if proto == icmp => Self::Icmp {
-                reply_or_error: payload.len() >= 8
-                    && match (proto, payload[0]) {
-                        // Echo reply.
-                        (ICMP, 0) | (ICMP_V6, 129) => payload[1] == 0,
-                        // Destination unreachable, time exceeded, parameter problem. (Go has 18 for
-                        // the last, but it is 12 in RFC 792.)
-                        (ICMP, 3 | 11 | 12) => true,
-                        // Destination unreachable, packet too big, time exceeded, parameter problem.
-                        (ICMP_V6, 1..=4) => true,
-                        _ => false,
-                    },
-            },
+            _ if proto == icmp => Self::Icmp(Icmp::of(proto, payload)),
             TCP => Self::Tcp {
                 src_port: u16_at(payload, 0)?,
                 dst_port: u16_at(payload, 2)?,
@@ -151,6 +177,90 @@ impl Transport {
                 dst_port: u16_at(payload, 2)?,
             },
             _ => Self::Other,
+        })
+    }
+}
+
+impl Icmp {
+    fn of(proto: u8, payload: &[u8]) -> Self {
+        if payload.len() < 8 {
+            return Self::Other;
+        }
+        let id = || u16_at(payload, 4).unwrap_or_default();
+        match (proto, payload[0], payload[1]) {
+            (ICMP, 8, 0) | (ICMP_V6, 128, 0) => Self::Request { id: id() },
+            (ICMP, 0, 0) | (ICMP_V6, 129, 0) => Self::Reply { id: id() },
+            // Destination unreachable, time exceeded, parameter problem. (Go has 18 for the last,
+            // but it is 12 in RFC 792.)
+            (ICMP, 3 | 11 | 12, _) => Self::Error {
+                quoted: Quoted::v4(&payload[8..]),
+            },
+            // Destination unreachable, packet too big, time exceeded, parameter problem.
+            (ICMP_V6, 1..=4, _) => Self::Error {
+                quoted: Quoted::v6(&payload[8..]),
+            },
+            _ => Self::Other,
+        }
+    }
+}
+
+impl Quoted {
+    /// The quoted start of an IPv4 packet: its header and at least 8 bytes after it, which an
+    /// error carries.
+    fn v4(packet: &[u8]) -> Option<Self> {
+        let header: &[u8; 20] = packet.first_chunk()?;
+        if header[0] >> 4 != 4 || u16_at(header, 6)? & 0x1fff != 0 {
+            return None;
+        }
+        let rest = packet.get(usize::from(header[0] & 0x0f) * 4..)?;
+        Self::with_ports(
+            IpAddr::from(*header[12..].first_chunk::<4>()?),
+            IpAddr::from(*header[16..].first_chunk::<4>()?),
+            header[9],
+            ICMP,
+            rest,
+        )
+    }
+
+    fn v6(packet: &[u8]) -> Option<Self> {
+        let header: &[u8; 40] = packet.first_chunk()?;
+        if header[0] >> 4 != 6 {
+            return None;
+        }
+        let mut proto = header[6];
+        let mut rest = &packet[40..];
+        if proto == FRAGMENT_V6 {
+            let (fragment, after) = rest.split_first_chunk::<8>()?;
+            if u16_at(fragment, 2)? >> 3 != 0 {
+                return None;
+            }
+            proto = fragment[0];
+            rest = after;
+        }
+        Self::with_ports(
+            IpAddr::from(*header[8..].first_chunk::<16>()?),
+            IpAddr::from(*header[24..].first_chunk::<16>()?),
+            proto,
+            ICMP_V6,
+            rest,
+        )
+    }
+
+    fn with_ports(src: IpAddr, dst: IpAddr, proto: u8, icmp: u8, rest: &[u8]) -> Option<Self> {
+        let (src_port, dst_port) = match proto {
+            TCP | UDP | SCTP => (u16_at(rest, 0)?, u16_at(rest, 2)?),
+            _ if proto == icmp => match Icmp::of(proto, rest.get(..8)?) {
+                Icmp::Request { id } => (id, id),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            src,
+            dst,
+            proto,
+            src_port,
+            dst_port,
         })
     }
 }
@@ -224,6 +334,59 @@ mod tests {
         assert_eq!(in_v6.transport, Transport::Other);
     }
 
+    /// An error quotes the start of the packet it is about, which is read with its ports.
+    #[test]
+    fn an_icmp_error_says_what_it_is_about() {
+        let sent = v4(UDP, 0, &payload(UDP));
+        let mut error = vec![3, 3, 0, 0, 0, 0, 0, 0];
+        error.extend_from_slice(&sent[..28]);
+        let quoted = Quoted {
+            src: V4.0.into(),
+            dst: V4.1.into(),
+            proto: UDP,
+            src_port: 53,
+            dst_port: 40000,
+        };
+        let expected = Transport::Icmp(Icmp::Error {
+            quoted: Some(quoted),
+        });
+        assert_eq!(transport(&v4(ICMP, 0, &error)), Some(expected));
+
+        let sent = v6(UDP, &payload(UDP));
+        let mut error = vec![1, 4, 0, 0, 0, 0, 0, 0];
+        error.extend_from_slice(&sent[..48]);
+        let quoted = Quoted {
+            src: V6.0.into(),
+            dst: V6.1.into(),
+            ..quoted
+        };
+        let expected = Transport::Icmp(Icmp::Error {
+            quoted: Some(quoted),
+        });
+        assert_eq!(transport(&v6(ICMP_V6, &error)), Some(expected));
+
+        // Cut short before the ports: about nothing that can be told.
+        let mut error = vec![3, 3, 0, 0, 0, 0, 0, 0];
+        error.extend_from_slice(&v4(UDP, 0, &payload(UDP))[..22]);
+        let expected = Transport::Icmp(Icmp::Error { quoted: None });
+        assert_eq!(transport(&v4(ICMP, 0, &error)), Some(expected));
+    }
+
+    #[test]
+    fn fragments_carry_the_identification() {
+        let payload = payload(UDP);
+        assert_eq!(Header::of(&v4(UDP, 0, &payload)).unwrap().fragment, None);
+        // The helper's identification is 0 for IPv4 and 1 for IPv6.
+        assert_eq!(
+            Header::of(&v4(UDP, 0x2000, &payload)).unwrap().fragment,
+            Some(0)
+        );
+        let later = v4(UDP, MIN_FRAGMENT_OFFSET, &payload);
+        assert_eq!(Header::of(&later).unwrap().fragment, Some(0));
+        let first_v6 = v6_fragment(UDP, 0, &payload);
+        assert_eq!(Header::of(&first_v6).unwrap().fragment, Some(1));
+    }
+
     #[test]
     fn addresses_and_ports_are_read() {
         for (proto, packets) in [TCP, UDP, SCTP].map(|proto| {
@@ -281,20 +444,21 @@ mod tests {
     fn icmp_replies_and_errors_are_told_from_requests() {
         use icmpv4::{DestUnreachableHeader, ParameterProblemHeader, TimeExceededCode};
         let echo = etherparse::IcmpEchoHeader { id: 1, seq: 1 };
-        for (kind, reply_or_error) in [
-            (Icmpv4Type::EchoReply(echo), true),
-            (Icmpv4Type::EchoRequest(echo), false),
+        let error = Icmp::Error { quoted: None };
+        for (kind, icmp) in [
+            (Icmpv4Type::EchoReply(echo), Icmp::Reply { id: 1 }),
+            (Icmpv4Type::EchoRequest(echo), Icmp::Request { id: 1 }),
             (
                 Icmpv4Type::DestinationUnreachable(DestUnreachableHeader::Port),
-                true,
+                error,
             ),
             (
                 Icmpv4Type::TimeExceeded(TimeExceededCode::TtlExceededInTransit),
-                true,
+                error,
             ),
             (
                 Icmpv4Type::ParameterProblem(ParameterProblemHeader::BadLength),
-                true,
+                error,
             ),
         ] {
             let mut packet = Vec::new();
@@ -302,27 +466,27 @@ mod tests {
                 .icmpv4(kind.clone())
                 .write(&mut packet, &[])
                 .unwrap();
-            let expected = Some(Transport::Icmp { reply_or_error });
+            let expected = Some(Transport::Icmp(icmp));
             assert_eq!(transport(&packet), expected, "{kind:?}");
         }
-        for (kind, reply_or_error) in [
-            (Icmpv6Type::EchoReply(echo), true),
-            (Icmpv6Type::EchoRequest(echo), false),
+        for (kind, icmp) in [
+            (Icmpv6Type::EchoReply(echo), Icmp::Reply { id: 1 }),
+            (Icmpv6Type::EchoRequest(echo), Icmp::Request { id: 1 }),
             (
                 Icmpv6Type::DestinationUnreachable(icmpv6::DestUnreachableCode::Port),
-                true,
+                error,
             ),
-            (Icmpv6Type::PacketTooBig { mtu: 1280 }, true),
+            (Icmpv6Type::PacketTooBig { mtu: 1280 }, error),
             (
                 Icmpv6Type::TimeExceeded(icmpv6::TimeExceededCode::HopLimitExceeded),
-                true,
+                error,
             ),
             (
                 Icmpv6Type::ParameterProblem(icmpv6::ParameterProblemHeader {
                     code: icmpv6::ParameterProblemCode::ErroneousHeaderField,
                     pointer: 0,
                 }),
-                true,
+                error,
             ),
         ] {
             let mut packet = Vec::new();
@@ -330,7 +494,7 @@ mod tests {
                 .icmpv6(kind)
                 .write(&mut packet, &[])
                 .unwrap();
-            let expected = Some(Transport::Icmp { reply_or_error });
+            let expected = Some(Transport::Icmp(icmp));
             assert_eq!(transport(&packet), expected, "{kind:?}");
         }
     }
