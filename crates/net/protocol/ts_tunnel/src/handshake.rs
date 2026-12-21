@@ -166,6 +166,11 @@ pub(crate) const HANDSHAKE_FAILURE_TIMEOUT: Duration = Duration::from_secs(90);
 pub struct Handshake {
     cookie_sender: MACSender,
     pub(crate) last_seen_timestamp: Option<TAI64N>,
+    /// `last_seen_timestamp` is the endpoint's clock floor, not a handshake's time.
+    pub(crate) at_clock_floor: bool,
+    /// A handshake from before the clock floor was refused and logged: the peer's clock may be
+    /// behind, which is logged once.
+    pub(crate) floor_logged: bool,
     /// We are the initiator, awaiting a response.
     initiated: Option<SentHandshake>,
     /// We are the responder, awaiting an initial transport message to confirm the new session.
@@ -193,6 +198,8 @@ impl Handshake {
         Self {
             cookie_sender,
             last_seen_timestamp: None,
+            at_clock_floor: false,
+            floor_logged: false,
             initiated: None,
             responded: None,
             last_sent: None,
@@ -416,10 +423,20 @@ impl Handshake {
         if let Some(last_seen_timestamp) = self.last_seen_timestamp
             && handshake.timestamp <= last_seen_timestamp
         {
-            tracing::trace!("handshake replay detected, bailing out");
+            if self.at_clock_floor && !std::mem::replace(&mut self.floor_logged, true) {
+                tracing::warn!(
+                    peer = %peer.key,
+                    "refused a handshake made more than {} minutes before this node started: \
+                     a replay, or the peer's clock is behind",
+                    crate::endpoint::CLOCK_FLOOR.as_secs() / 60
+                );
+            } else {
+                tracing::trace!("handshake replay detected, bailing out");
+            }
             return None;
         }
         self.last_seen_timestamp = Some(handshake.timestamp);
+        self.at_clock_floor = false;
 
         let session_handle = endpoint.ids.allocate_session(peer.id);
         let (session_keys, mut pkt) = match handshake.noise {

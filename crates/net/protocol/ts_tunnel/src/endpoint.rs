@@ -1,5 +1,9 @@
 use core::time::Duration;
-use std::{collections::HashMap, net::SocketAddr, time::Instant};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    time::{Instant, SystemTime},
+};
 
 use itertools::Itertools;
 use ts_keys::{NodeKeyPair, NodePublicKey};
@@ -489,9 +493,16 @@ pub struct Endpoint {
     /// [`MAX_INTRODUCTIONS`].
     introductions: HashMap<SocketAddr, (NodePublicKey, Instant)>,
     /// The times in the last handshakes of removed peers, so that older ones can't be repeated once
-    /// a peer is back; at most [`MAX_REMOVED_PEERS`]. As in WireGuard, a restart forgets them.
+    /// a peer is back; at most [`MAX_REMOVED_PEERS`]. A restart forgets them.
     removed: HashMap<NodePublicKey, TAI64N>,
+    /// The oldest handshake time taken from a peer that this endpoint has not heard from yet:
+    /// [`CLOCK_FLOOR`] before it started. Handshakes recorded before a restart can't be repeated.
+    clock_floor: TAI64N,
 }
+
+/// How far behind this node's clock at start a peer's first handshake may be. One whose clock is
+/// further behind can't connect until it is right; each refusal of that kind is logged once.
+pub const CLOCK_FLOOR: Duration = Duration::from_secs(10 * 60);
 
 pub struct EndpointState {
     pub my_key: NodeKeyPair,
@@ -569,6 +580,7 @@ impl Endpoint {
             peer_addresses: HashMap::new(),
             introductions: HashMap::new(),
             removed: HashMap::new(),
+            clock_floor: TAI64N::from(SystemTime::now() - CLOCK_FLOOR),
         }
     }
 
@@ -611,7 +623,12 @@ impl Endpoint {
         self.state.ids.add_peer(cfg.id, &cfg.key);
         let (id, last_seen) = (cfg.id, self.removed.remove(&cfg.key));
         let mut peer = Peer::from(cfg);
-        peer.handshake.last_seen_timestamp = last_seen;
+        peer.handshake.last_seen_timestamp =
+            Some(last_seen.map_or(self.clock_floor, |last_seen| {
+                last_seen.max(self.clock_floor)
+            }));
+        peer.handshake.at_clock_floor =
+            last_seen.is_none_or(|last_seen| last_seen <= self.clock_floor);
         self.peers.insert(id, peer);
     }
 
@@ -620,7 +637,10 @@ impl Endpoint {
         peer.shutdown();
         let key = peer.config.key;
         self.state.ids.remove_peer(&key);
-        if let Some(last_seen) = peer.handshake.last_seen_timestamp {
+        // The clock floor is no handshake's time.
+        if let Some(last_seen) = peer.handshake.last_seen_timestamp
+            && !peer.handshake.at_clock_floor
+        {
             if self.removed.len() >= MAX_REMOVED_PEERS {
                 let oldest = self.removed.iter().min_by_key(|(_, at)| **at);
                 if let Some((&oldest, _)) = oldest {
@@ -1629,6 +1649,34 @@ mod tests {
         let acts =
             p.b.recv(t.at(10), Source::Other, std::mem::take(&mut p.a_to_b));
         assert_eq!(acts.to_peers[&PeerId(2)].len(), 1);
+    }
+
+    /// A handshake made long before the node started is refused, as a replay would be; a later one
+    /// is answered.
+    #[test]
+    fn a_handshake_from_before_the_clock_floor_is_refused() {
+        let t = TestClock::new();
+        let mut p = EndpointPair::new();
+        // As if B had started well after A made its first initiation.
+        p.b.clock_floor = TAI64N::from(SystemTime::now() + Duration::from_secs(3600));
+        let PeerConfig { id, key, psk, .. } = p.b.peers[&PeerId(1)].config;
+        assert!(p.b.remove_peer(id));
+        p.b.upsert_peer(PeerConfig::new(id, key, psk));
+        p.send_from_a(t.at(0), [packet(1)]);
+        let acts =
+            p.b.recv(t.at(0), Source::Other, std::mem::take(&mut p.a_to_b));
+        assert!(acts.to_peers.is_empty());
+        assert_no_packets(&acts.to_source);
+        assert!(p.b.peers[&id].handshake.floor_logged);
+
+        // Within the floor, the same peer is answered.
+        p.b.clock_floor = TAI64N::from(SystemTime::now() - CLOCK_FLOOR);
+        assert!(p.b.remove_peer(id));
+        p.b.upsert_peer(PeerConfig::new(id, key, psk));
+        p.event_a(t.at(10));
+        let acts =
+            p.b.recv(t.at(10), Source::Other, std::mem::take(&mut p.a_to_b));
+        assert_eq!(acts.to_peers[&id].len(), 1);
     }
 
     /// A restarted node hears from a peer before the netmap has its key: the peer's handshake is

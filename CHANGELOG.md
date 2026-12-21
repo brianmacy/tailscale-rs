@@ -20,6 +20,9 @@ Put changes for the upcoming release here!
   them this node's own, the tailnet's or multicast; 16 addresses that it was seen at are remembered; and when too many
   messages wait, those of the peer with the most are dropped. The key shared with a peer is computed once.
 - Fixed (ts_tunnel): under load, the limit for handshakes counts an IPv6 /64 network as one sender.
+- Fixed (ts_tunnel): after a restart, handshakes recorded before it can't be repeated: a peer's first handshake must
+  be timed no more than 10 minutes (`CLOCK_FLOOR`) before the node started. A peer whose clock is further behind can't
+  connect until it is right, which is logged once for it.
 - Fixed (ts_runtime, ts_control): signing out during a sign-in ends it, so that finishing it in the browser later has no
   effect. A control server that stops in the middle of a message, sends no answer to a pong, or keeps ending connections
   no longer holds the node up or is asked every second. The delays between attempts vary by chance.
