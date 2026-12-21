@@ -24,8 +24,8 @@ use std::fmt;
 
 pub use client::{
     FilterUpdate, PeerUpdate, RegistrationError, SetDnsError, SshActionError, StateUpdate,
-    TkaBootstrap, TkaOffer, TkaRequestError, connect, logout, register, set_dns, ssh_action,
-    tka_bootstrap, tka_sync_offer, tka_sync_send,
+    TKA_MAX_ANSWER, TkaBootstrap, TkaOffer, TkaRequestError, connect, logout, register, set_dns,
+    ssh_action, tka_bootstrap, tka_sync_offer, tka_sync_send,
 };
 #[doc(inline)]
 pub use config::{Config, DEFAULT_CONTROL_SERVER};

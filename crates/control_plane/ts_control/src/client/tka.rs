@@ -14,8 +14,10 @@ use ts_http_util::{BytesBody, Client, Http2, ResponseExt};
 use ts_keys::NodePublicKey;
 use url::Url;
 
-/// The largest answer that we read, as Go (`tkaMaxResponseBodySize`).
-const MAX_ANSWER: u64 = 512 << 20;
+/// The largest answer to a Tailnet Lock request that is read. Go reads up to 512 MiB
+/// (`tkaMaxResponseBodySize`), which a small node can't hold; a chain is far smaller, as control
+/// compacts it.
+pub const TKA_MAX_ANSWER: u64 = 4 << 20;
 
 /// Why a Tailnet Lock request to control failed.
 #[derive(Debug, thiserror::Error)]
@@ -92,10 +94,15 @@ async fn request<T: DeserializeOwned>(
     let mut body = Vec::new();
     response
         .into_read()
-        .take(MAX_ANSWER)
+        .take(TKA_MAX_ANSWER + 1)
         .read_to_end(&mut body)
         .await
         .map_err(|e| TkaRequestError::Answer(e.to_string()))?;
+    if body.len() as u64 > TKA_MAX_ANSWER {
+        return Err(TkaRequestError::Answer(format!(
+            "too large: over {TKA_MAX_ANSWER} bytes"
+        )));
+    }
     serde_json::from_slice(&body).map_err(|e| TkaRequestError::Answer(e.to_string()))
 }
 
