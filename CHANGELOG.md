@@ -18,6 +18,10 @@ Put changes for the upcoming release here!
   signature from a trusted key, or whose key a rotation replaced, logging each. Control can turn the lock off only with a
   secret that the chain accepts. `Device::tailnet_lock_status` gives the trusted keys, the head, the peers left out,
   and whether this node's own key is unsigned. Signing and managing the lock is not supported.
+- Fixed (ts_runtime, ts_control): a peer that control marks `UnsignedPeerAPIOnly`, which Tailnet Lock lets in unsigned,
+  gets no network access: it routes only its own addresses (so it is no subnet router or exit node), and the packet
+  filter lets nothing from it in, whatever the rules say. It can still open connections to the PeerAPI, which refuses
+  it. `StateUpdate::peer_api_only` carries its addresses.
 - Fixed (ts_control_serde): a node's `KeySignature` is read from base64, as Go writes it; `MarshaledSignature` is now
   the decoded bytes.
 - Fixed (ts_runtime): an exit node or subnet router can no longer send packets with the address of a peer whose key has

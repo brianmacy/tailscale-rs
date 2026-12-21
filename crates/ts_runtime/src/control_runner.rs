@@ -1091,6 +1091,7 @@ impl ControlRunner {
         }
         tka.check_self(self_node.as_ref());
         update.peer_update = tka.filter(update.peer_update.take());
+        update.peer_api_only = tka.peer_api_only_change();
         head_changed
     }
 }
