@@ -94,6 +94,22 @@ struct State {
     tka_secret: Mutex<Vec<u8>>,
     /// The head of the node's chain, from its last map request.
     node_tka_head: Mutex<Value>,
+    /// How Tailnet Lock's requests are answered.
+    tka_answers: Mutex<TkaAnswers>,
+}
+
+/// How the test control server answers Tailnet Lock's requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TkaAnswers {
+    /// As control does.
+    #[default]
+    Right,
+    /// With an error, as when control is down or blocked.
+    Fail,
+    /// Never.
+    Hang,
+    /// With this many bytes of JSON.
+    Huge(usize),
 }
 
 /// Asking the node to wait: `429` for registrations, `503` with `Retry-After` for streams.
@@ -147,6 +163,7 @@ impl TestControl {
             tka: Default::default(),
             tka_secret: Default::default(),
             node_tka_head: Default::default(),
+            tka_answers: Default::default(),
         });
 
         tokio::spawn({
@@ -264,6 +281,11 @@ impl TestControl {
             authority, storage, ..
         } = tka.as_mut().unwrap();
         authority.inform(storage, &updates).unwrap();
+    }
+
+    /// Changes how Tailnet Lock's requests are answered.
+    pub fn answer_tailnet_lock(&self, answers: TkaAnswers) {
+        *self.state.tka_answers.lock().unwrap() = answers;
     }
 
     /// Turns Tailnet Lock off.
@@ -389,6 +411,21 @@ async fn http2_request(
         // Go's client sends these as GET, with a body.
         if parts.method != hyper::Method::GET {
             return Ok(response(StatusCode::METHOD_NOT_ALLOWED, String::new()));
+        }
+        let answers = *state.tka_answers.lock().unwrap();
+        match answers {
+            TkaAnswers::Right => {}
+            TkaAnswers::Fail => {
+                return Ok(response(StatusCode::SERVICE_UNAVAILABLE, "down".into()));
+            }
+            TkaAnswers::Hang => std::future::pending().await,
+            TkaAnswers::Huge(size) => {
+                let padding = "A".repeat(size.saturating_sub(20));
+                return Ok(response(
+                    StatusCode::OK,
+                    json!({ "GenesisAUM": padding }).to_string(),
+                ));
+            }
         }
         let request: Value = serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
         return Ok(match tka_request(&state, rpc, &request) {

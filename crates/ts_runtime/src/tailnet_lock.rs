@@ -13,9 +13,10 @@ use std::{
     time::Duration,
 };
 
+use tokio::sync::Mutex;
 use ts_control::{Node, NodeId, PeerUpdate, StableNodeId, client::HttpConn};
 use ts_keys::NodePublicKey;
-use ts_tka::{Aum, AumHash, Authority, Chonk, DirChonk, MemChonk, RotationDetails, SigKind};
+use ts_tka::{Aum, AumHash, Authority, Chonk, DirChonk, RotationDetails, SigKind};
 
 /// The node capability with which control says that this node may use Tailnet Lock.
 const CAP_TAILNET_LOCK: &str = "https://tailscale.com/cap/tailnet-lock";
@@ -112,6 +113,8 @@ pub(crate) struct TailnetLock {
     locked_out: bool,
     /// The addresses of the PeerAPI-only peers, as subscribers were last told of them.
     peer_api_only: Option<BTreeSet<IpAddr>>,
+    /// Whether control said last that the tailnet is locked.
+    wanted: bool,
 }
 
 fn key_bytes(key: &NodePublicKey) -> [u8; 32] {
@@ -119,10 +122,10 @@ fn key_bytes(key: &NodePublicKey) -> [u8; 32] {
 }
 
 /// The connection to control, for the requests of a sync.
-pub(crate) struct Control<'a> {
+pub(crate) struct Control {
     pub(crate) node_key: NodePublicKey,
-    pub(crate) url: &'a url::Url,
-    pub(crate) conn: &'a HttpConn,
+    pub(crate) url: url::Url,
+    pub(crate) conn: HttpConn,
 }
 
 impl TailnetLock {
@@ -164,6 +167,7 @@ impl TailnetLock {
             verdicts: BTreeMap::new(),
             locked_out: false,
             peer_api_only: None,
+            wanted: false,
         }
     }
 
@@ -206,107 +210,68 @@ impl TailnetLock {
     }
 
     fn new_storage(&self) -> Result<Box<dyn Chonk + Send + Sync>, String> {
-        match &self.dir {
-            Some(dir) => {
-                let storage = DirChonk::open(dir.clone()).map_err(|e| e.to_string())?;
-                if !storage.is_empty() {
-                    return Err(format!("{} is not empty", dir.display()));
-                }
-                Ok(Box::new(storage))
-            }
-            None => {
-                tracing::warn!(
-                    "tailnet lock keeps its chain in memory only: no directory is configured"
-                );
-                Ok(Box::new(MemChonk::default()))
-            }
+        // In memory only, the chain would last until a restart, after which control could hand
+        // this node another one (brianmacy/tailscale-rs#22).
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or("no directory is configured to keep the chain in (tailnet_lock_dir)")?;
+        let storage = DirChonk::open(dir.clone()).map_err(|e| e.to_string())?;
+        if !storage.is_empty() {
+            return Err(format!("{} is not empty", dir.display()));
         }
+        Ok(Box::new(storage))
     }
 
-    /// Bring the chain in step with what control says (Go: `tkaSyncIfNeeded`): turn Tailnet Lock
-    /// on from the first update, off if control's secret checks out, or fetch and send the
-    /// updates that either side lacks. Returns whether the head changed.
-    ///
-    /// `wanted` and `control_head` are what control last said; `self_node` is this node as control
-    /// sent it, whose capabilities say whether it may use Tailnet Lock at all.
-    pub(crate) async fn sync(
-        &mut self,
-        wanted: bool,
-        control_head: Option<&str>,
-        self_node: Option<&Node>,
-        control: Control<'_>,
-    ) -> bool {
-        let before = self.head();
-        let has_cap = self_node.is_some_and(|n| n.node_capabilities.contains_key(CAP_TAILNET_LOCK));
-        if matches!(self.lock, Lock::Off) && !has_cap {
-            return false;
-        }
-        if let Err(error) = self.sync_inner(wanted, control_head, control).await {
-            tracing::warn!(%error, "tailnet lock sync");
-        }
-        self.head() != before
-    }
-
-    async fn sync_inner(
-        &mut self,
-        wanted: bool,
-        control_head: Option<&str>,
-        control: Control<'_>,
-    ) -> Result<(), String> {
-        let enabled = matches!(self.lock, Lock::On(_));
-        if enabled || wanted {
-            tracing::debug!(
-                enabled,
-                wanted,
-                head = ?self.head(),
-                control_head,
-                "tailnet lock sync"
-            );
-        }
-        let mut just_enabled = false;
-        let usable = !matches!(
-            self.lock,
-            Lock::Unusable {
-                had_chain: true,
-                ..
-            }
-        );
-        if usable && enabled != wanted {
-            let head = self.head().map(|h| h.to_string());
-            let bootstrap = timed(ts_control::tka_bootstrap(
-                control.node_key,
-                head,
-                control.url,
-                control.conn,
-            ))
-            .await
-            .map_err(|e| format!("fetching bootstrap: {e}"))?;
-            if wanted {
-                self.lock = match self.bootstrap(bootstrap.genesis_aum.as_deref()) {
-                    Ok(tka) => {
-                        tracing::info!(head = %tka.authority.head(), "tailnet lock turned on");
-                        just_enabled = true;
-                        Lock::On(Box::new(tka))
-                    }
-                    Err(reason) => {
-                        tracing::error!(%reason, "tailnet lock is on but can't be started");
-                        Lock::Unusable {
-                            reason,
-                            had_chain: false,
-                        }
-                    }
+    /// Note whether control says that the tailnet is locked. Until this node has the chain, a
+    /// locked tailnet leaves out every peer that needs a signature, rather than letting all in
+    /// (brianmacy/tailscale-rs#21).
+    pub(crate) fn note_wanted(&mut self, wanted: bool) {
+        self.wanted = wanted;
+        match (&self.lock, wanted) {
+            (Lock::Off, true) => {
+                self.lock = Lock::Unusable {
+                    reason: "waiting for the chain from control".into(),
+                    had_chain: false,
                 };
-            } else {
-                self.disable(bootstrap.disablement_secret.as_deref().unwrap_or_default());
             }
+            (
+                Lock::Unusable {
+                    had_chain: false, ..
+                },
+                false,
+            ) => self.lock = Lock::Off,
+            _ => {}
         }
-        if let Lock::On(tka) = &mut self.lock {
-            let control_head = control_head.and_then(|h| AumHash::parse(h).ok());
-            if just_enabled || Some(tka.authority.head()) != control_head {
-                sync_chain(tka, &control).await?;
-            }
+    }
+
+    /// Whether a sync has anything to do.
+    pub(crate) fn needs_sync(&self) -> bool {
+        !matches!(self.lock, Lock::Off)
+    }
+
+    /// Whether control says the tailnet is locked but this node has not got the chain yet, so
+    /// that it must ask again.
+    pub(crate) fn waiting_for_chain(&self) -> bool {
+        self.wanted
+            && matches!(
+                self.lock,
+                Lock::Unusable {
+                    had_chain: false,
+                    ..
+                }
+            )
+    }
+
+    /// Leave Tailnet Lock on without a chain, for `reason`.
+    fn unusable(&mut self, reason: String) {
+        if !matches!(&self.lock, Lock::Unusable { reason: was, .. } if *was == reason) {
+            tracing::error!(%reason, "tailnet lock is on but can't be started");
         }
-        Ok(())
+        self.lock = Lock::Unusable {
+            reason,
+            had_chain: false,
+        };
     }
 
     fn bootstrap(&self, genesis: Option<&[u8]>) -> Result<Tka, String> {
@@ -586,18 +551,129 @@ async fn timed<T, E: std::fmt::Display>(
     }
 }
 
+/// Bring the chain in step with what control says (Go: `tkaSyncIfNeeded`): turn Tailnet Lock on
+/// from the first update, off if control's secret checks out, or fetch and send the updates that
+/// either side lacks. Returns whether the head changed, which control must be told of.
+///
+/// This waits for control, so it runs apart from the control runner, and holds `lock` only
+/// between requests: one sync at a time changes it. `self_node` is this node as control sent it,
+/// whose capabilities say whether it may use Tailnet Lock at all.
+pub(crate) async fn sync(
+    lock: &Mutex<TailnetLock>,
+    self_node: Option<&Node>,
+    control: &Control,
+) -> bool {
+    let before = lock.lock().await.head();
+    if let Err(error) = sync_inner(lock, self_node, control).await {
+        tracing::warn!(%error, "tailnet lock sync");
+    }
+    lock.lock().await.head() != before
+}
+
+async fn sync_inner(
+    lock: &Mutex<TailnetLock>,
+    self_node: Option<&Node>,
+    control: &Control,
+) -> Result<(), String> {
+    let (wanted, head, starting) = {
+        let tka = lock.lock().await;
+        let starting = match &tka.lock {
+            Lock::Off
+            | Lock::Unusable {
+                had_chain: true, ..
+            } => return Ok(()),
+            Lock::Unusable { .. } => true,
+            Lock::On(_) => false,
+        };
+        tracing::debug!(
+            wanted = tka.wanted,
+            head = ?tka.head(),
+            control_head = tka.control_head,
+            "tailnet lock sync"
+        );
+        (tka.wanted, tka.head().map(|h| h.to_string()), starting)
+    };
+
+    if starting {
+        let has_cap = self_node.is_some_and(|n| n.node_capabilities.contains_key(CAP_TAILNET_LOCK));
+        if !has_cap {
+            let reason = "control says the tailnet is locked, but not that this node may use it";
+            lock.lock().await.unusable(reason.into());
+            return Ok(());
+        }
+        let mut tka = lock.lock().await;
+        if let Err(reason) = tka.new_storage() {
+            tka.unusable(reason);
+            return Ok(());
+        }
+        drop(tka);
+        let bootstrap = fetch_bootstrap(None, control).await;
+        let mut tka = lock.lock().await;
+        if !tka.waiting_for_chain() {
+            return Ok(());
+        }
+        match bootstrap.and_then(|b| tka.bootstrap(b.genesis_aum.as_deref())) {
+            Ok(started) => {
+                tracing::info!(head = %started.authority.head(), "tailnet lock turned on");
+                tka.lock = Lock::On(Box::new(started));
+            }
+            Err(reason) => {
+                tka.unusable(reason);
+                return Ok(());
+            }
+        }
+    } else if !wanted {
+        let bootstrap = fetch_bootstrap(head, control).await?;
+        let secret = bootstrap.disablement_secret.unwrap_or_default();
+        lock.lock().await.disable(&secret);
+        return Ok(());
+    }
+
+    let control_head = lock.lock().await.control_head.clone();
+    let control_head = control_head.and_then(|h| AumHash::parse(&h).ok());
+    if starting || lock.lock().await.head() != control_head {
+        sync_chain(lock, control).await?;
+    }
+    Ok(())
+}
+
+async fn fetch_bootstrap(
+    head: Option<String>,
+    control: &Control,
+) -> Result<ts_control::TkaBootstrap, String> {
+    timed(ts_control::tka_bootstrap(
+        control.node_key,
+        head,
+        &control.url,
+        &control.conn,
+    ))
+    .await
+    .map_err(|e| format!("fetching bootstrap: {e}"))
+}
+
+/// The chain, while Tailnet Lock has one.
+fn chain(lock: &mut TailnetLock) -> Result<&mut Tka, String> {
+    match &mut lock.lock {
+        Lock::On(tka) => Ok(tka),
+        _ => Err("the chain went away during a sync".into()),
+    }
+}
+
 /// Exchange updates with control (Go: `tkaSyncLocked`).
-async fn sync_chain(tka: &mut Tka, control: &Control<'_>) -> Result<(), String> {
-    let offer = tka
-        .authority
-        .sync_offer(tka.storage.as_ref())
-        .map_err(|e| format!("offer: {e}"))?;
+async fn sync_chain(lock: &Mutex<TailnetLock>, control: &Control) -> Result<(), String> {
+    let offer = {
+        let mut guard = lock.lock().await;
+        let tka = chain(&mut guard)?;
+        tka.authority
+            .sync_offer(tka.storage.as_ref())
+            .map_err(|e| format!("offer: {e}"))?
+    };
     let answer = timed(ts_control::tka_sync_offer(
         control.node_key,
         offer.head.to_string(),
         offer.ancestors.iter().map(ToString::to_string).collect(),
-        control.url,
-        control.conn,
+        &control.url,
+        &control.conn,
     ))
     .await
     .map_err(|e| format!("offer RPC: {e}"))?;
@@ -613,32 +689,36 @@ async fn sync_chain(tka: &mut Tka, control: &Control<'_>) -> Result<(), String> 
     if control_offer.head == offer.head {
         return Ok(());
     }
-    // Worked out before control's updates are applied, so that ours reach control even if they
-    // lose to control's.
-    let to_send = tka
-        .authority
-        .missing_aums(tka.storage.as_ref(), &control_offer)
-        .map_err(|e| format!("computing missing AUMs: {e}"))?;
-    if !answer.missing_aums.is_empty() {
-        let updates = answer
-            .missing_aums
-            .iter()
-            .enumerate()
-            .map(|(i, a)| Aum::decode(a).map_err(|e| format!("MissingAUMs[{i}]: {e}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        tka.authority
-            .inform(tka.storage.as_mut(), &updates)
-            .map_err(|e| format!("inform failed: {e}"))?;
-        tracing::info!(head = %tka.authority.head(), "tailnet lock chain updated");
-    }
-    let head = tka.authority.head();
-    let to_send: Vec<Vec<u8>> = to_send.iter().map(Aum::encode).collect();
+    let (head, to_send) = {
+        let mut guard = lock.lock().await;
+        let tka = chain(&mut guard)?;
+        // Worked out before control's updates are applied, so that ours reach control even if
+        // they lose to control's.
+        let to_send = tka
+            .authority
+            .missing_aums(tka.storage.as_ref(), &control_offer)
+            .map_err(|e| format!("computing missing AUMs: {e}"))?;
+        if !answer.missing_aums.is_empty() {
+            let updates = answer
+                .missing_aums
+                .iter()
+                .enumerate()
+                .map(|(i, a)| Aum::decode(a).map_err(|e| format!("MissingAUMs[{i}]: {e}")))
+                .collect::<Result<Vec<_>, _>>()?;
+            tka.authority
+                .inform(tka.storage.as_mut(), &updates)
+                .map_err(|e| format!("inform failed: {e}"))?;
+            tracing::info!(head = %tka.authority.head(), "tailnet lock chain updated");
+        }
+        let to_send: Vec<Vec<u8>> = to_send.iter().map(Aum::encode).collect();
+        (tka.authority.head(), to_send)
+    };
     let remote_head = timed(ts_control::tka_sync_send(
         control.node_key,
         head.to_string(),
         &to_send,
-        control.url,
-        control.conn,
+        &control.url,
+        &control.conn,
     ))
     .await
     .map_err(|e| format!("send RPC: {e}"))?;
@@ -732,9 +812,23 @@ mod tests {
         node
     }
 
+    /// Locked with Go's chain, kept in `dir`, or in memory for tests that don't restart.
     fn locked(vectors: &serde_json::Value, dir: Option<PathBuf>) -> TailnetLock {
         let mut lock = TailnetLock::open(dir);
-        lock.lock = Lock::On(Box::new(lock.bootstrap(Some(&genesis(vectors))).unwrap()));
+        let tka = match lock.dir {
+            Some(_) => lock.bootstrap(Some(&genesis(vectors))).unwrap(),
+            None => {
+                let genesis = Aum::decode(&genesis(vectors)).unwrap();
+                let mut storage = ts_tka::MemChonk::default();
+                let authority = Authority::bootstrap(&mut storage, &genesis).unwrap();
+                Tka {
+                    authority,
+                    storage: Box::new(storage),
+                }
+            }
+        };
+        lock.note_wanted(true);
+        lock.lock = Lock::On(Box::new(tka));
         lock
     }
 

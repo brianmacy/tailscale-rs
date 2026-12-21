@@ -48,8 +48,8 @@ pub struct Config {
     pub old_node_key: Option<ts_keys::NodePublicKey>,
 
     /// The directory where this node keeps the chain of Tailnet Lock updates that it has verified,
-    /// so that after a restart it goes on from them rather than trusting control afresh. `None`
-    /// keeps them in memory only.
+    /// so that after a restart it goes on from them rather than trusting control afresh. With `None`,
+    /// on a tailnet that uses Tailnet Lock, every peer that needs a signature is left out.
     #[serde(default)]
     pub tailnet_lock_dir: Option<std::path::PathBuf>,
 }

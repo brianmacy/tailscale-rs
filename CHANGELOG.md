@@ -22,6 +22,14 @@ Put changes for the upcoming release here!
   gets no network access: it routes only its own addresses (so it is no subnet router or exit node), and the packet
   filter lets nothing from it in, whatever the rules say. It can still open connections to the PeerAPI, which refuses
   it. `StateUpdate::peer_api_only` carries its addresses.
+- Changed (Rust API, ts_runtime): Tailnet Lock fails closed. On a tailnet that control says is locked, every peer that
+  needs a signature is left out until this node has the chain: while it is fetched, if control fails to hand it over
+  (asked again after 10 s, then less often, up to every 5 minutes), if this node lacks the lock's capability, and if
+  `Config::tailnet_lock_dir` is not set, as a chain kept only in memory would let control hand over another after a
+  restart. `Device::tailnet_lock_status` gives the reason as its `problem`.
+- Changed (ts_runtime, ts_control): Tailnet Lock's requests to control run apart from the processing of updates, which
+  no longer wait up to 90 s for them. An answer over 4 MiB (`ts_control::TKA_MAX_ANSWER`, was 512 MiB) is refused.
+  `StateUpdate` implements `Default`.
 - Fixed (ts_control_serde): a node's `KeySignature` is read from base64, as Go writes it; `MarshaledSignature` is now
   the decoded bytes.
 - Fixed (ts_runtime): an exit node or subnet router can no longer send packets with the address of a peer whose key has

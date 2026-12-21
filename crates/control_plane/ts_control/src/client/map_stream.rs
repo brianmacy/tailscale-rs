@@ -93,7 +93,7 @@ pub enum PeerUpdate {
 pub type FilterUpdate = (Option<pf::Ruleset>, BTreeMap<String, Option<pf::Ruleset>>);
 
 /// An update to the netmap state produced from a mapresponse.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct StateUpdate {
     /// New derp map is available (the control runner in ts_runtime feeds this into the kv store,
     /// other users should subscribe to the kv store rather than use this directly. Note(nrc): I

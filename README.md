@@ -124,7 +124,8 @@ These are features that we currently implement:
     - Hybrid post-quantum handshakes with peers, and no others by default
     - Communicate with the Tailscale Go client, `tsnet`, and `libtailscale`
     - Tailnet Lock: peers' signatures are checked, and peers without a good one are left out (signing and
-      managing the lock is done with Go's `tailscale lock`)
+      managing the lock is done with Go's `tailscale lock`). Set `Config::tailnet_lock_dir`, or a locked
+      tailnet leaves out every peer that needs a signature.
 - Language support
     - Rust API
     - C, Elixir, and Python bindings
