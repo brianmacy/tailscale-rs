@@ -30,6 +30,39 @@ where
     }
 }
 
+/// Bytes as Go's `encoding/json` writes a `[]byte`: a string in standard base64, or `null`. An empty
+/// string is read as `None`.
+pub mod base64_bytes {
+    use alloc::{borrow::Cow, string::ToString, vec::Vec};
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Writes the bytes in base64, or `null`.
+    pub fn serialize<S: Serializer>(
+        bytes: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(bytes) => serializer.serialize_str(&STANDARD.encode(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    /// Reads base64, or `null`.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        match Option::<Cow<'de, str>>::deserialize(deserializer)? {
+            Some(text) if !text.is_empty() => STANDARD
+                .decode(text.as_bytes())
+                .map(Some)
+                .map_err(|e| serde::de::Error::custom(e.to_string())),
+            _ => Ok(None),
+        }
+    }
+}
+
 /// Deserialize a comma-delimited string field as `Vec<T>`.
 pub fn deserialize_string_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where

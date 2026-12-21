@@ -1,5 +1,4 @@
-use alloc::borrow::Cow;
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, vec::Vec};
 use core::net::SocketAddr;
 
 use jiff::Timestamp;
@@ -493,8 +492,8 @@ pub struct PeerChange<'a> {
     pub key: Option<NodePublicKey>,
 
     /// If present, the signature of the node's wireguard public key has changed.
-    #[serde(borrow)]
-    pub key_signature: Option<MarshaledSignature<'a>>,
+    #[serde(default, with = "crate::util::base64_bytes")]
+    pub key_signature: Option<MarshaledSignature>,
 
     /// If present, the node's disco key has changed.
     pub disco_key: Option<DiscoPublicKey>,
@@ -549,5 +548,26 @@ mod test {
 
         let serialized = serde_json::to_string_pretty(&req).unwrap();
         std::println!("{serialized}");
+    }
+
+    /// Go writes a `[]byte` such as a node's Tailnet Lock signature in base64.
+    #[test]
+    fn key_signatures_are_base64() {
+        let change: PeerChange =
+            serde_json::from_str(r#"{"NodeID": 1, "KeySignature": "AAEC/w=="}"#).unwrap();
+        assert_eq!(change.key_signature.as_deref(), Some(&[0, 1, 2, 255][..]));
+        let change: PeerChange =
+            serde_json::from_str(r#"{"NodeID": 1, "KeySignature": null}"#).unwrap();
+        assert_eq!(change.key_signature, None);
+        let change: PeerChange = serde_json::from_str(r#"{"NodeID": 1}"#).unwrap();
+        assert_eq!(change.key_signature, None);
+        assert!(
+            serde_json::from_str::<PeerChange>(r#"{"NodeID": 1, "KeySignature": "!"}"#).is_err()
+        );
+
+        let node: Node = serde_json::from_str(r#"{"ID": 1, "KeySignature": "AAEC\/w=="}"#).unwrap();
+        assert_eq!(node.key_signature.as_deref(), Some(&[0, 1, 2, 255][..]));
+        let json = serde_json::to_value(&node).unwrap();
+        assert_eq!(json["KeySignature"], "AAEC/w==");
     }
 }

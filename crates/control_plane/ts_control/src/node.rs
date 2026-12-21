@@ -433,7 +433,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             expired: value.expired,
             machine_key: value.machine,
             disco_key: value.disco_key,
-            tailnet_lock_key_signature: value.key_signature.as_ref().map(|s| Vec::<u8>::from(*s)),
+            tailnet_lock_key_signature: value.key_signature.clone(),
 
             accepted_routes: value
                 .allowed_ips
@@ -532,7 +532,7 @@ impl From<&ts_control_serde::PeerChange<'_>> for NodeUpdate {
             node_key: value.key,
             node_key_expiry: value.key_expiry,
             disco_key: value.disco_key,
-            tailnet_lock_key_signature: value.key_signature.map(|x| x.into()),
+            tailnet_lock_key_signature: value.key_signature.clone(),
             underlay_addresses: value.endpoints.clone(),
         }
     }

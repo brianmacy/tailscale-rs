@@ -14,6 +14,8 @@ Put changes for the upcoming release here!
   SSH server.
 - Added (Rust API): `Device::tailnet_lock` says whether the tailnet uses Tailnet Lock, whose signatures the node still
   does not check.
+- Fixed (ts_control_serde): a node's `KeySignature` is read from base64, as Go writes it; `MarshaledSignature` is now
+  the decoded bytes.
 - Fixed (ts_runtime): an exit node or subnet router can no longer send packets with the address of a peer whose key has
   expired.
 - Fixed (ts_runtime): what a peer sends in disco messages has limits. Its `CallMeMaybe` can name 32 addresses, none of

@@ -1,5 +1,4 @@
-use alloc::borrow::Cow;
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use core::net::{IpAddr, SocketAddr};
 
 use jiff::Timestamp;
@@ -13,8 +12,8 @@ use crate::{DnsResolver, derp_map::RegionId, host_info::HostInfo, user::UserId};
 /// join a Tailnet protected with Tailnet Lock. The Tailnet Key Authority (TKA) for a Tailnet can
 /// verify if a signature is valid.
 ///
-/// For more info, see `tka.NodeKeySignature` in the Golang codebase.
-pub type MarshaledSignature<'a> = &'a [u8];
+/// For more info, see `tka.NodeKeySignature` in the Golang codebase. In JSON it is in base64.
+pub type MarshaledSignature = alloc::vec::Vec<u8>;
 
 /// A unique integer ID for a Tailscale node.
 ///
@@ -70,8 +69,8 @@ pub struct Node<'a> {
     pub key_expiry: Option<Timestamp>,
     /// If populated, a signature of the Tailnet Key Authority (TKA) key authorizing the Tailscale
     /// node to join the Tailnet.
-    #[serde(borrow)]
-    pub key_signature: Option<MarshaledSignature<'a>>,
+    #[serde(with = "crate::util::base64_bytes")]
+    pub key_signature: Option<MarshaledSignature>,
     /// If populated, the public key of the Tailscale node's [`MachineKeyPair`][ts_keys::MachineKeyPair].
     pub machine: Option<MachinePublicKey>,
     /// If populated, the public key of the Tailscale node's [`DiscoKeyPair`][ts_keys::DiscoKeyPair].
