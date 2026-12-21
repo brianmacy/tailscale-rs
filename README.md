@@ -123,6 +123,8 @@ These are features that we currently implement:
     - Communicate with peers via direct connections in many cases
     - Hybrid post-quantum handshakes with peers, and no others by default
     - Communicate with the Tailscale Go client, `tsnet`, and `libtailscale`
+    - Tailnet Lock: peers' signatures are checked, and peers without a good one are left out (signing and
+      managing the lock is done with Go's `tailscale lock`)
 - Language support
     - Rust API
     - C, Elixir, and Python bindings
@@ -178,7 +180,6 @@ Unsupported features
     - Node Sharing
     - Taildrive
     - Taildrop
-    - Tailnet Lock
     - Tailscale Funnel
     - Tailscale Serve
     - Tailscale SSH

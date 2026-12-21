@@ -12,8 +12,12 @@ Put changes for the upcoming release here!
 - Added (Rust API): `Device::ssh_policy` gives the tailnet's rules for incoming SSH connections, and
   `Device::ssh_action` asks control to decide about one, for check mode. An application can apply them in its own
   SSH server.
-- Added (Rust API): `Device::tailnet_lock` says whether the tailnet uses Tailnet Lock, whose signatures the node still
-  does not check.
+- Added (Rust API): `Device::tailnet_lock` says whether the tailnet uses Tailnet Lock.
+- Added (Rust API, ts_runtime, ts_tka): the node checks Tailnet Lock signatures. It takes the chain of the lock's updates
+  from control and keeps it in step, in `Config::tailnet_lock_dir` if set, and leaves out every peer without a good
+  signature from a trusted key, or whose key a rotation replaced, logging each. Control can turn the lock off only with a
+  secret that the chain accepts. `Device::tailnet_lock_status` gives the trusted keys, the head, the peers left out,
+  and whether this node's own key is unsigned. Signing and managing the lock is not supported.
 - Fixed (ts_control_serde): a node's `KeySignature` is read from base64, as Go writes it; `MarshaledSignature` is now
   the decoded bytes.
 - Fixed (ts_runtime): an exit node or subnet router can no longer send packets with the address of a peer whose key has

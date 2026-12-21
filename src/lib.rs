@@ -135,14 +135,15 @@ pub use config::Config;
 #[doc(inline)]
 pub use error::{Error, InternalErrorKind};
 pub use packet_tunnel::{PacketReceiver, PacketSender, PacketTunnel};
-pub use ts_control::{DnsConfig, DnsRecord, DnsResolver, DnsResolverAddr};
+pub use ts_control::{
+    DnsConfig, DnsRecord, DnsResolver, DnsResolverAddr, SshAction, SshPolicy, SshPrincipal, SshRule,
+};
 #[doc(inline)]
 pub use ts_control::{Node as NodeInfo, UserId, UserProfile};
 #[doc(inline)]
 pub use ts_control::{NodeLastSeen, NodeStatus};
 #[doc(inline)]
 pub use ts_control::{RoutePrefs, StableNodeId};
-pub use ts_control::{SshAction, SshPolicy, SshPrincipal, SshRule};
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 /// Whether the classical WireGuard handshake was left out, as it is unless the `classical-fallback`
 /// feature is on: then only peers with hybrid post-quantum handshakes can connect. An embedder that must
@@ -150,15 +151,16 @@ use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 pub use ts_runtime::POST_QUANTUM_ONLY;
 #[doc(inline)]
 pub use ts_runtime::PeerPath;
-#[doc(inline)]
-pub use ts_runtime::{NetworkReport, RegionLatency};
-use ts_runtime::{Spawn, control_runner::AuthResponse};
-
 /// A control server and whole nodes, for tests of programs built on this crate (feature `test-util`).
 /// Never for a program.
 #[cfg(feature = "test-util")]
 #[doc(hidden)]
 pub use ts_runtime::testing;
+#[doc(inline)]
+pub use ts_runtime::{FilteredPeer, TailnetLockState, TrustedKey};
+#[doc(inline)]
+pub use ts_runtime::{NetworkReport, RegionLatency};
+use ts_runtime::{Spawn, control_runner::AuthResponse};
 
 #[cfg(feature = "axum")]
 pub mod axum;
@@ -427,11 +429,25 @@ impl Device {
 
     /// Whether the tailnet uses Tailnet Lock. `None` until control has sent a first map.
     ///
-    /// This node does not check the signatures that Tailnet Lock requires of peers, so a tailnet that relies on them
-    /// is not protected here. An application should then stop.
+    /// This node checks the signatures that Tailnet Lock requires of peers, and leaves out peers without a good one:
+    /// see [`Device::tailnet_lock_status`].
     pub async fn tailnet_lock(&self) -> Result<Option<bool>, Error> {
         self.runtime
             .ask(ts_runtime::control_runner::TailnetLock)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// What Tailnet Lock is doing on this node: whether it checks peers, the keys it trusts, the head of its chain,
+    /// the peers it leaves out and why, and whether this node's own key is unsigned, so that other nodes leave it
+    /// out.
+    ///
+    /// The chain is kept in [`Config::tailnet_lock_dir`], so that a restart does not trust control afresh. If that
+    /// chain can't be used, [`TailnetLockState::problem`] says why, and every peer that needs a signature is left out.
+    pub async fn tailnet_lock_status(&self) -> Result<TailnetLockState, Error> {
+        self.runtime
+            .ask(ts_runtime::control_runner::TailnetLockStatus)
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)

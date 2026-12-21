@@ -63,6 +63,7 @@ Crates that communicate with Tailscale's control plane (or Headscale) and provid
 
 - [`ts_control`](crates/control_plane/ts_control/src/lib.rs): control plane client that handles registration, authorization/authentication, configuration, and streaming updates.
 - [`ts_control_noise`](crates/control_plane/ts_control_noise/src/lib.rs): abstraction that wraps control plane communications in a Noise IK tunnel, transparently handling cryptography for the client.
+- [`ts_tka`](crates/control_plane/ts_tka/src/lib.rs): Tailnet Lock's key authority, ported from Go's `tka` package: the updates (AUMs) and node-key signatures in their CBOR form, the chain and its forks, the trusted keys, and storage of the chain on disk. Only checking; it signs nothing. `ts_runtime` keeps the chain in step with control and leaves out peers whose signatures it doesn't accept.
 
 #### Control Protocol Wire Types
 
