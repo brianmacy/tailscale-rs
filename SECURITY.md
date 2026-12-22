@@ -21,3 +21,12 @@ The [fork-checks](.github/workflows/fork-checks.yml) workflow runs on every push
 - `zizmor` on the workflow itself
 
 The advisories that are ignored, and why, are in [`deny.toml`](deny.toml) and [`.cargo/audit.toml`](.cargo/audit.toml).
+
+## Keeping up with upstream and Go
+
+The [upstream-watch](.github/workflows/upstream-watch.yml) workflow runs every Monday, and by hand. It keeps one
+issue, "Upstream watch", up to date with upstream tailscale-rs commits that `main` lacks, the newest stable
+[tailscale/tailscale](https://github.com/tailscale/tailscale) release and the newest
+[Tailscale security bulletin](https://tailscale.com/security-bulletins/). It comments on the issue, and reopens it if
+it was closed, only when one of these is new. A new bulletin or Go release is then checked for fixes to code the fork
+has ported, and the fixes that apply are ported, each naming the Go commit it follows.
