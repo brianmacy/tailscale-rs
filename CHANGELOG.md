@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Security (ts_tunnel): a recorded handshake initiation, replayed while the session it made is live, no longer makes
+  the node start a new handshake with that peer every 5 seconds. The first replay still starts one at once, in case
+  the peer lost its session; each one after that waits twice as long as the one before, up to 3 minutes
+  (brianmacy/tailscale-rs#29).
 - Security (ts_dataplane): flows that skip the packet filter's rules now end. A flow that a peer opened (whose first
   packet the rules let in) ends as soon as the rules or the source filter change, so a peer whose access was taken
   away, such as an exit node's client, does not keep it on its open connections. Flows this node opened outlast rule

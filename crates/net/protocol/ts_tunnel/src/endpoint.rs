@@ -82,7 +82,15 @@ struct Peer {
     /// Whether to send what completes the current handshake back where the response came from,
     /// because the handshake was started that way: there may be no route to the peer yet.
     answer_at_source: bool,
+    /// The handshakes started in place of a refused one while a session was live, and when the
+    /// last was: each waits twice as long as the one before.
+    stale_restarts: u32,
+    stale_restart_at: Option<Instant>,
 }
+
+/// The longest wait between handshakes started in place of a refused one while a session is live:
+/// about as often as sessions are renewed anyway.
+const STALE_RESTART_MAX_WAIT: Duration = Duration::from_secs(180);
 
 impl From<PeerConfig> for Peer {
     fn from(config: PeerConfig) -> Self {
@@ -101,6 +109,8 @@ impl From<PeerConfig> for Peer {
             unknown_session_handshake: None,
             unknown_session_since: None,
             answer_at_source: false,
+            stale_restarts: 0,
+            stale_restart_at: None,
         }
     }
 }
@@ -293,6 +303,26 @@ impl Peer {
         }
     }
 
+    /// Whether a handshake may be started in place of a refused one. Without a live session, the
+    /// peer may have lost its own, so yes; with one, the first time at once and then after ever
+    /// longer waits, up to [`STALE_RESTART_MAX_WAIT`].
+    fn may_restart_for_stale(&mut self, now: Instant) -> bool {
+        if !self.session.is_active(now) {
+            self.stale_restarts = 0;
+            self.stale_restart_at = None;
+            return true;
+        }
+        let wait = HANDSHAKE_RETRY_TIMEOUT
+            .saturating_mul(1 << self.stale_restarts.min(16))
+            .min(STALE_RESTART_MAX_WAIT);
+        if self.stale_restart_at.is_some_and(|at| now < at + wait) {
+            return false;
+        }
+        self.stale_restarts = self.stale_restarts.saturating_add(1);
+        self.stale_restart_at = Some(now);
+        true
+    }
+
     fn respond_to_handshake(
         &mut self,
         endpoint: &mut EndpointState,
@@ -303,9 +333,10 @@ impl Peer {
         // A replay, or the peer's clock is behind or was stepped back: either way it is refused,
         // and a handshake that this node starts, which doesn't depend on the peer's clock, is sent
         // to the peer instead, not to where this one came from. A replay gets the peer a handshake
-        // at most every few seconds.
+        // at most every few seconds; while a session is live, which a replay doesn't end, ever
+        // more rarely (brianmacy/tailscale-rs#29).
         if self.handshake.is_stale(&handshake) {
-            if self.handshake.can_restart(now) {
+            if self.handshake.can_restart(now) && self.may_restart_for_stale(now) {
                 tracing::debug!(
                     "refused a handshake no newer than the last: a replay, or the peer's clock is \
                      behind; starting one instead"
@@ -1713,6 +1744,45 @@ mod tests {
         assert_no_packets(&acts.to_source);
         p.b_to_a.extend(acts.to_peers.into_values().flatten());
         p.assert_b_to_a([PacketMatcher::HandshakeInitiation]);
+    }
+
+    /// A recorded handshake replayed while the session it made is live starts a handshake of this
+    /// node's own at once, in case the peer lost its session, but then ever more rarely
+    /// (brianmacy/tailscale-rs#29).
+    #[test]
+    fn a_replay_during_a_session_backs_off() {
+        let t = TestClock::new();
+        let mut p = EndpointPair::new();
+        p.send_from_a(t.at(0), [packet(1)]);
+        let initiation = p.a_to_b.clone();
+        p.recv_at_b(t.at(0));
+        p.recv_at_a(t.at(0));
+        p.recv_at_b(t.at(0));
+        p.assert_received_at_b([packet(1)]);
+
+        // The replay, and the peer completing any handshake it starts. Gives how many it started.
+        let mut replay = |secs| {
+            let acts = p.b.recv(t.at(secs), Source::Other, initiation.clone());
+            assert_no_packets(&acts.to_source);
+            let started: Vec<_> = acts.to_peers.into_values().flatten().collect();
+            let n = started.len();
+            p.b_to_a.extend(started);
+            p.recv_at_a(t.at(secs));
+            p.recv_at_b(t.at(secs));
+            p.recv_at_a(t.at(secs));
+            n
+        };
+        // Each wait is twice the one before: 10 s, then 20 s.
+        assert_eq!(replay(6), 1);
+        assert_eq!(replay(12), 0);
+        assert_eq!(replay(16), 1);
+        assert_eq!(replay(22), 0);
+        assert_eq!(replay(32), 0);
+        assert_eq!(replay(36), 1);
+        // Data still flows.
+        p.send_from_a(t.at(37), [packet(2)]);
+        p.recv_at_b(t.at(37));
+        p.assert_received_at_b([packet(2)]);
     }
 
     /// A clock that was behind when the node started and is set right later raises the clock floor,
