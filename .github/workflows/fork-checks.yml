@@ -8,7 +8,8 @@ on:
     branches:
       - main
     tags:
-      - "*+brianmacy.*"
+      # `+` repeats what is before it in these patterns, so it needs a backslash.
+      - '*\+brianmacy.*'
   pull_request:
   workflow_dispatch:
 
