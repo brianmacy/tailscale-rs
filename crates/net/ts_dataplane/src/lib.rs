@@ -49,15 +49,15 @@ pub struct DataPlane {
     /// Outbound underlay router.
     pub ur_out: underlay_router::outbound::Router,
 
-    /// Inbound source filter.
+    /// Inbound source filter. Set it with [`DataPlane::set_source_filter`].
     pub src_filter_in: Arc<ts_bart::Table<PeerId>>,
     /// Inbound overlay router.
     pub or_in: overlay_router::inbound::Router,
 
-    /// The packet filter.
+    /// The packet filter. Set it with [`DataPlane::set_packet_filter`].
     pub packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
 
-    /// The UDP flows this node sent, whose replies the packet filter lets in.
+    /// The flows this node sent or the rules let in, whose later packets the packet filter lets in.
     flows: flows::Flows,
 
     /// This node's peer API, at each of its own addresses. New TCP connections to it get in
@@ -124,12 +124,26 @@ impl DataPlane {
         });
     }
 
+    /// Puts in new rules. The flows that peers opened under the old ones are forgotten, so that
+    /// what the new rules refuse does not go on.
+    pub fn set_packet_filter(&mut self, filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>) {
+        self.packet_filter = filter;
+        self.flows.rules_changed();
+    }
+
+    /// Puts in a new source filter. As with new rules, the flows that peers opened are forgotten.
+    pub fn set_source_filter(&mut self, filter: Arc<ts_bart::Table<PeerId>>) {
+        self.src_filter_in = filter;
+        self.flows.rules_changed();
+    }
+
     /// Processes packets originating from the local device.
     #[tracing::instrument(skip_all, fields(n_packets = packets.len()))]
     pub fn process_outbound(&mut self, packets: Vec<PacketMut>) -> OutboundResult {
+        let now = Instant::now();
         for packet in &packets {
             if let Some(header) = header::Header::of(packet.as_ref()) {
-                self.flows.sent(&header);
+                self.flows.sent(&header, now);
             }
         }
         let overlay_router::outbound::Result {
@@ -197,6 +211,7 @@ impl DataPlane {
             to_peers,
             to_source,
         } = self.wireguard.recv(Instant::now(), from, wireguard);
+        let now = Instant::now();
 
         let flows = &mut self.flows;
         let peer_api = &self.peer_api;
@@ -252,7 +267,7 @@ impl DataPlane {
                         return false;
                     }
                     // Replies to what this node sent get in whatever the rules say.
-                    let verdict = if flows.is_reply(&header) {
+                    let verdict = if flows.is_reply(&header, now) {
                         tracing::trace!("a reply to what this node sent");
                         true
                     } else if opens_peer_api(&header, peer_api) {
@@ -291,7 +306,7 @@ impl DataPlane {
                         verdict
                     };
                     if verdict {
-                        flows.let_in(&header);
+                        flows.let_in(&header, now);
                     }
                     verdict
                 });

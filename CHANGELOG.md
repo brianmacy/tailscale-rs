@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Security (ts_dataplane): flows that skip the packet filter's rules now end. A flow that a peer opened (whose first
+  packet the rules let in) ends as soon as the rules or the source filter change, so a peer whose access was taken
+  away, such as an exit node's client, does not keep it on its open connections. Flows this node opened outlast rule
+  changes, as in Go. Idle flows end after 5 minutes (TCP: 2 hours 4 minutes), and a TCP connection's first SYN always
+  goes to the rules, even on the ports of a connection that was (brianmacy/tailscale-rs#28).
 - Added (Rust API): `Device::set_dns` asks control to publish a DNS record, such as the TXT record of an ACME DNS-01
   challenge, as Go's `tailscale cert` does; `DnsConfig::cert_domains` names the domains it can be used for. With an
   ACME client, an application can get a TLS certificate for its own `*.ts.net` name.

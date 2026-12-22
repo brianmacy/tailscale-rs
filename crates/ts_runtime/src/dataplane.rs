@@ -508,7 +508,7 @@ impl Message<PacketFilterState> for DataplaneActor {
     async fn handle(&mut self, msg: PacketFilterState, _ctx: &mut Context<Self, Self::Reply>) {
         {
             let dp = &mut *self.dataplane.inner().await;
-            dp.packet_filter = msg.0;
+            dp.set_packet_filter(msg.0);
         }
 
         tracing::trace!("applied new packet filter");
@@ -521,7 +521,7 @@ impl Message<SourceFilterState> for DataplaneActor {
     async fn handle(&mut self, msg: SourceFilterState, _ctx: &mut Context<Self, Self::Reply>) {
         {
             let dp = &mut *self.dataplane.inner().await;
-            dp.src_filter_in = msg.0;
+            dp.set_source_filter(msg.0);
         }
 
         tracing::trace!("applied new source filter");
