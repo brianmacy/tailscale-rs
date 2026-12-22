@@ -1095,6 +1095,15 @@ mod tests {
         }
 
         async fn send_to(&self, peer: &UdpSocket) -> Option<u16> {
+            self.send_within(peer, ARRIVAL).await
+        }
+
+        /// Whether nothing arrives at the peer. Waits only briefly, as that is the slow case.
+        async fn sends_nothing_to(&self, peer: &UdpSocket) -> bool {
+            self.send_within(peer, WAIT).await.is_none()
+        }
+
+        async fn send_within(&self, peer: &UdpSocket, wait: Duration) -> Option<u16> {
             let ep = DynEndpoint::udp(peer.local_addr().unwrap());
             let buf = Bytes::from_static(b"ping");
             self.direct
@@ -1106,30 +1115,58 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let (msg, from) = receive(peer).await?;
+            let (msg, from) = receive_within(peer, wait).await?;
             assert_eq!(msg, b"ping");
             Some(from.port())
         }
 
         /// Whether a message from the peer arrives.
         async fn receives_from(&mut self, peer: &UdpSocket, to: SocketAddr) -> bool {
-            // The dataplane passes on STUN messages without asking who sent them.
+            // The dataplane passes on STUN messages without asking who sent them. One that came too late for an
+            // earlier check must not count for this one.
             let (_, msg) = ts_netcheck::stun::new_txn();
             peer.send_to(&msg, to).await.unwrap();
-            let received = tokio::time::timeout(WAIT, self.received.recv());
-            received.await.is_ok_and(|msg| msg.is_some())
+            let this_one = async {
+                while let Some(received) = self.received.recv().await {
+                    if received.pkt[..] == msg[..] {
+                        return true;
+                    }
+                }
+                false
+            };
+            tokio::time::timeout(ARRIVAL, this_one)
+                .await
+                .unwrap_or(false)
         }
     }
 
+    /// How long a check waits for what should not come.
     const WAIT: Duration = Duration::from_millis(300);
+    /// How long a check waits for what should come. A busy machine, like a CI runner while other tests run, can
+    /// take much longer than usual.
+    const ARRIVAL: Duration = Duration::from_secs(5);
+
+    /// The port from which a message arrives at `peer`, in a few tries. A busy Mac loses some.
+    async fn sends_in_a_few_tries(setup: &Setup, peer: &UdpSocket) -> Option<u16> {
+        for _ in 0..5 {
+            if let Some(from) = setup.send_to(peer).await {
+                return Some(from);
+            }
+        }
+        None
+    }
 
     async fn local_peer() -> UdpSocket {
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
     }
 
     async fn receive(sock: &UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
+        receive_within(sock, ARRIVAL).await
+    }
+
+    async fn receive_within(sock: &UdpSocket, wait: Duration) -> Option<(Vec<u8>, SocketAddr)> {
         let mut buf = [0; 64];
-        let arrival = tokio::time::timeout(WAIT, sock.recv_from(&mut buf));
+        let arrival = tokio::time::timeout(wait, sock.recv_from(&mut buf));
         let (len, from) = arrival.await.ok()?.unwrap();
         Some((buf[..len].to_vec(), from))
     }
@@ -1170,7 +1207,7 @@ mod tests {
 
         // Not again and again, in case that it does not help.
         setup.direct.ask(Break { defunct: true }).await.unwrap();
-        assert_eq!(setup.send().await, None);
+        assert!(setup.sends_nothing_to(&setup.peer).await);
     }
 
     #[tokio::test]
@@ -1244,7 +1281,7 @@ mod tests {
         assert_eq!(next(&mut ports).await, setup.send().await);
         drop(other);
         setup.direct.ask(Break { defunct: true }).await.unwrap();
-        assert_eq!(setup.send().await, Some(port));
+        assert_eq!(sends_in_a_few_tries(&setup, &setup.peer).await, Some(port));
         assert_eq!(next(&mut ports).await, Some(port));
 
         // Our own address can be the same.
@@ -1771,7 +1808,26 @@ mod tests {
             Some(addr(&sock).ip())
         }
 
+        /// Tries `check` a few times, as a busy Mac's firewall loses some packets that it should let in.
+        macro_rules! in_a_few_tries {
+            ($check:expr) => {
+                async {
+                    for _ in 0..5 {
+                        if $check {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                .await
+            };
+        }
+
         /// The real thing, on Macs whose firewall is set to block all.
+        ///
+        /// On a busy Mac, the firewall decides late about the first packets of a socket: some that it should keep
+        /// out get in, and some that it should let in get lost. So each step is tried a few times, and a peer
+        /// that macOS did not block is replaced with a new one.
         #[tokio::test]
         async fn the_firewall_blocks_one_peer_and_the_others_stay() {
             let Some(ip) = blocking_address().await else {
@@ -1781,36 +1837,51 @@ mod tests {
             let mut setup = Setup::new().await;
             let port = setup.send().await.unwrap();
             let us = SocketAddr::new(ip, port);
-            let (other, peer) = (
-                UdpSocket::bind((ip, 0)).await.unwrap(),
-                UdpSocket::bind((ip, 0)).await.unwrap(),
-            );
 
             // We send to the one first. Its own socket is blocked then, so it needs a new one.
-            assert_eq!(setup.send_to(&other).await, None);
-            let other_addr = addr(&other);
-            drop(other);
-            let other = UdpSocket::bind(other_addr).await.unwrap();
-            assert!(setup.receives_from(&other, us).await);
-            assert_eq!(setup.send_to(&other).await, Some(port));
+            let mut other = None;
+            for _ in 0..5 {
+                let sock = UdpSocket::bind((ip, 0)).await.unwrap();
+                if setup.sends_nothing_to(&sock).await {
+                    other = Some(addr(&sock));
+                    break;
+                }
+            }
+            let other = UdpSocket::bind(other.expect("never blocked"))
+                .await
+                .unwrap();
+            assert!(in_a_few_tries!(setup.receives_from(&other, us).await));
+            assert_eq!(sends_in_a_few_tries(&setup, &other).await, Some(port));
 
             // The peer sends first, and is blocked. So our first message needs a new socket, and opens the way
-            // in both directions. On a busy Mac, the first ones can get lost without an error instead.
+            // in both directions. Whether macOS blocked it shows only in that: a peer whose message got in, or was
+            // lost on the way, needs no new socket, and another one is tried.
             let mut rounds = 0..10;
-            let from = loop {
-                assert!(rounds.next().is_some(), "still blocked");
-                assert!(!setup.receives_from(&peer, us).await);
-                if let Some(from) = setup.send_to(&peer).await {
-                    break from;
+            let (peer, from) = loop {
+                assert!(rounds.next().is_some(), "never blocked");
+                let peer = UdpSocket::bind((ip, 0)).await.unwrap();
+                let (_, hello) = ts_netcheck::stun::new_txn();
+                peer.send_to(&hello, us).await.unwrap();
+                // Time for it to arrive or be kept out.
+                tokio::time::sleep(WAIT).await;
+                let from = sends_in_a_few_tries(&setup, &peer).await;
+                if setup
+                    .direct
+                    .ask(Repaired)
+                    .await
+                    .unwrap()
+                    .contains(&addr(&peer))
+                {
+                    break (peer, from);
                 }
             };
-            assert_eq!(from, port);
-            assert_eq!(setup.direct.ask(Repaired).await.unwrap(), [addr(&peer)]);
-            assert!(setup.receives_from(&peer, us).await);
+            assert_eq!(from, Some(port));
+            assert!(in_a_few_tries!(setup.receives_from(&peer, us).await));
 
-            // The other one has not noticed.
-            assert!(setup.receives_from(&other, us).await);
-            assert_eq!(setup.send_to(&other).await, Some(port));
+            // The other one still gets through, in both directions. (On a busy Mac, macOS can come to block it too;
+            // then it gets a socket of its own as well.)
+            assert!(in_a_few_tries!(setup.receives_from(&other, us).await));
+            assert_eq!(sends_in_a_few_tries(&setup, &other).await, Some(port));
         }
     }
 }

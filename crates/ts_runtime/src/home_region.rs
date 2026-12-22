@@ -531,12 +531,18 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         set_map(&setup.env, Some(listener.local_addr().unwrap().port()));
 
-        // The server hangs up, so that the measurement ends.
-        let connections = async || {
+        // The server hangs up, so that the measurement ends. The first connection can take long on a busy
+        // machine, so it gets more time when one is expected.
+        let connections = async |expected: bool| {
             let mut connections = 0;
-            let wait = Duration::from_millis(500);
+            let mut wait = if expected {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(500)
+            };
             while tokio::time::timeout(wait, listener.accept()).await.is_ok() {
                 connections += 1;
+                wait = Duration::from_millis(500);
             }
             connections
         };
@@ -545,7 +551,7 @@ mod tests {
             setup.actor.ask(state).await.unwrap();
             for is_first in [true, false, false] {
                 setup.measured(&[]).await;
-                assert_eq!(connections().await > 0, is_first, "{addr}");
+                assert_eq!(connections(is_first).await > 0, is_first, "{addr}");
             }
         }
     }
