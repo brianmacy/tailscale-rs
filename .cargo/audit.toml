@@ -6,4 +6,13 @@ ignore = [
     # (build.rs sets `cfg(nightly)`); builds use the stable one in rust-toolchain.toml. crypto_box has no release
     # on curve25519-dalek 5 yet.
     "RUSTSEC-2026-0620",
+    # chrono is unmaintained. It is never built: it is only in Cargo.lock because Cargo lists every optional
+    # dependency of serde_with there, and ts_control_serde uses serde_with's default features, which leave chrono
+    # out (`cargo tree -i chrono --workspace --all-features --target all` finds nothing, and cargo deny, which
+    # reads the features in use, does not report it). Dropping serde_with would mean writing out what its
+    # `apply` macro adds to every field of upstream's control structs.
+    "RUSTSEC-2026-0543",
+    # humantime is unmaintained. It comes only through console-subscriber, a dev-dependency of
+    # ts_netstack_smoltcp's examples; console-subscriber 0.5.0 is its newest release.
+    "RUSTSEC-2026-0542",
 ]
