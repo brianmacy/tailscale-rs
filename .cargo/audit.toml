@@ -1,0 +1,9 @@
+# Configuration for `cargo audit`. Keep in step with `[advisories]` in deny.toml.
+
+[advisories]
+ignore = [
+    # curve25519-dalek 4 (through crypto_box) picks its AVX-512 backend only when built with a nightly compiler
+    # (build.rs sets `cfg(nightly)`); builds use the stable one in rust-toolchain.toml. crypto_box has no release
+    # on curve25519-dalek 5 yet.
+    "RUSTSEC-2026-0620",
+]

@@ -1,6 +1,7 @@
 [advisories]
 ignore = [
     { id = "RUSTSEC-2026-0620", reason = "not using avx512 feature and currently no upgrade path through crypto_box" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime comes only through console-subscriber, a dev-dependency of ts_netstack_smoltcp's examples; console-subscriber 0.5.0 is its newest release" },
 ]
 
 [licenses]
