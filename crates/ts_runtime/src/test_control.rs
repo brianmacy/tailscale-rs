@@ -96,6 +96,9 @@ struct State {
     node_tka_head: Mutex<Value>,
     /// How Tailnet Lock's requests are answered.
     tka_answers: Mutex<TkaAnswers>,
+    /// The Tailnet Lock signature control holds for the node's key, as it stores what a signing
+    /// node or the node itself sent.
+    node_key_signature: Mutex<Option<Vec<u8>>>,
 }
 
 /// How the test control server answers Tailnet Lock's requests.
@@ -164,6 +167,7 @@ impl TestControl {
             tka_secret: Default::default(),
             node_tka_head: Default::default(),
             tka_answers: Default::default(),
+            node_key_signature: Default::default(),
         });
 
         tokio::spawn({
@@ -297,6 +301,19 @@ impl TestControl {
     pub fn tailnet_lock_head(&self) -> Option<String> {
         let tka = self.state.tka.lock().unwrap();
         tka.as_ref().map(|tka| tka.authority.head().to_string())
+    }
+
+    /// Hold `signature` as the node's Tailnet Lock signature. When the node registers a new key
+    /// in place of an old one without a signature for it, control answers with this one to
+    /// re-sign, as Go's client expects of it (`RegisterResponse.NodeKeySignature`), and keeps the
+    /// one the node sends back.
+    pub fn hold_node_key_signature(&self, signature: &[u8]) {
+        *self.state.node_key_signature.lock().unwrap() = Some(signature.to_vec());
+    }
+
+    /// The Tailnet Lock signature control holds for the node.
+    pub fn node_key_signature(&self) -> Option<Vec<u8>> {
+        self.state.node_key_signature.lock().unwrap().clone()
     }
 
     /// The head of the node's chain, as its last map request said.
@@ -454,6 +471,22 @@ async fn http2_request(
         let request: Value = serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
         if request["Expiry"] == "1970-01-01T00:02:03Z" {
             state.requests.send_modify(|requests| requests.logouts += 1);
+        }
+        if let Some(signature) = request["NodeKeySignature"].as_str() {
+            *state.node_key_signature.lock().unwrap() = Some(STANDARD.decode(signature).unwrap());
+        } else if !request["OldNodeKey"].is_null()
+            && let Some(held) = state.node_key_signature.lock().unwrap().as_deref()
+        {
+            let resign = json!({
+                "User": {"ID": 1},
+                "Login": {"ID": 1, "Provider": "", "LoginName": ""},
+                "NodeKeyExpired": false,
+                "MachineAuthorized": false,
+                "AuthURL": "",
+                "NodeKeySignature": STANDARD.encode(held),
+                "Error": "",
+            });
+            return Ok(response(StatusCode::OK, resign.to_string()));
         }
         let sign_in = state.sign_ins_fail.load(Ordering::Relaxed);
         if sign_in

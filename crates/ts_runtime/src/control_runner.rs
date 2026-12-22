@@ -2350,4 +2350,61 @@ mod tests {
             assert_eq!(tags.as_deref(), Some("tag:db tag:web"));
         }
     }
+
+    /// A node moving to a new node key on a locked tailnet keeps its signature: control hands back
+    /// the old key's signature, and the node registers again with a rotation signature, made with
+    /// its own Tailnet Lock key, that authorizes the new key under the same trusted key.
+    #[tokio::test]
+    async fn a_new_node_key_keeps_its_tailnet_lock_signature() {
+        use ts_keys::ExportableKey;
+
+        let authority = ts_keys::NetworkLockKeyPair::random();
+        let old = NodeState::generate();
+        let mut first = ts_tka::NodeKeySignature {
+            kind: ts_tka::SigKind::DIRECT,
+            key_id: authority.public.to_bytes().to_vec(),
+            pubkey: ts_tka::node_key_bytes(old.node_keys.public.export().as_bytes()),
+            wrapping_pubkey: old.network_lock_keys.public.to_bytes().to_vec(),
+            ..Default::default()
+        };
+        first.signature = authority.sign(&first.sig_hash()).to_vec();
+        let trusted = ts_tka::State {
+            keys: Some(vec![ts_tka::Key {
+                kind: ts_tka::KEY_25519,
+                votes: 1,
+                public: Some(authority.public.to_bytes().to_vec()),
+                meta: None,
+            }]),
+            ..Default::default()
+        };
+
+        let control = TestControl::start().await;
+        control.hold_node_key_signature(&first.encode());
+        let mut new = old.clone();
+        new.node_keys = ts_keys::NodeKeyPair::random();
+        let new_key = new.node_keys.public.export();
+        let _node = Node::spawn(Params::new(
+            ts_control::Config {
+                server_url: control.url.clone(),
+                old_node_key: Some(old.node_keys.public),
+                ..Default::default()
+            },
+            None,
+            Env::new(new),
+        ));
+        let requests = control.wait_for(|requests| requests.streams == 1).await;
+
+        assert_eq!(requests.registers, 2);
+        let held = control.node_key_signature().unwrap();
+        let details = ts_tka::node_key_authorized(&trusted, new_key.as_bytes(), &held)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            details.prev_node_keys,
+            [ts_tka::node_key_bytes(
+                old.node_keys.public.export().as_bytes()
+            )]
+        );
+        assert_eq!(details.initial, first);
+    }
 }

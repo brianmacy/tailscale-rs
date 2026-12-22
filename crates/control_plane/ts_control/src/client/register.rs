@@ -183,10 +183,77 @@ pub async fn register(
     http2_conn: &Http2<BytesBody>,
 ) -> Result<(), RegistrationError> {
     let client_name = config.format_client_name();
-    let register_req = register_request(config, &client_name, auth_key, followup, node_keystate);
+    let register_req = register_request(
+        config,
+        &client_name,
+        auth_key,
+        followup.clone(),
+        node_keystate,
+    );
     let body = send(&register_req, control_url, http2_conn).await?;
     let register_resp: RegisterResponse = serde_json::from_str(&body)?;
+    let Some(old_signature) = signature_to_rotate(config, &register_resp) else {
+        return check_register_response(&register_resp);
+    };
+
+    // Control holds a Tailnet Lock signature for the old node key: send it again for the new one,
+    // signed with this node's Tailnet Lock key, as Go's `doLoginOrRegen` does. Once only: the
+    // answer to this one is taken as it is.
+    let signature = resign(old_signature, node_keystate);
+    let retry = RegisterRequest {
+        node_key_signature: signature.as_deref(),
+        ..register_request(config, &client_name, auth_key, followup, node_keystate)
+    };
+    let body = send(&retry, control_url, http2_conn).await?;
+    let register_resp: RegisterResponse = serde_json::from_str(&body)?;
     check_register_response(&register_resp)
+}
+
+/// The Tailnet Lock signature that control asks this node to re-sign for its new node key, if it
+/// does: Go's client looks for it before anything else in the answer. Only a node that is moving to
+/// a new key ([`Config::old_node_key`](crate::Config::old_node_key)) has one to re-sign.
+fn signature_to_rotate<'a>(config: &crate::Config, resp: &'a RegisterResponse) -> Option<&'a str> {
+    let signature = resp
+        .node_key_signature
+        .as_deref()
+        .filter(|s| !s.is_empty())?;
+    if !resp.error.is_empty() {
+        return None;
+    }
+    if config.old_node_key.is_none() {
+        tracing::warn!(
+            "control sent a node-key signature to re-sign, but no node key is being replaced"
+        );
+        return None;
+    }
+    Some(signature)
+}
+
+/// The rotation signature for this node's node key, made from `old_signature` (base64, as control
+/// sends it) with this node's Tailnet Lock key (Go: `tka.ResignNKS`), in base64 for the request.
+/// `None` if that fails: as Go does, the node registers without one then, and a signing node has to
+/// sign the new key.
+fn resign(old_signature: &str, node_keystate: &ts_keys::NodeState) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use ts_keys::ExportableKey;
+
+    let result = STANDARD
+        .decode(old_signature)
+        .map_err(|e| ts_tka::Error::Signature(format!("base64: {e}")))
+        .and_then(|old| {
+            ts_tka::resign_nks(
+                |hash| node_keystate.network_lock_keys.sign(hash),
+                node_keystate.node_keys.public.export().as_bytes(),
+                &old,
+            )
+        });
+    match result {
+        Ok(signature) => Some(STANDARD.encode(signature)),
+        Err(error) => {
+            tracing::warn!(%error, "re-signing the node-key signature failed");
+            None
+        }
+    }
 }
 
 /// Sign this node out: ask control to expire its current node key now, as Go's `TryLogout` does,
@@ -400,6 +467,138 @@ mod tests {
         );
         assert_eq!(request["Auth"], serde_json::Value::Null);
         assert_eq!(request["Followup"], serde_json::Value::Null);
+    }
+
+    /// A Tailnet Lock signature for `node`, made the way `tailscale lock sign` makes it: direct, by
+    /// `authority`, naming the node's own Tailnet Lock key as the key for rotations. And the state
+    /// that trusts `authority`.
+    fn signed_by(
+        authority: &ts_keys::NetworkLockKeyPair,
+        node: &ts_keys::NodeState,
+    ) -> (Vec<u8>, ts_tka::State) {
+        use ts_keys::ExportableKey;
+
+        let mut sig = ts_tka::NodeKeySignature {
+            kind: ts_tka::SigKind::DIRECT,
+            key_id: authority.public.to_bytes().to_vec(),
+            pubkey: ts_tka::node_key_bytes(node.node_keys.public.export().as_bytes()),
+            wrapping_pubkey: node.network_lock_keys.public.to_bytes().to_vec(),
+            ..Default::default()
+        };
+        sig.signature = authority.sign(&sig.sig_hash()).to_vec();
+        let state = ts_tka::State {
+            keys: Some(vec![ts_tka::Key {
+                kind: ts_tka::KEY_25519,
+                votes: 1,
+                public: Some(authority.public.to_bytes().to_vec()),
+                meta: None,
+            }]),
+            ..Default::default()
+        };
+        (sig.encode(), state)
+    }
+
+    fn response(json: serde_json::Value) -> RegisterResponse<'static> {
+        serde_json::from_str(Box::leak(json.to_string().into_boxed_str())).unwrap()
+    }
+
+    /// Control's answer to a node moving to a new key, on a locked tailnet: the old signature, to be
+    /// re-signed (Go: `RegisterResponse.NodeKeySignature`). Only a node that names an old key takes
+    /// it up, and not from an answer that is an error.
+    #[test]
+    fn a_signature_to_re_sign_is_taken_up_when_moving_to_a_new_key() {
+        let mut config = crate::Config::default();
+        let asked = response(serde_json::json!({
+            "User": {"ID": 1}, "Login": {"ID": 1, "Provider": "", "LoginName": ""}, "NodeKeyExpired": false, "MachineAuthorized": false,
+            "AuthURL": "", "NodeKeySignature": "c2ln", "Error": "",
+        }));
+        assert_eq!(signature_to_rotate(&config, &asked), None);
+
+        config.old_node_key = Some(ts_keys::NodeState::generate().node_keys.public);
+        assert_eq!(signature_to_rotate(&config, &asked), Some("c2ln"));
+
+        for not_asked in [
+            serde_json::json!({"User": {"ID": 1}, "Login": {"ID": 1, "Provider": "", "LoginName": ""}, "NodeKeyExpired": false,
+                "MachineAuthorized": true, "AuthURL": "", "NodeKeySignature": null, "Error": ""}),
+            serde_json::json!({"User": {"ID": 1}, "Login": {"ID": 1, "Provider": "", "LoginName": ""}, "NodeKeyExpired": false,
+                "MachineAuthorized": true, "AuthURL": "", "NodeKeySignature": "", "Error": ""}),
+            serde_json::json!({"User": {"ID": 1}, "Login": {"ID": 1, "Provider": "", "LoginName": ""}, "NodeKeyExpired": false,
+                "MachineAuthorized": false, "AuthURL": "", "NodeKeySignature": "c2ln",
+                "Error": "no"}),
+        ] {
+            assert_eq!(signature_to_rotate(&config, &response(not_asked)), None);
+        }
+    }
+
+    /// The re-signed signature authorizes the new node key under the same trusted key, with no
+    /// signing node involved, and names the old key as the one it replaced; it goes to control in
+    /// Go's field.
+    #[test]
+    fn re_signing_keeps_the_new_node_key_signed() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use ts_keys::ExportableKey;
+
+        let authority = ts_keys::NetworkLockKeyPair::random();
+        let old = ts_keys::NodeState::generate();
+        let (old_signature, state) = signed_by(&authority, &old);
+        let mut new = old.clone();
+        new.node_keys = ts_keys::NodeKeyPair::random();
+
+        let resigned = resign(&STANDARD.encode(&old_signature), &new).unwrap();
+        let new_key = new.node_keys.public.export();
+        let details = ts_tka::node_key_authorized(
+            &state,
+            new_key.as_bytes(),
+            &STANDARD.decode(&resigned).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            details.prev_node_keys,
+            [ts_tka::node_key_bytes(
+                old.node_keys.public.export().as_bytes()
+            )]
+        );
+
+        let config = crate::Config::default();
+        let request = RegisterRequest {
+            node_key_signature: Some(&resigned),
+            ..register_request(&config, "", None, None, &new)
+        };
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["NodeKeySignature"], serde_json::json!(resigned));
+        assert_eq!(
+            serde_json::to_value(register_request(&config, "", None, None, &new))
+                .unwrap()
+                .get("NodeKeySignature"),
+            None
+        );
+    }
+
+    /// A node whose Tailnet Lock key is not the one its signature names makes a signature that
+    /// peers refuse; and one that control garbled is not re-signed at all.
+    #[test]
+    fn re_signing_needs_the_named_key_and_a_real_signature() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use ts_keys::ExportableKey;
+
+        let authority = ts_keys::NetworkLockKeyPair::random();
+        let old = ts_keys::NodeState::generate();
+        let (old_signature, state) = signed_by(&authority, &old);
+        let other = ts_keys::NodeState::generate();
+
+        let resigned = resign(&STANDARD.encode(&old_signature), &other).unwrap();
+        let key = other.node_keys.public.export();
+        assert!(
+            ts_tka::node_key_authorized(
+                &state,
+                key.as_bytes(),
+                &STANDARD.decode(resigned).unwrap()
+            )
+            .is_err()
+        );
+        assert_eq!(resign("not base64!", &other), None);
+        assert_eq!(resign(&STANDARD.encode(b"not cbor"), &other), None);
     }
 
     #[test]

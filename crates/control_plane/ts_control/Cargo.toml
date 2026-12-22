@@ -24,6 +24,7 @@ ts_keys.workspace = true
 ts_packet.workspace = true
 ts_packetfilter.workspace = true
 ts_packetfilter_state.workspace = true
+ts_tka.workspace = true
 ts_tls_util.workspace = true
 
 # Unconditionally required dependencies.

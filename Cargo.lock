@@ -5646,6 +5646,7 @@ dependencies = [
  "ts_packet",
  "ts_packetfilter",
  "ts_packetfilter_state",
+ "ts_tka",
  "ts_tls_util",
  "url",
  "zerocopy",
