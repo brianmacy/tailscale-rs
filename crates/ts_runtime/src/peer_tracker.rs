@@ -7,6 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
+    time::Duration,
 };
 
 use jiff::Timestamp;
@@ -31,6 +32,18 @@ use crate::{
 
 /// How many user profiles are kept before those of users with no peer are dropped.
 const MAX_USERS: usize = 4096;
+
+/// The longest wait for the next check for expired peers. The timer is monotonic, and the
+/// monotonic clock stops while the system sleeps, so after a long sleep a timer for the next expiry
+/// could fire hours late. Checking at least this often bounds how late an expired peer is
+/// noticed after waking. Go resets its timer when it sees the clock jump, since
+/// tailscale/tailscale 0422c46eb.
+const MAX_EXPIRY_WAIT: Duration = Duration::from_secs(60);
+
+/// How long to wait for the next check for expired peers, when the next expiry is `next` away.
+fn expiry_wait(next: Duration) -> Duration {
+    next.min(MAX_EXPIRY_WAIT)
+}
 
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
@@ -506,7 +519,7 @@ impl PeerTracker {
         if let Some(timer) = self.expiry_timer.take() {
             timer.abort();
         }
-        if let Some(next) = next {
+        if let Some(next) = next.map(expiry_wait) {
             let timer = SetTimeout::new(slf.downgrade(), next, CheckExpiry);
             match self.env.scheduler.ask(timer).await {
                 Ok(timer) => self.expiry_timer = Some(timer),
@@ -821,6 +834,14 @@ mod tests {
             login_name: format!("user{id}@example.com"),
             display_name: None,
         }
+    }
+
+    /// The expiry timer never waits so long that a sleep could make it hours late.
+    #[test]
+    fn the_expiry_check_waits_a_minute_at_most() {
+        assert_eq!(expiry_wait(Duration::from_secs(5)), Duration::from_secs(5));
+        let months = Duration::from_secs(180 * 24 * 3600);
+        assert_eq!(expiry_wait(months), MAX_EXPIRY_WAIT);
     }
 
     #[test]

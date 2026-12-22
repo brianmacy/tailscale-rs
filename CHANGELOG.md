@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- `ts_runtime`: after a long sleep, a peer whose node key expired meanwhile is marked expired within a minute of
+  waking, not when the monotonic timer for its expiry fires, which could be hours late. Go handles a clock jump
+  since tailscale/tailscale 0422c46eb.
 - `ts_tunnel`: time the system slept counts in a session's age, as in wireguard-go since tailscale/wireguard-go
   a5278373c. The monotonic clock stops during sleep on macOS, iOS, Linux and Android, so a node that woke from a
   long sleep went on sending under keys its peer had dropped, and didn't rekey, until traffic stalled.
