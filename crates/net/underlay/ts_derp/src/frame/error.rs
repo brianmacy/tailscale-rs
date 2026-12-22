@@ -32,6 +32,9 @@ pub enum Error {
     /// Invalid magic bytes.
     #[error("invalid magic byte sequence in ServerKey frame")]
     InvalidMagic,
+    /// The server's key is a low-order point, the zero key among them.
+    #[error("the DERP server's key is a low-order point")]
+    LowOrderServerKey,
     /// Unknown peer gone reason.
     #[error("invalid peer gone reason: {0}")]
     InvalidPeerGoneReason(u8),

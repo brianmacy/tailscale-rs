@@ -45,6 +45,14 @@ macro_rules! create_x25519_public_key_type {
                 self.0.into()
             }
 
+            /// Whether this key is a low-order Curve25519 point, the all-zero key among them.
+            ///
+            /// The shared secret with such a key is all zeros whatever the private key, so it must
+            /// not be used as a peer's or a server's key.
+            pub fn is_low_order(&self) -> bool {
+                $crate::is_low_order_x25519(&self.0)
+            }
+
             /// Create a key from a raw byte array.
             ///
             /// Use this sparingly, as it makes it easy to convert bytes into the wrong type of key.

@@ -286,7 +286,8 @@ impl Node {
 
         if let Some(disco_key) = update.disco_key {
             tracing::debug!(old=?self.disco_key, new=?disco_key, "updating disco key");
-            self.disco_key = Some(disco_key);
+            // A low-order key also takes the old one away, as in Go.
+            self.disco_key = usable_disco_key(Some(disco_key));
         }
 
         if let Some(node_key) = update.node_key {
@@ -365,6 +366,19 @@ impl Node {
 }
 
 /// Control may send Go's zero time, the start of the year 1, for a key that doesn't expire.
+/// A peer's disco key, unless it is a low-order point, the zero key among them. Disco messages
+/// with such a key are sealed with an all-zero secret, so anyone could forge them, and Go's
+/// magicsock refuses the peer's disco since tailscale/tailscale c896e0c27. Without a disco key the
+/// peer is reached through DERP only.
+fn usable_disco_key(key: Option<DiscoPublicKey>) -> Option<DiscoPublicKey> {
+    key.filter(|key| {
+        if key.is_low_order() {
+            tracing::warn!(%key, "ignoring a peer's low-order disco key");
+        }
+        !key.is_low_order()
+    })
+}
+
 fn if_expires(expiry: Timestamp) -> Option<Timestamp> {
     const GO_ZERO_TIME: Timestamp = Timestamp::constant(-62_135_596_800, 0);
 
@@ -432,7 +446,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             node_key_expiry: value.key_expiry.and_then(if_expires),
             expired: value.expired,
             machine_key: value.machine,
-            disco_key: value.disco_key,
+            disco_key: usable_disco_key(value.disco_key),
             tailnet_lock_key_signature: value.key_signature.clone(),
 
             accepted_routes: value
@@ -655,6 +669,29 @@ mod tests {
             )
             .uses_hybrid_handshakes()
         );
+    }
+
+    /// A zero or low-order disco key is no disco key, from a netmap or from a patch, and a patch
+    /// with one takes away the key the peer had.
+    #[test]
+    fn a_low_order_disco_key_is_ignored() {
+        let mut one = [0; 32];
+        one[0] = 1;
+        let good = DiscoPublicKey::random();
+        for bad in [[0; 32], one].map(DiscoPublicKey::from_bytes) {
+            let mut netmap_node = ts_control_serde::Node::default();
+            netmap_node.disco_key = Some(bad);
+            assert_eq!(Node::from(&netmap_node).disco_key, None);
+
+            netmap_node.disco_key = Some(good);
+            let mut node = Node::from(&netmap_node);
+            assert_eq!(node.disco_key, Some(good));
+            node.apply_update(&NodeUpdate {
+                disco_key: Some(bad),
+                ..Default::default()
+            });
+            assert_eq!(node.disco_key, None);
+        }
     }
 
     #[test]

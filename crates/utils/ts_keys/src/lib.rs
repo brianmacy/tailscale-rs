@@ -26,6 +26,7 @@ pub use network_lock::{NetworkLockKeyPair, NetworkLockPrivateKey, NetworkLockPub
 #[cfg(feature = "serde")]
 use serde::de::Error;
 
+pub use crate::util::is_low_order_x25519;
 use crate::util::write_hex;
 
 mod private {

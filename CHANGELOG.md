@@ -6,6 +6,12 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Security: low-order Curve25519 keys, the zero key among them, are refused, as in Go since tailscale/tailscale
+  c896e0c27. With such a key the shared secret is all zeros, so anyone could forge what it protects. A DERP
+  server that offers one is not connected to, and a peer's disco key that is one is ignored, so that the peer is
+  reached through DERP only. `ts_keys` public keys have `is_low_order()`.
+- `ts_netcheck`: a DERP server on another port than 443 has its latency checked on that port, as in Go since
+  tailscale/tailscale 8785c64a1.
 - Security (tailscale `ssh`): a peer can no longer make a `ChannelServer` use unbounded memory, as with Go's
   TS-2026-015. Each channel may have 1 MiB of events waiting for its handler; a peer that sends more, such as a
   flood of window changes, has its connection ended. A connection may have 16 channels open.
