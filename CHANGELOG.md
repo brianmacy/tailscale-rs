@@ -6,6 +6,13 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (Rust API), from upstream tailscale-rs: `Device` is `Clone`, and stopping it changed. `Device::shutdown`
+  now takes `self` and returns `ShutdownStatus` (`Success`, `TimedOut`, or `InUse` when other clones remain and it
+  stopped nothing) instead of a `bool`; `Device::force_shutdown(&self, timeout)` stops
+  the node from any clone, such as one in an `Arc<Device>`, and also returns `ShutdownStatus`. Once a device is
+  stopped, its other methods fail with `Error::DeviceShutdown`. An app that called `device.shutdown(Some(t)).await` on
+  an `Arc<Device>` and checked a `bool` now calls `device.force_shutdown(Some(t)).await` and compares the result with
+  `ShutdownStatus::Success`.
 - Security (Tailnet Lock, brianmacy/tailscale-rs#26): when control asks a node renewing its key to re-sign its
   node-key signature, the node signs nothing unless that signature is its own, for its old node key, with its
   Tailnet Lock key as the wrapping key and every rotation signed by that key. Before, control could send a chain of
@@ -32,6 +39,15 @@ Put changes for the upcoming release here!
 - Security (tailscale `ssh`): a peer can no longer make a `ChannelServer` use unbounded memory, as with Go's
   TS-2026-015. Each channel may have 1 MiB of events waiting for its handler; a peer that sends more, such as a
   flood of window changes, has its connection ended. A connection may have 16 channels open.
+- Security (ts_tunnel): a recorded handshake initiation, replayed while the session it made is live, no longer makes
+  the node start a new handshake with that peer every 5 seconds. The first replay still starts one at once, in case
+  the peer lost its session; each one after that waits twice as long as the one before, up to 3 minutes
+  (brianmacy/tailscale-rs#29).
+- Security (ts_dataplane): flows that skip the packet filter's rules now end. A flow that a peer opened (whose first
+  packet the rules let in) ends as soon as the rules or the source filter change, so a peer whose access was taken
+  away, such as an exit node's client, does not keep it on its open connections. Flows this node opened outlast rule
+  changes, as in Go. Idle flows end after 5 minutes (TCP: 2 hours 4 minutes), and a TCP connection's first SYN always
+  goes to the rules, even on the ports of a connection that was (brianmacy/tailscale-rs#28).
 - Added (Rust API): `Device::set_dns` asks control to publish a DNS record, such as the TXT record of an ACME DNS-01
   challenge, as Go's `tailscale cert` does; `DnsConfig::cert_domains` names the domains it can be used for. With an
   ACME client, an application can get a TLS certificate for its own `*.ts.net` name.
