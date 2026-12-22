@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- `ts_runtime`: a peer that comes back in a delta after a full netmap without it keeps its user's profile, which
+  control doesn't send again, as in Go since tailscale/tailscale 5201273ae. Profiles of users with no peer are
+  dropped only past 4096.
 - Security: low-order Curve25519 keys, the zero key among them, are refused, as in Go since tailscale/tailscale
   c896e0c27. With such a key the shared secret is all zeros, so anyone could forge what it protects. A DERP
   server that offers one is not connected to, and a peer's disco key that is one is ignored, so that the peer is

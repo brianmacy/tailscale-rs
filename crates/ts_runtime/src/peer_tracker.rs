@@ -29,6 +29,9 @@ use crate::{
     outbox::{BusMessage, Waiting},
 };
 
+/// How many user profiles are kept before those of users with no peer are dropped.
+const MAX_USERS: usize = 4096;
+
 /// Actor that tracks peer delta updates and emits new states.
 pub struct PeerTracker {
     users: HashMap<UserId, UserProfile>,
@@ -419,8 +422,13 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
                 }
             }
 
-            if matches!(peer_update, ts_control::PeerUpdate::Full(_)) {
-                // Nobody asks for the users of nodes that are gone.
+            // A full netmap has the profiles of users with a peer in it only, and control doesn't
+            // send a profile again when a peer of that user comes back in a delta (map version 5
+            // on), so profiles of users with no peer are kept, as Go keeps them since
+            // tailscale/tailscale 5201273ae. Only past MAX_USERS are they dropped.
+            if matches!(peer_update, ts_control::PeerUpdate::Full(_))
+                && self.users.len() > MAX_USERS
+            {
                 let mut used = HashSet::<UserId>::new();
                 txn.Peers.retain(|_, peer| {
                     used.insert(peer.user_id);
@@ -823,6 +831,55 @@ mod tests {
         assert_eq!(acting_user(2, &[], &users), Some(&user(2)));
         assert_eq!(acting_user(2, &server, &users), None);
         assert_eq!(acting_user(3, &[], &users), None);
+    }
+
+    /// A peer that comes back in a delta after a full netmap without it still has its user,
+    /// although control doesn't send the profile again.
+    #[tokio::test]
+    async fn a_returning_peer_keeps_its_user() {
+        let us = Us::start().await;
+        let publish = |peers, user_profiles| {
+            us.env.publish(Arc::new(StateUpdate {
+                derp: None,
+                dns_config: None,
+                ssh_policy: None,
+                tailnet_lock: None,
+                tailnet_lock_head: None,
+                peer_api_only: None,
+                node: None,
+                peer_update: Some(peers),
+                ping: None,
+                packetfilter: None,
+                pop_browser_url: None,
+                dial_plan: None,
+                control_time: None,
+                user_profiles,
+                exit_node_filtered_set: None,
+            }))
+        };
+        publish(PeerUpdate::Full(vec![us.node(1, None)]), vec![user(1)])
+            .await
+            .unwrap();
+        publish(PeerUpdate::Full(vec![]), vec![]).await.unwrap();
+        let delta = PeerUpdate::Delta {
+            patch: vec![],
+            upsert: vec![us.node(1, None)],
+            remove: vec![],
+        };
+        publish(delta, vec![]).await.unwrap();
+
+        let ip = address(1);
+        let found = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(user) = us.tracker.ask(UserByTailnetIp { ip }).await.unwrap() {
+                    return user;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the returning peer has no user");
+        assert_eq!(found, user(1));
     }
 
     /// Control may move a key or a name to another node.
