@@ -1,7 +1,15 @@
-use std::{collections::HashMap, marker::PhantomData, net::SocketAddr};
+use std::{
+    collections::HashMap,
+    marker::PhantomData,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use russh::{
-    Channel, ChannelId, Pty, Sig,
+    Channel, ChannelId, ChannelOpenFailure, Pty, Sig,
     server::{Auth, ChannelOpenHandle, Handle, Msg, Session},
 };
 use tokio::{
@@ -12,6 +20,18 @@ use tokio::{
 use crate::{Device, ssh::TailnetServer};
 
 type Request = (ChannelId, ChannelEvent);
+
+/// How many channels one connection may have open at once. Each has a task and a queue.
+const MAX_CHANNELS: usize = 16;
+
+/// How much a channel's events may take up while its handler hasn't handled them yet: data counts
+/// with its length, every event with [`EVENT_OVERHEAD`]. A peer that sends more, such as a flood of
+/// window changes, has the channel closed, so that it can't make the process run out of memory (as
+/// Go's Tailscale SSH could, TS-2026-015).
+const MAX_QUEUED: usize = 1 << 20;
+
+/// What an event costs in [`MAX_QUEUED`], besides its data.
+const EVENT_OVERHEAD: usize = 64;
 
 /// Handler for a channel session.
 pub trait ChannelHandler: Sized {
@@ -60,22 +80,90 @@ unsafe impl<H> Send for PhantomSend<H> {}
 #[error("no such channel")]
 struct NoChannel;
 
+#[derive(thiserror::Error, Debug, Copy, Clone, PartialEq, Eq)]
+#[error("too many events queued for the channel")]
+struct QueueFull;
+
+/// What a channel's queued events cost, against [`MAX_QUEUED`]. Shared by the server, which adds
+/// what it queues, and the channel's handler, which takes off what it has handled.
+#[derive(Clone, Default)]
+struct Budget(Arc<AtomicUsize>);
+
+impl Budget {
+    /// Count `event` as queued, if it fits.
+    fn take(&self, event: &ChannelEvent) -> Result<(), QueueFull> {
+        let cost = event.cost();
+        let mut queued = self.0.load(Ordering::Acquire);
+        loop {
+            let total = queued
+                .checked_add(cost)
+                .filter(|total| *total <= MAX_QUEUED)
+                .ok_or(QueueFull)?;
+            match self
+                .0
+                .compare_exchange_weak(queued, total, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Ok(()),
+                Err(now) => queued = now,
+            }
+        }
+    }
+
+    /// Count `event` as handled.
+    fn give(&self, event: &ChannelEvent) {
+        self.0.fetch_sub(event.cost(), Ordering::AcqRel);
+    }
+}
+
 /// State of a channel in [`ChannelServer`].
 struct ChannelState {
     channel: ChannelId,
     tx: UnboundedSender<Request>,
+    queued: Budget,
     _joinset: JoinSet<()>,
 }
 
+impl ChannelEvent {
+    /// What this event costs while it is queued.
+    fn cost(&self) -> usize {
+        EVENT_OVERHEAD
+            + match self {
+                ChannelEvent::Data(data) => data.len(),
+                _ => 0,
+            }
+    }
+}
+
 impl ChannelState {
-    fn send(&self, event: ChannelEvent) {
+    fn send(&self, event: ChannelEvent) -> Result<(), QueueFull> {
+        self.queued.take(&event)?;
         if self.tx.send((self.channel, event)).is_err() {
             tracing::error!(channel = %self.channel, "failed to send event");
         }
+        Ok(())
     }
 }
 
 impl<H> ChannelServer<H> {
+    /// Queue an event for a channel's handler. A peer that sends a channel more than its handler
+    /// keeps up with, past [`MAX_QUEUED`], has the channel closed and the connection ended: the
+    /// error ends russh's session.
+    fn send(
+        &mut self,
+        channel: ChannelId,
+        event: ChannelEvent,
+        session: &mut Session,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
+        if self.get_channel(channel)?.send(event).is_err() {
+            tracing::warn!(%channel, remote = ?self.remote, "the peer sends more than the channel handles, closing it");
+            // Dropping the state ends the handler once it has handled what is queued.
+            self.channel_state.remove(&channel);
+            session.close(channel)?;
+            return Err(Box::new(QueueFull));
+        }
+        Ok(())
+    }
+
     fn get_channel(
         &mut self,
         id: ChannelId,
@@ -142,11 +230,19 @@ where
     ) -> Result<(), Self::Error> {
         tracing::debug!(channel = ?channel.id(), "new session");
 
+        if self.channel_state.len() >= MAX_CHANNELS {
+            tracing::warn!(remote = ?self.remote, "too many channels, refusing another");
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
+
         let (tx, mut rx) = mpsc::unbounded_channel::<Request>();
+        let queued = Budget::default();
         let mut joinset = JoinSet::new();
 
         let (channel_id, session_handle) = (channel.id(), session.handle());
         let dev = self.dev.clone();
+        let handled = queued.clone();
 
         joinset.spawn(async move {
             let rt = tokio::runtime::Handle::current();
@@ -167,6 +263,7 @@ where
 
             while let Some((_channel, evt)) = rx.recv().await {
                 let result = handler.handle_event(&evt).await;
+                handled.give(&evt);
 
                 if let Err(e) = result {
                     let e = e.into();
@@ -188,6 +285,7 @@ where
             ChannelState {
                 channel: channel.id(),
                 tx,
+                queued,
                 _joinset: joinset,
             },
         );
@@ -205,7 +303,7 @@ where
     ) -> Result<(), Self::Error> {
         tracing::trace!(?channel, "session closed");
 
-        self.get_channel(channel)?.send(ChannelEvent::Close);
+        self.send(channel, ChannelEvent::Close, session)?;
         self.channel_state.remove(&channel);
 
         session.channel_success(channel)?;
@@ -219,8 +317,7 @@ where
         signal: Sig,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.get_channel(channel)?
-            .send(ChannelEvent::Signal(signal));
+        self.send(channel, ChannelEvent::Signal(signal), session)?;
         session.channel_success(channel)?;
 
         Ok(())
@@ -232,8 +329,7 @@ where
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.get_channel(channel)?
-            .send(ChannelEvent::Data(data.into()));
+        self.send(channel, ChannelEvent::Data(data.into()), session)?;
 
         session.channel_success(channel)?;
 
@@ -245,7 +341,7 @@ where
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.get_channel(channel)?.send(ChannelEvent::Eof);
+        self.send(channel, ChannelEvent::Eof, session)?;
         session.channel_success(channel)?;
 
         Ok(())
@@ -260,10 +356,14 @@ where
         _: u32,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.get_channel(channel)?.send(ChannelEvent::Resize {
-            width: col_width as _,
-            height: row_height as _,
-        });
+        self.send(
+            channel,
+            ChannelEvent::Resize {
+                width: col_width as _,
+                height: row_height as _,
+            },
+            session,
+        )?;
 
         session.channel_success(channel)?;
 
@@ -281,13 +381,52 @@ where
         _: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.get_channel(channel)?.send(ChannelEvent::Resize {
-            width: col_width as _,
-            height: row_height as _,
-        });
+        self.send(
+            channel,
+            ChannelEvent::Resize {
+                width: col_width as _,
+                height: row_height as _,
+            },
+            session,
+        )?;
 
         session.channel_success(channel)?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peer can't queue more than [`MAX_QUEUED`] for a handler that doesn't keep up, whether
+    /// with data or with a flood of small events such as window changes.
+    #[test]
+    fn a_channel_queues_at_most_its_budget() {
+        let chunk = ChannelEvent::Data(vec![0; 32 * 1024]);
+        let budget = Budget::default();
+        let sent = std::iter::from_fn(|| budget.take(&chunk).ok()).count();
+        assert_eq!(sent, MAX_QUEUED / (32 * 1024 + EVENT_OVERHEAD));
+
+        let resize = ChannelEvent::Resize {
+            width: 80,
+            height: 24,
+        };
+        let budget = Budget::default();
+        let sent = std::iter::from_fn(|| budget.take(&resize).ok()).count();
+        assert_eq!(sent, MAX_QUEUED / EVENT_OVERHEAD);
+    }
+
+    /// What the handler has handled no longer counts.
+    #[test]
+    fn handled_events_free_their_budget() {
+        let big = ChannelEvent::Data(vec![0; MAX_QUEUED - EVENT_OVERHEAD]);
+        let budget = Budget::default();
+        budget.take(&big).unwrap();
+        assert_eq!(budget.take(&ChannelEvent::Eof), Err(QueueFull));
+
+        budget.give(&big);
+        budget.take(&big).unwrap();
     }
 }

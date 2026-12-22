@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Security (tailscale `ssh`): a peer can no longer make a `ChannelServer` use unbounded memory, as with Go's
+  TS-2026-015. Each channel may have 1 MiB of events waiting for its handler; a peer that sends more, such as a
+  flood of window changes, has its connection ended. A connection may have 16 channels open.
 - Added (Rust API): `Device::set_dns` asks control to publish a DNS record, such as the TXT record of an ACME DNS-01
   challenge, as Go's `tailscale cert` does; `DnsConfig::cert_domains` names the domains it can be used for. With an
   ACME client, an application can get a TLS certificate for its own `*.ts.net` name.
