@@ -26,6 +26,16 @@ use crate::{
 
 const WAIT: Duration = Duration::from_millis(200);
 
+/// One flood at a time. Each takes whole cores, and on a small machine such as a CI runner two of them leave
+/// nothing for the node, nor for the other tests.
+static ONE_FLOOD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// How many threads flood: two, but no more than half the cores.
+fn flooders() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    (cores / 2).clamp(1, 2)
+}
+
 fn ping(from: &DiscoKeyPair, to: &DiscoPublicKey) -> Bytes {
     Disco::mk_pkt::<Ping>(Ping::size_with_padding(0), from, to, |ping| {
         ping.tx_id = rand::random()
@@ -53,6 +63,7 @@ async fn answers(sock: &UdpSocket, node: SocketAddr, peer: &DiscoKeyPair, us: &N
 
 /// Sends the packet again and again while the node gets pings of a peer.
 async fn pings_are_answered_during(flood: impl Fn(&NodeState, &NodeState) -> Vec<u8>) {
+    let _one = ONE_FLOOD.lock().await;
     let us = NodeState::generate();
     let env = Env::new(us.clone());
     let [peer, other] = [NodeState::generate(), NodeState::generate()];
@@ -82,16 +93,18 @@ async fn pings_are_answered_during(flood: impl Fn(&NodeState, &NodeState) -> Vec
 
     let stop = Arc::new(AtomicBool::new(false));
     let flood = flood(&us, &other);
-    let flooders = [(); 2].map(|()| {
-        let (stop, flood) = (stop.clone(), flood.clone());
-        std::thread::spawn(move || {
-            let sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            while !stop.load(Ordering::Relaxed) {
-                // This fails while the system has no space for more.
-                sock.send_to(&flood, node).ok();
-            }
+    let flooders: Vec<_> = (0..flooders())
+        .map(|_| {
+            let (stop, flood) = (stop.clone(), flood.clone());
+            std::thread::spawn(move || {
+                let sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                while !stop.load(Ordering::Relaxed) {
+                    // This fails while the system has no space for more.
+                    sock.send_to(&flood, node).ok();
+                }
+            })
         })
-    });
+        .collect();
     tokio::time::sleep(Duration::from_secs(1)).await;
     // Most pings can get lost, as the system has to drop most packets. But not all.
     let some = async {

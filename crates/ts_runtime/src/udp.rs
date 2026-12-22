@@ -155,8 +155,9 @@ pub fn connect_from(_: &UdpSocket, _: SocketAddr) -> io::Result<UdpSocket> {
 mod tests {
     use super::*;
 
-    /// macOS allows sockets up to 8 MB (`kern.ipc.maxsockbuf`); Linux caps them lower, at `rmem_max`.
-    #[cfg(target_os = "macos")]
+    /// Our sockets get buffers as large as the system gives a socket that asks for `BUFFER_SIZE`, and that is
+    /// more than it gives by default. macOS usually allows 8 MB (`kern.ipc.maxsockbuf`), but not every Mac, such as
+    /// a CI runner, and Linux caps them lower, at `rmem_max` and `wmem_max`.
     #[tokio::test]
     async fn sockets_get_large_buffers() {
         for ip in [
@@ -165,8 +166,25 @@ mod tests {
         ] {
             let sock = bind(ip, 0).unwrap();
             let sock = socket2::SockRef::from(&sock);
-            assert!(sock.recv_buffer_size().unwrap() >= BUFFER_SIZE, "{ip}");
-            assert!(sock.send_buffer_size().unwrap() >= BUFFER_SIZE, "{ip}");
+            let probe =
+                Socket::new(Domain::for_address((ip, 0).into()), Type::DGRAM, None).unwrap();
+            let default = (
+                probe.recv_buffer_size().unwrap(),
+                probe.send_buffer_size().unwrap(),
+            );
+            // Whether the system allows it shows in the size it then has.
+            probe.set_recv_buffer_size(BUFFER_SIZE).ok();
+            probe.set_send_buffer_size(BUFFER_SIZE).ok();
+            let largest = (
+                probe.recv_buffer_size().unwrap(),
+                probe.send_buffer_size().unwrap(),
+            );
+            assert!(
+                largest.0 > default.0,
+                "{ip}: the system allows no larger receive buffer"
+            );
+            assert!(sock.recv_buffer_size().unwrap() >= largest.0, "{ip}");
+            assert!(sock.send_buffer_size().unwrap() >= largest.1, "{ip}");
         }
     }
 }
