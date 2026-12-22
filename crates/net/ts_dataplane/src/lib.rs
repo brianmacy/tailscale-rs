@@ -4,7 +4,7 @@ extern crate ts_disco_protocol as disco;
 
 use std::{
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -256,8 +256,24 @@ impl DataPlane {
                         tracing::trace!("a reply to what this node sent");
                         true
                     } else if opens_peer_api(&header, peer_api) {
-                        tracing::trace!("a connection to the peer API");
-                        true
+                        // Go lets every peer through and leaves it to the peer API. Here the rules
+                        // decide: the port itself, or as Go's exit node does for its DNS proxy,
+                        // "the internet" on port 53.
+                        let tcp = |dst, port| ts_packetfilter::PacketInfo {
+                            ip_proto: IpProto::TCP,
+                            port,
+                            src: header.src,
+                            dst,
+                        };
+                        let to = [
+                            tcp(header.dst, header.dst_port()),
+                            tcp(internet(header.src), 53),
+                        ];
+                        let verdict = to
+                            .iter()
+                            .any(|info| self.packet_filter.can_access(info, []));
+                        tracing::trace!(verdict, "a connection to the peer API");
+                        verdict
                     } else {
                         let info = ts_packetfilter::PacketInfo {
                             ip_proto: IpProto::new(header.proto.into()),
@@ -418,6 +434,15 @@ pub struct InboundResult {
 
     /// STUN packets to be handled externally.
     pub stun: Vec<PacketMut>,
+}
+
+/// Go's probe for "the internet" (`offersExitNodeOrAppConnectorAndPeerHasAutogroupInternet`), in
+/// the family of `src`: `0.0.0.0`, or `2000::`.
+fn internet(src: IpAddr) -> IpAddr {
+    match src {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 0).into(),
+    }
 }
 
 /// Whether `packet` opens a TCP connection to this node's peer API.

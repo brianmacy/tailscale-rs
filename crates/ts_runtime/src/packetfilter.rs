@@ -24,8 +24,8 @@ pub struct PacketfilterUpdater {
 /// The rules, except that nothing from `denied` matches them: those are the peers that may reach
 /// only this node's PeerAPI (Go's `UnsignedPeerAPIOnly`). Go throws away the whole filter if it
 /// lets such a peer in (`packetFilterPermitsUnlockedNodes`); leaving out only that peer keeps the
-/// rest of the tailnet working. Their connections to the PeerAPI get past the rules anyway, and
-/// the PeerAPI asks the rules, so they can do nothing there either.
+/// rest of the tailnet working. The dataplane asks these rules before it lets a connection to the
+/// PeerAPI in, and so does the PeerAPI, so they can't reach it either.
 #[derive(Clone, Default)]
 struct WithoutSources<F> {
     rules: F,

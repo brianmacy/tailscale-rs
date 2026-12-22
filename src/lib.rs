@@ -354,7 +354,8 @@ impl Device {
     /// Advertise this device's PeerAPI, the HTTP server through which peers send it files
     /// (Taildrop), on `port` of its tailnet addresses, or advertise none. Peers see it as
     /// [`NodeInfo::peerapi_port`]. The caller runs the server; none is advertised until this is
-    /// called.
+    /// called. A peer can connect to it if the tailnet's rules let it reach `port` here, or the
+    /// internet on port 53 (see [`Device::allows_tcp`]); Go lets every peer connect.
     pub async fn set_peerapi_port(&self, port: Option<u16>) -> Result<(), Error> {
         self.runtime
             .ask(ts_runtime::PeerApiPort(port))

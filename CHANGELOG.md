@@ -20,8 +20,8 @@ Put changes for the upcoming release here!
   and whether this node's own key is unsigned. Signing and managing the lock is not supported.
 - Fixed (ts_runtime, ts_control): a peer that control marks `UnsignedPeerAPIOnly`, which Tailnet Lock lets in unsigned,
   gets no network access: it routes only its own addresses (so it is no subnet router or exit node), and the packet
-  filter lets nothing from it in, whatever the rules say. It can still open connections to the PeerAPI, which refuses
-  it. `StateUpdate::peer_api_only` carries its addresses.
+  filter lets nothing from it in, whatever the rules say, the PeerAPI included. `StateUpdate::peer_api_only` carries
+  its addresses.
 - Changed (Rust API, ts_runtime): Tailnet Lock fails closed. On a tailnet that control says is locked, every peer that
   needs a signature is left out until this node has the chain: while it is fetched, if control fails to hand it over
   (asked again after 10 s, then less often, up to every 5 minutes), if this node lacks the lock's capability, and if
@@ -48,6 +48,10 @@ Put changes for the upcoming release here!
   them this node's own, the tailnet's or multicast; 16 addresses that it was seen at are remembered; and when too many
   messages wait, those of the peer with the most are dropped. The key shared with a peer is computed once.
 - Fixed (ts_tunnel): under load, the limit for handshakes counts an IPv6 /64 network as one sender.
+- Changed (ts_dataplane, ts_runtime): a connection to the PeerAPI no longer gets past the rules. It gets in if the
+  rules let the peer reach the PeerAPI's port, or, as Go's exit node asks for its DNS proxy, the internet (`0.0.0.0`
+  or `2000::`) on TCP port 53. Go lets every peer in and leaves it to the PeerAPI; here a peer that the rules let
+  reach neither can't open a connection to it, so a Taildrop sender needs a rule to the receiver's PeerAPI port.
 - Fixed (ts_tunnel): after a restart, handshakes recorded before it can't be repeated: a peer's first handshake must
   be timed after the node started, by the node's clock as it is now, so a clock set right after the start counts. A
   handshake that is refused as no newer than the last, because it is a replay or the peer's clock is behind or was
