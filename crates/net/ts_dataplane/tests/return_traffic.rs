@@ -156,6 +156,26 @@ impl Node {
         self.up.send((self.overlay_id, vec![out])).await.unwrap();
     }
 
+    /// Sends `packet` from this node, and returns once its dataplane has handled it. The dataplane takes
+    /// what comes from the overlay and from the underlay in no set order, so a reply could otherwise be
+    /// handled before what it replies to. A packet to `peer` after it shows when: it arrives there.
+    async fn sends(&self, peer: &mut Node, packet: Vec<u8>) {
+        self.send(packet).await;
+        let marker = udp(ME[0], THEM[0], (3000, 3000));
+        self.send(marker.clone()).await;
+        let handled = async {
+            loop {
+                let packets = peer.down.recv().await.unwrap();
+                if packets.iter().any(|arrived| arrived.as_ref() == marker) {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(PATIENCE, handled)
+            .await
+            .expect("the packet after it arrives");
+    }
+
     /// Whether `packet`, sent by `from`, gets in here.
     async fn gets(&mut self, from: &Node, packet: &[u8]) -> bool {
         from.send(packet.to_vec()).await;
@@ -259,11 +279,11 @@ const BEYOND: [(&str, &str, usize); 4] = [
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_gets_in_only_as_a_reply() {
     for (route, far, family) in BEYOND {
-        let (mut a, b) = connect(&[net(route)]).await;
+        let (mut a, mut b) = connect(&[net(route)]).await;
         let me = ME[family];
         let reply = udp(far, me, (53, 40000));
         assert!(!a.gets(&b, &reply).await, "{route}: nobody asked for it");
-        a.send(udp(me, far, (40000, 53))).await;
+        a.sends(&mut b, udp(me, far, (40000, 53))).await;
         assert!(a.gets(&b, &reply).await, "{route}: the reply");
         let other = udp(far, me, (53, 40001));
         assert!(!a.gets(&b, &other).await, "{route}: to another port");
@@ -273,13 +293,14 @@ async fn udp_gets_in_only_as_a_reply() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcp_gets_in_only_on_a_connection_this_node_opened() {
     for (route, far, family) in BEYOND {
-        let (mut a, b) = connect(&[net(route)]).await;
+        let (mut a, mut b) = connect(&[net(route)]).await;
         let me = ME[family];
         let opens = tcp(far, me, true, false);
         assert!(!a.gets(&b, &opens).await, "{route}: a connection to us");
         let answers = tcp(far, me, true, true);
         assert!(!a.gets(&b, &answers).await, "{route}: nobody asked for it");
-        a.send(tcp_ports(me, far, (50000, 443), true, false)).await;
+        a.sends(&mut b, tcp_ports(me, far, (50000, 443), true, false))
+            .await;
         assert!(a.gets(&b, &answers).await, "{route}: an answer to ours");
         assert!(a.gets(&b, &tcp(far, me, false, true)).await, "{route}");
         let other = tcp_ports(far, me, (443, 50001), false, true);
@@ -293,7 +314,7 @@ async fn tcp_gets_in_only_on_a_connection_this_node_opened() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_peer_cannot_send_through_this_node_by_the_shape_of_a_packet() {
     for (route, far, family) in BEYOND {
-        let (mut a, b) = connect_forwarding(&[], &[net(route)]).await;
+        let (mut a, mut b) = connect_forwarding(&[], &[net(route)]).await;
         let them = THEM[family];
         let ack = tcp_ports(them, far, (50000, 443), false, true);
         assert!(!a.gets(&b, &ack).await, "{route}: an ACK");
@@ -311,7 +332,8 @@ async fn a_peer_cannot_send_through_this_node_by_the_shape_of_a_packet() {
         }
         // On a connection from beyond that this node passed on to the peer, the peer's segments get
         // through.
-        a.send(tcp_ports(far, them, (443, 50000), true, true)).await;
+        a.sends(&mut b, tcp_ports(far, them, (443, 50000), true, true))
+            .await;
         assert!(a.gets(&b, &ack).await, "{route}: an ACK on a connection");
     }
 }
@@ -319,11 +341,11 @@ async fn a_peer_cannot_send_through_this_node_by_the_shape_of_a_packet() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fragmented_reply_gets_in_whole() {
     for (route, far, family) in BEYOND {
-        let (mut a, b) = connect(&[net(route)]).await;
+        let (mut a, mut b) = connect(&[net(route)]).await;
         let me = ME[family];
         let [first, second] = fragments(far, me, (53, 40000));
         assert!(!a.gets(&b, &first).await, "{route}: nobody asked for it");
-        a.send(udp(me, far, (40000, 53))).await;
+        a.sends(&mut b, udp(me, far, (40000, 53))).await;
         assert!(a.gets(&b, &first).await, "{route}: the first fragment");
         assert!(a.gets(&b, &second).await, "{route}: the second fragment");
     }
@@ -331,7 +353,7 @@ async fn a_fragmented_reply_gets_in_whole() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_router_beyond_can_say_that_a_packet_is_too_big() {
-    let (mut a, b) = connect(&[net("::/0")]).await;
+    let (mut a, mut b) = connect(&[net("::/0")]).await;
     let sent = udp(ME[1], "2620:fe::fe", (40000, 443));
     let mut too_big = Vec::new();
     ip("2001:db8::1", ME[1])
@@ -339,7 +361,7 @@ async fn a_router_beyond_can_say_that_a_packet_is_too_big() {
         .write(&mut too_big, &sent)
         .unwrap();
     assert!(!a.gets(&b, &too_big).await, "about nothing this node sent");
-    a.send(sent).await;
+    a.sends(&mut b, sent).await;
     assert!(a.gets(&b, &too_big).await);
 }
 
