@@ -658,7 +658,10 @@ impl ControlRunner {
     /// What Tailnet Lock is doing on this node.
     #[message]
     pub async fn tailnet_lock_status(&mut self) -> tailnet_lock::TailnetLockState {
-        self.params.tailnet_lock.lock().await.status()
+        tailnet_lock::TailnetLockState {
+            public_key: self.params.env.keys.network_lock_keys.public,
+            ..self.params.tailnet_lock.lock().await.status()
+        }
     }
 
     /// The connection with control and its URL, while the node is registered. For requests that may take
@@ -1732,7 +1735,10 @@ mod tests {
         });
         waited.await.expect("the update waited for tailnet lock");
         // Meanwhile, no peer that needs a signature is let in.
-        assert_eq!(filtered(&lock_status(&env).await), [2, 3]);
+        let status = lock_status(&env).await;
+        assert_eq!(filtered(&status), [2, 3]);
+        // And the status names this node's own key, for a signing node to sign it with.
+        assert_eq!(status.public_key, env.keys.network_lock_keys.public);
     }
 
     /// An answer too large to be a chain is refused before it is read whole

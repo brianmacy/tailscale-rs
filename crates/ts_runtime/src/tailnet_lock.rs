@@ -69,6 +69,11 @@ pub struct TailnetLockState {
     /// Why Tailnet Lock is on but this node has no chain to check peers against. Every peer that
     /// needs a signature is left out until that is put right.
     pub problem: Option<String>,
+    /// This node's own Tailnet Lock key (Go: `NetworkLockStatus.PublicKey`), sent to control as
+    /// `NLKey`. A signing node names it as the rotation key when it signs this node
+    /// (`tailscale lock sign nodekey:... tlpub:...`), so that this node can keep its signature
+    /// when its node key changes.
+    pub public_key: ts_keys::NetworkLockPublicKey,
 }
 
 /// An authority, and where its chain is kept.
@@ -206,6 +211,7 @@ impl TailnetLock {
             filtered_peers: self.filtered.values().cloned().collect(),
             locked_out: self.locked_out,
             problem,
+            ..Default::default()
         }
     }
 
