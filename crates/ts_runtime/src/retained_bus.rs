@@ -604,7 +604,6 @@ mod test {
                 ssh_policy: None,
                 tailnet_lock: None,
                 tailnet_lock_head: None,
-                peer_api_only: None,
                 node: None,
                 peer_update: None,
                 ping: None,

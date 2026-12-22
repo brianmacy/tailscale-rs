@@ -132,11 +132,6 @@ pub struct StateUpdate {
     /// The head of control's Tailnet Lock chain, in base32, when control says Tailnet Lock is on.
     /// `None` if that has not changed, or the lock is off.
     pub tailnet_lock_head: Option<String>,
-
-    /// The tailnet addresses of the peers that may reach only this node's PeerAPI (Go's
-    /// `UnsignedPeerAPIOnly`): nothing else from them may get in, whatever the packet filter says.
-    /// The runtime sets this; control never does. `None` if that has not changed.
-    pub peer_api_only: Option<Vec<std::net::IpAddr>>,
 }
 
 /// The largest map response that we accept. As in Go (`maxCompressedMapResponseSize`).
@@ -291,7 +286,6 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                     .as_ref()
                     .filter(|info| !info.disabled && !info.head.is_empty())
                     .map(|info| info.head.to_owned()),
-                peer_api_only: None,
             },
             reader,
         ))

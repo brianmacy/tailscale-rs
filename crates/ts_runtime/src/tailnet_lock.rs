@@ -8,7 +8,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::IpAddr,
     path::PathBuf,
     time::Duration,
 };
@@ -116,8 +115,6 @@ pub(crate) struct TailnetLock {
     filtered: BTreeMap<NodeId, FilteredPeer>,
     verdicts: BTreeMap<NodeId, Verdict>,
     locked_out: bool,
-    /// The addresses of the PeerAPI-only peers, as subscribers were last told of them.
-    peer_api_only: Option<BTreeSet<IpAddr>>,
     /// Whether control said last that the tailnet is locked.
     wanted: bool,
 }
@@ -171,7 +168,6 @@ impl TailnetLock {
             filtered: BTreeMap::new(),
             verdicts: BTreeMap::new(),
             locked_out: false,
-            peer_api_only: None,
             wanted: false,
         }
     }
@@ -359,7 +355,12 @@ impl TailnetLock {
         let mut rotations = Vec::new();
         let peers: Vec<Node> = self.peers.values().cloned().collect();
         for peer in &peers {
+            // Go lets such a peer reach the PeerAPI unsigned (`UnsignedPeerAPIOnly`). This node
+            // lets no unsigned peer reach its PeerAPI (brianmacy/tailscale-rs#4), so the peer has
+            // nothing to use, and kept, it would claim addresses and names that control chose for
+            // it, a signed peer's among them (brianmacy/tailscale-rs#27). It is left out instead.
             if peer.unsigned_peer_api_only {
+                out.insert(peer.id, "unsigned, may reach only the PeerAPI".into());
                 continue;
             }
             match self.check(peer) {
@@ -478,7 +479,7 @@ impl TailnetLock {
             let nodes = order
                 .into_iter()
                 .filter(|id| allowed.contains(id))
-                .filter_map(|id| self.peers.get(&id).map(restrict))
+                .filter_map(|id| self.peers.get(&id).cloned())
                 .collect();
             return Some(PeerUpdate::Full(nodes));
         }
@@ -490,7 +491,7 @@ impl TailnetLock {
                 && !upsert.iter().any(|n| n.id == *id)
                 && let Some(node) = self.peers.get(id)
             {
-                upsert.push(restrict(node));
+                upsert.push(node.clone());
             }
         }
         patches.retain(|p| allowed.contains(&p.id) && !newly.contains(&p.id));
@@ -508,43 +509,6 @@ impl TailnetLock {
             remove: removes,
         })
     }
-}
-
-impl TailnetLock {
-    /// The addresses of the peers that may reach only this node's PeerAPI, if they changed since
-    /// this was last asked. Nothing else from them may get in, so subscribers drop it.
-    pub(crate) fn peer_api_only_change(&mut self) -> Option<Vec<IpAddr>> {
-        let now: BTreeSet<IpAddr> = self
-            .shown
-            .iter()
-            .filter_map(|id| self.peers.get(id))
-            .filter(|peer| peer.unsigned_peer_api_only)
-            .flat_map(|peer| {
-                let address = &peer.tailnet_address;
-                [address.ipv4.addr().into(), address.ipv6.addr().into()]
-            })
-            .collect();
-        if self.peer_api_only.as_ref() == Some(&now) {
-            return None;
-        }
-        self.peer_api_only = Some(now.clone());
-        Some(now.into_iter().collect())
-    }
-}
-
-/// `peer` as subscribers see it. A peer that may reach only this node's PeerAPI (Go's
-/// `UnsignedPeerAPIOnly`) is not signed, so it gets no network access: it routes no subnet and is
-/// no exit node, whatever control says.
-fn restrict(peer: &Node) -> Node {
-    let mut peer = peer.clone();
-    if peer.unsigned_peer_api_only {
-        let address = &peer.tailnet_address;
-        peer.accepted_routes = vec![
-            ipnet::IpNet::from(ipnet::Ipv4Net::from(address.ipv4.addr())),
-            ipnet::IpNet::from(ipnet::Ipv6Net::from(address.ipv6.addr())),
-        ];
-    }
-    peer
 }
 
 /// Wait for control, but not for ever.
@@ -875,61 +839,54 @@ mod tests {
             signed(&v, 6, "credential_alone"),
         ];
         let update = lock.filter(Some(PeerUpdate::Full(peers)));
-        assert_eq!(ids(&update), [1, 4, 5]);
+        assert_eq!(ids(&update), [1, 5]);
         let reasons = reasons(&lock);
-        assert_eq!(reasons.len(), 3);
+        assert_eq!(reasons.len(), 4);
         assert!(reasons[0].1.contains("does not authorize"), "{reasons:?}");
         assert_eq!(reasons[1], (3, "missing signature"));
-        assert_eq!(reasons[2].0, 6);
+        assert_eq!(reasons[2], (4, "unsigned, may reach only the PeerAPI"));
+        assert_eq!(reasons[3].0, 6);
         let status = lock.status();
         assert!(status.enabled);
         assert_eq!(status.trusted_keys.len(), 2);
         assert_eq!(status.filtered_peers[1].hostname, "peer3");
     }
 
-    /// An unsigned peer that may reach only the PeerAPI gets no routes, and its addresses are
-    /// passed on so that nothing else from it gets in (brianmacy/tailscale-rs#20).
+    /// brianmacy/tailscale-rs#27: an unsigned peer that may reach only the PeerAPI is left out,
+    /// even when control gives it a signed peer's address and a lower id, so it takes neither that
+    /// address nor any route; from a full netmap or a delta.
     #[test]
-    fn a_peer_api_only_peer_routes_nothing() {
+    fn a_peer_api_only_peer_is_left_out() {
         let v = vectors();
         let mut lock = locked(&v, None);
-        let mut api_only = test_util::node(4);
+        let signed_peer = signed(&v, 5, "direct");
+        let mut api_only = test_util::node(1);
         api_only.unsigned_peer_api_only = true;
-        api_only.accepted_routes = ["0.0.0.0/0", "::/0", "10.0.0.0/8", "100.64.0.4/32"]
+        api_only.tailnet_address = signed_peer.tailnet_address.clone();
+        api_only.hostname = signed_peer.hostname.clone();
+        api_only.accepted_routes = ["0.0.0.0/0", "10.0.0.5/32"]
             .map(|r| r.parse().unwrap())
             .into();
-        let mut exit = signed(&v, 1, "direct");
-        exit.accepted_routes = vec!["0.0.0.0/0".parse().unwrap()];
-        let update = lock.filter(Some(PeerUpdate::Full(vec![exit.clone(), api_only.clone()])));
-        let Some(PeerUpdate::Full(nodes)) = update else {
-            panic!("{update:?}");
-        };
-        assert_eq!(nodes[0].accepted_routes, exit.accepted_routes);
-        let own: Vec<ipnet::IpNet> = ["100.64.0.4/32", "fd7a:115c:a1e0::4/128"]
-            .map(|r| r.parse().unwrap())
-            .into();
-        assert_eq!(nodes[1].accepted_routes, own);
-        let addresses: Vec<IpAddr> = ["100.64.0.4", "fd7a:115c:a1e0::4"]
-            .map(|a| a.parse().unwrap())
-            .into();
-        assert_eq!(lock.peer_api_only_change(), Some(addresses));
-        assert_eq!(lock.peer_api_only_change(), None);
+        assert!(api_only.id < signed_peer.id);
 
-        // Brought in by a delta: the same.
+        let update = lock.filter(Some(PeerUpdate::Full(vec![
+            signed_peer.clone(),
+            api_only.clone(),
+        ])));
+        assert_eq!(ids(&update), [5]);
+        assert_eq!(
+            reasons(&lock),
+            [(1, "unsigned, may reach only the PeerAPI")]
+        );
+
         let update = lock.filter(Some(PeerUpdate::Delta {
             patch: vec![],
             upsert: vec![api_only],
             remove: vec![],
         }));
-        let Some(PeerUpdate::Delta { upsert, .. }) = update else {
-            panic!("{update:?}");
-        };
-        assert_eq!(upsert[0].accepted_routes, own);
-        assert_eq!(lock.peer_api_only_change(), None);
-
-        // Gone: nothing is held against its addresses.
-        lock.filter(Some(PeerUpdate::Full(vec![exit])));
-        assert_eq!(lock.peer_api_only_change(), Some(vec![]));
+        if let Some(PeerUpdate::Delta { upsert, .. }) = &update {
+            assert!(upsert.is_empty(), "{update:?}");
+        }
     }
 
     #[test]

@@ -55,10 +55,12 @@ Put changes for the upcoming release here!
   signature from a trusted key, or whose key a rotation replaced, logging each. Control can turn the lock off only with a
   secret that the chain accepts. `Device::tailnet_lock_status` gives the trusted keys, the head, the peers left out,
   and whether this node's own key is unsigned. Signing and managing the lock is not supported.
-- Fixed (ts_runtime, ts_control): a peer that control marks `UnsignedPeerAPIOnly`, which Tailnet Lock lets in unsigned,
-  gets no network access: it routes only its own addresses (so it is no subnet router or exit node), and the packet
-  filter lets nothing from it in, whatever the rules say, the PeerAPI included. `StateUpdate::peer_api_only` carries
-  its addresses.
+- Fixed (ts_runtime, ts_control): a peer that control marks `UnsignedPeerAPIOnly`, which Go's Tailnet Lock lets in
+  unsigned to reach the PeerAPI, is left out like any other unsigned peer, and the status lists it as
+  "unsigned, may reach only the PeerAPI" (brianmacy/tailscale-rs#20, #27). This node lets no unsigned peer reach its
+  PeerAPI, so such a peer had nothing to use, and kept, it took the addresses, routes and names control gave it,
+  even a signed peer's address. `StateUpdate::peer_api_only`, which carried their addresses for the packet filter, is
+  gone.
 - Changed (Rust API, ts_runtime): Tailnet Lock fails closed. On a tailnet that control says is locked, every peer that
   needs a signature is left out until this node has the chain: while it is fetched, if control fails to hand it over
   (asked again after 10 s, then less often, up to every 5 minutes), if this node lacks the lock's capability, and if

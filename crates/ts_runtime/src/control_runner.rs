@@ -1135,7 +1135,6 @@ impl ControlRunner {
         tka.note_wanted(locked);
         tka.check_self(self_node.as_ref());
         update.peer_update = tka.filter(update.peer_update.take());
-        update.peer_api_only = tka.peer_api_only_change();
         let needs_sync = tka.needs_sync();
         drop(tka);
         if netmap && needs_sync {
@@ -1193,12 +1192,10 @@ impl Message<TailnetLockSynced> for ControlRunner {
         let mut tka = self.params.tailnet_lock.lock().await;
         tka.check_self(self_node.as_ref());
         let peer_update = tka.filter(None);
-        let peer_api_only = tka.peer_api_only_change();
         drop(tka);
-        if peer_update.is_some() || peer_api_only.is_some() {
+        if peer_update.is_some() {
             let update = StateUpdate {
                 peer_update,
-                peer_api_only,
                 ..Default::default()
             };
             if let Err(e) = self.params.env.publish(Arc::new(update)).await {

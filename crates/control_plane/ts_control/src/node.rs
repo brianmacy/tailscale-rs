@@ -679,8 +679,10 @@ mod tests {
         one[0] = 1;
         let good = DiscoPublicKey::random();
         for bad in [[0; 32], one].map(DiscoPublicKey::from_bytes) {
-            let mut netmap_node = ts_control_serde::Node::default();
-            netmap_node.disco_key = Some(bad);
+            let mut netmap_node = ts_control_serde::Node {
+                disco_key: Some(bad),
+                ..Default::default()
+            };
             assert_eq!(Node::from(&netmap_node).disco_key, None);
 
             netmap_node.disco_key = Some(good);

@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, net::IpAddr, sync::Arc};
+use std::{net::IpAddr, sync::Arc};
 
 use kameo::{
     actor::ActorRef,
@@ -18,31 +18,7 @@ type Rules = ts_packetfilter::CheckingFilter<
 
 pub struct PacketfilterUpdater {
     env: Env,
-    pf_state: WithoutSources<Rules>,
-}
-
-/// The rules, except that nothing from `denied` matches them: those are the peers that may reach
-/// only this node's PeerAPI (Go's `UnsignedPeerAPIOnly`). Go throws away the whole filter if it
-/// lets such a peer in (`packetFilterPermitsUnlockedNodes`); leaving out only that peer keeps the
-/// rest of the tailnet working. The dataplane asks these rules before it lets a connection to the
-/// PeerAPI in, and so does the PeerAPI, so they can't reach it either.
-#[derive(Clone, Default)]
-struct WithoutSources<F> {
-    rules: F,
-    denied: Arc<BTreeSet<IpAddr>>,
-}
-
-impl<F: ts_packetfilter::Filter> ts_packetfilter::Filter for WithoutSources<F> {
-    fn match_for(
-        &self,
-        info: &ts_packetfilter::PacketInfo,
-        caps: ts_packetfilter::filter::CapIter,
-    ) -> Option<&str> {
-        if self.denied.contains(&info.src) {
-            return None;
-        }
-        self.rules.match_for(info, caps)
-    }
+    pf_state: Rules,
 }
 
 #[derive(Clone)]
@@ -75,20 +51,12 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         state_update: Arc<ts_control::StateUpdate>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        if let Some(denied) = &state_update.peer_api_only {
-            self.pf_state.denied = Arc::new(denied.iter().copied().collect());
-        }
-        if let Some((pf_ruleset, pf_map)) = &state_update.packetfilter {
-            ts_packetfilter_state::apply_update(
-                &mut self.pf_state.rules,
-                pf_ruleset.clone(),
-                pf_map,
-            );
-        } else if state_update.peer_api_only.is_none() {
+        let Some((pf_ruleset, pf_map)) = &state_update.packetfilter else {
             return;
-        }
+        };
+        ts_packetfilter_state::apply_update(&mut self.pf_state, pf_ruleset.clone(), pf_map);
 
-        tracing::trace!(updated_packet_filter = ?self.pf_state.rules.0);
+        tracing::trace!(updated_packet_filter = ?self.pf_state.0);
 
         if let Err(e) = self
             .env
@@ -139,10 +107,7 @@ mod tests {
 
     use super::*;
 
-    fn update(
-        packetfilter: Option<ts_control::FilterUpdate>,
-        peer_api_only: Option<Vec<IpAddr>>,
-    ) -> Arc<StateUpdate> {
+    fn update(packetfilter: Option<ts_control::FilterUpdate>) -> Arc<StateUpdate> {
         Arc::new(StateUpdate {
             derp: None,
             node: None,
@@ -158,13 +123,12 @@ mod tests {
             ssh_policy: None,
             tailnet_lock: None,
             tailnet_lock_head: None,
-            peer_api_only,
         })
     }
 
-    /// A PeerAPI-only peer gets nothing from the rules, even ones that let everyone in.
+    /// `AllowsTcp` answers by the tailnet's rules, and an update without rules keeps them.
     #[tokio::test]
-    async fn rules_do_not_let_in_a_peer_api_only_peer() {
+    async fn allows_tcp_follows_the_rules() {
         let env = Env::new(ts_keys::NodeState::generate());
         let filter = PacketfilterUpdater::spawn(env);
         filter.wait_for_startup().await;
@@ -179,31 +143,27 @@ mod tests {
                 ips: vec!["0.0.0.0/0".parse().unwrap()],
             }],
         };
-        let (signed, unsigned) = ("100.64.0.1", "100.64.0.2");
-        let allows = async |src: &str| {
+        let allows = async || {
             let msg = AllowsTcp {
-                src: src.parse().unwrap(),
+                src: "100.64.0.1".parse().unwrap(),
                 dst: "100.64.0.9".parse().unwrap(),
                 port: 22,
             };
             filter.ask(msg).await.unwrap()
         };
 
+        assert!(!allows().await);
         filter
-            .ask(update(Some((Some(vec![everyone]), BTreeMap::new())), None))
+            .ask(update(Some((Some(vec![everyone]), BTreeMap::new()))))
             .await
             .unwrap();
-        assert!(allows(signed).await && allows(unsigned).await);
-
-        let peer_api_only = Some(vec![unsigned.parse().unwrap()]);
-        filter.ask(update(None, peer_api_only)).await.unwrap();
-        assert!(allows(signed).await);
-        assert!(!allows(unsigned).await);
-
-        // Neither changing: what was said stays.
-        filter.ask(update(None, None)).await.unwrap();
-        assert!(!allows(unsigned).await);
-        filter.ask(update(None, Some(vec![]))).await.unwrap();
-        assert!(allows(unsigned).await);
+        assert!(allows().await);
+        filter.ask(update(None)).await.unwrap();
+        assert!(allows().await);
+        filter
+            .ask(update(Some((Some(vec![]), BTreeMap::new()))))
+            .await
+            .unwrap();
+        assert!(!allows().await);
     }
 }
