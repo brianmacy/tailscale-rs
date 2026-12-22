@@ -13,6 +13,17 @@ Put changes for the upcoming release here!
   `Device::ssh_action` asks control to decide about one, for check mode. An application can apply them in its own
   SSH server.
 - Added (Rust API): `Device::tailnet_lock` says whether the tailnet uses Tailnet Lock.
+- Changed (ts_keys): the node's Tailnet Lock key (`NetworkLockKeyPair`, sent to control as `NLKey`) is an ed25519 key,
+  as Go's `key.TLPrivate`; it was an X25519 key, with which no rotation signature could verify. Its private half is
+  still kept as 32 bytes, now the ed25519 seed, so key files load as they are; a node with an old one gets a new
+  Tailnet Lock key and sends it at its next registration. `NetworkLockPrivateKey::sign` signs; the X25519
+  conversions of these keys are gone. Public keys also read the CLI's `tlpub:` form.
+- Added (ts_control, ts_tka): a node that registers a new node key in place of an old one keeps its Tailnet Lock
+  signature, as Go's client does. When control hands back the old key's signature, the node registers once more with
+  a rotation signature over the new key, made with its own Tailnet Lock key (`ts_tka::resign_nks`, Go's `ResignNKS`).
+  Peers accept it if the node was signed with its Tailnet Lock key as the rotation key, so no signing node is needed.
+- Added (Rust API, ts_runtime): `TailnetLockState::public_key` is this node's Tailnet Lock key, for a signing node to
+  sign it with (`tailscale lock sign nodekey:... tlpub:...`).
 - Added (Rust API, ts_runtime, ts_tka): the node checks Tailnet Lock signatures. It takes the chain of the lock's updates
   from control and keeps it in step, in `Config::tailnet_lock_dir` if set, and leaves out every peer without a good
   signature from a trusted key, or whose key a rotation replaced, logging each. Control can turn the lock off only with a

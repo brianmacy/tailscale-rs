@@ -63,7 +63,7 @@ Crates that communicate with Tailscale's control plane (or Headscale) and provid
 
 - [`ts_control`](crates/control_plane/ts_control/src/lib.rs): control plane client that handles registration, authorization/authentication, configuration, and streaming updates.
 - [`ts_control_noise`](crates/control_plane/ts_control_noise/src/lib.rs): abstraction that wraps control plane communications in a Noise IK tunnel, transparently handling cryptography for the client.
-- [`ts_tka`](crates/control_plane/ts_tka/src/lib.rs): Tailnet Lock's key authority, ported from Go's `tka` package: the updates (AUMs) and node-key signatures in their CBOR form, the chain and its forks, the trusted keys, and storage of the chain on disk. Only checking; it signs nothing. `ts_runtime` keeps the chain in step with control and leaves out peers whose signatures it doesn't accept.
+- [`ts_tka`](crates/control_plane/ts_tka/src/lib.rs): Tailnet Lock's key authority, ported from Go's `tka` package: the updates (AUMs) and node-key signatures in their CBOR form, the chain and its forks, the trusted keys, and storage of the chain on disk. Of signing, only what a node needs to keep its own signature when its node key changes (`resign_nks`). `ts_runtime` keeps the chain in step with control and leaves out peers whose signatures it doesn't accept.
 
 #### Control Protocol Wire Types
 
@@ -105,7 +105,7 @@ Crates used throughout the codebase that provide generic algorithms, data struct
   - [`ts_bart`](crates/data_structures/ts_bart/README.md): BAlanced Routing Table (BART) data structure for fast IP address/prefix search in routing tables and packet filtering.
   - [`ts_bitset`](crates/data_structures/ts_bitset/src/lib.rs): fixed-width bitset used to track presence of elements in `ts_array256`.
   - [`ts_dynbitset`](crates/data_structures/ts_dynbitset/src/lib.rs): growable bitset built on top of `ts_bitset`, used with `ts_bart_packetfilter`.
-  - [`ts_keys`](crates/utils/ts_keys/src/lib.rs): data structures representing all of Tailscale's x25519 keys (disco, node, machine, etc.).
+  - [`ts_keys`](crates/utils/ts_keys/src/lib.rs): data structures representing Tailscale's keys: the x25519 ones (disco, node, machine, etc.) and the node's ed25519 Tailnet Lock key.
   - [`ts_packet`](crates/utils/ts_packet/src/lib.rs): base types representing network packets.
 
 #### Developer Tooling

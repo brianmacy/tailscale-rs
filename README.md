@@ -125,7 +125,8 @@ These are features that we currently implement:
     - Communicate with the Tailscale Go client, `tsnet`, and `libtailscale`
     - Tailnet Lock: peers' signatures are checked, and peers without a good one are left out (signing and
       managing the lock is done with Go's `tailscale lock`). Set `Config::tailnet_lock_dir`, or a locked
-      tailnet leaves out every peer that needs a signature.
+      tailnet leaves out every peer that needs a signature. A node signed with its own Tailnet Lock key as
+      the rotation key (`TailnetLockState::public_key`) keeps its signature when its node key changes.
 - Language support
     - Rust API
     - C, Elixir, and Python bindings
