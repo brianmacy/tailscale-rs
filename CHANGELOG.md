@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- `ts_tunnel`: time the system slept counts in a session's age, as in wireguard-go since tailscale/wireguard-go
+  a5278373c. The monotonic clock stops during sleep on macOS, iOS, Linux and Android, so a node that woke from a
+  long sleep went on sending under keys its peer had dropped, and didn't rekey, until traffic stalled.
 - Security (`ts_http_util`): `ResponseExt::collect_bytes` reads at most 1 MiB (`MAX_RESPONSE_BODY`) and refuses a
   larger body, so a malicious or broken control server can't make us buffer its answers to register, set-DNS,
   SSH actions or the key fetch without end. Go caps them the same way since tailscale/tailscale 8344d9705.

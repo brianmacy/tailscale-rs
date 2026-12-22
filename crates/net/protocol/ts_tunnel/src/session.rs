@@ -1,7 +1,7 @@
 use core::fmt::{Debug, Formatter};
 use std::{
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, UnboundKey};
@@ -148,6 +148,8 @@ pub struct ReceiveSession {
     cipher: LessSafeKey,
     session_handle: SessionHandle,
     expiry: Instant,
+    /// When the session was made, by the wall clock, which goes on while the system sleeps.
+    created: SystemTime,
     window: ReplayWindow,
     _cleanup: Handle<Event>,
 }
@@ -174,6 +176,7 @@ impl ReceiveSession {
             cipher: transport_cipher(&key),
             session_handle,
             expiry,
+            created: SystemTime::now(),
             window: ReplayWindow::default(),
             _cleanup: endpoint.scheduler.add(
                 TimeRange::new(expiry, expiry + SESSION_CLEANUP_GRACE),
@@ -250,8 +253,19 @@ impl ReceiveSession {
     }
 
     /// Report whether the session is expired.
+    ///
+    /// `now` is monotonic, and the monotonic clock stops while macOS, iOS, Linux or Android sleep,
+    /// so the session's age by the wall clock counts too, as in wireguard-go since
+    /// tailscale/wireguard-go a5278373c. Otherwise a node that woke from a long sleep would go on
+    /// sending under keys its peer has dropped. A wall clock set forward only expires the session
+    /// early, which means a new handshake; one set back leaves the monotonic age.
     pub fn expired(&self, now: Instant) -> bool {
-        now > self.expiry
+        now > self.expiry || self.wall_age() > SESSION_LIFETIME
+    }
+
+    /// How old the session is by the wall clock; zero if the clock went back.
+    fn wall_age(&self) -> Duration {
+        self.created.elapsed().unwrap_or_default()
     }
 }
 
@@ -359,13 +373,17 @@ impl BidiSession {
         self.recv.expiry - SESSION_LIFETIME + SESSION_FRESH_LIFETIME
     }
 
-    /// Report whether the session is expired.
+    /// Report whether the session is expired, by the monotonic or the wall clock: see
+    /// [`ReceiveSession::expired`].
     pub fn expired(&self, now: Instant) -> bool {
-        now > self.recv.expiry
+        self.recv.expired(now)
     }
 
+    /// Whether we started this session and it is time for a new one, by the monotonic or the wall
+    /// clock: see [`ReceiveSession::expired`].
     pub fn needs_rotation(&self, now: Instant) -> bool {
-        self.is_initiator && now > self.rotation_time()
+        self.is_initiator
+            && (now > self.rotation_time() || self.recv.wall_age() > SESSION_FRESH_LIFETIME)
     }
 }
 
@@ -558,6 +576,46 @@ mod tests {
         });
 
         assert_eq!(String::from_utf8_lossy(&LOG.lock().unwrap()), "");
+    }
+
+    /// A session whose age by the wall clock is past its lifetime is expired, and one we
+    /// started is due for rotation, although the monotonic clock, which stops during sleep, says
+    /// otherwise.
+    #[test]
+    fn time_asleep_counts_in_a_sessions_age() {
+        let mut endpoint = EndpointState::from(NodeKeyPair::random());
+        let peer = PeerConfig::new(PeerId(1), NodePublicKey::default(), Psk::default());
+        let k: [u8; 32] = rand::random();
+        let now = Instant::now();
+        let id = endpoint.ids.allocate_session(peer.id);
+        let mut session = BidiSession::new_initiator(
+            &mut endpoint,
+            &peer,
+            ts_noise::core::Session {
+                initiator_to_responder: k.into(),
+                responder_to_initiator: k.into(),
+                role: Role::Initiator,
+            },
+            id,
+            SessionId::from(7),
+            now,
+        );
+        assert!(!session.expired(now));
+        assert!(!session.needs_rotation(now));
+
+        // Slept past the time to rotate, but not past the lifetime.
+        session.recv.created -= SESSION_FRESH_LIFETIME + Duration::from_secs(1);
+        assert!(!session.expired(now));
+        assert!(session.needs_rotation(now));
+
+        // Slept past the lifetime.
+        session.recv.created -= SESSION_LIFETIME;
+        assert!(session.expired(now));
+
+        // A wall clock set back leaves the monotonic age.
+        session.recv.created = SystemTime::now() + Duration::from_secs(3600);
+        assert!(!session.expired(now));
+        assert!(session.expired(now + SESSION_LIFETIME + Duration::from_secs(1)));
     }
 
     #[test]
