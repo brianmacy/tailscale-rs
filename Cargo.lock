@@ -5835,6 +5835,7 @@ name = "ts_keys"
 version = "0.8.0+brianmacy.29"
 dependencies = [
  "crypto_box",
+ "ed25519-dalek",
  "serde",
  "thiserror 2.0.21",
  "x25519-dalek",
@@ -6133,6 +6134,7 @@ dependencies = [
  "blake2",
  "curve25519-dalek 5.1.0",
  "data-encoding",
+ "ed25519-dalek",
  "hex",
  "serde",
  "serde_json",

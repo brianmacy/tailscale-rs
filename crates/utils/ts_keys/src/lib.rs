@@ -6,6 +6,7 @@ extern crate alloc;
 pub mod dalek;
 mod keystate;
 mod macros;
+mod network_lock;
 mod util;
 
 use alloc::string::ToString;
@@ -21,6 +22,7 @@ pub use keystate::{NodeState, PersistState};
 use macros::{
     create_x25519_keypair_types, create_x25519_private_key_type, create_x25519_public_key_type,
 };
+pub use network_lock::{NetworkLockKeyPair, NetworkLockPrivateKey, NetworkLockPublicKey};
 #[cfg(feature = "serde")]
 use serde::de::Error;
 
@@ -162,17 +164,6 @@ create_x25519_keypair_types!(
     /// The X25519 public/private key pair of a unique piece of hardware running one or more
     /// Tailscale nodes.
     MachineKeyPair
-);
-
-create_x25519_keypair_types!(
-    /// The X25519 public key of a Tailscale node for use with Tailnet Lock.
-    NetworkLockPublicKey,
-    "nlpub",
-    /// The X25519 private key of a Tailscale node for use with Tailnet Lock.
-    NetworkLockPrivateKey,
-    "nlpriv",
-    /// The X25519 public/private key pair of a Tailscale node for use with Tailnet Lock.
-    NetworkLockKeyPair
 );
 
 create_x25519_keypair_types!(
