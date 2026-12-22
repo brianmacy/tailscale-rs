@@ -553,6 +553,17 @@ impl Device {
             .map_err(ts_runtime::Error::from)?)
     }
 
+    /// A count that goes up each time the peers change: one is added, removed or changed (its
+    /// status, addresses, routes or expiry). Wait for it to change, then read [`Device::peers`]
+    /// again, instead of polling. It starts at 0, before the first list of peers.
+    pub async fn peer_changes(&self) -> Result<tokio::sync::watch::Receiver<u64>, Error> {
+        Ok(self
+            .runtime
+            .ask(ts_runtime::peer_tracker::PeerChanges)
+            .await
+            .map_err(ts_runtime::Error::from)?)
+    }
+
     /// Look up a peer by name.
     pub async fn peer_by_name(&self, name: &str) -> Result<Option<NodeInfo>, Error> {
         self.runtime()?

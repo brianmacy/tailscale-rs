@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (Rust API): `Device::peer_changes` gives a count that goes up each time a peer is added, removed or changed,
+  its expiry included, so that an application can read `Device::peers` again when they change instead of polling
+  (brianmacy/tailscale-rs#31).
 - Changed (Rust API), from upstream tailscale-rs: `Device` is `Clone`, and stopping it changed. `Device::shutdown`
   now takes `self` and returns `ShutdownStatus` (`Success`, `TimedOut`, or `InUse` when other clones remain and it
   stopped nothing) instead of a `bool`; `Device::force_shutdown(&self, timeout)` stops

@@ -17,7 +17,7 @@ use kameo::{
     reply::ReplySender,
 };
 use kameo_actors::scheduler::SetTimeout;
-use tokio::task::AbortHandle;
+use tokio::{sync::watch, task::AbortHandle};
 use ts_bart::RoutingTable;
 use ts_control::{Node, UserId, UserProfile};
 use ts_transport::PeerId;
@@ -56,6 +56,9 @@ pub struct PeerTracker {
     expiry: ExpiryManager,
     /// Checks for expired peers when the next one expires.
     expiry_timer: Option<AbortHandle>,
+    /// The peers as [`PeerTracker::peer_changes`] last counted them, and the count of changes.
+    counted: Vec<Node>,
+    changes: watch::Sender<u64>,
 }
 
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("peer tracker");
@@ -142,6 +145,8 @@ impl kameo::Actor for PeerTracker {
             env,
             expiry: Default::default(),
             expiry_timer: None,
+            counted: Vec::new(),
+            changes: watch::channel(0).0,
         })
     }
 }
@@ -228,6 +233,13 @@ mod msg_impl {
             sender.send(self.get_route(ip.into()));
 
             deleg
+        }
+
+        /// A count that goes up each time a peer is added, removed or changed, expiry included:
+        /// read [`AllPeers`] again when it does, rather than now and then.
+        #[message]
+        pub fn peer_changes(&mut self) -> watch::Receiver<u64> {
+            self.changes.subscribe()
         }
 
         /// All peers in the netmap, sorted by name.
@@ -529,10 +541,21 @@ impl PeerTracker {
             }
         }
 
-        if let Some(changes) = changes
-            && let Err(e) = self.env.publish(Arc::new(changes)).await
-        {
-            tracing::error!(error = %e, "publishing peer state update");
+        if let Some(changes) = changes {
+            self.count_change();
+            if let Err(e) = self.env.publish(Arc::new(changes)).await {
+                tracing::error!(error = %e, "publishing peer state update");
+            }
+        }
+    }
+
+    /// Counts a change for those who watch the peers, if they changed: a full update sends them
+    /// all again.
+    fn count_change(&mut self) {
+        let peers = self.all_peers_now();
+        if peers != self.counted {
+            self.counted = peers;
+            self.changes.send_modify(|count| *count += 1);
         }
     }
 
@@ -825,6 +848,57 @@ mod tests {
         us.expect([true, true, false]).await;
         us.expect([true, false, false]).await;
         assert!(Timestamp::now() >= soon);
+    }
+
+    /// The count of changes goes up when the peers change, and only then (brianmacy/tailscale-rs#31).
+    #[tokio::test]
+    async fn changes_to_the_peers_are_counted() {
+        let us = Us::start().await;
+        let changes = us.tracker.ask(PeerChanges).await.unwrap();
+        // Once the tracker has handled what was sent before, how many changes it counted.
+        let count = async || {
+            us.tracker.ask(AllPeers).await.unwrap();
+            *changes.borrow()
+        };
+        assert_eq!(*changes.borrow(), 0);
+
+        let peers = vec![us.node(1, None), us.node(2, None)];
+        us.update(None, Some(PeerUpdate::Full(peers.clone()))).await;
+        assert_eq!(count().await, 1);
+        // The same peers again: no change.
+        us.update(None, Some(PeerUpdate::Full(peers))).await;
+        assert_eq!(count().await, 1);
+
+        let moved = PeerUpdate::Delta {
+            patch: vec![NodeUpdate {
+                id: 2,
+                derp_region: Some(ts_derp::RegionId(2.try_into().unwrap())),
+                ..Default::default()
+            }],
+            upsert: vec![],
+            remove: vec![],
+        };
+        us.update(None, Some(moved)).await;
+        assert_eq!(count().await, 2);
+
+        let removed = PeerUpdate::Delta {
+            patch: vec![],
+            upsert: vec![],
+            remove: vec![1],
+        };
+        us.update(None, Some(removed)).await;
+        assert_eq!(count().await, 3);
+
+        // One that expires later, by itself.
+        let soon = Timestamp::now() + SignedDuration::from_millis(300);
+        let peers = vec![us.node(2, None), us.node(3, Some(soon))];
+        us.update(None, Some(PeerUpdate::Full(peers))).await;
+        assert_eq!(count().await, 4);
+        let mut changes = changes.clone();
+        tokio::time::timeout(Duration::from_secs(5), changes.wait_for(|&n| n == 5))
+            .await
+            .expect("the expiry is counted")
+            .unwrap();
     }
 
     fn user(id: UserId) -> UserProfile {

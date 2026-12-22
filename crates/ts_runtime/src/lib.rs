@@ -303,6 +303,7 @@ forward!(
     peer_tracker::PeerByAcceptedRoute,
     peer_tracker::UserByTailnetIp,
     peer_tracker::AllPeers,
+    peer_tracker::PeerChanges,
     peer_tracker::UserById,
 );
 
