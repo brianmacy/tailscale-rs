@@ -15,6 +15,7 @@ use tokio::{
     net::UdpSocket,
     time::{Instant, sleep},
 };
+use ts_packet::PacketMut;
 
 /// Opens a socket on a port, or on any free one if it is 0. One for IPv6 is only for that, so that IPv4 can
 /// have the same port.
@@ -151,9 +152,230 @@ pub fn connect_from(_: &UdpSocket, _: SocketAddr) -> io::Result<UdpSocket> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// The size of one receive buffer: the largest datagram there is.
+const DATAGRAM: usize = u16::MAX as usize;
+
+/// Receives several datagrams per system call where the system offers it: on Linux, with `recvmmsg`.
+/// Elsewhere, and if Linux refuses what that needs, one datagram per call.
+pub struct Batch {
+    #[cfg(target_os = "linux")]
+    state: Option<quinn_udp::UdpSocketState>,
+}
+
+impl Batch {
+    /// What `sock` needs. It changes some of its options.
+    #[cfg(target_os = "linux")]
+    pub fn new(sock: &UdpSocket) -> Self {
+        let state = linux::state(sock)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "one udp datagram per system call, which is slower");
+            })
+            .ok();
+        Self { state }
+    }
+
+    /// What `sock` needs: nothing here.
+    #[cfg(not(target_os = "linux"))]
+    pub fn new(_: &UdpSocket) -> Self {
+        Self {}
+    }
+
+    /// One datagram per system call, as where the system offers no more.
+    #[cfg(test)]
+    pub fn single() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            state: None,
+        }
+    }
+
+    /// The most datagrams that one system call takes.
+    #[cfg(all(test, target_os = "linux"))]
+    pub const PER_CALL: usize = quinn_udp::BATCH_SIZE;
+    #[cfg(all(test, not(target_os = "linux")))]
+    pub const PER_CALL: usize = 1;
+
+    /// A buffer for [`Self::try_recv`].
+    pub fn buffer(&self) -> Vec<u8> {
+        #[cfg(target_os = "linux")]
+        if self.state.is_some() {
+            return vec![0; quinn_udp::BATCH_SIZE * DATAGRAM];
+        }
+        vec![0; DATAGRAM]
+    }
+
+    /// Takes what has arrived, as much as one system call gets, but no more than `most` datagrams (at least
+    /// one). Says how many bytes. If nothing has arrived, it fails with [`io::ErrorKind::WouldBlock`].
+    pub fn try_recv(
+        &self,
+        sock: &UdpSocket,
+        buf: &mut [u8],
+        most: usize,
+        into: &mut Vec<(SocketAddr, PacketMut)>,
+    ) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if let Some(state) = &self.state {
+            return linux::try_recv(state, sock, buf, most, into);
+        }
+        let _ = most;
+        let (n, from) = sock.try_recv_from(buf)?;
+        into.push((from, PacketMut::from(&buf[..n])));
+        Ok(n)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::{
+        io::{self, IoSliceMut},
+        net::SocketAddr,
+        os::fd::{AsFd, AsRawFd, BorrowedFd},
+    };
+
+    use quinn_udp::{BATCH_SIZE, RecvMeta, UdpSocketState};
+    use tokio::{io::Interest, net::UdpSocket};
+    use ts_packet::PacketMut;
+
+    use super::DATAGRAM;
+
+    /// The state for `sock`. Making it also turns on options that we don't want, which are set back.
+    pub fn state(sock: &UdpSocket) -> io::Result<UdpSocketState> {
+        let fd = sock.as_fd();
+        let ipv4 = sock.local_addr()?.is_ipv4();
+        // It forbids fragments. We leave that to the system, as Go does.
+        let mtu = if ipv4 {
+            vec![(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)]
+        } else {
+            vec![
+                (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER),
+                (libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG),
+            ]
+        };
+        let before = mtu
+            .iter()
+            .map(|&(level, name)| get(fd, level, name))
+            .collect::<io::Result<Vec<_>>>()?;
+        let state = UdpSocketState::new(sock.into())?;
+        for (&(level, name), value) in mtu.iter().zip(before) {
+            set(fd, level, name, value)?;
+        }
+        // Each datagram on its own.
+        set(fd, libc::SOL_UDP, libc::UDP_GRO, 0)?;
+        Ok(state)
+    }
+
+    pub fn try_recv(
+        state: &UdpSocketState,
+        sock: &UdpSocket,
+        buf: &mut [u8],
+        most: usize,
+        into: &mut Vec<(SocketAddr, PacketMut)>,
+    ) -> io::Result<usize> {
+        let mut bufs = buf
+            .chunks_mut(DATAGRAM)
+            .take(most.clamp(1, BATCH_SIZE))
+            .map(IoSliceMut::new)
+            .collect::<Vec<_>>();
+        let mut meta = [RecvMeta::default(); BATCH_SIZE];
+        let n = sock.try_io(Interest::READABLE, || {
+            state.recv(sock.into(), &mut bufs, &mut meta)
+        })?;
+        let mut bytes = 0;
+        for (meta, buf) in meta[..n].iter().zip(&bufs) {
+            for datagram in buf[..meta.len].chunks(meta.stride.max(1)) {
+                into.push((meta.addr, PacketMut::from(datagram)));
+            }
+            bytes += meta.len;
+        }
+        Ok(bytes)
+    }
+
+    pub fn get(
+        fd: BorrowedFd<'_>,
+        level: libc::c_int,
+        name: libc::c_int,
+    ) -> io::Result<libc::c_int> {
+        let mut value: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: the descriptor is open while it is borrowed, and both pointers are to local variables of the
+        // types that the call expects. It writes at most `len` bytes, which is the size of `value`.
+        let result = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                level,
+                name,
+                (&raw mut value).cast(),
+                &mut len,
+            )
+        };
+        if result == 0 {
+            Ok(value)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub fn set(
+        fd: BorrowedFd<'_>,
+        level: libc::c_int,
+        name: libc::c_int,
+        value: libc::c_int,
+    ) -> io::Result<()> {
+        // SAFETY: the descriptor is open while it is borrowed, and the call reads `len` bytes from a local
+        // variable of that size.
+        let result = unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                level,
+                name,
+                (&raw const value).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Batching leaves fragmentation to the system, as it was.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn batching_keeps_the_fragmentation_setting() {
+        use std::os::fd::AsFd;
+
+        for (ip, options) in [
+            (
+                IpAddr::from([127, 0, 0, 1]),
+                vec![(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)],
+            ),
+            (
+                std::net::Ipv6Addr::LOCALHOST.into(),
+                vec![
+                    (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER),
+                    (libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG),
+                ],
+            ),
+        ] {
+            let sock = bind(ip, 0).unwrap();
+            let values = || {
+                options
+                    .iter()
+                    .map(|&(level, name)| linux::get(sock.as_fd(), level, name).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let before = values();
+            let batch = Batch::new(&sock);
+            assert!(batch.state.is_some(), "{ip}");
+            assert_eq!(values(), before, "{ip}");
+        }
+    }
 
     /// Our sockets get buffers as large as the system gives a socket that asks for `BUFFER_SIZE`, and that is
     /// more than it gives by default. macOS usually allows 8 MB (`kern.ipc.maxsockbuf`), but not every Mac, such as

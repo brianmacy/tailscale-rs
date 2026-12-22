@@ -6075,6 +6075,7 @@ dependencies = [
  "kameo",
  "kameo_actors",
  "libc",
+ "quinn-udp",
  "rand 0.10.4",
  "serde_json",
  "smallvec",

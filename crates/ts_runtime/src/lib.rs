@@ -61,6 +61,8 @@ mod task;
 mod test_control;
 #[cfg(any(test, feature = "test-util"))]
 mod test_node;
+#[cfg(test)]
+mod throughput_test;
 /// A control server and whole nodes, for the tests of crates built on this one (feature `test-util`).
 /// Never for a program.
 #[cfg(feature = "test-util")]

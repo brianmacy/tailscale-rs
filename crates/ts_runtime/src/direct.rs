@@ -168,12 +168,18 @@ struct Socket {
     receiver: Receiver,
 }
 
+/// A socket with what it needs to receive several datagrams at once.
+fn batched(sock: UdpSocket) -> (Arc<UdpSocket>, Arc<udp::Batch>) {
+    let batch = Arc::new(udp::Batch::new(&sock));
+    (Arc::new(sock), batch)
+}
+
 impl Socket {
     /// Binds to the first of the ports that is free, otherwise to one that the system chooses.
     async fn bind(ip: IpAddr, ports: &[u16], actor: &ActorRef<DirectActor>) -> io::Result<Self> {
-        let sock = Arc::new(Self::open(ip, ports).await?);
+        let (sock, batch) = batched(Self::open(ip, ports).await?);
         tracing::debug!(local_addr = ?sock.local_addr(), "direct udp socket bound");
-        let receiver = Self::receive(&sock, actor);
+        let receiver = Self::receive(&sock, batch, actor);
         Ok(Self { sock, receiver })
     }
 
@@ -189,15 +195,19 @@ impl Socket {
 
     /// Opens a socket for a single address on the port of this one.
     fn connect(&self, addr: SocketAddr, actor: &ActorRef<DirectActor>) -> io::Result<Self> {
-        let sock = Arc::new(udp::connect_from(&self.sock, addr)?);
+        let (sock, batch) = batched(udp::connect_from(&self.sock, addr)?);
         // If it fails, we go back to the shared socket. That has to outlive errors, this one doesn't.
-        let received = udp_rx(sock.clone()).take_while(|rx| future::ready(rx.0.is_ok()));
+        let received = udp_rx(sock.clone(), batch).take_while(|rx| future::ready(rx.0.is_ok()));
         let receiver = actor.attach_stream(received.boxed(), (), ());
         Ok(Self { sock, receiver })
     }
 
-    fn receive(sock: &Arc<UdpSocket>, actor: &ActorRef<DirectActor>) -> Receiver {
-        actor.attach_stream(udp_rx(sock.clone()).boxed(), (), ())
+    fn receive(
+        sock: &Arc<UdpSocket>,
+        batch: Arc<udp::Batch>,
+        actor: &ActorRef<DirectActor>,
+    ) -> Receiver {
+        actor.attach_stream(udp_rx(sock.clone(), batch).boxed(), (), ())
     }
 
     /// Stops receiving. The system closes the socket once nobody has it any more.
@@ -230,7 +240,8 @@ impl Socket {
             Ok(sock) => self.sock = Arc::new(sock),
             Err(error) => tracing::error!(%ip, %error, "opening a udp socket"),
         }
-        self.receiver = Self::receive(&self.sock, actor);
+        let batch = Arc::new(udp::Batch::new(&self.sock));
+        self.receiver = Self::receive(&self.sock, batch, actor);
         Ok(())
     }
 }
@@ -651,27 +662,31 @@ impl DirectActor {
     }
 }
 
-fn udp_rx(sock: impl Borrow<UdpSocket>) -> impl Stream<Item = UdpRx> {
-    // Required capacity to receive a UDP datagram. Any smaller and data may technically be dropped
-    // with a large MTU or a large fragmented packet. The receive buffer below always has this size.
-    const REQUIRED_CAPACITY: usize = u16::MAX as _;
+fn udp_rx(sock: impl Borrow<UdpSocket>, batch: Arc<udp::Batch>) -> impl Stream<Item = UdpRx> {
+    // Reused for incoming packets. Each datagram has room for the largest there is, as anything smaller may
+    // drop data with a large MTU or a large fragmented packet.
+    let buf = batch.buffer();
 
-    // Receive buffer continuously reused for incoming packets.
-    let buf = vec![0u8; REQUIRED_CAPACITY];
-
-    futures_util::stream::unfold((sock, buf, false), async |(sock, mut buf, failed)| {
-        // It goes on after an error, as when the network was gone for a moment, but not at once.
-        if failed {
-            tokio::time::sleep(RECEIVE_AGAIN).await;
-        }
-        let received = receive_batch(sock.borrow(), &mut buf).await;
-        let failed = received.is_err();
-        Some((UdpRx(received), (sock, buf, failed)))
-    })
+    futures_util::stream::unfold(
+        (sock, batch, buf, false),
+        async |(sock, batch, mut buf, failed)| {
+            // It goes on after an error, as when the network was gone for a moment, but not at once.
+            if failed {
+                tokio::time::sleep(RECEIVE_AGAIN).await;
+            }
+            let received = receive_batch(sock.borrow(), &batch, &mut buf).await;
+            let failed = received.is_err();
+            Some((UdpRx(received), (sock, batch, buf, failed)))
+        },
+    )
 }
 
 /// Waits until there are packets, and takes as many as there are, within limits.
-async fn receive_batch(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<ByPeerAddr> {
+async fn receive_batch(
+    sock: &UdpSocket,
+    batch: &udp::Batch,
+    buf: &mut [u8],
+) -> io::Result<ByPeerAddr> {
     sock.readable().await?;
 
     // Batch receive: wait until any packets are available from the socket, then try
@@ -680,8 +695,8 @@ async fn receive_batch(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<ByPeerAdd
     let mut received = vec![];
     let mut bytes = 0;
     while received.len() < MAX_BATCH && bytes < MAX_BATCH_BYTES {
-        let (n, who) = match sock.try_recv_from(buf) {
-            Ok((n, who)) => (n, who),
+        match batch.try_recv(sock, buf, MAX_BATCH - received.len(), &mut received) {
+            Ok(n) => bytes += n,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 break;
             }
@@ -690,10 +705,7 @@ async fn receive_batch(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<ByPeerAdd
                 continue;
             }
             Err(e) => return Err(e),
-        };
-
-        bytes += n;
-        received.push((who, PacketMut::from(&buf[..n])));
+        }
     }
 
     tracing::trace!(n_pkts = received.len(), "udp rx batch");
@@ -1174,9 +1186,19 @@ mod tests {
     /// Otherwise it would never end while packets come faster than they are read.
     #[tokio::test]
     async fn a_batch_has_a_limit() {
-        for (size, packets) in [(10, MAX_BATCH), (9000, MAX_BATCH_BYTES.div_ceil(9000))] {
+        for (size, packets, over) in [
+            (10, MAX_BATCH, 0),
+            // The last system call may take more than the limit.
+            (
+                9000,
+                MAX_BATCH_BYTES.div_ceil(9000),
+                udp::Batch::PER_CALL - 1,
+            ),
+        ] {
+            let packets = packets + over;
             let (sock, peer) = (Arc::new(local_peer().await), local_peer().await);
-            let mut received = udp_rx(sock.clone()).boxed();
+            let batch = Arc::new(udp::Batch::new(&sock));
+            let mut received = udp_rx(sock.clone(), batch).boxed();
             // As many as the system has space for.
             for _ in 0..2 * packets {
                 peer.send_to(&vec![0; size], sock.local_addr().unwrap())
@@ -1189,6 +1211,54 @@ mod tests {
             let read = batch.values().map(Vec::len).sum::<usize>();
             assert!((1..=packets).contains(&read), "{read} packets");
         }
+    }
+
+    /// Sends `n` datagrams to `sock`, each with its number, and waits for the system to have them.
+    async fn numbered(sock: &UdpSocket, n: u16) {
+        let peer = local_peer().await;
+        for i in 0..n {
+            peer.send_to(&i.to_be_bytes().repeat(600), sock.local_addr().unwrap())
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    /// The numbers of the datagrams in a batch, in order.
+    fn numbers(batch: &ByPeerAddr) -> Vec<u16> {
+        let packets = batch.values().exactly_one().ok().unwrap();
+        packets
+            .iter()
+            .map(|p| {
+                let p = p.as_ref();
+                assert_eq!(p.len(), 1200);
+                u16::from_be_bytes([p[0], p[1]])
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn datagrams_come_whole_and_in_order() {
+        for batch in [udp::Batch::new, |_: &UdpSocket| udp::Batch::single()] {
+            let sock = local_peer().await;
+            let batch = batch(&sock);
+            numbered(&sock, 64).await;
+            let mut buf = batch.buffer();
+            let received = receive_batch(&sock, &batch, &mut buf).await.unwrap();
+            assert_eq!(numbers(&received), (0..64).collect::<Vec<_>>());
+        }
+    }
+
+    /// With `recvmmsg`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn one_system_call_takes_several_datagrams() {
+        let sock = local_peer().await;
+        let batch = udp::Batch::new(&sock);
+        numbered(&sock, 64).await;
+        let (mut buf, mut into) = (batch.buffer(), vec![]);
+        batch.try_recv(&sock, &mut buf, 64, &mut into).unwrap();
+        assert_eq!(into.len(), udp::Batch::PER_CALL);
     }
 
     #[tokio::test]

@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_runtime`, Linux): the direct UDP path receives up to 32 datagrams per system call (`recvmmsg`,
+  through `quinn-udp`), where it took one. Loopback throughput between two nodes in one process went from 3.7 to
+  4.6 Gbit/s, and nothing was lost under load (brianmacy/taillightd#17). If the socket can't be set up for it, it
+  falls back to one datagram per call. The socket's fragmentation setting stays the system's.
 - Added (Rust API): `Device::peer_changes` gives a count that goes up each time a peer is added, removed or changed,
   its expiry included, so that an application can read `Device::peers` again when they change instead of polling
   (brianmacy/tailscale-rs#31).

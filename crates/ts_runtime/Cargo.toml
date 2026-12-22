@@ -71,6 +71,10 @@ ts_noise = { workspace = true, optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+quinn-udp = { version = "0.5.16", default-features = false, features = ["tracing"] }
+
 [dev-dependencies]
 ts_capabilityversion.workspace = true
 ts_control = { workspace = true, features = ["insecure-keyfetch"] }
