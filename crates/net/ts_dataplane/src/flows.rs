@@ -281,13 +281,16 @@ impl Flows {
     }
 
     /// Notes a packet that got in: if it is the first fragment of a packet, its later fragments
-    /// may follow.
-    /// The rules let it in, so if it opens a flow, that flow is a peer's.
-    pub fn let_in(&mut self, packet: &Header, now: Instant) {
+    /// may follow. If the rules let it in, rather than as a reply, the flow it opens is a peer's;
+    /// a reply leaves its flow as this node's (brianmacy/tailscale-rs#30).
+    pub fn let_in(&mut self, packet: &Header, now: Instant, by_rules: bool) {
         if let Some(id) = packet.fragment
             && packet.transport != Transport::LaterFragment
         {
             self.fragments.insert(Fragmented::of(packet, id), ());
+        }
+        if !by_rules {
+            return;
         }
         let flow = match packet.transport {
             Transport::Tcp {
@@ -478,9 +481,9 @@ mod tests {
         let now = Instant::now();
         let mut flows = Flows::default();
         // A peer reaches this node, and through it the internet, as an exit node's client does.
-        flows.let_in(&udp(PEER, ME, 50000, 53), now);
+        flows.let_in(&udp(PEER, ME, 50000, 53), now, true);
         flows.sent(&udp(ME, PEER, 53, 50000), now);
-        flows.let_in(&udp(PEER, FAR, 50001, 443), now);
+        flows.let_in(&udp(PEER, FAR, 50001, 443), now, true);
         // This node opens its own.
         flows.sent(&udp(ME, FAR, 40000, 53), now);
         flows.sent(&ack(ME, PEER, 40001, 22), now);
@@ -529,12 +532,12 @@ mod tests {
         let now = Instant::now();
         let mut flows = Flows::default();
         assert!(!flows.is_reply(&fragment(PEER, FAR, 9, false), now));
-        flows.let_in(&fragment(PEER, FAR, 9, true), now);
+        flows.let_in(&fragment(PEER, FAR, 9, true), now, true);
         assert!(flows.is_reply(&fragment(PEER, FAR, 9, false), now));
         assert!(!flows.is_reply(&fragment(PEER, FAR, 10, false), now));
         assert!(!flows.is_reply(&fragment(PEER, ME, 9, false), now));
         // A whole packet that got in leaves no room for fragments.
-        flows.let_in(&udp(PEER, ME, 53, 40000), now);
+        flows.let_in(&udp(PEER, ME, 53, 40000), now, true);
         assert_eq!(flows.fragments.len(), 1);
     }
 

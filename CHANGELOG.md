@@ -39,6 +39,9 @@ Put changes for the upcoming release here!
 - Security (tailscale `ssh`): a peer can no longer make a `ChannelServer` use unbounded memory, as with Go's
   TS-2026-015. Each channel may have 1 MiB of events waiting for its handler; a peer that sends more, such as a
   flood of window changes, has its connection ended. A connection may have 16 channels open.
+- Fixed (ts_dataplane): a reply to what this node sent no longer marks its flow as one a peer opened, so new rules no
+  longer end this node's own connections, as the change for brianmacy/tailscale-rs#28 meant
+  (brianmacy/tailscale-rs#30).
 - Security (ts_tunnel): a recorded handshake initiation, replayed while the session it made is live, no longer makes
   the node start a new handshake with that peer every 5 seconds. The first replay still starts one at once, in case
   the peer lost its session; each one after that waits twice as long as the one before, up to 3 minutes

@@ -103,6 +103,12 @@ async fn connect(beyond: &[IpNet]) -> (Node, Node) {
 
 /// As [`connect`], where this node also forwards packets for `forwards`.
 async fn connect_forwarding(beyond: &[IpNet], forwards: &[IpNet]) -> (Node, Node) {
+    let (_, a, b) = connect_keeping(beyond, forwards).await;
+    (a, b)
+}
+
+/// As [`connect_forwarding`], also giving this node's data plane.
+async fn connect_keeping(beyond: &[IpNet], forwards: &[IpNet]) -> (Arc<DataPlane>, Node, Node) {
     let (a_key, b_key) = (NodeKeyPair::random(), NodeKeyPair::random());
     let (a, ..) = DataPlane::new(a_key.clone());
     let (b, ..) = DataPlane::new(b_key.clone());
@@ -129,7 +135,7 @@ async fn connect_forwarding(beyond: &[IpNet], forwards: &[IpNet]) -> (Node, Node
     let a_node = configure(&a, me, them, beyond, forwards, &b_key, a_under).await;
     // The peer sends there through this node, as through an exit node or subnet router.
     let mut b_node = configure(&b, them, me, forwards, &[], &a_key, b_under).await;
-    for dp in [a, b] {
+    for dp in [a.clone(), b] {
         tokio::spawn(async move { dp.run().await });
     }
 
@@ -146,7 +152,7 @@ async fn connect_forwarding(beyond: &[IpNet], forwards: &[IpNet]) -> (Node, Node
     })
     .await
     .expect("the session comes up");
-    (a_node, b_node)
+    (a, a_node, b_node)
 }
 
 impl Node {
@@ -288,6 +294,42 @@ async fn udp_gets_in_only_as_a_reply() {
         let other = udp(far, me, (53, 40001));
         assert!(!a.gets(&b, &other).await, "{route}: to another port");
     }
+}
+
+/// New rules end only the flows that peers opened: those this node opened go on, after a reply
+/// too (brianmacy/tailscale-rs#28).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn our_flows_outlast_new_rules() {
+    let (dp, mut a, mut b) = connect_keeping(&[], &[]).await;
+    let (me, them) = (ME[0], THEM[0]);
+    a.sends(&mut b, tcp_ports(me, them, (50000, 22), true, false))
+        .await;
+    let tcp_reply = tcp_ports(them, me, (22, 50000), false, true);
+    assert!(a.gets(&b, &tcp_reply).await);
+    dp.inner()
+        .await
+        .set_packet_filter(Arc::new(udp_from(THEM, ME)));
+    assert!(a.gets(&b, &tcp_reply).await, "a TCP reply after new rules");
+}
+
+/// Rules that let UDP from `from` in at `to`, as [`configure`]'s.
+fn udp_from(from: [&str; 2], to: [&str; 2]) -> BTreeFilter {
+    let mut rules = BTreeFilter::new();
+    rules.insert(
+        ts_packetfilter::DEFAULT_RULESET_NAME.into(),
+        vec![Rule {
+            src: SrcMatch {
+                pfxs: from.map(|a| addr(a).into()).to_vec(),
+                caps: vec![],
+            },
+            protos: vec![IpProto::UDP],
+            dst: vec![DstMatch {
+                ports: 0..=u16::MAX,
+                ips: to.map(|a| addr(a).into()).to_vec(),
+            }],
+        }],
+    );
+    rules
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

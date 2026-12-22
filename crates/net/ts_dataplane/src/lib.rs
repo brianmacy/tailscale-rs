@@ -267,7 +267,8 @@ impl DataPlane {
                         return false;
                     }
                     // Replies to what this node sent get in whatever the rules say.
-                    let verdict = if flows.is_reply(&header, now) {
+                    let reply = flows.is_reply(&header, now);
+                    let verdict = if reply {
                         tracing::trace!("a reply to what this node sent");
                         true
                     } else if opens_peer_api(&header, peer_api) {
@@ -306,7 +307,7 @@ impl DataPlane {
                         verdict
                     };
                     if verdict {
-                        flows.let_in(&header, now);
+                        flows.let_in(&header, now, !reply);
                     }
                     verdict
                 });
