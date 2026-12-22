@@ -81,6 +81,8 @@ pub struct ControlRunner {
     updates_since: Option<Instant>,
     /// Reaches the task that signs in, until it has finished.
     signing_in: mpsc::Sender<SignOut>,
+    /// Signed out during the sign-in: what the task that signed in still says comes too late.
+    signed_out: bool,
     /// Brings Tailnet Lock's chain in step with control, which can take long.
     tailnet_lock_sync: Option<AbortOnDropHandle<()>>,
 }
@@ -183,6 +185,8 @@ enum RegState {
     AwaitingApproval,
     /// Registration failed for a reason that control gave. Always an [`AuthResponse`] error.
     Failed(AuthResponse),
+    /// Signed out during a sign-in, which is over, but control did not confirm that the key expired.
+    SignedOut,
 }
 
 impl RegState {
@@ -297,10 +301,10 @@ struct RegisterResult(Result<HttpConn, RegistrationError>);
 /// The time that control asked to wait is over.
 struct Reconnect;
 
-/// Ends the task that signs in, so that a sign-in in the browser that is finished later has no effect here.
+/// Ends the task that signs in, so that a sign-in in the browser that is finished later has no effect here,
+/// and has control expire the node key, as Go's `TryLogout` does in every state: control may know
+/// the key already, or hold a sign-in URL for it.
 struct SignOut {
-    /// Whether control knows the node's key already, which then has to expire.
-    expire: bool,
     done: oneshot::Sender<LoggedOut>,
 }
 
@@ -360,37 +364,42 @@ impl kameo::Actor for ControlRunner {
                 let sign_outs = sign_outs.clone();
 
                 async move {
-                    let client = dial(&params).await;
                     let mut sign_outs = sign_outs.lock().await;
-                    let result = loop {
-                        let sign_out = tokio::select! {
-                            biased;
-                            Some(sign_out) = sign_outs.recv() => sign_out,
-                            result = sign_in(&params, &client, &aref) => break result,
-                        };
-                        tracing::info!("signing out, which ends the sign-in");
-                        let answer = if sign_out.expire {
-                            expire_key(&params, &client).await
-                        } else {
-                            LoggedOut::Yes
-                        };
-                        let signed_out = answer == LoggedOut::Yes;
-                        if sign_out.done.send(answer).is_err() {
-                            tracing::debug!("nobody waits for the sign-out any more");
-                        }
-                        if signed_out {
-                            return;
-                        }
-                        // The node still waits for the admin, so that goes on.
+                    let mut client = None;
+                    let signing_in = async {
+                        let conn = dial(&params).await;
+                        client = Some(conn.clone());
+                        sign_in(&params, &conn, &aref)
+                            .await
+                            .map(|r| r.map(|()| conn))
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        Some(sign_out) = sign_outs.recv() => Err(sign_out),
+                        result = signing_in => Ok(result),
                     };
                     // From here on it is too late. Those that just came hear that, as `done` is dropped.
                     sign_outs.close();
                     while sign_outs.try_recv().is_ok() {}
-
-                    if let Some(result) = result
-                        && let Some(aref) = aref.upgrade()
-                    {
-                        drop(aref.tell(RegisterResult(result.map(|()| client))).await);
+                    match result {
+                        Ok(result) => {
+                            if let Some(result) = result
+                                && let Some(aref) = aref.upgrade()
+                            {
+                                drop(aref.tell(RegisterResult(result)).await);
+                            }
+                        }
+                        // Whatever control answers, the sign-in is over.
+                        Err(sign_out) => {
+                            tracing::info!("signing out, which ends the sign-in");
+                            let answer = match client {
+                                Some(conn) => expire_key(&params, &conn).await,
+                                None => expire_key_dialing(&params).await,
+                            };
+                            if sign_out.done.send(answer).is_err() {
+                                tracing::debug!("nobody waits for the sign-out any more");
+                            }
+                        }
                     }
                 }
             }
@@ -420,8 +429,25 @@ impl kameo::Actor for ControlRunner {
             peerapi_port: None,
             updates_since: None,
             signing_in,
+            signed_out: false,
             tailnet_lock_sync: None,
         })
+    }
+}
+
+/// Has control expire the node key now, over a new connection: none is up.
+async fn expire_key_dialing(params: &Params) -> LoggedOut {
+    let dial = DialNext {
+        url: params.config.server_url.clone(),
+    };
+    let dialed = params.env.ask::<DialerActor, _>(None, dial, true);
+    match tokio::time::timeout(ANSWER_TIMEOUT, dialed).await {
+        Ok(Ok(conn)) => expire_key(params, &conn).await,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "signing out: control can't be reached");
+            LoggedOut::Failed("there is no connection to the control server".to_owned())
+        }
+        Err(_) => LoggedOut::Failed("the control server did not answer".to_owned()),
     }
 }
 
@@ -512,37 +538,40 @@ async fn dial(params: &Params) -> HttpConn {
 
 #[kameo::messages]
 impl ControlRunner {
-    /// Sign out: ask control to expire this node's key now (Go's `TryLogout`). A node whose key
-    /// control does not accept has nothing to expire. This fails while control is not connected, as
-    /// the key may well be good then.
+    /// Sign out: ask control to expire this node's key now (Go's `TryLogout`), and end a sign-in
+    /// that is under way, whatever control answers, so that finishing it later has no effect here.
+    /// This fails if control can't be reached, as the key may well be good; asking again tries
+    /// again.
     #[message]
     pub async fn logout(&mut self) -> LoggedOut {
-        let conn = match &self.state {
-            RegState::Registered(conn) => conn,
-            RegState::NotRegistered { .. } => {
-                let why = "there is no connection to the control server";
-                return LoggedOut::Failed(why.to_owned());
-            }
-            RegState::AuthRequired(_) | RegState::AwaitingApproval => {
-                let expire = matches!(self.state, RegState::AwaitingApproval);
+        let answer = match &self.state {
+            RegState::Registered(conn) => return expire_key(&self.params, conn).await,
+            RegState::NotRegistered { .. }
+            | RegState::AuthRequired(_)
+            | RegState::AwaitingApproval => {
                 let (done, answer) = oneshot::channel();
-                let asked = self.signing_in.try_send(SignOut { expire, done });
+                let asked = self.signing_in.try_send(SignOut { done });
                 let Some(answer) = asked.ok().map(|()| answer) else {
                     return LoggedOut::Failed(SIGN_IN_ENDS.to_owned());
                 };
-                let answer = answer.await;
-                let answer = answer.unwrap_or_else(|_| LoggedOut::Failed(SIGN_IN_ENDS.to_owned()));
-                if answer == LoggedOut::Yes {
-                    self.state = RegState::Failed(AuthResponse::NodeKeyExpired);
-                }
-                return answer;
+                self.signed_out = true;
+                answer
+                    .await
+                    .unwrap_or_else(|_| LoggedOut::Failed(SIGN_IN_ENDS.to_owned()))
             }
+            // A sign-out that control did not hear of.
+            RegState::SignedOut => expire_key_dialing(&self.params).await,
             RegState::AuthKeyRejected | RegState::Failed(_) => {
                 tracing::info!("not registered, so there is no key to expire");
                 return LoggedOut::Yes;
             }
         };
-        expire_key(&self.params, conn).await
+        let state = match answer {
+            LoggedOut::Yes => RegState::Failed(AuthResponse::NodeKeyExpired),
+            LoggedOut::Failed(_) => RegState::SignedOut,
+        };
+        self.state.update(state, AuthResponse::NodeKeyExpired);
+        answer
     }
 
     /// Fetch the IPv4 address for this tailscale device.
@@ -668,6 +697,7 @@ impl ControlRunner {
             RegState::AuthKeyRejected => ctx.reply(AuthResponse::KeyRejected),
             RegState::AwaitingApproval => ctx.reply(AuthResponse::ApprovalRequired),
             RegState::Failed(response) => ctx.reply(response.clone()),
+            RegState::SignedOut => ctx.reply(AuthResponse::NodeKeyExpired),
         }
     }
 }
@@ -846,6 +876,10 @@ impl Message<AuthRequired> for ControlRunner {
         AuthRequired(auth_url): AuthRequired,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
+        if self.signed_out || !matches!(self.state, RegState::NotRegistered { .. }) {
+            tracing::warn!("got duplicate or late authrequired message");
+            return;
+        }
         let RegState::NotRegistered {
             pending_auth_requests,
         } = core::mem::replace(&mut self.state, RegState::AuthRequired(auth_url.clone()))
@@ -864,6 +898,9 @@ impl Message<ApprovalRequired> for ControlRunner {
     type Reply = ();
 
     async fn handle(&mut self, _: ApprovalRequired, _ctx: &mut Context<Self, Self::Reply>) {
+        if self.signed_out {
+            return;
+        }
         if !matches!(self.state, RegState::AwaitingApproval) {
             tracing::warn!("this node waits for an admin to approve it");
         }
@@ -877,6 +914,10 @@ impl Message<RegisterResult> for ControlRunner {
 
     #[tracing::instrument(skip_all, fields(result = ?msg.0))]
     async fn handle(&mut self, msg: RegisterResult, ctx: &mut Context<Self, Self::Reply>) {
+        if self.signed_out {
+            tracing::info!("signed out: the end of the sign-in comes too late");
+            return;
+        }
         if matches!(self.state, RegState::Registered(..)) {
             tracing::warn!("got register result after already in registered state");
             return;
@@ -1890,13 +1931,55 @@ mod tests {
             AuthResponse::InteractiveAuthRequired(_)
         ));
 
+        assert_eq!(control.requests().logouts, 0);
         let logged_out = env.ask::<ControlRunner, _>(None, Logout, true).await;
         assert_eq!(logged_out.unwrap(), LoggedOut::Yes);
         assert_eq!(state().await, AuthResponse::NodeKeyExpired);
+        // Control hears of it, so that the sign-in URL it handed out is no good (brianmacy/tailscale-rs#9).
+        assert_eq!(control.requests().logouts, 1);
         let registers = control.requests().registers;
         // Without that, it would have asked again after 1 to 1.5 s.
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert_eq!(control.requests().registers, registers);
+    }
+
+    /// Signing out before control has answered the first registration ends the sign-in too, and
+    /// has control expire the key; if control refuses that, asking again tries again
+    /// (brianmacy/tailscale-rs#9).
+    #[tokio::test]
+    async fn signing_out_before_control_answers_ends_the_sign_in() {
+        let control = TestControl::start().await;
+        // The registration, and then the first sign-out, are asked to wait.
+        control.ask_to_wait(2, 0, "300");
+        let env = Env::new(NodeState::generate());
+        let config = ts_control::Config {
+            server_url: control.url.clone(),
+            ..Default::default()
+        };
+        let _node = Node::spawn(Params::new(config, None, env.clone()));
+        control
+            .wait_for(|requests| requests.asked_to_wait == 1)
+            .await;
+
+        let logout = async || {
+            let asked = env.ask::<ControlRunner, _>(None, Logout, true);
+            tokio::time::timeout(Duration::from_secs(10), asked)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        assert!(matches!(logout().await, LoggedOut::Failed(_)));
+        assert_eq!(logout().await, LoggedOut::Yes);
+        assert_eq!(control.requests().logouts, 1);
+        let state = env.ask::<ControlRunner, _>(None, AuthUrl, true);
+        assert_eq!(state.await.unwrap(), AuthResponse::NodeKeyExpired);
+        let registers = control.requests().registers;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            control.requests().registers,
+            registers,
+            "the sign-in is over"
+        );
     }
 
     /// While the node waits as long as control asked, it still answers, sends control nothing and
@@ -2253,6 +2336,7 @@ mod tests {
             peerapi_port: None,
             updates_since: None,
             signing_in: mpsc::channel(1).0,
+            signed_out: false,
             tailnet_lock_sync: None,
         };
 

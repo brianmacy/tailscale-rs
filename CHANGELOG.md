@@ -37,6 +37,9 @@ Put changes for the upcoming release here!
   sent, and later fragments of a packet whose first fragment got in. Before, as in Go, every TCP segment but a first SYN,
   every ICMP reply and error and every later fragment got in, whatever its destination, so a peer could send them
   through an exit node or subnet router to anywhere. 16384 flows are remembered.
+- Fixed (Rust API, ts_runtime): signing out ends a sign-in in every state, also before control has answered, and has
+  control expire the node key also while a sign-in URL or an admin's approval is pending, as Go's `TryLogout` does.
+  If control can't be reached, the sign-in is still over and signing out again tries again.
 - Fixed (ts_control_serde): a node's `KeySignature` is read from base64, as Go writes it; `MarshaledSignature` is now
   the decoded bytes.
 - Fixed (ts_runtime): an exit node or subnet router can no longer send packets with the address of a peer whose key has
