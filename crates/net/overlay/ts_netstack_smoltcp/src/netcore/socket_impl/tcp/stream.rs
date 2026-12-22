@@ -1,3 +1,5 @@
+use core::sync::atomic::Ordering;
+
 use bytes::Bytes;
 use smoltcp::{
     iface::SocketHandle,
@@ -6,7 +8,7 @@ use smoltcp::{
 };
 
 use crate::netcore::{
-    Netstack,
+    Netstack, WARN_PENDING_CLOSES,
     command::{
         Error, Response,
         tcp::stream::{Command as TcpStreamCommand, Response as TcpStreamResponse},
@@ -128,14 +130,26 @@ impl Netstack {
                 }
             }
 
-            TcpStreamCommand::Close => {
+            TcpStreamCommand::Drop { abort, dropped } => {
+                if dropped.swap(true, Ordering::AcqRel) {
+                    return Response::Ok;
+                }
+
                 let handle = handle.unwrap();
 
                 let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
-                sock.close();
-
+                if abort {
+                    sock.abort();
+                } else {
+                    sock.close();
+                }
                 self.pending_tcp_closes.push(handle.into());
+                Response::Ok
+            }
 
+            TcpStreamCommand::Shutdown => {
+                let handle = handle.unwrap();
+                self.socket_set.get_mut::<tcp::Socket>(handle).close();
                 Response::Ok
             }
         }
@@ -167,6 +181,18 @@ impl Netstack {
 
                 true
             });
+
+        // Only log a single warning when we exceed the threshold, and don't reset the warning flag
+        // until we've dropped below half the warning threshold. This prevents spamming the logs
+        // with warnings any time we cross the threshold, or when the number of pending closes
+        // repeatedly crosses the threshold and dips below it.
+        let num_pending_closes = self.pending_tcp_closes.len();
+        if num_pending_closes > WARN_PENDING_CLOSES && !self.excessive_pending_warned {
+            tracing::warn!(num_pending_closes, "excessive number of pending tcp closes");
+            self.excessive_pending_warned = true;
+        } else if self.excessive_pending_warned && num_pending_closes < (WARN_PENDING_CLOSES / 2) {
+            self.excessive_pending_warned = false;
+        }
     }
 
     /// When the next closing socket is to be aborted, if none of them makes progress.
@@ -187,7 +213,9 @@ impl Netstack {
         let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
 
         match sock.state() {
-            tcp::State::Established => {
+            // CLOSE-WAIT means the peer sent a FIN after the handshake completed, but there may be
+            // data to read from the connection, so return Connected.
+            tcp::State::Established | tcp::State::CloseWait => {
                 tracing::trace!("connection succeeded");
                 TcpStreamResponse::Connected { handle }.into()
             }

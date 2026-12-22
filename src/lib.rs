@@ -127,6 +127,10 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -175,9 +179,36 @@ pub mod ssh;
 /// The `Device` connects to the control plane, registers itself with the tailnet, and communicates
 /// with tailnet peers. Its tailnet identity is determined by the key state provided at
 /// construction-time.
+///
+/// Cloning a `Device` creates another handle to one logical device rather than creating a new
+/// runtime.
+///
+/// If all clones of a `Device` (including the original instance) are dropped then the underlying
+/// tailscale runtime is shutdown. That means any sockets, streams, or listeners will stop working.
+/// You must hold at least one `Device` instance for the lifetime of any sockets, etc. that you
+/// want to keep alive.
+///
+/// [`Device::shutdown`] and [`Device::force_shutdown`] operate in the same way, the only difference
+/// being whether other `Device`s will keep the runtime alive. That shutdown process is different to
+/// the shutdown process on drop: the explicit shutdown methods first attempt a graceful shut down, then
+/// if a timeout is specified, after the timeout expires, the runtime is shut down abruptly (no
+/// timeout means trying graceful shutdown forever). Implicit shutdown on drop never tries to abruptly
+/// shut down the runtime and does not wait for shutdown to succeed. Furthermore, there are some
+/// subtle differences in the semantics of message handling. Both shutdown mechanisms allow the actor
+/// to finish processing the current message and any messages received by the actor before shutdown.
+/// However, the explicit shutdown allows for messages to continue to be sent to the actor (without
+/// being processed) until shutdown is complete (i.e., all messages before shutdown are processed).
+/// Abrupt shutdown will stop processing messages at the next `await` point, i.e., not even the
+/// current message may be fully processed.
+///
+/// All forms of shutdown are memory-safe and should not cause internal errors. However, abrupt
+/// shutdown could leave data in unexpected states. Explicit, graceful shutdown is most likely to
+/// leave the system in good condition.
+#[derive(Clone)]
 pub struct Device {
     runtime: ts_runtime::ActorRef<ts_runtime::Runtime>,
     channel: Channel,
+    shutting_down: Arc<AtomicBool>,
 }
 
 /// Whether this node is authorized to join the tailnet.
@@ -259,6 +290,7 @@ impl Device {
         Ok(Self {
             runtime: rt,
             channel,
+            shutting_down: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -270,7 +302,7 @@ impl Device {
     /// The future waits until the control server has been successfully contacted before returning,
     /// i.e. it will remain pending in a network-down scenario.
     pub async fn is_authorized(&self) -> Result<AuthState, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::control_runner::AuthUrl)
             .await
             .map_err(ts_runtime::Error::from)?
@@ -279,7 +311,7 @@ impl Device {
 
     /// Get this [`Device`]'s IPv4 tailnet address.
     pub async fn ipv4_addr(&self) -> Result<Ipv4Addr, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::Ipv4)
             .await
             .map_err(ts_runtime::Error::from)?
@@ -288,7 +320,7 @@ impl Device {
 
     /// Get this [`Device`]'s IPv6 tailnet address.
     pub async fn ipv6_addr(&self) -> Result<Ipv6Addr, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::Ipv6)
             .await
             .map_err(ts_runtime::Error::from)?
@@ -297,7 +329,10 @@ impl Device {
 
     /// Bind a UDP socket to the specified [`SocketAddr`].
     pub async fn udp_bind(&self, socket_addr: SocketAddr) -> Result<netstack::UdpSocket, Error> {
-        self.channel.udp_bind(socket_addr).await.map_err(Into::into)
+        self.channel()?
+            .udp_bind(socket_addr)
+            .await
+            .map_err(Into::into)
     }
 
     /// Bind a TCP listener to the specified [`SocketAddr`].
@@ -305,7 +340,7 @@ impl Device {
         &self,
         socket_addr: SocketAddr,
     ) -> Result<netstack::TcpListener, Error> {
-        self.channel
+        self.channel()?
             .tcp_listen(socket_addr)
             .await
             .map_err(Into::into)
@@ -321,7 +356,7 @@ impl Device {
         // TODO(npry): collision checking
         let ephemeral_port = rand::random_range(49152..=u16::MAX);
 
-        self.channel
+        self.channel()?
             .tcp_connect((ip, ephemeral_port).into(), remote)
             .await
             .map_err(Into::into)
@@ -331,7 +366,7 @@ impl Device {
     /// other peers' subnet routes. Peers' own addresses are always used. Until this is called,
     /// [`RoutePrefs::default`] applies: no exit node, subnet routes used.
     pub async fn set_route_prefs(&self, prefs: RoutePrefs) -> Result<(), Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::SetRoutePrefs(prefs))
             .await
             .map_err(ts_runtime::Error::from)?;
@@ -343,7 +378,7 @@ impl Device {
     /// given here before, and tell control. An empty list withdraws them all, so that clients
     /// stop choosing this node as an exit node while it cannot forward.
     pub async fn set_advertised_routes(&self, routes: Vec<ipnet::IpNet>) -> Result<(), Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::SetAdvertisedRoutes(routes))
             .await
             .map_err(ts_runtime::Error::from)?;
@@ -357,7 +392,7 @@ impl Device {
     /// called. A peer can connect to it if the tailnet's rules let it reach `port` here, or the
     /// internet on port 53 (see [`Device::allows_tcp`]); Go lets every peer connect.
     pub async fn set_peerapi_port(&self, port: Option<u16>) -> Result<(), Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::PeerApiPort(port))
             .await
             .map_err(ts_runtime::Error::from)?;
@@ -370,7 +405,7 @@ impl Device {
     /// exit nodes answer DNS queries of peers that may reach `0.0.0.0` (`2000::` for IPv6) on
     /// port 53, that is, the internet.
     pub async fn allows_tcp(&self, src: IpAddr, dst: IpAddr, port: u16) -> Result<bool, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::AllowsTcp { src, dst, port })
             .await
             .map_err(ts_runtime::Error::from)
@@ -382,7 +417,7 @@ impl Device {
     /// `allowExitNodeDNSProxyToServeName`), and for every name until control has sent a
     /// netmap. A peer API answers a refused name with `REFUSED`, as Go does.
     pub async fn exit_node_dns_allows(&self, name: &str) -> Result<bool, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::ExitNodeDnsAllows {
                 name: name.to_owned(),
             })
@@ -399,7 +434,7 @@ impl Device {
     /// receive anything. Calling it again replaces the earlier tunnel.
     pub async fn packet_tunnel(&self) -> Result<PacketTunnel, Error> {
         let channels = self
-            .runtime
+            .runtime()?
             .ask(ts_runtime::NewPacketTunnel)
             .await
             .map_err(ts_runtime::Error::from)?;
@@ -410,7 +445,7 @@ impl Device {
     /// The tailnet's DNS configuration: MagicDNS, split DNS and resolvers. `None` until control
     /// has sent one.
     pub async fn dns_config(&self) -> Result<Option<DnsConfig>, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::DnsConfig)
             .await
             .map_err(ts_runtime::Error::from)
@@ -421,7 +456,7 @@ impl Device {
     /// has sent them, which it does for a node that announces SSH host keys
     /// ([`Config::ssh_host_keys`](config::Config::ssh_host_keys)). An SSH server has to apply them itself.
     pub async fn ssh_policy(&self) -> Result<Option<SshPolicy>, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::control_runner::SshPolicy)
             .await
             .map_err(ts_runtime::Error::from)
@@ -433,7 +468,7 @@ impl Device {
     /// This node checks the signatures that Tailnet Lock requires of peers, and leaves out peers without a good one:
     /// see [`Device::tailnet_lock_status`].
     pub async fn tailnet_lock(&self) -> Result<Option<bool>, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::control_runner::TailnetLock)
             .await
             .map_err(ts_runtime::Error::from)
@@ -447,7 +482,7 @@ impl Device {
     /// The chain is kept in [`Config::tailnet_lock_dir`], so that a restart does not trust control afresh. If that
     /// chain can't be used, [`TailnetLockState::problem`] says why, and every peer that needs a signature is left out.
     pub async fn tailnet_lock_status(&self) -> Result<TailnetLockState, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::control_runner::TailnetLockStatus)
             .await
             .map_err(ts_runtime::Error::from)
@@ -459,7 +494,7 @@ impl Device {
     /// asks again when this fails.
     pub async fn ssh_action(&self, url: &url::Url) -> Result<SshAction, Error> {
         let connection = self
-            .runtime
+            .runtime()?
             .ask(ts_runtime::control_runner::ControlConnection)
             .await
             .map_err(ts_runtime::Error::from)?;
@@ -483,7 +518,7 @@ impl Device {
     pub async fn set_dns(&self, name: &str, ty: &str, value: &str) -> Result<(), Error> {
         let node_key = self.self_node().await?.node_key;
         let connection = self
-            .runtime
+            .runtime()?
             .ask(ts_runtime::control_runner::ControlConnection)
             .await
             .map_err(ts_runtime::Error::from)?;
@@ -499,7 +534,7 @@ impl Device {
 
     /// Get our node info.
     pub async fn self_node(&self) -> Result<NodeInfo, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::SelfNode)
             .await
             .map_err(ts_runtime::Error::from)?
@@ -512,7 +547,7 @@ impl Device {
     /// Waits until the control server has sent the first list of peers.
     pub async fn peers(&self) -> Result<Vec<NodeInfo>, Error> {
         Ok(self
-            .runtime
+            .runtime()?
             .ask(ts_runtime::AllPeers)
             .await
             .map_err(ts_runtime::Error::from)?)
@@ -520,7 +555,7 @@ impl Device {
 
     /// Look up a peer by name.
     pub async fn peer_by_name(&self, name: &str) -> Result<Option<NodeInfo>, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::peer_tracker::PeerByName {
                 name: name.to_string(),
             })
@@ -531,7 +566,7 @@ impl Device {
 
     /// Look up a peer by ip.
     pub async fn peer_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<NodeInfo>, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::peer_tracker::PeerByTailnetIp { ip })
             .await
             .map_err(ts_runtime::Error::from)
@@ -541,7 +576,7 @@ impl Device {
     /// The profile of a user, by id, such as [`NodeInfo::user_id`] of this node or a peer.
     /// `None` if control has not told us about the user.
     pub async fn user(&self, id: UserId) -> Result<Option<UserProfile>, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::peer_tracker::UserById { id })
             .await
             .map_err(ts_runtime::Error::from)
@@ -551,7 +586,7 @@ impl Device {
     /// How each peer with recent traffic is reached now: directly at an address, or through a DERP
     /// region. Idle peers are left out.
     pub async fn peer_paths(&self) -> Result<Vec<(keys::NodePublicKey, PeerPath)>, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::PeerPaths)
             .await
             .map_err(ts_runtime::Error::from)
@@ -562,7 +597,7 @@ impl Device {
     /// UDP works, our outside addresses, port mappings and the latency to the DERP regions. The node
     /// measures this by itself all the time, so this only reads the result.
     pub async fn network_report(&self) -> Result<NetworkReport, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::GetNetworkReport)
             .await
             .map_err(ts_runtime::Error::from)
@@ -575,7 +610,7 @@ impl Device {
     /// acts as its tags, not as a user), or if its user is unknown. Use this to decide who
     /// is on the other end of a connection.
     pub async fn user_by_tailnet_ip(&self, ip: IpAddr) -> Result<Option<UserProfile>, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::peer_tracker::UserByTailnetIp { ip })
             .await
             .map_err(ts_runtime::Error::from)
@@ -594,7 +629,7 @@ impl Device {
     /// again tries again.
     pub async fn logout(&self) -> Result<(), Error> {
         let logged_out = self
-            .runtime
+            .runtime()?
             .ask(ts_runtime::control_runner::Logout)
             .await
             .map_err(ts_runtime::Error::from)?;
@@ -606,7 +641,7 @@ impl Device {
 
     /// Look up the peer(s) with the most-specific route matches for `ip`.
     pub async fn peers_with_route(&self, ip: IpAddr) -> Result<Vec<NodeInfo>, Error> {
-        self.runtime
+        self.runtime()?
             .ask(ts_runtime::peer_tracker::PeerByAcceptedRoute { ip })
             .await
             .map_err(ts_runtime::Error::from)
@@ -615,32 +650,98 @@ impl Device {
 
     /// Attempt to gracefully shut down this device's runtime.
     ///
+    /// If this device is unique, the device will be shut down. If there are other references
+    /// to this device, then the ref count is decremented but the device is not shut down, and the
+    /// method returns [`ShutdownStatus::InUse`].
+    ///
     /// Reports whether the device was fully shut down before the timeout. It is still shut
     /// down if it timed out, just more violently and with potential resource leaks.
     ///
-    /// If `timeout` is `None`, then shutdown will never time-out.
-    ///
-    /// This also ends the device for everybody who shares it, for example in an [`Arc`](std::sync::Arc). Whatever
-    /// they ask of it afterwards fails.
-    pub async fn shutdown(&self, timeout: Option<Duration>) -> bool {
-        match timeout {
-            Some(timeout) => {
-                let stopped = ts_runtime::Runtime::stop(&self.runtime);
-                if tokio::time::timeout(timeout, stopped).await.is_err() {
-                    self.runtime.kill();
-
-                    return false;
-                }
-
-                true
-            }
-            None => {
-                ts_runtime::Runtime::stop(&self.runtime).await;
-
-                true
-            }
+    /// If `timeout` is `None`, then shutdown will never time-out (and this function will never return
+    /// [`ShutdownStatus::TimedOut`]).
+    pub async fn shutdown(self, timeout: Option<Duration>) -> ShutdownStatus {
+        if Arc::into_inner(self.shutting_down).is_some() {
+            stop_runtime(&self.runtime, timeout).await
+        } else {
+            ShutdownStatus::InUse
         }
     }
+
+    /// Attempt to gracefully shut down this device's runtime, even if there are other live references
+    /// to this device.
+    ///
+    /// Reports whether the device was fully shut down before the timeout. It is still shut
+    /// down if it timed out, just more violently and with potential resource leaks.
+    ///
+    /// If `timeout` is `None`, then shutdown will never time-out (and this function will never return
+    /// [`ShutdownStatus::TimedOut`]).
+    ///
+    /// Will never return [`ShutdownStatus::InUse`].
+    pub async fn force_shutdown(&self, timeout: Option<Duration>) -> ShutdownStatus {
+        self.shutting_down.store(true, Ordering::Relaxed);
+        stop_runtime(&self.runtime, timeout).await
+    }
+
+    /// Get the runtime, or [`Error::DeviceShutdown`] if this device has been shut down.
+    fn runtime(&self) -> Result<&ts_runtime::ActorRef<ts_runtime::Runtime>, Error> {
+        self.check_shutdown()?;
+        Ok(&self.runtime)
+    }
+
+    /// Get the netstack channel, or [`Error::DeviceShutdown`] if this device has been shut down.
+    fn channel(&self) -> Result<&Channel, Error> {
+        self.check_shutdown()?;
+        Ok(&self.channel)
+    }
+
+    /// Prefer using [`Device::runtime`] and [`Device::channel`] to calling this directly.
+    ///
+    /// This is only to give the caller a better error; the device may still be shut down after the
+    /// check.
+    fn check_shutdown(&self) -> Result<(), Error> {
+        if self.shutting_down.load(Ordering::Relaxed) {
+            Err(Error::DeviceShutdown)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Shutdown a runtime.
+async fn stop_runtime(
+    runtime: &ts_runtime::ActorRef<ts_runtime::Runtime>,
+    timeout: Option<Duration>,
+) -> ShutdownStatus {
+    match timeout {
+        Some(timeout) => {
+            if tokio::time::timeout(timeout, ts_runtime::Runtime::stop(runtime))
+                .await
+                .is_err()
+            {
+                runtime.kill();
+
+                return ShutdownStatus::TimedOut;
+            }
+
+            ShutdownStatus::Success
+        }
+        None => {
+            ts_runtime::Runtime::stop(runtime).await;
+
+            ShutdownStatus::Success
+        }
+    }
+}
+
+/// The effect of trying to shut down.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum ShutdownStatus {
+    /// The device was shut down successfully.
+    Success,
+    /// Shutdown timed out and was forced.
+    TimedOut,
+    /// The ref count of the device was decremented, but since there are other references, it was not shut down.
+    InUse,
 }
 
 /// Command-channel-driven userspace network stack.

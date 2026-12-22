@@ -219,6 +219,15 @@ Put changes for the upcoming release here!
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
   in a future release.
+- **Breaking** (Rust API): `Device` can now be cloned. The semantics and return type of `Device::shutdown`
+  have changed, and a `force_shutdown` method has been added. The `ssh` module now uses `Device` rather than
+  `Arc<Device>`.
+- Added (ts_netstack_smoltcp): support for explicitly half-closing and aborting TCP
+  streams. [#525](https://github.com/tailscale/tailscale-rs/pull/525)
+- Fixed (ts_ffi): `ts_sockaddr_set_port` now sets the port; it previously assigned to a copy of the
+  address and left the argument unchanged.
+- Changed (ts_ffi): tracing is now disabled by default, and you must call `ts_init_tracing` to
+  enable it.
 - Fixed (ts_runtime, ts_control, ts_derp): notice when control or a DERP server goes silent, and keep
   reconnecting to both after a network loss. Before, a lost DERP connection was never reopened, and a
   dead control connection was never noticed. Creating a device without a network now waits for one.
