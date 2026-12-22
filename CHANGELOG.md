@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Security (`ts_http_util`): `ResponseExt::collect_bytes` reads at most 1 MiB (`MAX_RESPONSE_BODY`) and refuses a
+  larger body, so a malicious or broken control server can't make us buffer its answers to register, set-DNS,
+  SSH actions or the key fetch without end. Go caps them the same way since tailscale/tailscale 8344d9705.
 - `ts_runtime`: a peer that comes back in a delta after a full netmap without it keeps its user's profile, which
   control doesn't send again, as in Go since tailscale/tailscale 5201273ae. Profiles of users with no peer are
   dropped only past 4096.

@@ -29,6 +29,7 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
 ts_test_util.workspace = true
 

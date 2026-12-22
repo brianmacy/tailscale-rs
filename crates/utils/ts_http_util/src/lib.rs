@@ -39,6 +39,11 @@ pub async fn do_upgrade(resp: Response<Incoming>) -> hyper::Result<Upgraded> {
     Ok(hyper_util::rt::TokioIo::new(upgraded))
 }
 
+/// The largest response body that [`ResponseExt::collect_bytes`] reads, 1 MiB. Go caps control's
+/// responses the same way since tailscale/tailscale 8344d9705, so that a malicious or broken server
+/// can't make us buffer without end. Streams, such as the map stream, have limits of their own.
+pub const MAX_RESPONSE_BODY: usize = 1 << 20;
+
 mod sealed {
     use futures::TryStreamExt;
     use http_body_util::BodyExt;
@@ -49,7 +54,8 @@ mod sealed {
 
     /// Helper methods for [`http::Response`].
     pub trait ResponseExt {
-        /// Collect the response body into a [`bytes::Bytes`].
+        /// Collect the response body into a [`bytes::Bytes`]. A body larger than
+        /// [`MAX_RESPONSE_BODY`][crate::MAX_RESPONSE_BODY] is an [`Error::InvalidResponse`].
         fn collect_bytes(self) -> impl Future<Output = Result<bytes::Bytes, Error>> + Send;
         /// Convert the response body into an [`AsyncRead`].
         fn into_read(self) -> impl AsyncRead + Send + Unpin + 'static;
@@ -62,11 +68,17 @@ mod sealed {
         B::Error: core::error::Error + Send + Sync + 'static,
     {
         async fn collect_bytes(self) -> Result<bytes::Bytes, Error> {
-            let buf = self
-                .into_body()
+            let buf = http_body_util::Limited::new(self.into_body(), crate::MAX_RESPONSE_BODY)
                 .collect()
                 .await
                 .map_err(|e| {
+                    if e.is::<http_body_util::LengthLimitError>() {
+                        tracing::warn!(
+                            limit = crate::MAX_RESPONSE_BODY,
+                            "response body is too large"
+                        );
+                        return Error::InvalidResponse;
+                    }
                     tracing::error!(error = %e, "collecting response body");
                     Error::Io
                 })?
@@ -158,4 +170,24 @@ async fn dial_tls(
 
             Error::Io
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn response(len: usize) -> http::Response<Full<Bytes>> {
+        http::Response::new(Full::new(Bytes::from(vec![b'x'; len])))
+    }
+
+    /// A body of up to the limit is read whole; a larger one is refused.
+    #[tokio::test]
+    async fn a_body_past_the_limit_is_refused() {
+        let at_limit = response(MAX_RESPONSE_BODY).collect_bytes().await.unwrap();
+        assert_eq!(at_limit.len(), MAX_RESPONSE_BODY);
+        assert_eq!(
+            response(MAX_RESPONSE_BODY + 1).collect_bytes().await,
+            Err(Error::InvalidResponse)
+        );
+    }
 }
