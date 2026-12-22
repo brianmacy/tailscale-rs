@@ -24,6 +24,20 @@ async fn connects(from: &TestNode, to: SocketAddr) -> bool {
     matches!(timeout(Duration::from_secs(3), connect).await, Ok(Ok(_)))
 }
 
+/// Whether `from` gets through to `to` within 30 seconds. A refused connection comes back at once,
+/// so this counts time and not tries: the node lets its peer API in only once its own addresses
+/// have reached the dataplane, which on a slow machine takes a while after it starts.
+async fn reaches(from: &TestNode, to: SocketAddr) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !connects(from, to).await {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    true
+}
+
 /// The node lets in nothing but DNS, to the internet too, so its peer API answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_peer_api_gets_past_the_rules() {
@@ -48,10 +62,10 @@ async fn the_peer_api_gets_past_the_rules() {
         }));
     }
 
-    let mut rounds = 0..10;
-    while !connects(&b, (a.address(), PEER_API).into()).await {
-        assert!(rounds.next().is_some(), "the peer api is out of reach");
-    }
+    assert!(
+        reaches(&b, (a.address(), PEER_API).into()).await,
+        "the peer api is out of reach"
+    );
     assert!(!connects(&b, (a.address(), OTHER).into()).await);
 
     // Go's exit node asks whether the peer may reach "the internet" on port 53.
@@ -98,17 +112,17 @@ async fn the_rules_decide_who_reaches_the_peer_api() {
     }
 
     // Once the peers have found each other, the open port is reached and the peer API isn't.
-    let mut rounds = 0..10;
-    while !connects(&b, (a.address(), OTHER).into()).await {
-        assert!(rounds.next().is_some(), "the open port is out of reach");
-    }
+    assert!(
+        reaches(&b, (a.address(), OTHER).into()).await,
+        "the open port is out of reach"
+    );
     assert!(!connects(&b, (a.address(), PEER_API).into()).await);
 
     a.knows_with_ports(&b, PEER_API..=PEER_API);
-    let mut rounds = 0..10;
-    while !connects(&b, (a.address(), PEER_API).into()).await {
-        assert!(rounds.next().is_some(), "the peer api is out of reach");
-    }
+    assert!(
+        reaches(&b, (a.address(), PEER_API).into()).await,
+        "the peer api is out of reach"
+    );
 
     for listener in listeners {
         listener.abort();
