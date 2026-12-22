@@ -168,9 +168,6 @@ pub struct Handshake {
     pub(crate) last_seen_timestamp: Option<TAI64N>,
     /// `last_seen_timestamp` is the endpoint's clock floor, not a handshake's time.
     pub(crate) at_clock_floor: bool,
-    /// A handshake from before the clock floor was refused and logged: the peer's clock may be
-    /// behind, which is logged once.
-    pub(crate) floor_logged: bool,
     /// We are the initiator, awaiting a response.
     initiated: Option<SentHandshake>,
     /// We are the responder, awaiting an initial transport message to confirm the new session.
@@ -199,11 +196,23 @@ impl Handshake {
             cookie_sender,
             last_seen_timestamp: None,
             at_clock_floor: false,
-            floor_logged: false,
             initiated: None,
             responded: None,
             last_sent: None,
         }
+    }
+
+    /// Whether `handshake` is no newer than the last one accepted from this peer, or than the
+    /// endpoint's clock floor: a replay, or the peer's clock is behind. [`Handshake::respond`]
+    /// refuses it.
+    ///
+    /// Timestamps are whitened to about 16 ms. One from the same step as the floor is taken: none
+    /// was answered at this node after it started, and before it started it was not running.
+    pub(crate) fn is_stale(&self, handshake: &ReceivedHandshake) -> bool {
+        self.last_seen_timestamp.is_some_and(|last_seen| {
+            handshake.timestamp < last_seen
+                || (handshake.timestamp == last_seen && !self.at_clock_floor)
+        })
     }
 
     /// Report whether a handshake is currently in flight.
@@ -420,19 +429,8 @@ impl Handshake {
             return None;
         }
 
-        if let Some(last_seen_timestamp) = self.last_seen_timestamp
-            && handshake.timestamp <= last_seen_timestamp
-        {
-            if self.at_clock_floor && !std::mem::replace(&mut self.floor_logged, true) {
-                tracing::warn!(
-                    peer = %peer.key,
-                    "refused a handshake made more than {} minutes before this node started: \
-                     a replay, or the peer's clock is behind",
-                    crate::endpoint::CLOCK_FLOOR.as_secs() / 60
-                );
-            } else {
-                tracing::trace!("handshake replay detected, bailing out");
-            }
+        if self.is_stale(&handshake) {
+            tracing::trace!("handshake replay detected, bailing out");
             return None;
         }
         self.last_seen_timestamp = Some(handshake.timestamp);

@@ -300,6 +300,20 @@ impl Peer {
         now: Instant,
         out: &mut RecvResult,
     ) {
+        // A replay, or the peer's clock is behind or was stepped back: either way it is refused,
+        // and a handshake that this node starts, which doesn't depend on the peer's clock, is sent
+        // to the peer instead, not to where this one came from. A replay gets the peer a handshake
+        // at most every few seconds.
+        if self.handshake.is_stale(&handshake) {
+            if self.handshake.can_restart(now) {
+                tracing::debug!(
+                    "refused a handshake no newer than the last: a replay, or the peer's clock is \
+                     behind; starting one instead"
+                );
+                self.initiate_handshake(endpoint, now, out);
+            }
+            return;
+        }
         let packet = self
             .handshake
             .respond(handshake, endpoint, &self.config, now);
@@ -495,14 +509,15 @@ pub struct Endpoint {
     /// The times in the last handshakes of removed peers, so that older ones can't be repeated once
     /// a peer is back; at most [`MAX_REMOVED_PEERS`]. A restart forgets them.
     removed: HashMap<NodePublicKey, TAI64N>,
-    /// The oldest handshake time taken from a peer that this endpoint has not heard from yet:
-    /// [`CLOCK_FLOOR`] before it started. Handshakes recorded before a restart can't be repeated.
+    /// The oldest handshake time taken from a peer that this endpoint has not heard from yet: when
+    /// it started, so that handshakes recorded before a restart can't be repeated. A peer whose
+    /// handshake is older, as when its clock is behind or this node's was ahead at start, gets a
+    /// handshake from this node instead. Raised if the clock is stepped forward, see
+    /// [`Endpoint::raise_clock_floor`].
     clock_floor: TAI64N,
+    /// When this endpoint started, on the monotonic clock.
+    started: Instant,
 }
-
-/// How far behind this node's clock at start a peer's first handshake may be. One whose clock is
-/// further behind can't connect until it is right; each refusal of that kind is logged once.
-pub const CLOCK_FLOOR: Duration = Duration::from_secs(10 * 60);
 
 pub struct EndpointState {
     pub my_key: NodeKeyPair,
@@ -580,7 +595,8 @@ impl Endpoint {
             peer_addresses: HashMap::new(),
             introductions: HashMap::new(),
             removed: HashMap::new(),
-            clock_floor: TAI64N::from(SystemTime::now() - CLOCK_FLOOR),
+            clock_floor: TAI64N::from(SystemTime::now()),
+            started: Instant::now(),
         }
     }
 
@@ -628,7 +644,7 @@ impl Endpoint {
                 last_seen.max(self.clock_floor)
             }));
         peer.handshake.at_clock_floor =
-            last_seen.is_none_or(|last_seen| last_seen <= self.clock_floor);
+            last_seen.is_none_or(|last_seen| last_seen < self.clock_floor);
         self.peers.insert(id, peer);
     }
 
@@ -839,12 +855,28 @@ impl Endpoint {
             self.introduce(from, handshake.peer_static(), now);
             return;
         };
+        let floor = self.raise_clock_floor();
         let Some(peer) = self.peers.get_mut(&peer_id) else {
             tracing::error!(?peer_id, "no peer entry for peer id");
             return;
         };
+        if peer.handshake.at_clock_floor {
+            peer.handshake.last_seen_timestamp =
+                peer.handshake.last_seen_timestamp.max(Some(floor));
+        }
 
         peer.respond_to_handshake(&mut self.state, handshake, now, out)
+    }
+
+    /// Raise the clock floor to when this endpoint started by the clock as it is now, and return
+    /// it: if the clock was behind at start and has since been set right, the floor follows.
+    fn raise_clock_floor(&mut self) -> TAI64N {
+        // The monotonic clock is not stepped: the time since start is right whatever the wall
+        // clock did meanwhile.
+        if let Some(started) = SystemTime::now().checked_sub(self.started.elapsed()) {
+            self.clock_floor = self.clock_floor.max(TAI64N::from(started));
+        }
+        self.clock_floor
     }
 
     /// Dispatch time-based events that are due to occur at or before the given instant.
@@ -984,14 +1016,13 @@ pub enum Event {
 mod tests {
     use zerocopy::TryFromBytes;
 
+    use super::*;
     #[cfg(feature = "classical-fallback")]
     use crate::messages::{
         ClassicalInitiation as TestInitiation, ClassicalResponse as TestResponse,
     };
     #[cfg(not(feature = "classical-fallback"))]
     use crate::messages::{HybridInitiation as TestInitiation, HybridResponse as TestResponse};
-
-    use super::*;
     use crate::{
         config::PeerConfig,
         handshake::{HANDSHAKE_FAILURE_TIMEOUT, HANDSHAKE_RETRY_TIMEOUT},
@@ -1640,8 +1671,11 @@ mod tests {
         // With another id too.
         p.b.upsert_peer(PeerConfig::new(PeerId(2), key, psk));
         let acts = p.b.recv(t.at(1), Source::Other, initiation);
-        assert!(acts.to_peers.is_empty());
         assert_no_packets(&acts.to_source);
+        // B starts a handshake of its own instead.
+        p.b_to_a.extend(acts.to_peers.into_values().flatten());
+        p.assert_b_to_a([PacketMatcher::HandshakeInitiation]);
+        p.drop_b_to_a();
 
         // A new one is answered.
         p.a_to_b.clear();
@@ -1651,32 +1685,74 @@ mod tests {
         assert_eq!(acts.to_peers[&PeerId(2)].len(), 1);
     }
 
-    /// A handshake made long before the node started is refused, as a replay would be; a later one
-    /// is answered.
+    /// The peer's handshake that was answered before this node restarted, sent again after, as an
+    /// attacker who recorded it would.
+    fn replay_after_b_restarts(t: &TestClock) -> (EndpointPair, Vec<PacketMut>) {
+        let mut p = EndpointPair::new();
+        p.send_from_a(t.at(0), [packet(1)]);
+        let initiation = p.a_to_b.clone();
+        p.recv_at_b(t.at(0));
+        p.assert_b_to_a([PacketMatcher::HandshakeResponse]);
+        p.drop_b_to_a();
+        // Restarting takes longer than a step of the whitened clock.
+        std::thread::sleep(Duration::from_millis(40));
+        let peer = &p.b.peers[&PeerId(1)].config;
+        let config = PeerConfig::new(peer.id, peer.key, peer.psk);
+        p.b = Endpoint::new(p.b.state.my_key.clone());
+        p.b.upsert_peer(config);
+        (p, initiation)
+    }
+
+    /// A handshake recorded before a restart gets no answer after it, however soon; the peer gets
+    /// a handshake of this node's own instead.
     #[test]
-    fn a_handshake_from_before_the_clock_floor_is_refused() {
+    fn a_handshake_from_before_a_restart_is_refused() {
+        let t = TestClock::new();
+        let (mut p, initiation) = replay_after_b_restarts(&t);
+        let acts = p.b.recv(t.at(1), Source::Other, initiation);
+        assert_no_packets(&acts.to_source);
+        p.b_to_a.extend(acts.to_peers.into_values().flatten());
+        p.assert_b_to_a([PacketMatcher::HandshakeInitiation]);
+    }
+
+    /// A clock that was behind when the node started and is set right later raises the clock floor,
+    /// so that the restart can't be undone by it.
+    #[test]
+    fn the_clock_floor_follows_a_clock_step() {
+        let t = TestClock::new();
+        let (mut p, initiation) = replay_after_b_restarts(&t);
+        // As if B's clock had been a day behind when it started.
+        p.b.clock_floor = TAI64N::from(SystemTime::now() - Duration::from_secs(24 * 3600));
+        let acts = p.b.recv(t.at(1), Source::Other, initiation);
+        assert_no_packets(&acts.to_source);
+        p.b_to_a.extend(acts.to_peers.into_values().flatten());
+        p.assert_b_to_a([PacketMatcher::HandshakeInitiation]);
+    }
+
+    /// A peer whose clock is far behind this node's has its handshakes refused, but is not locked
+    /// out: it answers this node's handshake, and data flows.
+    #[test]
+    fn a_peer_whose_clock_is_behind_still_connects() {
+        use PacketMatcher::*;
+
         let t = TestClock::new();
         let mut p = EndpointPair::new();
-        // As if B had started well after A made its first initiation.
+        // As if A's clock were an hour behind B's.
         p.b.clock_floor = TAI64N::from(SystemTime::now() + Duration::from_secs(3600));
         let PeerConfig { id, key, psk, .. } = p.b.peers[&PeerId(1)].config;
         assert!(p.b.remove_peer(id));
         p.b.upsert_peer(PeerConfig::new(id, key, psk));
-        p.send_from_a(t.at(0), [packet(1)]);
-        let acts =
-            p.b.recv(t.at(0), Source::Other, std::mem::take(&mut p.a_to_b));
-        assert!(acts.to_peers.is_empty());
-        assert_no_packets(&acts.to_source);
-        assert!(p.b.peers[&id].handshake.floor_logged);
 
-        // Within the floor, the same peer is answered.
-        p.b.clock_floor = TAI64N::from(SystemTime::now() - CLOCK_FLOOR);
-        assert!(p.b.remove_peer(id));
-        p.b.upsert_peer(PeerConfig::new(id, key, psk));
-        p.event_a(t.at(10));
-        let acts =
-            p.b.recv(t.at(10), Source::Other, std::mem::take(&mut p.a_to_b));
-        assert_eq!(acts.to_peers[&id].len(), 1);
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(0));
+        p.assert_b_to_a([HandshakeInitiation]);
+        p.recv_at_a(t.at(0));
+        p.assert_a_to_b([HandshakeResponse]);
+        p.recv_at_b(t.at(0));
+        p.recv_at_a(t.at(0));
+        p.send_from_a(t.at(1), [packet(2)]);
+        p.recv_at_b(t.at(1));
+        p.assert_received_at_b([packet(1), packet(2)]);
     }
 
     /// A restarted node hears from a peer before the netmap has its key: the peer's handshake is

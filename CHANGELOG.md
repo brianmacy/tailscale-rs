@@ -49,8 +49,10 @@ Put changes for the upcoming release here!
   messages wait, those of the peer with the most are dropped. The key shared with a peer is computed once.
 - Fixed (ts_tunnel): under load, the limit for handshakes counts an IPv6 /64 network as one sender.
 - Fixed (ts_tunnel): after a restart, handshakes recorded before it can't be repeated: a peer's first handshake must
-  be timed no more than 10 minutes (`CLOCK_FLOOR`) before the node started. A peer whose clock is further behind can't
-  connect until it is right, which is logged once for it.
+  be timed after the node started, by the node's clock as it is now, so a clock set right after the start counts. A
+  handshake that is refused as no newer than the last, because it is a replay or the peer's clock is behind or was
+  stepped back, gets the peer a handshake of this node's own instead, at most every few seconds, so no peer is locked
+  out. `CLOCK_FLOOR` is gone.
 - Fixed (ts_runtime, ts_control): signing out during a sign-in ends it, so that finishing it in the browser later has no
   effect. A control server that stops in the middle of a message, sends no answer to a pong, or keeps ending connections
   no longer holds the node up or is asked every second. The delays between attempts vary by chance.
