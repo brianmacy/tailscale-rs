@@ -62,9 +62,9 @@ jobs:
         run: cargo audit
       - name: Audits (cargo vet)
         run: cargo vet --locked
-      # Only this one: upstream's are disabled here, and zizmor cannot read python.yml.
+      # Only the fork's own: upstream's are disabled here, and zizmor cannot read python.yml.
       - name: Workflows (zizmor)
-        run: zizmor --format github .github/workflows/fork-checks.yml
+        run: zizmor --format github .github/workflows/fork-checks.yml .github/workflows/upstream-watch.yml
         env:
           GH_TOKEN: ${{ github.token }}
 
