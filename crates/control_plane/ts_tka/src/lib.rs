@@ -4,7 +4,8 @@
 //! This ports the checking half of Go's `tka` package: decoding updates (AUMs) and node-key
 //! signatures from their CBOR wire form, working out the trusted state from the chain of updates
 //! (with Go's fork resolution and limits), keeping that chain, synchronizing it with control, and
-//! verifying node-key signatures. It does not sign anything or change the authority.
+//! verifying node-key signatures. Of the signing half it has only what a node needs to keep its own
+//! signature when its node key changes ([`resign_nks`]); it does not change the authority.
 
 mod aum;
 mod authority;
@@ -20,7 +21,9 @@ pub use authority::{Authority, SyncOffer};
 pub use cbor::CborError;
 pub use chonk::{Chonk, DirChonk, MemChonk};
 pub use key::{KEY_25519, Key, KeyId};
-pub use sig::{NodeKeySignature, RotationDetails, SigKind, node_key_authorized, node_key_bytes};
+pub use sig::{
+    NodeKeySignature, RotationDetails, SigKind, node_key_authorized, node_key_bytes, resign_nks,
+};
 pub use state::{State, disablement_kdf};
 
 /// Why Tailnet Lock refused something.

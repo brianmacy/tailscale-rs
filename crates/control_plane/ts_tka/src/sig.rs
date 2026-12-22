@@ -288,3 +288,82 @@ pub fn node_key_authorized(
     decoded.verify(Some(&node_key_bytes(node_key)), key)?;
     decoded.rotation_details()
 }
+
+/// The most node keys that a rotation signature may name before the one it authorizes: with the
+/// first signature, 15 keys make 16 nested signatures, CBOR's nesting limit (Go: `maxPrevKeys` in
+/// `maybeTrimRotationSignatureChain`).
+const MAX_PREV_KEYS: usize = 15;
+
+/// Make the signature for a node's new node key from the one for its old key, as Go's `ResignNKS`
+/// does: a rotation signature over `node_key` that nests `old_signature`, signed with `sign`, the
+/// node's own Tailnet Lock key (`NLKey`). Peers accept it if the first signature in the chain is by
+/// a key the authority trusts and names that Tailnet Lock key as its wrapping key, so no signing
+/// node is needed for the new key.
+///
+/// If `old_signature` already authorizes `node_key`, it is returned as it is. A chain that would
+/// pass the nesting limit is first cut to the newest keys and signed again
+/// (Go: `maybeTrimRotationSignatureChain`).
+pub fn resign_nks(
+    sign: impl Fn(&[u8; 32]) -> [u8; 64],
+    node_key: &[u8; 32],
+    old_signature: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let old = NodeKeySignature::decode(old_signature)
+        .map_err(|e| Error::Signature(format!("decoding NKS: {e}")))?;
+    let node_key = node_key_bytes(node_key);
+    if node_key == old.pubkey {
+        return Ok(old_signature.to_vec());
+    }
+    let nested = trim_rotation_chain(old, &sign)?;
+    let mut new = NodeKeySignature {
+        kind: SigKind::ROTATION,
+        pubkey: node_key,
+        nested: Some(Box::new(nested)),
+        ..Default::default()
+    };
+    new.signature = sign(&new.sig_hash()).to_vec();
+    Ok(new.encode())
+}
+
+/// Cut a rotation chain to at most [`MAX_PREV_KEYS`] node keys, the newest, re-signing the
+/// rotations kept on top of the first signature (Go: `maybeTrimRotationSignatureChain`).
+fn trim_rotation_chain(
+    sig: NodeKeySignature,
+    sign: &impl Fn(&[u8; 32]) -> [u8; 64],
+) -> Result<NodeKeySignature, Error> {
+    if sig.kind != SigKind::ROTATION {
+        return Ok(sig);
+    }
+    // The node keys, newest first, and the first signature.
+    let mut keys = vec![sig.pubkey.clone()];
+    let mut nested = sig.nested.as_deref();
+    let initial = loop {
+        let Some(current) = nested else {
+            return Err(Error::Signature(
+                "rotation without a first signature".into(),
+            ));
+        };
+        if !current.pubkey.is_empty() {
+            keys.push(current.pubkey.clone());
+        }
+        if current.kind != SigKind::ROTATION {
+            break current;
+        }
+        nested = current.nested.as_deref();
+    };
+    if keys.len() <= MAX_PREV_KEYS {
+        return Ok(sig);
+    }
+    let mut result = initial.clone();
+    for key in keys[..MAX_PREV_KEYS - 1].iter().rev() {
+        let mut rotation = NodeKeySignature {
+            kind: SigKind::ROTATION,
+            pubkey: key.clone(),
+            nested: Some(Box::new(result)),
+            ..Default::default()
+        };
+        rotation.signature = sign(&rotation.sig_hash()).to_vec();
+        result = rotation;
+    }
+    Ok(result)
+}
