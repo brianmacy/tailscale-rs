@@ -1,5 +1,4 @@
-use alloc::borrow::Cow;
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use core::{net::IpAddr, time::Duration};
 
 use serde::Deserialize;

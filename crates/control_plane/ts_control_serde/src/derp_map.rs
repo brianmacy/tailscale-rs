@@ -1,5 +1,4 @@
-use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
+use alloc::{borrow::Cow, collections::BTreeMap};
 use core::{
     fmt,
     fmt::Display,

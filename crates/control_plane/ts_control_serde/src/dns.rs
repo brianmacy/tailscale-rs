@@ -1,5 +1,5 @@
-use alloc::borrow::Cow;
 use alloc::{
+    borrow::Cow,
     collections::BTreeMap,
     string::{String, ToString},
     vec::Vec,
