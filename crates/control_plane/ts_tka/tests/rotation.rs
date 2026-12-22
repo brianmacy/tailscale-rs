@@ -65,6 +65,11 @@ fn rotate(nested: NodeKeySignature, node: [u8; 32], rotation: &SigningKey) -> No
     sig
 }
 
+/// The public half of `key`, as `resign_nks` takes it.
+fn public(key: &SigningKey) -> [u8; 32] {
+    key.verifying_key().to_bytes()
+}
+
 fn chain_length(sig: &NodeKeySignature) -> usize {
     1 + sig.nested.as_deref().map_or(0, chain_length)
 }
@@ -163,18 +168,27 @@ fn resigning_keeps_the_node_signed() {
             .fold(first.clone(), |sig, n| rotate(sig, node_key(*n), &own))
     };
 
-    let cases: [(&str, NodeKeySignature, Vec<u16>); 3] = [
-        ("first rotation", first.clone(), vec![0]),
-        ("second rotation", chain(&[1]), vec![1, 0]),
+    // The case, the old signature, the old node key, and the keys the new signature names.
+    let cases: [(&str, NodeKeySignature, u16, Vec<u16>); 3] = [
+        ("first rotation", first.clone(), 0, vec![0]),
+        ("second rotation", chain(&[1]), 1, vec![1, 0]),
         (
             "chain cut",
             chain(&(1..=15).collect::<Vec<_>>()),
+            15,
             (2..=15).rev().chain([0]).collect(),
         ),
     ];
-    for (name, old, want_prev) in cases {
+    for (name, old, old_key, want_prev) in cases {
         let new_key = node_key(100);
-        let resigned = resign_nks(sign_with(&own), &new_key, &old.encode()).unwrap();
+        let resigned = resign_nks(
+            sign_with(&own),
+            &public(&own),
+            &node_key(old_key),
+            &new_key,
+            &old.encode(),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
         let details = node_key_authorized(&state, &new_key, &resigned)
             .unwrap_or_else(|e| panic!("{name}: {e}"))
             .unwrap();
@@ -196,23 +210,114 @@ fn resigning_for_the_same_key_changes_nothing() {
     let own = signing_key(2);
     let old = direct(&authority, node_key(0), &own).encode();
     assert_eq!(
-        resign_nks(sign_with(&own), &node_key(0), &old).unwrap(),
+        resign_nks(
+            sign_with(&own),
+            &public(&own),
+            &node_key(9),
+            &node_key(0),
+            &old
+        )
+        .unwrap(),
         old
     );
 }
 
-/// A node whose first signature names another rotation key can't move its signature on: what it
-/// signs is refused. This is the case of a node whose `NLKey` is not the key it signs with.
+/// A node whose first signature names another rotation key can't move its signature on: it signs
+/// nothing. This is the case of a node whose `NLKey` is not the key it signs with.
 #[test]
-fn resigning_with_the_wrong_key_is_refused_by_peers() {
-    let (authority, state) = authority();
+fn resigning_with_the_wrong_key_is_refused() {
+    let (authority, _) = authority();
     let named = signing_key(2);
+    let own = signing_key(3);
     let old = direct(&authority, node_key(0), &named).encode();
-    let resigned = resign_nks(sign_with(&signing_key(3)), &node_key(1), &old).unwrap();
-    assert!(node_key_authorized(&state, &node_key(1), &resigned).is_err());
+    assert!(
+        resign_nks(
+            sign_with(&own),
+            &public(&own),
+            &node_key(0),
+            &node_key(1),
+            &old
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn resigning_garbage_fails() {
-    assert!(resign_nks(sign_with(&signing_key(2)), &node_key(1), b"not cbor").is_err());
+    let own = signing_key(2);
+    let garbage = b"not cbor";
+    assert!(
+        resign_nks(
+            sign_with(&own),
+            &public(&own),
+            &node_key(0),
+            &node_key(1),
+            garbage
+        )
+        .is_err()
+    );
+}
+
+/// brianmacy/tailscale-rs#26: control answers a key renewal with a chain of its own keys K1..K15,
+/// with junk signatures, on top of the node's genuine first signature. Cutting the chain would
+/// have the node sign K2..K15 over that first signature, which peers accept. The node signs
+/// nothing: the chain is not its own.
+#[test]
+fn a_chain_from_control_that_isnt_ours_is_not_signed() {
+    let (authority, state) = authority();
+    let own = signing_key(2);
+    let attacker = signing_key(9);
+    let first = direct(&authority, node_key(0), &own);
+    let forge = |keys: &[u16]| {
+        keys.iter()
+            .fold(first.clone(), |sig, n| rotate(sig, node_key(*n), &attacker))
+    };
+    let resign = |old_node_key: u16, old: &NodeKeySignature| {
+        resign_nks(
+            sign_with(&own),
+            &public(&own),
+            &node_key(old_node_key),
+            &node_key(100),
+            &old.encode(),
+        )
+    };
+
+    // As in the issue: the chain ends in control's key, not the node's old one.
+    let forged = forge(&(1..=15).collect::<Vec<_>>());
+    let result = resign(0, &forged);
+    if let Ok(resigned) = &result {
+        // What the attack gets out of it: the innermost rotation, now signed by the node.
+        let mut inner = NodeKeySignature::decode(resigned).unwrap();
+        while inner
+            .nested
+            .as_deref()
+            .is_some_and(|n| n.kind == SigKind::ROTATION)
+        {
+            inner = *inner.nested.unwrap();
+        }
+        assert!(
+            node_key_authorized(&state, &node_key(2), &inner.encode()).is_err(),
+            "the node signed control's key K2"
+        );
+    }
+    assert!(result.is_err());
+
+    // The same, but ending in the node's old key, so only the forged rotations give it away.
+    let forged = forge(&(1..=14).chain([50]).collect::<Vec<_>>());
+    assert!(resign(50, &forged).is_err());
+
+    // One forged rotation in a chain that is otherwise the node's own.
+    let mixed = rotate(
+        rotate(
+            rotate(first.clone(), node_key(1), &own),
+            node_key(2),
+            &attacker,
+        ),
+        node_key(3),
+        &own,
+    );
+    assert!(resign(3, &mixed).is_err());
+    // And the node's own chain is fine.
+    let honest = rotate(rotate(first.clone(), node_key(1), &own), node_key(2), &own);
+    assert!(resign(2, &honest).is_ok());
 }

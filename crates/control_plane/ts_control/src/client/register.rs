@@ -192,14 +192,17 @@ pub async fn register(
     );
     let body = send(&register_req, control_url, http2_conn).await?;
     let register_resp: RegisterResponse = serde_json::from_str(&body)?;
-    let Some(old_signature) = signature_to_rotate(config, &register_resp) else {
+    let (Some(old_signature), Some(old_node_key)) = (
+        signature_to_rotate(config, &register_resp),
+        config.old_node_key.as_ref(),
+    ) else {
         return check_register_response(&register_resp);
     };
 
     // Control holds a Tailnet Lock signature for the old node key: send it again for the new one,
     // signed with this node's Tailnet Lock key, as Go's `doLoginOrRegen` does. Once only: the
     // answer to this one is taken as it is.
-    let signature = resign(old_signature, node_keystate);
+    let signature = resign(old_signature, old_node_key, node_keystate);
     let retry = RegisterRequest {
         node_key_signature: signature.as_deref(),
         ..register_request(config, &client_name, auth_key, followup, node_keystate)
@@ -231,9 +234,14 @@ fn signature_to_rotate<'a>(config: &crate::Config, resp: &'a RegisterResponse) -
 
 /// The rotation signature for this node's node key, made from `old_signature` (base64, as control
 /// sends it) with this node's Tailnet Lock key (Go: `tka.ResignNKS`), in base64 for the request.
-/// `None` if that fails: as Go does, the node registers without one then, and a signing node has to
-/// sign the new key.
-fn resign(old_signature: &str, node_keystate: &ts_keys::NodeState) -> Option<String> {
+/// `None` if that fails, which it does unless `old_signature` is this node's own for
+/// `old_node_key` (brianmacy/tailscale-rs#26): as Go does, the node registers without one then, and
+/// a signing node has to sign the new key.
+fn resign(
+    old_signature: &str,
+    old_node_key: &ts_keys::NodePublicKey,
+    node_keystate: &ts_keys::NodeState,
+) -> Option<String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use ts_keys::ExportableKey;
 
@@ -243,6 +251,8 @@ fn resign(old_signature: &str, node_keystate: &ts_keys::NodeState) -> Option<Str
         .and_then(|old| {
             ts_tka::resign_nks(
                 |hash| node_keystate.network_lock_keys.sign(hash),
+                &node_keystate.network_lock_keys.public.to_bytes(),
+                old_node_key.export().as_bytes(),
                 node_keystate.node_keys.public.export().as_bytes(),
                 &old,
             )
@@ -544,7 +554,12 @@ mod tests {
         let mut new = old.clone();
         new.node_keys = ts_keys::NodeKeyPair::random();
 
-        let resigned = resign(&STANDARD.encode(&old_signature), &new).unwrap();
+        let resigned = resign(
+            &STANDARD.encode(&old_signature),
+            &old.node_keys.public,
+            &new,
+        )
+        .unwrap();
         let new_key = new.node_keys.public.export();
         let details = ts_tka::node_key_authorized(
             &state,
@@ -575,30 +590,28 @@ mod tests {
         );
     }
 
-    /// A node whose Tailnet Lock key is not the one its signature names makes a signature that
-    /// peers refuse; and one that control garbled is not re-signed at all.
+    /// Nothing is signed unless the signature is this node's own for its old node key
+    /// (brianmacy/tailscale-rs#26): not when it names another Tailnet Lock key, not when it is for
+    /// another node key, and not when control garbled it.
     #[test]
     fn re_signing_needs_the_named_key_and_a_real_signature() {
         use base64::{Engine, engine::general_purpose::STANDARD};
-        use ts_keys::ExportableKey;
 
         let authority = ts_keys::NetworkLockKeyPair::random();
         let old = ts_keys::NodeState::generate();
-        let (old_signature, state) = signed_by(&authority, &old);
+        let (old_signature, _) = signed_by(&authority, &old);
+        let old_signature = STANDARD.encode(&old_signature);
         let other = ts_keys::NodeState::generate();
 
-        let resigned = resign(&STANDARD.encode(&old_signature), &other).unwrap();
-        let key = other.node_keys.public.export();
-        assert!(
-            ts_tka::node_key_authorized(
-                &state,
-                key.as_bytes(),
-                &STANDARD.decode(resigned).unwrap()
-            )
-            .is_err()
+        assert_eq!(resign(&old_signature, &old.node_keys.public, &other), None);
+        let mut new = old.clone();
+        new.node_keys = ts_keys::NodeKeyPair::random();
+        assert_eq!(resign(&old_signature, &other.node_keys.public, &new), None);
+        assert_eq!(resign("not base64!", &old.node_keys.public, &new), None);
+        assert_eq!(
+            resign(&STANDARD.encode(b"not cbor"), &old.node_keys.public, &new),
+            None
         );
-        assert_eq!(resign("not base64!", &other), None);
-        assert_eq!(resign(&STANDARD.encode(b"not cbor"), &other), None);
     }
 
     #[test]

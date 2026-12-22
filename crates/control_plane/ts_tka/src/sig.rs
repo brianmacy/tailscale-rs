@@ -303,8 +303,16 @@ const MAX_PREV_KEYS: usize = 15;
 /// If `old_signature` already authorizes `node_key`, it is returned as it is. A chain that would
 /// pass the nesting limit is first cut to the newest keys and signed again
 /// (Go: `maybeTrimRotationSignatureChain`).
+///
+/// `old_signature` comes from control, which Tailnet Lock does not trust, so before anything is
+/// signed it must be this node's own (brianmacy/tailscale-rs#26): for `old_node_key`, naming
+/// `own_key`, the public half of the key that `sign` signs with, as the wrapping key, and with every
+/// rotation in it signed by `own_key`. Otherwise control could hand over a chain of its own keys
+/// on top of the node's first signature and have the node sign them when the chain is cut.
 pub fn resign_nks(
     sign: impl Fn(&[u8; 32]) -> [u8; 64],
+    own_key: &[u8; 32],
+    old_node_key: &[u8; 32],
     node_key: &[u8; 32],
     old_signature: &[u8],
 ) -> Result<Vec<u8>, Error> {
@@ -314,6 +322,7 @@ pub fn resign_nks(
     if node_key == old.pubkey {
         return Ok(old_signature.to_vec());
     }
+    check_own_signature(&old, own_key, old_node_key)?;
     let nested = trim_rotation_chain(old, &sign)?;
     let mut new = NodeKeySignature {
         kind: SigKind::ROTATION,
@@ -323,6 +332,46 @@ pub fn resign_nks(
     };
     new.signature = sign(&new.sig_hash()).to_vec();
     Ok(new.encode())
+}
+
+/// Check that `sig` is this node's own signature for `old_node_key`: that it names `own_key` as
+/// the wrapping key, and that every rotation in it is signed by `own_key` and names a node key.
+/// The first signature, by a key the authority trusts, is left to peers to check, as they do; what
+/// matters here is that the node signs no key it hasn't signed before.
+fn check_own_signature(
+    sig: &NodeKeySignature,
+    own_key: &[u8; 32],
+    old_node_key: &[u8; 32],
+) -> Result<(), Error> {
+    if sig.pubkey != node_key_bytes(old_node_key) {
+        return Err(Error::Signature(
+            "the signature to re-sign is not for the old node key".into(),
+        ));
+    }
+    if sig.wrapping_public() != Some(own_key.as_slice()) {
+        return Err(Error::Signature(
+            "the signature to re-sign doesn't name this node's Tailnet Lock key".into(),
+        ));
+    }
+    let mut current = sig;
+    while current.kind == SigKind::ROTATION {
+        parse_node_key(&current.pubkey)
+            .map_err(|e| Error::Signature(format!("rotation pubkey: {e}")))?;
+        if !crate::ed25519::verify_std(own_key, &current.sig_hash(), &current.signature) {
+            return Err(Error::Signature(
+                "a rotation in the signature to re-sign is not this node's".into(),
+            ));
+        }
+        current = current.nested.as_deref().ok_or_else(|| {
+            Error::Signature("rotation signature missing nested signature".into())
+        })?;
+    }
+    match current.kind {
+        SigKind::DIRECT | SigKind::CREDENTIAL => Ok(()),
+        SigKind(kind) => Err(Error::Signature(format!(
+            "unhandled signature type: {kind}"
+        ))),
+    }
 }
 
 /// Cut a rotation chain to at most [`MAX_PREV_KEYS`] node keys, the newest, re-signing the

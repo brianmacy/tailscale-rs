@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Security (Tailnet Lock, brianmacy/tailscale-rs#26): when control asks a node renewing its key to re-sign its
+  node-key signature, the node signs nothing unless that signature is its own, for its old node key, with its
+  Tailnet Lock key as the wrapping key and every rotation signed by that key. Before, control could send a chain of
+  its own node keys on top of the node's first signature and have the node sign them when the chain was cut, which
+  peers would then accept. `ts_tka::resign_nks` takes the node's lock key and old node key for the check.
 - `ts_runtime`: after a long sleep, a peer whose node key expired meanwhile is marked expired within a minute of
   waking, not when the monotonic timer for its expiry fires, which could be hours late. Go handles a clock jump
   since tailscale/tailscale 0422c46eb.
