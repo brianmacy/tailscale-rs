@@ -1,0 +1,113 @@
+# Keeps watch on what this fork follows: upstream tailscale-rs commits the fork lacks, new Tailscale
+# security bulletins and new stable tailscale/tailscale releases. It keeps one issue, "Upstream watch", with
+# what it last saw in the issue body, and comments, reopening the issue if need be, only when something is new.
+# It runs only `gh` and `jq`, which the runner has, so it uses no actions.
+name: upstream-watch
+
+on:
+  schedule:
+    # Mondays, 13:17 UTC.
+    - cron: '17 13 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  watch:
+    name: upstream watch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write # to open, edit, reopen and comment on the one "Upstream watch" issue
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      UPSTREAM: tailscale/tailscale-rs
+      GO_REPO: tailscale/tailscale
+      FEED: https://tailscale.com/security-bulletins/index.xml
+      TITLE: Upstream watch
+    steps:
+      - name: Look for news and update the issue
+        run: |-
+          set -euo pipefail
+          owner=${GH_REPO%%/*}
+          name=${GH_REPO#*/}
+
+          # Upstream commits that the fork's main lacks, oldest first.
+          compare=$(gh api "repos/$UPSTREAM/compare/$owner:$name:main...main")
+          missing=$(jq -c '[.commits[] | {sha: .sha[0:12], subject: (.commit.message | split("\n")[0])}]' <<<"$compare")
+          upstream_head=$(gh api "repos/$UPSTREAM/commits/main" --jq .sha)
+
+          # Every bulletin in the feed, by the anchor of its guid, such as ts-2026-019, newest first.
+          feed=$(curl -fsSL --retry 3 "$FEED")
+          bulletins=$(grep -o '<guid>[^<]*#ts-[0-9-]*</guid>' <<<"$feed" | sed -e 's/.*#//' -e 's/<.*//' | jq -R . | jq -sc .)
+          if [[ $(jq length <<<"$bulletins") == 0 ]]; then
+            echo "::error::no bulletins found in $FEED"
+            exit 1
+          fi
+
+          # The newest stable release (GitHub's latest leaves out pre-releases).
+          release=$(gh api "repos/$GO_REPO/releases/latest" --jq .tag_name)
+
+          state=$(jq -nc --arg head "$upstream_head" --arg release "$release" --argjson bulletins "$bulletins" \
+            '{upstream_head: $head, release: $release, bulletins: $bulletins}')
+
+          # The newest issue of ours with this title, open or closed.
+          issue=$(gh issue list --state all --author 'app/github-actions' --search "in:title \"$TITLE\"" \
+            --json number,title,state,body --limit 20 |
+            jq -c --arg t "$TITLE" '[.[] | select(.title == $t)] | sort_by(.number) | last // empty')
+
+          body() {
+            echo "What upstream has that this fork may need. The upstream-watch workflow keeps this up to date;"
+            echo "close the issue once it is dealt with, and the workflow reopens it when there is news."
+            echo
+            echo "## Upstream tailscale-rs commits not on main"
+            if [[ $(jq length <<<"$missing") == 0 ]]; then
+              echo "None."
+            else
+              jq -r --arg u "$UPSTREAM" '.[] | "- [`\(.sha)`](https://github.com/\($u)/commit/\(.sha)) \(.subject)"' <<<"$missing"
+            fi
+            echo
+            echo "## Tailscale (Go)"
+            echo "- Newest stable release: [$release](https://github.com/$GO_REPO/releases/tag/$release)"
+            echo "- Newest security bulletin: $(jq -r '.[0] | "[\(ascii_upcase)](https://tailscale.com/security-bulletins/#\(.))"' <<<"$bulletins")"
+            echo
+            echo "<!-- upstream-watch-state $state -->"
+          }
+
+          if [[ -z $issue ]]; then
+            body | gh issue create --title "$TITLE" --body-file -
+            exit 0
+          fi
+
+          number=$(jq -r .number <<<"$issue")
+          seen=$(jq -r .body <<<"$issue" | sed -n 's/^<!-- upstream-watch-state \(.*\) -->$/\1/p')
+          [[ -n $seen ]] || seen='{}'
+
+          news=$(jq -rn --argjson seen "$seen" --argjson now "$state" --argjson missing "$missing" --arg u "$UPSTREAM" --arg g "$GO_REPO" '
+            [
+              (if ($missing | length) > 0 and $seen.upstream_head != $now.upstream_head
+                then "- \($missing | length) upstream commit(s) in \($u) that main lacks." else empty end),
+              (($now.bulletins - ($seen.bulletins // []))[] | "- New security bulletin: [\(ascii_upcase)](https://tailscale.com/security-bulletins/#\(.))"),
+              (if $seen.release != $now.release
+                then "- New stable release: [\($now.release)](https://github.com/\($g)/releases/tag/\($now.release))" else empty end)
+            ] | join("\n")')
+
+          if [[ -n $news ]]; then
+            body | gh issue edit "$number" --body-file -
+            if [[ $(jq -r .state <<<"$issue") == CLOSED ]]; then
+              gh issue reopen "$number"
+            fi
+            printf 'New since the last look:\n\n%s\n' "$news" | gh issue comment "$number" --body-file -
+          elif [[ $(jq -r .body <<<"$issue") != "$(body)" ]]; then
+            # Nothing new, but something went away, such as commits that main now has.
+            body | gh issue edit "$number" --body-file -
+          fi
