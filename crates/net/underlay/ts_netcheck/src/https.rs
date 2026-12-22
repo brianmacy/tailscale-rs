@@ -168,6 +168,16 @@ pub async fn measure_server_latency(
     Ok(sum / config.n_samples as u32)
 }
 
+/// The URL of `server`'s latency check, with its HTTPS port unless that is 443, as Go's netcheck
+/// has it since tailscale/tailscale 8785c64a1.
+fn latency_check_url(server: &ServerConnInfo) -> Result<Url, Error> {
+    let url = match server.https_port {
+        443 => format!("https://{}/derp/latency-check", server.hostname),
+        port => format!("https://{}:{port}/derp/latency-check", server.hostname),
+    };
+    url.parse().map_err(|_| Error::InvalidParam)
+}
+
 /// Measure the round-trip time (RTT) of an HTTP GET request.
 ///
 /// This measures just the RTT between initiating the request send and having received the response
@@ -178,9 +188,7 @@ pub async fn measure_http_request(
     http_client: impl ts_http_util::Client<EmptyBody>,
     fail_on_status: bool,
 ) -> Result<Duration, Error> {
-    let url: Url = format!("https://{}/derp/latency-check", server.hostname)
-        .parse()
-        .map_err(|_| Error::InvalidParam)?;
+    let url = latency_check_url(server)?;
 
     let start = Instant::now();
     let resp = http_client.get(&url, None).await?;
@@ -200,6 +208,24 @@ mod test {
 
     fn info() -> ServerConnInfo {
         ServerConnInfo::default_from_url(&"https://derp1f.tailscale.com".parse().unwrap()).unwrap()
+    }
+
+    /// A server on another port than 443 is probed on that port.
+    #[test]
+    fn the_latency_check_uses_the_servers_port() {
+        let url = |u: &str| {
+            latency_check_url(&ServerConnInfo::default_from_url(&u.parse().unwrap()).unwrap())
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            url("https://derp.example.com"),
+            "https://derp.example.com/derp/latency-check"
+        );
+        assert_eq!(
+            url("https://derp.example.com:8443"),
+            "https://derp.example.com:8443/derp/latency-check"
+        );
     }
 
     #[tracing_test::traced_test]
