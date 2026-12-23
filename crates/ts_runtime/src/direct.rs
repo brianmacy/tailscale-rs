@@ -753,7 +753,11 @@ async fn receive_batch(
             Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
                 continue;
             }
-            Err(e) => return Err(e),
+            // What was read before comes with the next batch.
+            Err(e) => {
+                *left = received;
+                return Err(e);
+            }
         }
     }
 
@@ -1283,6 +1287,29 @@ mod tests {
             let read = batch.values().map(Vec::len).sum::<usize>();
             assert!((1..=packets).contains(&read), "{read} packets");
         }
+    }
+
+    /// An error from the socket loses nothing that was read before it: it comes with the next batch.
+    #[tokio::test]
+    async fn what_was_read_is_kept_on_an_error() {
+        use std::os::fd::OwnedFd;
+
+        // Readable, with a connection waiting, but receiving from it fails.
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let sock = std::net::UdpSocket::from(OwnedFd::from(listener));
+        let sock = UdpSocket::from_std(sock).unwrap();
+        sock.readable().await.unwrap();
+
+        let from = SocketAddr::from((Ipv4Addr::LOCALHOST, 41641));
+        let mut left = vec![(from, PacketMut::from(&[7u8; 100]))];
+        let batch = udp::Batch::single();
+        let mut buf = batch.buffer();
+        receive_batch(&sock, &batch, &mut buf, &mut left)
+            .await
+            .unwrap_err();
+        assert_eq!(left.len(), 1);
     }
 
     /// With GRO, one system call can read 32 times 64 KiB. A batch still keeps to the limits, and what was
