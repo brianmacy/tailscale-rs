@@ -361,12 +361,13 @@ mod tests {
             self.env.publish(Arc::new(state)).await.unwrap();
         }
 
-        /// Waits until this outside port is published.
+        /// Waits until this outside port is published. That can take a second try: on a busy machine, an answer may
+        /// come later than the client waits for it.
         async fn wait_for(&mut self, port: Option<u16>) -> PortMapped {
             let external = port.map(|port| SocketAddrV4::new(PUBLIC, port));
             let is_there =
                 |now: &Option<PortMapped>| now.is_some_and(|now| now.external == external);
-            let found = timeout(Duration::from_secs(10), self.published.wait_for(is_there));
+            let found = timeout(MIN_RETRY * 2, self.published.wait_for(is_there));
             found.await.expect("not published").unwrap().unwrap()
         }
     }
@@ -458,13 +459,15 @@ mod tests {
         setup.wait_for(Some(PORT)).await;
         setup.router.forget();
         advance(600 * SECOND).await;
-        timeout(Duration::from_secs(5), async {
+        timeout(MIN_RETRY * 2, async {
             while setup.router.mapped().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("not renewed");
+        // The answer has to arrive before time passes again, as the mapping's time counts from then.
+        tokio::time::sleep(Duration::from_millis(200)).await;
 
         // The router is gone, and the mapping stays until its time is over.
         setup.router.set_protocols(&[]);
