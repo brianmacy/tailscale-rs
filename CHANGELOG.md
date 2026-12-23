@@ -35,6 +35,9 @@ Put changes for the upcoming release here!
   connection reset (brianmacy/tailscale-rs#14).
 - Security (`ts_runtime`): packets of a peer repeated from other addresses no longer push out the addresses where the
   peer has answered (brianmacy/tailscale-rs#7).
+- Security (`ts_tunnel`): removing a peer and adding it again, as when its key expires and is renewed, no longer gives
+  whoever sends from its address another 3 minutes to cause handshakes. Only a session that the peer had when it was
+  removed does, until it ends (brianmacy/tailscale-rs#17).
 - Changed (`ts_runtime`, Linux): the direct UDP path receives up to 32 datagrams per system call (`recvmmsg`,
   through `quinn-udp`), and lets the system split same-sized packets that are sent together (GSO) and join them
   on arrival (GRO). Two nodes on one machine went from 4.6 to 5.2 Gbit/s (docs/adr/0001-batched-udp.md,

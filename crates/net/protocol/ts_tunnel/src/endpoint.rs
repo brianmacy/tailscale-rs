@@ -51,8 +51,16 @@ const INTRODUCTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most such addresses kept: anyone can send initiations for keys of their own.
 const MAX_INTRODUCTIONS: usize = 256;
 
-/// The most removed peers of which the time of the last handshake is kept.
+/// The most removed peers of which something is kept, see [`Removed`].
 const MAX_REMOVED_PEERS: usize = 4096;
+
+/// What is kept of a removed peer, in case it comes back.
+struct Removed {
+    /// The time in its last handshake, so that older ones can't be repeated.
+    last_seen: Option<TAI64N>,
+    /// See [`Peer::unknown_sessions_until`]: being away gives it no more time.
+    unknown_sessions_until: Instant,
+}
 
 /// An address as a peer's, without what differs between where it comes from and the netmap: an
 /// IPv6 link-local address arrives with the interface it came in on.
@@ -73,8 +81,9 @@ struct Peer {
     /// Runs since the first data that we have sent after the peer's last packet.
     no_answer: Option<Handle<Event>>,
     handshake_on_next_send: bool,
-    /// When the peer was added. It can only have a session from before that for so long.
-    added: Instant,
+    /// Until when the peer can have a session that we don't: one from before we restarted, or the
+    /// last one we agreed on, which we drop if the peer is removed.
+    unknown_sessions_until: Instant,
     /// When a handshake was last started because the peer sent data for a session we don't know.
     unknown_session_handshake: Option<Instant>,
     /// Since when the peer has been sending such data without a handshake.
@@ -105,7 +114,7 @@ impl From<PeerConfig> for Peer {
             send_another_keepalive: false,
             no_answer: None,
             handshake_on_next_send: false,
-            added: Instant::now(),
+            unknown_sessions_until: Instant::now() + SESSION_LIFETIME,
             unknown_session_handshake: None,
             unknown_session_since: None,
             answer_at_source: false,
@@ -239,6 +248,7 @@ impl Peer {
         };
 
         self.no_answer = None;
+        self.unknown_sessions_until = now + SESSION_LIFETIME;
         self.session
             .activate(endpoint, self.config.id, session, now);
         let mut packets = self.queue.drain();
@@ -350,6 +360,7 @@ impl Peer {
             .respond(handshake, endpoint, &self.config, now);
         if let Some(packet) = packet {
             self.no_answer = None;
+            self.unknown_sessions_until = now + SESSION_LIFETIME;
             out.queue_to_peer(self.config.id, [packet]);
         }
     }
@@ -453,7 +464,7 @@ impl Peer {
         if self.session.is_active(now) || self.handshake.may_complete(now) {
             return;
         }
-        if now >= self.added + SESSION_LIFETIME {
+        if now >= self.unknown_sessions_until {
             tracing::trace!("the peer can have no session from before any more, bail");
             return;
         }
@@ -537,9 +548,8 @@ pub struct Endpoint {
     /// Addresses that proved to have a key, see [`Self::introduce`], with the key and when; at most
     /// [`MAX_INTRODUCTIONS`].
     introductions: HashMap<SocketAddr, (NodePublicKey, Instant)>,
-    /// The times in the last handshakes of removed peers, so that older ones can't be repeated once
-    /// a peer is back; at most [`MAX_REMOVED_PEERS`]. A restart forgets them.
-    removed: HashMap<NodePublicKey, TAI64N>,
+    /// The peers that were removed, at most [`MAX_REMOVED_PEERS`]. A restart forgets them.
+    removed: HashMap<NodePublicKey, Removed>,
     /// The oldest handshake time taken from a peer that this endpoint has not heard from yet: when
     /// it started, so that handshakes recorded before a restart can't be repeated. A peer whose
     /// handshake is older, as when its clock is behind or this node's was ahead at start, gets a
@@ -671,8 +681,12 @@ impl Endpoint {
 
     fn add_peer(&mut self, cfg: PeerConfig) {
         self.state.ids.add_peer(cfg.id, &cfg.key);
-        let (id, last_seen) = (cfg.id, self.removed.remove(&cfg.key));
+        let (id, removed) = (cfg.id, self.removed.remove(&cfg.key));
+        let last_seen = removed.as_ref().and_then(|removed| removed.last_seen);
         let mut peer = Peer::from(cfg);
+        if let Some(removed) = removed {
+            peer.unknown_sessions_until = removed.unknown_sessions_until;
+        }
         peer.handshake.last_seen_timestamp =
             Some(last_seen.map_or(self.clock_floor, |last_seen| {
                 last_seen.max(self.clock_floor)
@@ -689,17 +703,21 @@ impl Endpoint {
         self.removed_dropped += peer.queue.dropped();
         let key = peer.config.key;
         self.state.ids.remove_peer(&key);
-        // The clock floor is no handshake's time.
-        if let Some(last_seen) = peer.handshake.last_seen_timestamp
-            && !peer.handshake.at_clock_floor
-        {
-            if self.removed.len() >= MAX_REMOVED_PEERS {
-                let oldest = self.removed.iter().min_by_key(|(_, at)| **at);
-                if let Some((&oldest, _)) = oldest {
-                    self.removed.remove(&oldest);
-                }
+        let removed = Removed {
+            // The clock floor is no handshake's time.
+            last_seen: peer
+                .handshake
+                .last_seen_timestamp
+                .filter(|_| !peer.handshake.at_clock_floor),
+            unknown_sessions_until: peer.unknown_sessions_until,
+        };
+        self.removed.insert(key, removed);
+        if self.removed.len() > MAX_REMOVED_PEERS {
+            // Those that never had a handshake go first.
+            let oldest = self.removed.iter().min_by_key(|(_, it)| it.last_seen);
+            if let Some((&oldest, _)) = oldest {
+                self.removed.remove(&oldest);
             }
-            self.removed.insert(key, last_seen);
         }
         Some(peer.config)
     }
@@ -1695,6 +1713,73 @@ mod tests {
             let acts = p.b.recv(t.at(at), from, [data_for(1)]);
             assert!(acts.to_peers.is_empty());
             assert_no_packets(&acts.to_source);
+        }
+    }
+
+    /// How many handshakes A's data for a session that B doesn't have starts, a packet a second.
+    fn handshakes_for_unknown_sessions(
+        t: &TestClock,
+        p: &mut EndpointPair,
+        seconds: core::ops::Range<u64>,
+    ) -> usize {
+        let from = Source::Derp(p.a.state.my_key.public);
+        let handshakes = seconds.map(|at| {
+            let acts = p.b.recv(t.at(at), from, [data_for(1)]);
+            assert!(acts.to_peers.is_empty());
+            acts.to_source.len()
+        });
+        handshakes.sum()
+    }
+
+    /// As if B had had A for long.
+    fn a_is_old_to_b(t: &TestClock, p: &mut EndpointPair) {
+        p.b.peers
+            .get_mut(&PeerId(1))
+            .unwrap()
+            .unknown_sessions_until = t.at(0);
+    }
+
+    /// Removes A from B and adds it again.
+    fn b_forgets_a_for_a_moment(p: &mut EndpointPair) {
+        let PeerConfig { id, key, psk, .. } = p.b.peers[&PeerId(1)].config;
+        assert!(p.b.remove_peer(id));
+        p.b.upsert_peer(PeerConfig::new(id, key, psk));
+    }
+
+    /// Removing a peer and adding it again, as when its key expires and is renewed, doesn't make it
+    /// any likelier that it has a session from before (brianmacy/tailscale-rs#17).
+    #[test]
+    fn a_peer_that_is_back_gets_no_new_time_for_unknown_sessions() {
+        let t = TestClock::new();
+        let mut p = connected_then_b_restarts(&t);
+        a_is_old_to_b(&t, &mut p);
+        b_forgets_a_for_a_moment(&mut p);
+        assert_eq!(handshakes_for_unknown_sessions(&t, &mut p, 10..60), 0);
+    }
+
+    /// A peer that had a session when it was removed still sends on it when it is back, so then
+    /// there is a handshake, for as long as that session can last.
+    #[test]
+    fn a_peer_that_is_back_and_had_a_session_gets_a_handshake() {
+        let t = TestClock::new();
+        let lifetime = SESSION_LIFETIME.as_secs();
+        // Whether A has confirmed the session: B may be removing it just before.
+        for confirmed in [true, false] {
+            for (at, handshake) in [(10, true), (lifetime + 1, false)] {
+                let mut p = EndpointPair::new();
+                a_is_old_to_b(&t, &mut p);
+                p.send_from_a(t.at(0), [packet(1)]);
+                p.recv_at_b(t.at(0));
+                p.recv_at_a(t.at(0));
+                if confirmed {
+                    p.recv_at_b(t.at(0));
+                    p.assert_received_at_b([packet(1)]);
+                }
+
+                b_forgets_a_for_a_moment(&mut p);
+                let started = handshakes_for_unknown_sessions(&t, &mut p, at..at + 4);
+                assert_eq!(started > 0, handshake, "{confirmed} {at} s");
+            }
         }
     }
 
