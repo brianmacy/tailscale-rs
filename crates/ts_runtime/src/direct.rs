@@ -73,6 +73,10 @@ const REBIND_INTERVAL: Duration = Duration::from_secs(5);
 /// How many addresses can have a socket of their own.
 const MAX_REPAIRS: usize = 8;
 
+/// The longest that sending one batch of packets may take, if the system lets us write to the socket that
+/// slowly or never.
+const SEND_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// When the socket of an address is closed if we send nothing there.
 const REPAIR_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -112,6 +116,9 @@ const MAX_SILENT: usize = 64;
 
 pub struct DirectActor {
     transport_id: UnderlayTransportId,
+    /// The dataplane's count of packets for underlays that were dropped, for those that this one took and
+    /// couldn't send in time.
+    unsent: Arc<ts_dataplane::queue::Dropped>,
 
     /// The port to use if it is free, or 0 for any.
     port: u16,
@@ -612,9 +619,16 @@ impl kameo::Actor for DirectActor {
 
     async fn on_start((env, port): Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         let (id, rx, tx) = env
-            .ask::<DataplaneActor, _>(None, crate::dataplane::NewUnderlayTransport, true)
+            .ask::<DataplaneActor, _>(
+                None,
+                crate::dataplane::NewUnderlayTransport {
+                    backpressure: ts_dataplane::async_tokio::Backpressure::Wait,
+                },
+                true,
+            )
             .await?;
 
+        let unsent = rx.dropped();
         let sock4 = Socket::bind(Ipv4Addr::UNSPECIFIED.into(), &[port], &slf)
             .await
             .unwrap();
@@ -645,6 +659,7 @@ impl kameo::Actor for DirectActor {
 
         Ok(Self {
             transport_id: id,
+            unsent,
             port,
             sock4,
             sock6,
@@ -980,11 +995,28 @@ impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
 
         tracing::trace!(?ep_info, selected_addr = %addr, n_pkts = pkts.len(), "udp tx batch");
 
+        // A socket that the system never lets us write to again, as on an interface that is gone, mustn't
+        // hold up this actor: the dataplane already passes it over after a moment.
+        let deadline = tokio::time::Instant::now() + SEND_TIMEOUT;
         let rest = &pkts[..];
         #[cfg(target_os = "linux")]
-        let rest = self.send_batch(rest, addr).await;
-        for pkt in rest {
-            if let Err(e) = self.send(pkt, addr, ctx.actor_ref()).await {
+        let rest = match tokio::time::timeout_at(deadline, self.send_batch(rest, addr)).await {
+            Ok(rest) => rest,
+            Err(_) => {
+                tracing::warn!(%addr, packets = rest.len(), "udp socket takes nothing, dropping packets");
+                self.unsent.add(rest.len());
+                return;
+            }
+        };
+        for (i, pkt) in rest.iter().enumerate() {
+            let sent =
+                tokio::time::timeout_at(deadline, self.send(pkt, addr, ctx.actor_ref())).await;
+            let Ok(sent) = sent else {
+                tracing::warn!(%addr, packets = rest.len() - i, "udp socket takes nothing, dropping packets");
+                self.unsent.add(rest.len() - i);
+                return;
+            };
+            if let Err(e) = sent {
                 tracing::error!(error = %e, "sending packet");
             }
         }
@@ -1019,9 +1051,10 @@ impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
                     tracing::trace!(who = %ep, n_pkts = pkts.len(), "udp rx batch (by sender)");
                     self.heard_from(ep);
 
-                    // If the dataplane is busy, the system keeps or drops what comes meanwhile.
+                    // If the dataplane is busy, the system keeps or drops what comes meanwhile. One that takes
+                    // nothing for long mustn't stop this actor from sending, disco included.
                     let pkts = (self.transport_id, DynEndpoint::udp(ep), pkts);
-                    if self.tx.send(pkts).await.is_err() {
+                    if self.tx.send_within(pkts, SEND_TIMEOUT).await.is_err() {
                         // Started again, this actor gets the new one.
                         tracing::error!("the dataplane is gone, starting again");
                         ctx.stop();

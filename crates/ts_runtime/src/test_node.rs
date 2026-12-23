@@ -60,7 +60,13 @@ impl Relay {
     /// Connects a node, in place of an earlier one with its key.
     async fn connect(&self, runtime: &ActorRef<Runtime>, key: NodePublicKey) {
         let env = runtime.ask(GetEnv).await.unwrap();
-        let transport = env.ask::<DataplaneActor, _>(None, NewUnderlayTransport, true);
+        let transport = env.ask::<DataplaneActor, _>(
+            None,
+            NewUnderlayTransport {
+                backpressure: ts_dataplane::async_tokio::Backpressure::Drop,
+            },
+            true,
+        );
         let (id, mut from_node, to_node) = transport.await.unwrap();
         self.0.lock().unwrap().insert(key, (id, to_node));
 

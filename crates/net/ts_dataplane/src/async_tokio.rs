@@ -3,7 +3,12 @@
 //! What waits for it or comes from it has a limit, as others decide how many packets they send us. Those who
 //! pass packets from the underlay to it should [wait][Tx::send] when it is busy, so that the system or the
 //! DERP server drops packets, which is cheaper. The dataplane itself never waits for those who receive from
-//! it, as they may wait for it: what they have no space for is dropped.
+//! it, as they may wait for it: what they have no space for is dropped, and [counted][DataPlane::dropped].
+//!
+//! It takes packets from overlays only while the underlays that [wait][Backpressure::Wait] have room for
+//! them, though, so that a faster overlay waits instead of having its packets encrypted and then dropped.
+//! Packets from underlays go on meanwhile. An underlay that has had no room for [`STALLED`] is passed over
+//! until it has room again, so that one that is stuck does not hold up the others.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -18,7 +23,7 @@ use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId}
 use ts_tunnel::NodeKeyPair;
 
 pub use crate::queue::{Rx, Space, Tx};
-use crate::{InboundResult, OutboundResult, queue, underlay_router};
+use crate::{InboundResult, OutboundResult, queue, queue::Dropped, underlay_router};
 
 /// How many bytes of packets can wait in each queue with traffic. For comparison, 1024 packets can wait in
 /// those of wireguard-go.
@@ -26,6 +31,15 @@ const TRAFFIC_LIMIT: u32 = 4 << 20;
 
 /// The same for disco and STUN packets. These are small, and nobody needs an answer that comes late.
 const CONTROL_LIMIT: u32 = 256 << 10;
+
+/// How much room each underlay needs before packets are taken from overlays: more than a batch of them.
+const ROOM: u32 = TRAFFIC_LIMIT / 8;
+
+/// How long an underlay may have no room before it is passed over. It counts across steps.
+const STALLED: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How often to look whether underlays have room again, while they have none.
+const RECHECK: std::time::Duration = std::time::Duration::from_millis(1);
 
 // NOTE(npry): this used to have unique types for each queue, but the names got confusing due to
 // having to think about the cartesian product of PacketType x QueueDirection x Network
@@ -69,6 +83,32 @@ pub struct DataPlane {
 
     next_underlay_transport: AtomicU32,
     next_overlay_transport: AtomicU32,
+
+    /// What the queues to all underlay transports dropped, those that are gone included.
+    to_underlay_dropped: Arc<Dropped>,
+    /// The same for overlay transports.
+    to_overlay_dropped: Arc<Dropped>,
+    from_underlay_dropped: Arc<Dropped>,
+}
+
+/// The packets that the dataplane dropped since it started because a queue was full: those whose
+/// receiver took them too slowly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DroppedPackets {
+    /// Packets for peers, encrypted, that the underlays (UDP, DERP) didn't take in time, or took and then
+    /// couldn't send in time.
+    pub to_underlay: u64,
+    /// Packets from peers, decrypted, that the overlays (netstack, packet tunnel) didn't take in time.
+    pub to_overlay: u64,
+    /// Packets from peers, still encrypted, that the dataplane didn't take in time.
+    pub from_underlay: u64,
+    /// Disco packets from peers.
+    pub disco: u64,
+    /// STUN answers.
+    pub stun: u64,
+    /// Packets for peers that had no WireGuard session yet: beyond the few that wait for its handshake,
+    /// and those when the handshake failed.
+    pub without_session: u64,
 }
 
 struct CoreState {
@@ -79,6 +119,8 @@ struct CoreState {
     overlay_transports: HashMap<OverlayTransportId, Tx<ToOverlay>>,
     /// Queues to write packets to underlay transports.
     underlay_transports: HashMap<UnderlayTransportId, Tx<ToUnderlay>>,
+    /// The underlays that are waited for, see [`Backpressure::Wait`].
+    waited_for: HashSet<UnderlayTransportId>,
 
     /// Send handle for disco packets received from underlays.
     disco_out: Tx<DiscoBatch>,
@@ -95,6 +137,20 @@ struct PollState {
     from_overlay: Rx<FromOverlay>,
     /// Queue for packets entering the data plane ("coming up") from underlay transports.
     from_underlay: Rx<FromUnderlay>,
+    /// Since when each underlay that is waited for has had no [`ROOM`]: from then on, for [`STALLED`]. And
+    /// whether it was said in the log that it is passed over.
+    full_since: HashMap<UnderlayTransportId, (tokio::time::Instant, bool)>,
+}
+
+/// Whether the dataplane waits for an underlay that has no room, or drops what doesn't fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backpressure {
+    /// Overlays wait while it has no room, for up to [`STALLED`] at a time. For a path that has no queue of
+    /// its own to drop from, such as the direct UDP sockets.
+    Wait,
+    /// What doesn't fit is dropped, and nothing waits for it. For a path that may be slow without holding up
+    /// the others, such as a DERP server, as in Go.
+    Drop,
 }
 
 impl DataPlane {
@@ -115,7 +171,9 @@ impl DataPlane {
         watch::Receiver<ActivePeers>,
     ) {
         let (overlay_up, overlay_down) = queue::channel("from overlay", TRAFFIC_LIMIT);
-        let (underlay_down, underlay_up) = queue::channel("from underlay", TRAFFIC_LIMIT);
+        let from_underlay_dropped = Dropped::new("from underlay");
+        let (underlay_down, underlay_up) =
+            queue::counted_channel(from_underlay_dropped.clone(), TRAFFIC_LIMIT);
 
         let (disco_tx, disco_rx) = queue::channel("disco", CONTROL_LIMIT);
         let (stun_tx, stun_rx) = queue::channel("stun", CONTROL_LIMIT);
@@ -129,6 +187,9 @@ impl DataPlane {
 
             next_overlay_transport: Default::default(),
             next_underlay_transport: Default::default(),
+            to_underlay_dropped: Dropped::new("to underlay"),
+            to_overlay_dropped: Dropped::new("to overlay"),
+            from_underlay_dropped,
 
             transports_changed: tokio::sync::Notify::new(),
 
@@ -139,11 +200,13 @@ impl DataPlane {
                 peer_activity_out: peer_tx,
                 overlay_transports: Default::default(),
                 underlay_transports: Default::default(),
+                waited_for: Default::default(),
             }),
 
             poll_state: Mutex::new(PollState {
                 from_overlay: overlay_down,
                 from_underlay: underlay_up,
+                full_since: HashMap::new(),
             }),
         };
 
@@ -156,17 +219,21 @@ impl DataPlane {
     /// (`ToUnderlay`) and send messages to the dataplane (`FromUnderlay`).
     pub async fn new_underlay_transport(
         &self,
+        backpressure: Backpressure,
     ) -> (UnderlayTransportId, Rx<ToUnderlay>, Tx<FromUnderlay>) {
         let id = self
             .next_underlay_transport
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .into();
 
-        let (tx, rx) = queue::channel("to underlay", TRAFFIC_LIMIT);
+        let (tx, rx) = queue::counted_channel(self.to_underlay_dropped.clone(), TRAFFIC_LIMIT);
 
         {
             let mut rest = self.core_state.lock().await;
             rest.underlay_transports.insert(id, tx);
+            if backpressure == Backpressure::Wait {
+                rest.waited_for.insert(id);
+            }
         }
 
         self.transports_changed.notify_waiters();
@@ -186,7 +253,7 @@ impl DataPlane {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .into();
 
-        let (tx, rx) = queue::channel("to overlay", TRAFFIC_LIMIT);
+        let (tx, rx) = queue::counted_channel(self.to_overlay_dropped.clone(), TRAFFIC_LIMIT);
 
         {
             let mut rest = self.core_state.lock().await;
@@ -250,9 +317,15 @@ impl DataPlane {
         // having to wait for the network or a timer to make progress (which may never happen)
 
         let select_result = {
-            let next_event = {
+            let (next_event, waited_for) = {
                 let state = self.core_state.lock().await;
-                state.sync.next_event()
+                let waited_for = state
+                    .underlay_transports
+                    .iter()
+                    .filter(|(id, _)| state.waited_for.contains(id))
+                    .map(|(id, tx)| (*id, tx.clone()))
+                    .collect::<Vec<_>>();
+                (state.sync.next_event(), waited_for)
             };
 
             let mut poll_state = self.poll_state.lock().await;
@@ -260,11 +333,39 @@ impl DataPlane {
             let PollState {
                 from_overlay: overlay_down,
                 from_underlay: underlay_up,
-                ..
+                full_since,
             } = &mut *poll_state;
 
+            let overlay_down = async {
+                // It looks now and then, rather than being woken as an underlay takes each batch: that
+                // would run this task on the underlay's thread, by turns with it, instead of beside it.
+                // What it found stays for the next step, as another branch may end this one first.
+                loop {
+                    let now = tokio::time::Instant::now();
+                    let mut waiting = false;
+                    for (id, tx) in &waited_for {
+                        if tx.has_room(ROOM) {
+                            full_since.remove(id);
+                            continue;
+                        }
+                        let (since, logged) = full_since.entry(*id).or_insert((now, false));
+                        if now < *since + STALLED {
+                            waiting = true;
+                        } else if !*logged {
+                            *logged = true;
+                            tracing::debug!(underlay_id = ?id, "underlay takes no packets, passing it over");
+                        }
+                    }
+                    if !waiting {
+                        break;
+                    }
+                    tokio::time::sleep(RECHECK).await;
+                }
+                overlay_down.recv().await
+            };
+
             tokio::select! {
-                overlay_pkts = overlay_down.recv() => {
+                overlay_pkts = overlay_down => {
                     let (overlay_id, overlay_pkts) = overlay_pkts.unwrap();
                     tracing::trace!(n_overlay_pkts = overlay_pkts.len());
 
@@ -380,6 +481,19 @@ impl DataPlane {
         }
     }
 
+    /// The packets dropped so far because a queue was full.
+    pub async fn dropped(&self) -> DroppedPackets {
+        let core = self.core_state.lock().await;
+        DroppedPackets {
+            to_underlay: self.to_underlay_dropped.packets(),
+            to_overlay: self.to_overlay_dropped.packets(),
+            from_underlay: self.from_underlay_dropped.packets(),
+            disco: core.disco_out.dropped(),
+            stun: core.stun_out.dropped(),
+            without_session: core.sync.wireguard.dropped_without_session(),
+        }
+    }
+
     /// Get a mutable reference to the inner [`crate::DataPlane`].
     ///
     /// Primarily intended for mutating the routing tables.
@@ -418,5 +532,129 @@ async fn option_sleep_until(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => core::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ts_tunnel::NodeKeyPair;
+
+    use super::*;
+
+    fn packet() -> PacketMut {
+        PacketMut::from(&[0u8; 1200][..])
+    }
+
+    fn ep() -> DynEndpoint {
+        DynEndpoint::udp("192.0.2.1:41641".parse().unwrap())
+    }
+
+    /// Fills an underlay's queue until it has no [`ROOM`].
+    async fn fill(dp: &DataPlane, id: UnderlayTransportId) {
+        let queue = dp.core_state.lock().await.underlay_transports[&id].clone();
+        while queue.has_room(ROOM) {
+            queue.send_or_drop((ep(), vec![packet(); 64])).unwrap();
+        }
+    }
+
+    /// Runs the dataplane until it has taken what waits from overlays, and says how long that took.
+    async fn until_taken(dp: &DataPlane, up: &Tx<FromOverlay>) -> Duration {
+        let start = tokio::time::Instant::now();
+        while !up.has_room(TRAFFIC_LIMIT) {
+            dp.step().await;
+        }
+        start.elapsed()
+    }
+
+    /// An underlay that takes nothing, such as a socket on an interface that is gone, holds up packets from
+    /// overlays once, for [`STALLED`], and then no more.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_underlay_is_passed_over() {
+        let (dp, _disco, _stun, _peers) = DataPlane::new(NodeKeyPair::random());
+        let (stuck, _rx, _) = dp.new_underlay_transport(Backpressure::Wait).await;
+        let (overlay, up, _down) = dp.new_overlay_transport().await;
+        fill(&dp, stuck).await;
+
+        for waits in [STALLED, Duration::ZERO] {
+            up.send((overlay, vec![packet()])).await.unwrap();
+            let took = until_taken(&dp, &up).await;
+            assert!(took >= waits && took < waits + 2 * RECHECK, "{took:?}");
+        }
+    }
+
+    /// Packets that keep arriving from the network must not restart the wait for a stuck underlay.
+    #[tokio::test(start_paused = true)]
+    async fn arrivals_do_not_restart_the_wait() {
+        let (dp, _disco, _stun, _peers) = DataPlane::new(NodeKeyPair::random());
+        let (stuck, _rx, _) = dp.new_underlay_transport(Backpressure::Wait).await;
+        let (busy, _rx2, from_net) = dp.new_underlay_transport(Backpressure::Wait).await;
+        let (overlay, up, _down) = dp.new_overlay_transport().await;
+        fill(&dp, stuck).await;
+        up.send((overlay, vec![packet()])).await.unwrap();
+
+        let arrivals = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                from_net.send((busy, ep(), vec![packet()])).await.unwrap();
+            }
+        };
+        let taken = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                _ = arrivals => unreachable!(),
+                took = until_taken(&dp, &up) => took,
+            }
+        });
+        let took = taken.await.expect("still not taken after 10 s");
+        assert!(took < STALLED + 2 * RECHECK, "{took:?}");
+    }
+
+    /// How long 20 batches from an overlay, 5 ms apart, wait in all, while an underlay that is alive but slow, as a DERP
+    /// server can be, has room for 10 ms in every 50.
+    async fn waits_beside_a_slow_underlay(backpressure: Backpressure) -> Duration {
+        let (dp, _disco, _stun, _peers) = DataPlane::new(NodeKeyPair::random());
+        let (slow, mut rx, _) = dp.new_underlay_transport(backpressure).await;
+        let (overlay, up, _down) = dp.new_overlay_transport().await;
+        let queue = dp.core_state.lock().await.underlay_transports[&slow].clone();
+        // It takes a while to send what it has, and then gets more.
+        let busy = async {
+            loop {
+                while queue.has_room(ROOM) {
+                    queue.send_or_drop((ep(), vec![packet(); 64])).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                while !queue.has_room(ROOM) {
+                    rx.recv().await;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let batches = async {
+            let mut waited = Duration::ZERO;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                up.send((overlay, vec![packet()])).await.unwrap();
+                waited += until_taken(&dp, &up).await;
+            }
+            waited
+        };
+        tokio::select! {
+            _ = busy => unreachable!(),
+            waited = batches => waited,
+        }
+    }
+
+    /// A slow DERP server mustn't hold up the packets for other peers: nothing waits for an underlay that
+    /// [drops][Backpressure::Drop]. One that is waited for holds them up for most of the time.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_underlay_that_drops_holds_up_nothing() {
+        assert_eq!(
+            waits_beside_a_slow_underlay(Backpressure::Drop).await,
+            Duration::ZERO
+        );
+        let waited = waits_beside_a_slow_underlay(Backpressure::Wait).await;
+        eprintln!("20 batches beside a slow underlay that is waited for: {waited:?}");
+        assert!(waited >= Duration::from_millis(200), "{waited:?}");
     }
 }

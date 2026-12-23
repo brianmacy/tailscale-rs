@@ -7,7 +7,7 @@ use std::{net::IpAddr, sync::Arc, time::Duration};
 use ipnet::IpNet;
 use ts_bart::RoutingTable;
 use ts_dataplane::{
-    async_tokio::{DataPlane, FromOverlay, Rx, ToOverlay, Tx},
+    async_tokio::{Backpressure, DataPlane, FromOverlay, Rx, ToOverlay, Tx},
     overlay_router::{inbound, outbound},
 };
 use ts_packet::PacketMut;
@@ -109,8 +109,8 @@ async fn raw_packets_cross_wireguard_between_overlays() {
     let (a, b) = (Arc::new(a), Arc::new(b));
 
     // An underlay of two channels: what A sends arrives at B, and back.
-    let (a_under, mut a_sent, a_received) = a.new_underlay_transport().await;
-    let (b_under, mut b_sent, b_received) = b.new_underlay_transport().await;
+    let (a_under, mut a_sent, a_received) = a.new_underlay_transport(Backpressure::Wait).await;
+    let (b_under, mut b_sent, b_received) = b.new_underlay_transport(Backpressure::Wait).await;
     let a_pub = a_key.public;
     let b_pub = b_key.public;
     tokio::spawn(async move {

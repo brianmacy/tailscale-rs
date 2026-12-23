@@ -102,7 +102,13 @@ impl kameo::Actor for Uniderp {
 
         let (transport_id, from_dataplane, to_dataplane) = args
             .env
-            .ask::<DataplaneActor, _>(Option::<SmolStr>::None, NewUnderlayTransport, true)
+            .ask::<DataplaneActor, _>(
+                Option::<SmolStr>::None,
+                NewUnderlayTransport {
+                    backpressure: ts_dataplane::async_tokio::Backpressure::Drop,
+                },
+                true,
+            )
             .await?;
 
         args.env
@@ -242,6 +248,9 @@ impl Runner {
     /// How long connecting may take in all: a server that accepts and then says nothing would hold it up for
     /// good.
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+    /// How long writing one batch of packets to the server may take. A server that takes longer is treated
+    /// as gone.
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
     async fn run(&mut self) -> Result<Infallible, ts_derp::Error> {
@@ -337,7 +346,16 @@ impl Runner {
 
                     tracing::trace!(parent: &span, ?ep, packets = pkts.len(), "packets to derp server");
 
-                    transport.send([(ep, pkts)]).await?;
+                    // A connection that takes nothing more, such as one whose server is gone without a word,
+                    // is given up: the next one may work.
+                    let packets = pkts.len();
+                    let sent = tokio::time::timeout(Self::WRITE_TIMEOUT, transport.send([(ep, pkts)])).await;
+                    let Ok(sent) = sent else {
+                        tracing::warn!(parent: &span, packets, "derp server takes nothing, reconnecting");
+                        from_dataplane.dropped().add(packets);
+                        return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+                    };
+                    sent?;
                 },
 
                 _ = option_timeout(inactivity_timeout) => {

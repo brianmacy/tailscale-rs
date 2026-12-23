@@ -12,8 +12,8 @@ use kameo::{
     message::{Context, Message, StreamMessage},
 };
 use ts_dataplane::async_tokio::{
-    ActivePeers, DiscoBatch, FromOverlay, FromUnderlay, Rx, Space, StunBatch, ToOverlay,
-    ToUnderlay, Tx,
+    ActivePeers, Backpressure, DiscoBatch, FromOverlay, FromUnderlay, Rx, Space, StunBatch,
+    ToOverlay, ToUnderlay, Tx,
 };
 use ts_disco_protocol::{Packet, Ping, Plaintext, Pong};
 use ts_keys::{DiscoPublicKey, NodePublicKey};
@@ -65,8 +65,9 @@ impl DataplaneActor {
     #[message]
     pub async fn new_underlay_transport(
         &self,
+        backpressure: Backpressure,
     ) -> (UnderlayTransportId, Rx<ToUnderlay>, Tx<FromUnderlay>) {
-        self.dataplane.new_underlay_transport().await
+        self.dataplane.new_underlay_transport(backpressure).await
     }
 
     /// Send a message directly to an underlay transport, bypassing the routing layer.
@@ -587,6 +588,23 @@ pub struct HasWireguardPeer {
     pub key: ts_keys::NodePublicKey,
 }
 
+/// Asks how many packets were dropped since this node started because a queue was full. The reply is a
+/// [`ts_dataplane::async_tokio::DroppedPackets`], in a tuple of one.
+#[derive(Debug, Clone, Copy)]
+pub struct DroppedPackets;
+
+impl Message<DroppedPackets> for DataplaneActor {
+    type Reply = (ts_dataplane::async_tokio::DroppedPackets,);
+
+    async fn handle(
+        &mut self,
+        _: DroppedPackets,
+        _: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        (self.dataplane.dropped().await,)
+    }
+}
+
 #[cfg(test)]
 impl Message<HasWireguardPeer> for DataplaneActor {
     type Reply = bool;
@@ -622,7 +640,12 @@ mod tests {
 
         let env = Env::new(NodeState::generate());
         let dataplane = DataplaneActor::spawn(env.clone());
-        let (id, _, tx) = dataplane.ask(NewUnderlayTransport).await.unwrap();
+        let (id, _, tx) = dataplane
+            .ask(NewUnderlayTransport {
+                backpressure: Backpressure::Wait,
+            })
+            .await
+            .unwrap();
 
         // Not for us, so that we can't decrypt it.
         let disco = Disco::mk_pkt::<Ping>(
@@ -730,7 +753,12 @@ mod tests {
     ) -> Vec<DynEndpoint> {
         let env = Env::new(NodeState::generate());
         let dataplane = DataplaneActor::spawn(env.clone());
-        let (id, mut sent, tx) = dataplane.ask(NewUnderlayTransport).await.unwrap();
+        let (id, mut sent, tx) = dataplane
+            .ask(NewUnderlayTransport {
+                backpressure: Backpressure::Wait,
+            })
+            .await
+            .unwrap();
 
         let mut change = PeerState::default();
         let mut txn = env
@@ -802,7 +830,12 @@ mod tests {
     async fn the_ping_that_checks_an_address_does_not_count_as_one_to_a_peer() {
         let env = Env::new(NodeState::generate());
         let dataplane = DataplaneActor::spawn(env.clone());
-        let (id, _sent, tx) = dataplane.ask(NewUnderlayTransport).await.unwrap();
+        let (id, _sent, tx) = dataplane
+            .ask(NewUnderlayTransport {
+                backpressure: Backpressure::Wait,
+            })
+            .await
+            .unwrap();
 
         let peer = DiscoKeyPair::random();
         let mut node = crate::test_util::node(1);

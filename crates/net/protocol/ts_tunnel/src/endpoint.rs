@@ -548,6 +548,8 @@ pub struct Endpoint {
     clock_floor: TAI64N,
     /// When this endpoint started, on the monotonic clock.
     started: Instant,
+    /// What the queues of removed peers dropped, see [`Self::dropped_without_session`].
+    removed_dropped: u64,
 }
 
 pub struct EndpointState {
@@ -625,6 +627,7 @@ impl Endpoint {
             peers: HashMap::new(),
             peer_addresses: HashMap::new(),
             introductions: HashMap::new(),
+            removed_dropped: 0,
             removed: HashMap::new(),
             clock_floor: TAI64N::from(SystemTime::now()),
             started: Instant::now(),
@@ -682,6 +685,8 @@ impl Endpoint {
     fn take_peer(&mut self, id: PeerId) -> Option<PeerConfig> {
         let mut peer = self.peers.remove(&id)?;
         peer.shutdown();
+        peer.queue.clear();
+        self.removed_dropped += peer.queue.dropped();
         let key = peer.config.key;
         self.state.ids.remove_peer(&key);
         // The clock floor is no handshake's time.
@@ -697,6 +702,13 @@ impl Endpoint {
             self.removed.insert(key, last_seen);
         }
         Some(peer.config)
+    }
+
+    /// How many packets for peers were dropped so far as they had no session: those that didn't fit
+    /// into a peer's queue while its handshake was going on, and those in it when the handshake
+    /// failed or the peer was removed.
+    pub fn dropped_without_session(&self) -> u64 {
+        self.removed_dropped + self.peers.values().map(|p| p.queue.dropped()).sum::<u64>()
     }
 
     /// Remove the given peer.

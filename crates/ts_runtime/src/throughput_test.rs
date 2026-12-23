@@ -1,20 +1,22 @@
 //! How fast packets go from one node's packet tunnel to another's over a direct UDP path on this
-//! machine: encryption, the dataplane and the UDP sockets together. A measurement, not a check, so
-//! it is ignored; run it with
-//! `cargo test --release -p ts_runtime --lib throughput -- --ignored --nocapture`.
+//! machine: encryption, the dataplane and the UDP sockets together. The measurements are ignored; run them
+//! with `cargo test --release -p ts_runtime --lib throughput -- --ignored --nocapture`. One check is not.
 
 use std::{
     net::Ipv4Addr,
     time::{Duration, Instant},
 };
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use ts_keys::NodeState;
+use ts_netstack_smoltcp::CreateSocket;
 use ts_packet::PacketMut;
 
 use crate::{
-    NewPacketTunnel, Runtime,
+    GetChannel, NewPacketTunnel, Runtime,
+    dataplane::DroppedPackets,
     path_discoverer::{PeerPath, PeerPaths},
-    test_node::{Relay, TestNode, free_port},
+    test_node::{ECHO_PORT, Relay, TestNode, free_port},
 };
 
 /// The size of each IP packet: Tailscale's MTU.
@@ -48,9 +50,20 @@ fn packet(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
     p
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "a measurement; run it in release mode"]
-async fn throughput() {
+/// What [`flood`] counted.
+struct Flood {
+    sent: usize,
+    received: usize,
+    bytes: usize,
+    /// What the sender's dataplane dropped for its underlays.
+    dropped: u64,
+    /// What the receiver's dataplane dropped for its packet tunnel.
+    dropped_on_arrival: u64,
+}
+
+/// Hands packets from one node's packet tunnel to another's as fast as the tunnel takes them, for `time`,
+/// over a direct UDP path on this machine.
+async fn flood(time: Duration) -> Flood {
     let relay = Relay::default();
     let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
     let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
@@ -69,35 +82,38 @@ async fn throughput() {
             .collect::<Vec<_>>()
     };
 
-    // Until the peers have found their direct path.
+    // Until the peers have found their direct path, and packets arrive over it: there is a session.
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         a_up.send((a_id, vec![batch().remove(0)])).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut arrived = false;
         while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(1), b_down.recv()).await
         {
+            arrived = true;
         }
         let paths = a.runtime.ask(PeerPaths).await.unwrap();
-        if paths.iter().any(|(_, p)| matches!(p, PeerPath::Direct(_))) {
+        if arrived && paths.iter().any(|(_, p)| matches!(p, PeerPath::Direct(_))) {
             break;
         }
         assert!(Instant::now() < deadline, "no direct path: {paths:?}");
     }
+    let before = a.runtime.ask(DroppedPackets).await.unwrap().0.to_underlay;
+    let before_arrival = b.runtime.ask(DroppedPackets).await.unwrap().0.to_overlay;
 
     let sender = tokio::spawn(async move {
         let start = Instant::now();
         let mut sent = 0usize;
-        while start.elapsed() < MEASURE {
+        while start.elapsed() < time {
             a_up.send((a_id, batch())).await.unwrap();
             sent += BATCH;
         }
         sent
     });
     let start = Instant::now();
-    let mut received = 0usize;
-    let mut bytes = 0usize;
+    let (mut received, mut bytes) = (0, 0);
     // A little longer than the sender, for what is still on its way.
-    while start.elapsed() < MEASURE + Duration::from_millis(200) {
+    while start.elapsed() < time + Duration::from_millis(200) {
         match tokio::time::timeout(Duration::from_millis(200), b_down.recv()).await {
             Ok(Some(packets)) => {
                 received += packets.len();
@@ -108,14 +124,162 @@ async fn throughput() {
         }
     }
     let sent = sender.await.unwrap();
+    let dropped = a.runtime.ask(DroppedPackets).await.unwrap().0.to_underlay - before;
+    let dropped_on_arrival =
+        b.runtime.ask(DroppedPackets).await.unwrap().0.to_overlay - before_arrival;
+
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+    Flood {
+        sent,
+        received,
+        bytes,
+        dropped,
+        dropped_on_arrival,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement; run it in release mode"]
+async fn throughput() {
+    let Flood {
+        sent,
+        received,
+        bytes,
+        dropped,
+        dropped_on_arrival,
+    } = flood(MEASURE).await;
     let secs = MEASURE.as_secs_f64();
     println!(
-        "throughput: {:.2} Gbit/s received, {:.0} kpkt/s; sent {sent}, received {received} ({:.1}% lost)",
+        "throughput: {:.2} Gbit/s received, {:.0} kpkt/s; sent {sent}, received {received} ({:.1}% lost); \
+         dropped by the sender {dropped}, by the receiver {dropped_on_arrival}",
         bytes as f64 * 8.0 / secs / 1e9,
         received as f64 / secs / 1e3,
         100.0 * (sent.saturating_sub(received)) as f64 / sent as f64,
     );
+}
 
+/// A tunnel that gets packets faster than the UDP socket sends them has to wait, rather than have them
+/// encrypted and then dropped: three in four were, on a Mac.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_waits_rather_than_being_dropped() {
+    let Flood { sent, dropped, .. } = flood(Duration::from_secs(1)).await;
+    // A little, as a busy machine may hold up the socket longer than the dataplane waits for it.
+    assert!(
+        dropped as usize <= sent / 100,
+        "{dropped} of {sent} packets dropped"
+    );
+}
+
+/// How fast one TCP connection between two nodes' netstacks goes over a direct UDP path on this machine, and
+/// what the dataplane drops meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement; run it in release mode"]
+async fn tcp_throughput() {
+    const PORT: u16 = 5001;
+    let relay = Relay::default();
+    let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+    let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+    a.knows(&b);
+    b.knows(&a);
+    let (channel,) = b.runtime.ask(GetChannel).await.unwrap();
+    let listener = channel
+        .tcp_listen((b.address(), PORT).into())
+        .await
+        .unwrap();
+    let receiver = tokio::spawn(async move {
+        let mut stream = listener.accept().await.unwrap();
+        let mut buf = vec![0; 1 << 16];
+        let (mut bytes, mut start) = (0usize, None);
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            start.get_or_insert_with(Instant::now);
+            bytes += n;
+        }
+        (bytes, start.unwrap().elapsed())
+    });
+
+    // Until the peers have found their direct path, which the pings start.
+    let echo = b.echo().await;
+    let ping = a.bind(ECHO_PORT).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        ping.send_to((b.address(), ECHO_PORT).into(), b"ping")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let paths = a.runtime.ask(PeerPaths).await.unwrap();
+        if paths.iter().any(|(_, p)| matches!(p, PeerPath::Direct(_))) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no direct path: {paths:?}");
+    }
+    echo.abort();
+    let mut stream = a
+        .tcp_connect(40000, (b.address(), PORT).into())
+        .await
+        .unwrap();
+    let before = (
+        a.runtime.ask(DroppedPackets).await.unwrap().0,
+        b.runtime.ask(DroppedPackets).await.unwrap().0,
+    );
+
+    let chunk = vec![7u8; 1 << 16];
+    let start = Instant::now();
+    while start.elapsed() < MEASURE {
+        stream.write_all(&chunk).await.unwrap();
+    }
+    stream.shutdown().await.unwrap();
+    let (bytes, took) = receiver.await.unwrap();
+    let dropped = |before: u64, after: u64| after - before;
+    let (a_after, b_after) = (
+        a.runtime.ask(DroppedPackets).await.unwrap().0,
+        b.runtime.ask(DroppedPackets).await.unwrap().0,
+    );
+    println!(
+        "tcp throughput: {:.2} Gbit/s; dropped by the sender: {} to underlay, by the receiver: {} to overlay",
+        bytes as f64 * 8.0 / took.as_secs_f64() / 1e9,
+        dropped(before.0.to_underlay, a_after.to_underlay),
+        dropped(before.1.to_overlay, b_after.to_overlay),
+    );
+
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
+/// Packets for a peer without a session yet are dropped, but for a few that wait for the handshake, and
+/// that is counted.
+#[tokio::test]
+async fn what_has_no_session_yet_is_counted() {
+    let relay = Relay::default();
+    let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+    let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+    a.knows(&b);
+    b.knows(&a);
+    let (a_id, a_up, _a_down) = a.runtime.ask(NewPacketTunnel).await.unwrap();
+    let template = packet(a.address(), b.address());
+    let burst = || {
+        (0..64)
+            .map(|_| PacketMut::from(&template[..]))
+            .collect::<Vec<_>>()
+    };
+
+    // Until the dataplane knows the peer: before, it has no route for them.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        a_up.send((a_id, burst())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let dropped = a.runtime.ask(DroppedPackets).await.unwrap().0;
+        if dropped.without_session > 0 {
+            // A burst fills the queue, and the rest is dropped.
+            assert!(dropped.without_session >= 32, "{dropped:?}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "nothing counted");
+    }
     Runtime::stop(&a.runtime).await;
     Runtime::stop(&b.runtime).await;
 }

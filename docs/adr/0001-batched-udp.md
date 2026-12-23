@@ -63,9 +63,9 @@ Same Mac, natively, load average about 4. Three rounds:
 | Before (0.8.0+brianmacy.32) | 1.37, 1.35, 1.35 | 1.35 |
 | After | 1.42, 1.43, 1.45 | 1.43 |
 
-The code path on macOS is the same as before, so the difference is within noise. With about 79 % lost in
-every run, receiving is the bottleneck: macOS does one system call per datagram, and is about a quarter as
-fast as Linux in a VM on the same machine.
+The code path on macOS is the same as before, so the difference is within noise. The 79 % lost in every run
+were not lost on the way: the sending node encrypted them and then dropped them, as its UDP socket couldn't
+keep up. [ADR 0002](0002-backpressure-and-drop-counts.md) has the cause and the fix.
 
 ## What it means
 

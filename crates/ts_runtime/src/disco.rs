@@ -294,7 +294,12 @@ mod tests {
             env.subscribe::<SendDisco>(&recorder).await.unwrap();
             Disco::spawn(env.clone()).wait_for_startup().await;
             let dataplane = DataplaneActor::spawn(env.clone());
-            let (id, _, tx) = dataplane.ask(NewUnderlayTransport).await.unwrap();
+            let (id, _, tx) = dataplane
+                .ask(NewUnderlayTransport {
+                    backpressure: ts_dataplane::async_tokio::Backpressure::Wait,
+                })
+                .await
+                .unwrap();
 
             Self {
                 env,

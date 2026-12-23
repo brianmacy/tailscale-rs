@@ -66,30 +66,47 @@ impl core::error::Error for Closed {}
 ///
 /// A batch that is larger than that has to wait until the queue is empty.
 pub fn channel<T: Batch>(name: &'static str, limit: u32) -> (Tx<T>, Rx<T>) {
+    counted_channel(Dropped::new(name), limit)
+}
+
+/// As [`channel`], but what it drops counts in `dropped`, which other queues may share.
+pub fn counted_channel<T: Batch>(dropped: Arc<Dropped>, limit: u32) -> (Tx<T>, Rx<T>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let space = Arc::new(Semaphore::new(limit as usize));
     let tx = Tx {
         tx,
         space,
         limit,
-        dropped: Arc::new(Dropped {
-            name,
-            packets: AtomicU64::new(0),
-            logged: Mutex::new(None),
-        }),
+        dropped: dropped.clone(),
     };
-    (tx, Rx { rx })
+    (tx, Rx { rx, dropped })
 }
 
 /// The packets that were dropped because a queue was full.
-struct Dropped {
+#[derive(Debug)]
+pub struct Dropped {
     name: &'static str,
     packets: AtomicU64,
     logged: Mutex<Option<Instant>>,
 }
 
 impl Dropped {
-    fn add(&self, packets: usize) {
+    /// A count that starts at zero. The name is for the log.
+    pub fn new(name: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            packets: AtomicU64::new(0),
+            logged: Mutex::new(None),
+        })
+    }
+
+    /// How many packets were dropped so far.
+    pub fn packets(&self) -> u64 {
+        self.packets.load(Ordering::Relaxed)
+    }
+
+    /// Counts `packets` more, and says so in the log now and then.
+    pub fn add(&self, packets: usize) {
         let packets = packets as u64;
         let dropped = self.packets.fetch_add(packets, Ordering::Relaxed) + packets;
         let mut logged = self.logged.lock().unwrap();
@@ -141,7 +158,37 @@ impl<T: Batch> Tx<T> {
         self.tx.send((batch, space)).map_err(|_| Closed)
     }
 
-    /// Sends a batch, or drops it if there is no space. The log has a count of these.
+    /// As [`Self::send`], but waits for space for no longer than `wait`: then it drops the batch, and counts
+    /// it as [`Self::send_or_drop`] does. For a sender that has other work, which a receiver that takes
+    /// nothing for so long mustn't hold up.
+    pub async fn send_within(&self, batch: T, wait: std::time::Duration) -> Result<(), Closed> {
+        let size = self.size(&batch);
+        let space = self.space.clone().acquire_many_owned(size);
+        match tokio::time::timeout(wait, space).await {
+            Ok(permit) => {
+                let space = Space {
+                    _permit: permit.map_err(|_| Closed)?,
+                };
+                self.tx.send((batch, space)).map_err(|_| Closed)
+            }
+            Err(_) => {
+                self.dropped.add(batch.packets().len());
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether `bytes` of packets would fit now.
+    pub fn has_room(&self, bytes: u32) -> bool {
+        self.space.available_permits() >= bytes.min(self.limit) as usize
+    }
+
+    /// How many packets this queue, and those that share its count, dropped so far.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.packets()
+    }
+
+    /// Sends a batch, or drops it if there is no space. The log and [`Self::dropped`] have a count of these.
     pub fn send_or_drop(&self, batch: T) -> Result<(), Closed> {
         if self.tx.is_closed() {
             return Err(Closed);
@@ -163,9 +210,15 @@ impl<T: Batch> Tx<T> {
 /// The end of a queue where batches come out.
 pub struct Rx<T> {
     rx: mpsc::UnboundedReceiver<(T, Space)>,
+    dropped: Arc<Dropped>,
 }
 
 impl<T> Rx<T> {
+    /// The queue's count of dropped packets, for those that the receiver took and then couldn't pass on.
+    pub fn dropped(&self) -> Arc<Dropped> {
+        self.dropped.clone()
+    }
+
     /// Receives the next batch, or `None` if all senders are gone.
     pub async fn recv(&mut self) -> Option<T> {
         self.recv_with_space().await.map(|(batch, _)| batch)
@@ -211,6 +264,45 @@ mod tests {
             tx.send_or_drop(batch(1, PACKET_OVERHEAD)).unwrap();
         }
         assert_eq!(count(&mut rx), 10_000 / PACKET_OVERHEAD);
+    }
+
+    /// Queues can share one count, and it says whether a batch fits.
+    #[tokio::test]
+    async fn queues_share_their_count() {
+        let dropped = Dropped::new("test");
+        let (one, _rx1) = counted_channel(dropped.clone(), 10_000);
+        let (other, _rx2) = counted_channel(dropped.clone(), 10_000);
+        assert!(one.has_room(10_000));
+        one.send_or_drop(batch(5, 1000)).unwrap();
+        assert!(one.has_room(5000) && !one.has_room(5001));
+        one.send_or_drop(batch(6, 1000)).unwrap();
+        other.send_or_drop(batch(10, 1000)).unwrap();
+        other.send_or_drop(batch(1, 1000)).unwrap();
+        assert_eq!(
+            (dropped.packets(), one.dropped(), other.dropped()),
+            (7, 7, 7)
+        );
+    }
+
+    /// A sender that waits within a limit gets its batch in once there is room, and else drops it.
+    #[tokio::test(start_paused = true)]
+    async fn who_waits_within_a_limit_drops_after_it() {
+        let (tx, mut rx) = channel("test", 10_000);
+        tx.send_or_drop(batch(10, 1000)).unwrap();
+        let start = tokio::time::Instant::now();
+        tx.send_within(batch(3, 1000), SOON).await.unwrap();
+        assert_eq!(
+            (start.elapsed(), tx.dropped(), count(&mut rx)),
+            (SOON, 3, 1)
+        );
+
+        let sender = tokio::spawn(async move {
+            tx.send_within(batch(3, 1000), SOON).await.unwrap();
+            tx
+        });
+        tokio::time::sleep(SOON / 2).await;
+        let tx = sender.await.unwrap();
+        assert_eq!((tx.dropped(), count(&mut rx)), (3, 1));
     }
 
     #[tokio::test]

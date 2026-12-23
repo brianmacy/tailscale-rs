@@ -6,6 +6,16 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_runtime`, `ts_dataplane`): a packet tunnel or netstack that sent faster than the UDP socket could had
+  most of its packets encrypted and then dropped, without a count; on macOS, a UDP flood between two nodes lost 76 %.
+  The dataplane now takes packets from overlays only while the direct UDP path has room, so the sender waits instead.
+  DERP is never waited for: what doesn't fit is dropped, as in Go, so a slow DERP server can't hold up other peers. A
+  path that has had no room for 50 ms is passed over. Sending one batch may take 1 s on the direct path and 5 s to a
+  DERP server, which then reconnects. A UDP flood is as fast as before; netstack TCP is 2–3 % slower
+  (docs/adr/0002-backpressure-and-drop-counts.md).
+- Added (`ts_runtime`): `dataplane::DroppedPackets`, through `Runtime`, counts the packets dropped since the node
+  started: those an underlay or overlay didn't take in time, disco and STUN packets, and packets for a peer without a
+  WireGuard session beyond the 32 that wait for its handshake (`ts_tunnel::Endpoint::dropped_without_session`).
 - Changed (`ts_runtime`, Linux): the direct UDP path receives up to 32 datagrams per system call (`recvmmsg`,
   through `quinn-udp`), and lets the system split same-sized packets that are sent together (GSO) and join them
   on arrival (GRO). Two nodes on one machine went from 4.6 to 5.2 Gbit/s (docs/adr/0001-batched-udp.md,
