@@ -1,8 +1,9 @@
 //! Logic for connecting to a derp server.
 
 use core::net::{IpAddr, SocketAddr};
-use std::io;
+use std::{io, time::Duration};
 
+use futures::{StreamExt, stream::FuturesUnordered};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
@@ -12,6 +13,10 @@ use ts_http_util::connect_tcp;
 use ts_tls_util::ServerName;
 
 use crate::{IpUsage, ServerConnInfo, TlsValidationConfig};
+
+/// How long a server has to answer before the next one of its region is tried as well. As long as Go gives each
+/// (`dialNodeTimeout`), but here the first one may still win.
+const SERVER_HEAD_START: Duration = Duration::from_millis(1500);
 
 /// Error that may occur while dialing a derp server.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -32,7 +37,7 @@ impl From<io::Error> for Error {
 }
 
 /// Dial a TLS connection to the first server that can successfully establish a TCP
-/// connection (they are tried serially in the order presented).
+/// connection (see [`dial_region_tcp`] for the order).
 ///
 /// A returned error is specifically an error constructing the TLS connection.
 ///
@@ -90,8 +95,10 @@ pub async fn dial_region_tls<'c>(
 
 /// Attempt to establish a TCP connection to one of the listed servers.
 ///
-/// The servers are attempted serially; both IPv4 and IPv6 connections are concurrently
-/// attempted for each server (if respectively enabled in the [`ServerConnInfo`]).
+/// The servers are attempted in order: the next one when the one before fails, or has not answered
+/// after 1.5 s. That one may still answer then, and the first connection is used. Both IPv4 and IPv6
+/// connections are concurrently attempted for each server (if respectively enabled in the
+/// [`ServerConnInfo`]). There is no time limit for all of them together: that is up to the caller.
 ///
 /// Returns `None` if no server could be dialed, whether due to encountered errors or
 /// because they were not configured to be reachable (both ipv4/ipv6 disabled or stun_only).
@@ -100,27 +107,25 @@ pub async fn dial_region_tls<'c>(
 pub async fn dial_region_tcp<'c>(
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Option<(TcpStream, &'c ServerConnInfo)> {
-    for server in servers {
-        if server.stun_only {
-            tracing::trace!(%server.hostname, "server is stun only, skip");
-            continue;
+    let mut servers = servers.into_iter().filter(|server| can_dial(server));
+    let mut dials = FuturesUnordered::new();
+    let mut more = true;
+
+    loop {
+        // Not taken before its turn: the caller may go on with those that are left.
+        if more {
+            match servers.next() {
+                Some(server) => dials.push(async move { (server, dial_server(server).await) }),
+                None => more = false,
+            }
         }
 
-        // TODO(npry): self-signed certs
-        if matches!(
-            server.tls_validation_config,
-            TlsValidationConfig::SelfSigned { .. }
-        ) {
-            tracing::warn!(
-                %server.hostname,
-                "self-signed derp server certs are currently unsupported, skipping server",
-            );
-            continue;
-        }
-
-        // InsecureForTests is allowed through -- TLS verification is skipped in dial_region_tls.
-
-        match dial_server(server).await {
+        let dialed = tokio::select! {
+            dialed = dials.next() => dialed,
+            () = tokio::time::sleep(SERVER_HEAD_START), if more => continue,
+        };
+        let (server, result) = dialed?;
+        match result {
             Ok(Some(conn)) => {
                 tracing::trace!(
                     remote_addr = %conn.peer_addr().unwrap_or((core::net::Ipv4Addr::UNSPECIFIED, 0).into()),
@@ -129,17 +134,35 @@ pub async fn dial_region_tcp<'c>(
                 );
                 return Some((conn, server));
             }
-            Ok(None) => {
-                continue;
-            }
+            Ok(None) => {}
             Err(e) => {
                 tracing::error!(error = %e, %server.hostname, "failed tcp dialing server");
-                continue;
             }
         }
     }
+}
 
-    None
+/// Whether we can connect to the server at all.
+fn can_dial(server: &ServerConnInfo) -> bool {
+    if server.stun_only {
+        tracing::trace!(%server.hostname, "server is stun only, skip");
+        return false;
+    }
+
+    // TODO(npry): self-signed certs
+    if matches!(
+        server.tls_validation_config,
+        TlsValidationConfig::SelfSigned { .. }
+    ) {
+        tracing::warn!(
+            %server.hostname,
+            "self-signed derp server certs are currently unsupported, skipping server",
+        );
+        return false;
+    }
+
+    // InsecureForTests is allowed through -- TLS verification is skipped in dial_region_tls.
+    true
 }
 
 /// Attempt a TCP connection to a single server.
@@ -219,7 +242,9 @@ async fn dial_by_ipusage(
 
 #[cfg(test)]
 mod tests {
-    use tokio::net::TcpListener;
+    use std::time::Instant;
+
+    use tokio::net::{TcpListener, TcpSocket};
 
     use super::*;
 
@@ -241,6 +266,22 @@ mod tests {
         }
     }
 
+    /// A server that answers no new connection, as a host that is gone, and what keeps it so.
+    async fn dead_server() -> (SocketAddr, (TcpListener, Vec<TcpStream>)) {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        // The system drops connections beyond those that wait to be accepted.
+        let listener = socket.listen(1).unwrap();
+        let mut waiting = Vec::new();
+        let within = Duration::from_millis(200);
+        while let Ok(conn) = tokio::time::timeout(within, TcpStream::connect(addr)).await {
+            waiting.push(conn.unwrap());
+            assert!(waiting.len() < 1000, "the listener takes them all");
+        }
+        (addr, (listener, waiting))
+    }
+
     /// Small packets leave at once, instead of when the one before is acknowledged.
     #[tokio::test]
     async fn the_connection_holds_no_small_packets_back() {
@@ -248,6 +289,58 @@ mod tests {
         let server = server_at(listener.local_addr().unwrap());
         let conn = dial_server(&server).await.unwrap().unwrap();
         assert!(conn.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_dead_server_does_not_hold_up_the_next_one() {
+        let (dead, _keep) = dead_server().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alive = listener.local_addr().unwrap();
+        let servers = [server_at(dead), server_at(dead), server_at(alive)];
+
+        let start = Instant::now();
+        let dial = tokio::time::timeout(Duration::from_secs(15), dial_region_tcp(&servers));
+        let (conn, server) = dial.await.expect("in time").expect("a connection");
+        assert_eq!(conn.peer_addr().unwrap(), alive);
+        assert_eq!(server, &servers[2]);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= 2 * SERVER_HEAD_START, "{elapsed:?}");
+        assert!(elapsed < 3 * SERVER_HEAD_START, "{elapsed:?}");
+    }
+
+    /// The next one is tried at once when a server refuses, and `None` says that none is left.
+    #[tokio::test]
+    async fn a_server_that_refuses_takes_no_time() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refuses = listener.local_addr().unwrap();
+        drop(listener);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alive = listener.local_addr().unwrap();
+
+        let start = Instant::now();
+        let servers = [server_at(refuses), server_at(alive), server_at(alive)];
+        let mut left = servers.iter();
+        let (_, server) = dial_region_tcp(&mut left).await.expect("a connection");
+        assert_eq!(server, &servers[1]);
+        assert_eq!(left.len(), 1, "the caller can go on with it");
+        assert!(dial_region_tcp(&servers[..1]).await.is_none());
+        assert!(start.elapsed() < SERVER_HEAD_START);
+    }
+
+    /// One that is slow, as over a satellite, is still used when no other answers.
+    #[tokio::test]
+    async fn a_slow_server_is_not_given_up() {
+        let (slow, (listener, _waiting)) = dead_server().await;
+        let accepting = tokio::spawn(async move {
+            tokio::time::sleep(2 * SERVER_HEAD_START).await;
+            loop {
+                listener.accept().await.unwrap();
+            }
+        });
+        let servers = [server_at(slow)];
+        let dial = tokio::time::timeout(Duration::from_secs(15), dial_region_tcp(&servers));
+        assert!(dial.await.expect("in time").is_some());
+        accepting.abort();
     }
 
     #[tokio::test]

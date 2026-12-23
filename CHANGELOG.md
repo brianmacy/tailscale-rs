@@ -6,6 +6,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_derp`): a DERP server that doesn't answer no longer keeps a node from the other servers of its region.
+  The next one is tried after 1.5 s, as in Go; before, the first took all 15 s that connecting may take, each time.
 - Fixed (`ts_derp`, `ts_control`): the connections to DERP servers and to control send small packets at once
   (`TCP_NODELAY`), as Go's do. Before, the system held a small relayed packet back until the server had acknowledged
   the one before, so they left in clumps, one per round trip.
