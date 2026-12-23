@@ -214,8 +214,6 @@ impl Batch {
     /// The most datagrams that one system call takes.
     #[cfg(all(test, target_os = "linux"))]
     pub const PER_CALL: usize = quinn_udp::BATCH_SIZE;
-    #[cfg(all(test, not(target_os = "linux")))]
-    pub const PER_CALL: usize = 1;
 
     /// A buffer for [`Self::try_recv`].
     pub fn buffer(&self) -> Vec<u8> {

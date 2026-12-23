@@ -697,32 +697,36 @@ fn udp_rx(sock: impl Borrow<UdpSocket>, batch: Arc<udp::Batch>) -> impl Stream<I
     let buf = batch.buffer();
 
     futures_util::stream::unfold(
-        (sock, batch, buf, false),
-        async |(sock, batch, mut buf, failed)| {
+        (sock, batch, buf, vec![], false),
+        async |(sock, batch, mut buf, mut left, failed)| {
             // It goes on after an error, as when the network was gone for a moment, but not at once.
             if failed {
                 tokio::time::sleep(RECEIVE_AGAIN).await;
             }
-            let received = receive_batch(sock.borrow(), &batch, &mut buf).await;
+            let received = receive_batch(sock.borrow(), &batch, &mut buf, &mut left).await;
             let failed = received.is_err();
-            Some((UdpRx(received), (sock, batch, buf, failed)))
+            Some((UdpRx(received), (sock, batch, buf, left, failed)))
         },
     )
 }
 
-/// Waits until there are packets, and takes as many as there are, within limits.
+/// Waits until there are packets, and takes as many as there are, within limits: [`MAX_BATCH`] datagrams
+/// and [`MAX_BATCH_BYTES`], or one datagram if it is larger. What one system call read past them is kept in
+/// `left`, for the next batch: with GRO, a call can return 32 times 64 KiB.
 async fn receive_batch(
     sock: &UdpSocket,
     batch: &udp::Batch,
     buf: &mut [u8],
+    left: &mut Vec<(SocketAddr, PacketMut)>,
 ) -> io::Result<ByPeerAddr> {
-    sock.readable().await?;
+    let mut received = core::mem::take(left);
+    if received.is_empty() {
+        sock.readable().await?;
+    }
 
-    // Batch receive: wait until any packets are available from the socket, then try
-    // to read as many as possible until we exhaust the underlying buffer and see a wouldblock. It needs
-    // a limit, as packets can come faster than they are read.
-    let mut received = vec![];
-    let mut bytes = 0;
+    // Batch receive: try to read as many as possible until we exhaust the underlying buffer and see a
+    // wouldblock. It needs a limit, as packets can come faster than they are read.
+    let mut bytes = received.iter().map(|(_, p)| p.len()).sum::<usize>();
     while received.len() < MAX_BATCH && bytes < MAX_BATCH_BYTES {
         match batch.try_recv(sock, buf, MAX_BATCH - received.len(), &mut received) {
             Ok(n) => bytes += n,
@@ -737,7 +741,18 @@ async fn receive_batch(
         }
     }
 
-    tracing::trace!(n_pkts = received.len(), "udp rx batch");
+    let (mut count, mut bytes) = (0, 0);
+    let within = received
+        .iter()
+        .take_while(|(_, p)| {
+            count += 1;
+            bytes += p.len();
+            count == 1 || (count <= MAX_BATCH && bytes <= MAX_BATCH_BYTES)
+        })
+        .count();
+    *left = received.split_off(within);
+
+    tracing::trace!(n_pkts = received.len(), left = left.len(), "udp rx batch");
 
     Ok(received.into_iter().into_group_map())
 }
@@ -1218,16 +1233,7 @@ mod tests {
     /// Otherwise it would never end while packets come faster than they are read.
     #[tokio::test]
     async fn a_batch_has_a_limit() {
-        for (size, packets, over) in [
-            (10, MAX_BATCH, 0),
-            // The last system call may take more than the limit.
-            (
-                9000,
-                MAX_BATCH_BYTES.div_ceil(9000),
-                udp::Batch::PER_CALL - 1,
-            ),
-        ] {
-            let packets = packets + over;
+        for (size, packets) in [(10, MAX_BATCH), (9000, MAX_BATCH_BYTES / 9000)] {
             let (sock, peer) = (Arc::new(local_peer().await), local_peer().await);
             let batch = Arc::new(udp::Batch::new(&sock));
             let mut received = udp_rx(sock.clone(), batch).boxed();
@@ -1243,6 +1249,41 @@ mod tests {
             let read = batch.values().map(Vec::len).sum::<usize>();
             assert!((1..=packets).contains(&read), "{read} packets");
         }
+    }
+
+    /// With GRO, one system call can read 32 times 64 KiB. A batch still keeps to the limits, and what was
+    /// read past them comes in the next one, in order.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn joined_datagrams_keep_to_the_limit() {
+        let (sock, peer) = (Arc::new(local_peer().await), local_peer().await);
+        let batch = Arc::new(udp::Batch::new(&sock));
+        let mut received = udp_rx(sock.clone(), batch).boxed();
+        let packets = (0..200u16)
+            .map(|i| {
+                let mut p = vec![0; 1200];
+                p[..2].copy_from_slice(&i.to_be_bytes());
+                p
+            })
+            .collect::<Vec<_>>();
+        udp::Batch::new(&peer)
+            .send(&peer, &packets, sock.local_addr().unwrap())
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut all = vec![];
+        while all.len() < packets.len() {
+            let batch = received.next().await.unwrap().0.unwrap();
+            let read = batch.values().map(Vec::len).sum::<usize>();
+            let bytes = batch.values().flatten().map(|p| p.len()).sum::<usize>();
+            assert!(
+                read <= MAX_BATCH && bytes <= MAX_BATCH_BYTES,
+                "{read} packets, {bytes} bytes"
+            );
+            all.extend(numbers(&batch));
+        }
+        assert_eq!(all, (0..200).collect::<Vec<_>>());
     }
 
     /// Sends `n` datagrams to `sock`, each with its number, and waits for the system to have them.
@@ -1276,7 +1317,9 @@ mod tests {
             let batch = batch(&sock);
             numbered(&sock, 64).await;
             let mut buf = batch.buffer();
-            let received = receive_batch(&sock, &batch, &mut buf).await.unwrap();
+            let received = receive_batch(&sock, &batch, &mut buf, &mut vec![])
+                .await
+                .unwrap();
             assert_eq!(numbers(&received), (0..64).collect::<Vec<_>>());
         }
     }
