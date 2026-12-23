@@ -38,14 +38,41 @@ fn new_socket(ipv6: bool) -> io::Result<Socket> {
     }
     // As Go does, a smaller buffer is only slower: say so and go on.
     for (direction, set) in [
-        ("receive", sock.set_recv_buffer_size(BUFFER_SIZE)),
-        ("send", sock.set_send_buffer_size(BUFFER_SIZE)),
+        ("receive", set_buffer_size(&sock, Direction::Receive)),
+        ("send", set_buffer_size(&sock, Direction::Send)),
     ] {
         if let Err(error) = set {
             tracing::warn!(direction, size = BUFFER_SIZE, %error, "the UDP buffer keeps the system's size, which is slower");
         }
     }
     Ok(sock)
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Receive,
+    Send,
+}
+
+/// Asks for a buffer of [`BUFFER_SIZE`]. Linux gives no more than `net.core.rmem_max` and `wmem_max`, by
+/// default 208 KiB, to a process without `CAP_NET_ADMIN`; with it, as for an exit node that runs as root,
+/// it is forced past them, as Go does.
+fn set_buffer_size(sock: &Socket, direction: Direction) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let name = match direction {
+            Direction::Receive => libc::SO_RCVBUFFORCE,
+            Direction::Send => libc::SO_SNDBUFFORCE,
+        };
+        let size = libc::c_int::try_from(BUFFER_SIZE).expect("it fits");
+        if linux::set(std::os::fd::AsFd::as_fd(sock), libc::SOL_SOCKET, name, size).is_ok() {
+            return Ok(());
+        }
+    }
+    match direction {
+        Direction::Receive => sock.set_recv_buffer_size(BUFFER_SIZE),
+        Direction::Send => sock.set_send_buffer_size(BUFFER_SIZE),
+    }
 }
 
 /// How long a port may stay taken after we have closed it.
@@ -578,6 +605,27 @@ mod tests {
             );
             assert!(sock.recv_buffer_size().unwrap() >= largest.0, "{ip}");
             assert!(sock.send_buffer_size().unwrap() >= largest.1, "{ip}");
+        }
+    }
+
+    /// A process that may, as one with `CAP_NET_ADMIN`, gets the whole buffer on Linux, past
+    /// `net.core.rmem_max` and `wmem_max`. Without it, the test above is what holds.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_buffers_are_forced_where_allowed() {
+        use std::os::fd::AsFd;
+
+        let probe = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        let allowed =
+            linux::set(probe.as_fd(), libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, 4096).is_ok();
+        let sock = bind(IpAddr::from([127, 0, 0, 1]), 0).unwrap();
+        let sock = socket2::SockRef::from(&sock);
+        if allowed {
+            // Linux reports twice the size, for its own bookkeeping.
+            assert!(sock.recv_buffer_size().unwrap() >= BUFFER_SIZE);
+            assert!(sock.send_buffer_size().unwrap() >= BUFFER_SIZE);
+        } else {
+            eprintln!("no CAP_NET_ADMIN here: only the size that the system allows");
         }
     }
 }

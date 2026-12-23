@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_runtime`, Linux): the direct path's sockets get 7 MB buffers past `net.core.rmem_max` and `wmem_max`
+  where the process may (`CAP_NET_ADMIN`, as an exit node running as root), as Go does. Fewer datagrams are lost when
+  a burst arrives while the node is busy.
 - Fixed (`ts_runtime`, `ts_dataplane`): a packet tunnel or netstack that sent faster than the UDP socket could had
   most of its packets encrypted and then dropped, without a count; on macOS, a UDP flood between two nodes lost 76 %.
   The dataplane now takes packets from overlays only while the direct UDP path has room, so the sender waits instead.
