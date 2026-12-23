@@ -23,6 +23,16 @@ use crate::netcore::{
 /// connection that was idle before it is closed would be aborted at once.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Until when a connection has to be established.
+#[derive(Debug)]
+pub(crate) enum Deadline {
+    /// This long after the netstack is next polled: only then it is told the time.
+    In(Duration),
+    At(Instant),
+    /// It wasn't in time.
+    Passed,
+}
+
 /// A TCP socket that no one holds anymore, kept until it has closed.
 pub(crate) struct ClosingSocket {
     handle: SocketHandle,
@@ -76,6 +86,9 @@ impl Netstack {
                 }
 
                 let handle = self.socket_set.add(sock);
+                if let Some(timeout) = self.config.tcp.connect_timeout {
+                    self.connecting.insert(handle, Deadline::In(timeout.into()));
+                }
 
                 Response::WouldBlock {
                     handle: Some(handle),
@@ -97,6 +110,9 @@ impl Netstack {
                         command: TcpStreamCommand::Send { buf }.into(),
                     },
                     Ok(n) => TcpStreamResponse::Sent { n }.into(),
+                    Err(tcp::SendError::InvalidState) if sock.state() == tcp::State::Closed => {
+                        Response::Error(Error::ConnectionReset)
+                    }
                     Err(tcp::SendError::InvalidState) => {
                         tracing::error!(state = %sock.state(), "invalid socket state for send");
                         Response::Error(Error::invalid_socket_state())
@@ -123,6 +139,9 @@ impl Netstack {
                     },
                     Ok(buf) => TcpStreamResponse::Recv { buf }.into(),
                     Err(tcp::RecvError::Finished) => TcpStreamResponse::Finished.into(),
+                    Err(tcp::RecvError::InvalidState) if sock.state() == tcp::State::Closed => {
+                        Response::Error(Error::ConnectionReset)
+                    }
                     Err(tcp::RecvError::InvalidState) => {
                         tracing::error!(state = %sock.state(), "invalid socket state for recv");
                         Response::Error(Error::invalid_socket_state())
@@ -203,8 +222,38 @@ impl Netstack {
             .min()
     }
 
+    /// Resets the connections that are not established in time, so that their callers get an error.
+    pub(crate) fn end_late_connects(&mut self, now: Instant) {
+        for (handle, deadline) in &mut self.connecting {
+            match *deadline {
+                Deadline::In(timeout) => *deadline = Deadline::At(now + timeout),
+                Deadline::At(at) if now >= at => {
+                    let sock = self.socket_set.get_mut::<tcp::Socket>(*handle);
+                    if matches!(sock.state(), tcp::State::SynSent | tcp::State::SynReceived) {
+                        tracing::debug!(remote = ?sock.remote_endpoint(), "no answer, giving up");
+                        sock.abort();
+                        *deadline = Deadline::Passed;
+                    }
+                }
+                Deadline::At(_) | Deadline::Passed => {}
+            }
+        }
+    }
+
+    /// When the next connection that isn't established by then is given up.
+    pub(crate) fn next_connect_timeout(&self) -> Option<Instant> {
+        let deadlines = self.connecting.values();
+        deadlines
+            .filter_map(|deadline| match *deadline {
+                Deadline::At(at) => Some(at),
+                Deadline::In(_) | Deadline::Passed => None,
+            })
+            .min()
+    }
+
     /// Reset a connection that no one holds.
     pub(crate) fn abort_tcp(&mut self, handle: SocketHandle) {
+        self.connecting.remove(&handle);
         self.socket_set.get_mut::<tcp::Socket>(handle).abort();
         self.pending_tcp_closes.push(handle.into());
     }
@@ -217,6 +266,8 @@ impl Netstack {
             // data to read from the connection, so return Connected.
             tcp::State::Established | tcp::State::CloseWait => {
                 tracing::trace!("connection succeeded");
+                self.connecting.remove(&handle);
+                super::watch_peer(sock, &self.config.tcp);
                 TcpStreamResponse::Connected { handle }.into()
             }
 
@@ -226,9 +277,13 @@ impl Netstack {
             },
 
             _ => {
-                tracing::warn!("connecting socket was reset or closed");
+                let error = match self.connecting.remove(&handle) {
+                    Some(Deadline::Passed) => Error::TimedOut,
+                    _ => Error::ConnectionReset,
+                };
+                tracing::warn!(%error, "connecting socket was closed");
                 self.pending_tcp_closes.push(handle.into());
-                Response::Error(Error::ConnectionReset)
+                Response::Error(error)
             }
         }
     }

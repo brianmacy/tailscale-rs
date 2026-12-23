@@ -6,6 +6,12 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`tailscale`, `ts_netstack_smoltcp`): connecting to a TCP address that doesn't answer fails with
+  `Error::Timeout` after 30 s instead of never. An idle connection whose peer has gone without a word ends too, 15
+  minutes after its last packet: until then the peer is asked every 2 minutes whether it is there. Before, the
+  connection and whoever read from it stayed for good. `Config::tcp` has the settings.
+- Changed (`ts_netstack_smoltcp`): reading from or writing to a connection that was reset returns `ConnectionReset`
+  instead of an internal error.
 - Changed (`ts_netstack_smoltcp`): the netstack's TCP sends small packets at once, as Go's does, so keystrokes in an
   SSH session no longer wait for a round trip. `Config::tcp` (`netstack::TcpOptions`) can switch Nagle's algorithm
   back on.

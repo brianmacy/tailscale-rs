@@ -32,6 +32,12 @@ pub enum Error {
     /// These errors can often be handled by retrying.
     #[error("connection reset")]
     ConnectionReset,
+
+    /// Nobody answered when connecting ([`TcpOptions::connect_timeout`](super::super::TcpOptions::connect_timeout)).
+    ///
+    /// These errors can often be handled by retrying.
+    #[error("connecting timed out")]
+    TimedOut,
 }
 
 impl Error {
@@ -239,6 +245,7 @@ impl From<Error> for std::io::Error {
         match value {
             Error::BadRequest(_) => std::io::ErrorKind::InvalidInput.into(),
             Error::ConnectionReset => std::io::ErrorKind::ConnectionReset.into(),
+            Error::TimedOut => std::io::ErrorKind::TimedOut.into(),
             other => std::io::Error::other(other),
         }
     }

@@ -78,6 +78,9 @@ pub struct Netstack {
     /// A socket that makes no progress for a while is aborted (see [`socket_impl::tcp::ClosingSocket`]).
     pending_tcp_closes: Vec<socket_impl::tcp::ClosingSocket>,
 
+    /// Sockets that are connecting for a caller, and until when they may.
+    connecting: BTreeMap<smoltcp::iface::SocketHandle, socket_impl::tcp::Deadline>,
+
     /// If `true`, we've logged a warning that the length of `pending_tcp_closes` exceeds
     /// [`WARN_PENDING_CLOSES`]. This flag prevents us from spamming the logs on every netstack poll
     /// that we exceed the threshold.
@@ -134,6 +137,7 @@ impl Netstack {
             config: ns_config,
             blocked_commands: Default::default(),
             pending_tcp_closes: Default::default(),
+            connecting: Default::default(),
             excessive_pending_warned: false,
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
@@ -144,7 +148,8 @@ impl Netstack {
     pub fn poll_at(&mut self, now: smoltcp::time::Instant) -> Option<smoltcp::time::Instant> {
         let sockets = self.iface.poll_at(now, &self.socket_set);
 
-        sockets.into_iter().chain(self.next_tcp_abort()).min()
+        let own = [self.next_tcp_abort(), self.next_connect_timeout()];
+        sockets.into_iter().chain(own.into_iter().flatten()).min()
     }
 
     /// Report the amount of time until the netstack should next be polled.
@@ -311,6 +316,7 @@ impl Netstack {
 
         let mut changed = false;
 
+        self.end_late_connects(now);
         self.drain_tcp_closes(now);
         self.pump_waiters();
 
@@ -608,6 +614,7 @@ where
 
         let now = *now;
 
+        stack.end_late_connects(now);
         stack.drain_tcp_closes(now);
         stack.pump_waiters();
 

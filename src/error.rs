@@ -154,6 +154,7 @@ impl From<NetstackError> for Error {
         match value {
             NetstackError::Internal(k) => Error::Internal(k.into()),
             NetstackError::ConnectionReset => Error::ConnectionReset,
+            NetstackError::TimedOut => Error::Timeout,
             NetstackError::BadRequest(_) => Error::Internal(InternalErrorKind::BadRequest),
         }
     }

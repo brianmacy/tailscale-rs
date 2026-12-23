@@ -12,7 +12,7 @@ use smoltcp::{
 
 use super::ClosingSocket;
 use crate::netcore::{
-    Netstack,
+    Netstack, TcpOptions,
     command::{
         Error, Response,
         tcp::listen::{Command as TcpListenCommand, Response as TcpListenResponse},
@@ -72,7 +72,12 @@ pub struct TcpListenerState {
 impl TcpListenerState {
     /// Moves the half-open connections that are established by now to those that can be accepted,
     /// and takes out all that ended while they waited, which would count toward [`MAX_WAITING`].
-    fn sort_waiting(&mut self, sockets: &mut SocketSet<'_>, closes: &mut Vec<ClosingSocket>) {
+    fn sort_waiting(
+        &mut self,
+        sockets: &mut SocketSet<'_>,
+        closes: &mut Vec<ClosingSocket>,
+        options: &TcpOptions,
+    ) {
         // Iterate the half-open queue, re-queueing any socket handles that are still in
         // SYN-RECEIVED. Move any sockets in ESTABLISHED or CLOSE-WAIT to the accept queue,
         // and close all others: those that moved back to LISTEN, and those whose handshake
@@ -106,7 +111,7 @@ impl TcpListenerState {
                     // CLOSE-WAIT and ESTABLISHED identically. For more information, see
                     // https://www.rfc-editor.org/info/rfc9293/#section-3.6.1.
                     tracing::trace!("half-open socket ready, moving to accept queue");
-                    sock.set_timeout(None);
+                    super::watch_peer(sock, options);
                     self.accept_queue.push_back(*half_open);
                     false
                 }
@@ -225,7 +230,11 @@ impl Netstack {
                     return Error::missing_listener().into();
                 };
 
-                listener.sort_waiting(&mut self.socket_set, &mut self.pending_tcp_closes);
+                listener.sort_waiting(
+                    &mut self.socket_set,
+                    &mut self.pending_tcp_closes,
+                    &self.config.tcp,
+                );
 
                 // De-queue a single socket in the ESTABLISHED/CLOSE_WAIT state from the accept
                 // queue and return it to become a TcpStream.
@@ -331,6 +340,7 @@ impl Netstack {
 
                 tcp::State::Established | tcp::State::CloseWait => {
                     tracing::trace!("connection established");
+                    super::watch_peer(sock, &self.config.tcp);
                     listener
                         .accept_queue
                         .push_back(listener.current_socket_handle);
@@ -350,7 +360,11 @@ impl Netstack {
                 }
             }
 
-            listener.sort_waiting(&mut self.socket_set, &mut self.pending_tcp_closes);
+            listener.sort_waiting(
+                &mut self.socket_set,
+                &mut self.pending_tcp_closes,
+                &self.config.tcp,
+            );
             if let Some(excess) = listener.take_excess(&self.socket_set) {
                 tracing::debug!(listening_on = %listener.local_endpoint, "too many connections wait, resetting one");
                 self.socket_set.get_mut::<tcp::Socket>(excess).abort();

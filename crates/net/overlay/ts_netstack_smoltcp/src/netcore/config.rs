@@ -1,10 +1,39 @@
+use core::time::Duration;
+
 /// How TCP connections behave.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TcpOptions {
     /// Whether a small packet waits until the one before is acknowledged, so that more data can join it (Nagle's
     /// algorithm). That saves packets when an application writes little at a time, but keystrokes in an SSH
     /// session then take an extra round trip. Off by default, as in Go's netstack.
     pub nagle: bool,
+
+    /// How long connecting may take before it fails with [`Error::TimedOut`](super::Error::TimedOut). `None` leaves
+    /// that to the caller.
+    pub connect_timeout: Option<Duration>,
+
+    /// After how long without a packet from the peer it is asked whether it still has the connection, and how often
+    /// from then on. `None` means never: a connection on which nothing is sent then stays for good when the peer
+    /// goes away without a word.
+    pub keep_alive: Option<Duration>,
+
+    /// After how long without a packet from a peer that should have answered the connection is reset, whether data or
+    /// a [`keep_alive`](Self::keep_alive) got no answer. It has no effect while `keep_alive` is `None`.
+    pub silence_timeout: Duration,
+}
+
+impl Default for TcpOptions {
+    /// Connecting takes up to 30 s, which leaves time to find a path to the peer. An idle peer is asked every 2
+    /// minutes, and given up after 15 minutes of silence. That is about as long as Linux sends data again, so
+    /// connections outlive the same outages. Go's netstack only asks after 2 hours.
+    fn default() -> Self {
+        Self {
+            nagle: false,
+            connect_timeout: Some(Duration::from_secs(30)),
+            keep_alive: Some(Duration::from_secs(2 * 60)),
+            silence_timeout: Duration::from_secs(15 * 60),
+        }
+    }
 }
 
 /// Netstack configuration.

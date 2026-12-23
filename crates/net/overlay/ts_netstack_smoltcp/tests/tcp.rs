@@ -179,6 +179,78 @@ fn small_packets_do_not_wait() {
     }
 }
 
+/// Connecting to an address that never answers ends by itself, without its caller.
+#[test]
+fn a_connect_without_an_answer_times_out() {
+    let client_ep: SocketAddr = "100.64.0.2:32768".parse().unwrap();
+    let server_ep: SocketAddr = "100.64.0.1:80".parse().unwrap();
+    let (pipe, far) = Pipe::unbounded();
+    let mut client = Polled::new(client_ep, pipe);
+    // The netstack had nothing to do for long before.
+    client.poll(1000);
+
+    let channel = client.stack.command_channel();
+    let mut connect = Box::pin(channel.tcp_connect(client_ep, server_ep));
+    assert!((&mut connect).now_or_never().is_none());
+    assert!(client.sent(&far, 2000, 29) > 1, "it asks, and asks again");
+    assert!((&mut connect).now_or_never().is_none());
+    client.sent(&far, 2029, 2);
+    let result = connect.now_or_never().expect("it still waits");
+    assert_eq!(result.err(), Some(Error::TimedOut));
+    assert_eq!(client.sent(&far, 2031, 600), 0);
+    assert_eq!(client.stack.poll_delay(Instant::from_secs(2631)), None);
+}
+
+/// An idle connection lasts while the peer is there, and ends after it is gone without a word, on both sides.
+#[test]
+fn an_idle_connection_ends_with_its_peer() {
+    const HOUR: i64 = 3600;
+    let (mut client, mut server, stream, listener) = connected();
+    let mut accept = Box::pin(listener.accept());
+    assert!((&mut accept).now_or_never().is_none());
+    server.poll(0);
+    let accepted = accept.now_or_never().expect("it waits").unwrap();
+
+    let mut read = Box::pin(stream.recv_bytes());
+    let mut read_accepted = Box::pin(accepted.recv_bytes());
+    assert!((&mut read).now_or_never().is_none());
+    assert!((&mut read_accepted).now_or_never().is_none());
+    for second in 1..2 * HOUR {
+        client.poll(second);
+        server.poll(second);
+    }
+    assert!((&mut read).now_or_never().is_none(), "the peer is there");
+    assert!((&mut read_accepted).now_or_never().is_none());
+
+    // From now on, neither gets what the other sends.
+    for (end, read) in [(&mut client, read), (&mut server, read_accepted)] {
+        let mut read = read;
+        let quiet = |end: &mut Polled, from, seconds| {
+            for second in from..from + seconds {
+                end.dev.pipe.rx.try_iter().count();
+                end.poll(second);
+            }
+        };
+        quiet(end, 2 * HOUR, 10 * 60);
+        assert!((&mut read).now_or_never().is_none(), "it may come back");
+        quiet(end, 2 * HOUR + 10 * 60, 10 * 60);
+        let result = read.now_or_never().expect("it still waits");
+        assert_eq!(result.err(), Some(Error::ConnectionReset));
+    }
+}
+
+/// Data that isn't acknowledged ends the connection after as long.
+#[test]
+fn a_peer_that_acknowledges_nothing_is_given_up() {
+    let (mut client, server, stream, _listener) = connected();
+    let mut send = Box::pin(stream.send(b"anyone?"));
+    assert!((&mut send).now_or_never().is_none());
+    let far = &server.dev.pipe;
+    assert!(client.sent(far, 3600, 10 * 60) > 3, "it sends it again");
+    client.sent(far, 3600 + 10 * 60, 10 * 60);
+    assert_eq!(client.sent(far, 3600 + 20 * 60, 3600), 0);
+}
+
 /// A caller that gives up on connecting, as a timeout does, ends the connection: it does not go on
 /// asking an address that never answers, nor keep its buffers.
 #[test]
