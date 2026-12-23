@@ -25,6 +25,8 @@ Put changes for the upcoming release here!
 - Fixed (`ts_netstack_smoltcp`): connections to a listener that were given up or ended before they were accepted no
   longer count toward its 128 waiting ones while the application accepts none. 128 abandoned ones had each new
   connection reset (brianmacy/tailscale-rs#14).
+- Security (`ts_runtime`): packets of a peer repeated from other addresses no longer push out the addresses where the
+  peer has answered (brianmacy/tailscale-rs#7).
 - Changed (`ts_runtime`, Linux): the direct UDP path receives up to 32 datagrams per system call (`recvmmsg`,
   through `quinn-udp`), and lets the system split same-sized packets that are sent together (GSO) and join them
   on arrival (GRO). Two nodes on one machine went from 4.6 to 5.2 Gbit/s (docs/adr/0001-batched-udp.md,

@@ -289,6 +289,14 @@ const SEEN_ENDPOINTS_TIMEOUT: Duration = Duration::from_millis(30_000);
 /// How many endpoints are remembered as those a peer was seen at.
 const MAX_SEEN_ENDPOINTS: usize = 16;
 
+/// When disco traffic last came from an endpoint.
+#[derive(Clone, Copy)]
+struct Seen {
+    at: Instant,
+    /// Whether the peer has answered a ping there, which who only repeats its packets can't.
+    answered: bool,
+}
+
 /// The path that we have published for a peer.
 struct Best {
     transport: UnderlayTransportId,
@@ -388,7 +396,7 @@ struct PeerPd {
     ///
     /// We always try to reach out back to the peer over these endpoints, even if they're not
     /// sent by control or in a `CallMeMaybe`.
-    seen_peer_endpoints: HashMap<DynEndpoint, Instant>,
+    seen_peer_endpoints: HashMap<DynEndpoint, Seen>,
 
     env: Env,
 }
@@ -593,30 +601,30 @@ impl PeerPd {
         tx_id
     }
 
-    /// Remembers where a disco message of the peer came from.
+    /// Remembers where a disco message of the peer came from, and whether it `answered` a ping of ours there.
     ///
-    /// Whoever has seen one can send it again from anywhere, so this is no proof that the peer is there. The limit
-    /// is for how many others such a one can have us ping.
-    fn note_seen(&mut self, ep: DynEndpoint) {
-        if self.seen_peer_endpoints.len() >= MAX_SEEN_ENDPOINTS
-            && !self.seen_peer_endpoints.contains_key(&ep)
-        {
+    /// Whoever has seen a message can send it again from anywhere, so without an answer this is no proof that the
+    /// peer is there. The limit is for how many others such a one can have us ping, and those without an answer go
+    /// first, so that the peer's real ones stay.
+    fn note_seen(&mut self, ep: DynEndpoint, answered: bool) {
+        let before = self.seen_peer_endpoints.get(&ep);
+        let answered = answered || before.is_some_and(|before| before.answered);
+        if before.is_none() && self.seen_peer_endpoints.len() >= MAX_SEEN_ENDPOINTS {
             let seen = self.seen_peer_endpoints.iter();
-            if let Some(oldest) = seen.min_by_key(|(_, at)| **at).map(|(ep, _)| ep.clone()) {
-                self.seen_peer_endpoints.remove(&oldest);
+            let first = seen.min_by_key(|(_, seen)| (seen.answered, seen.at));
+            if let Some(first) = first.map(|(ep, _)| ep.clone()) {
+                self.seen_peer_endpoints.remove(&first);
             }
         }
-        self.seen_peer_endpoints.insert(ep, Instant::now());
+        let at = Instant::now();
+        self.seen_peer_endpoints.insert(ep, Seen { at, answered });
     }
 
     fn gc_seen_endpoints(&mut self) {
         let now = Instant::now();
 
-        self.seen_peer_endpoints.retain(|_k, &mut v| {
-            let age = now - v;
-
-            age <= SEEN_ENDPOINTS_TIMEOUT
-        });
+        self.seen_peer_endpoints
+            .retain(|_, seen| now - seen.at <= SEEN_ENDPOINTS_TIMEOUT);
     }
 }
 
@@ -833,9 +841,17 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             return;
         }
 
-        self.note_seen(msg.sender);
+        let pong = pkt.as_msg::<Pong>();
+        // Only the peer knows the IDs of our pings, and only by getting them.
+        let answered = pong.is_some_and(|pong| {
+            let best = self.best.as_ref().map(|best| &best.ep);
+            let heartbeat = self.heartbeats.contains_key(&pong.tx_id);
+            let probe = self.tx_lookup.get(&pong.tx_id).map(|(ep, _)| ep);
+            probe.or(best.filter(|_| heartbeat)) == Some(&msg.sender)
+        });
+        self.note_seen(msg.sender, answered);
 
-        let Some(pong) = pkt.as_msg::<Pong>() else {
+        let Some(pong) = pong else {
             return;
         };
 
@@ -1069,6 +1085,40 @@ mod tests {
         let mut setup = start_at(address, true).await;
         let took = call_me_maybe(&mut setup, udp("203.0.113.1:1"), address).await;
         assert_eq!(took, PROBE_PERIOD * 4, "the address was used");
+    }
+
+    /// Whoever repeats a packet of the peer from other addresses doesn't make us forget the one where it answered
+    /// (brianmacy/tailscale-rs#7).
+    #[tokio::test(start_paused = true)]
+    async fn repeated_packets_do_not_push_out_a_peers_address() {
+        // Only the peer's packets show this address.
+        let address = "198.51.100.1:1";
+        let mut setup = start_at(address, true).await;
+        // The search must have begun.
+        tokio::time::sleep(PROBE_PERIOD / 2).await;
+        let us = setup.env.keys.disco_keys.public;
+        let keys = setup.keys.borrow().clone();
+        let ping = Disco::mk_pkt::<Ping>(Ping::size_with_padding(0), &keys, &us, |_| {});
+        send_us(&setup.env, udp(address), ping.clone()).await;
+        let found = setup.path.wait_for(|path| *path == Some(udp(address)));
+        let found = tokio::time::timeout(PROBE_PERIOD * 2, found).await;
+        assert!(found.expect("still no path").is_ok());
+
+        setup.reachable.send_replace(false);
+        // All of these are newer than its last answer.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for port in 1..=100 {
+            let elsewhere = udp(&format!("203.0.113.1:{port}"));
+            send_us(&setup.env, elsewhere, ping.clone()).await;
+        }
+        let lost = tokio::time::timeout(TRUST_DURATION * 2, setup.path.wait_for(Option::is_none));
+        assert!(lost.await.expect("still a path").is_ok());
+
+        // Nothing comes from the peer by itself, but our next pings reach it again.
+        setup.reachable.send_replace(true);
+        let found = setup.path.wait_for(|path| *path == Some(udp(address)));
+        let found = tokio::time::timeout(PROBE_PERIOD * 2, found).await;
+        assert!(found.expect("the address is forgotten").is_ok());
     }
 
     /// When the peer gets our addresses, our router has to know its ones already.
