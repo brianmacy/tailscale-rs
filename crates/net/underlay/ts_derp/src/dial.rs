@@ -8,6 +8,7 @@ use tokio::{
     net::TcpStream,
     task::JoinSet,
 };
+use ts_http_util::connect_tcp;
 use ts_tls_util::ServerName;
 
 use crate::{IpUsage, ServerConnInfo, TlsValidationConfig};
@@ -210,15 +211,44 @@ async fn dial_by_ipusage(
         IpUsage::FixedAddr(ip) => {
             let ip = ip.into();
 
-            TcpStream::connect((ip, port)).await.map(Some)
+            connect_tcp((ip, port)).await.map(Some)
         }
-        IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
+        IpUsage::UseDns => connect_tcp((hostname, port)).await.map(Some),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use tokio::net::TcpListener;
+
     use super::*;
+
+    fn server_at(addr: SocketAddr) -> ServerConnInfo {
+        let IpAddr::V4(ip) = addr.ip() else {
+            panic!("not IPv4");
+        };
+        ServerConnInfo {
+            hostname: "derp.example.com".to_owned(),
+            ipv4: IpUsage::FixedAddr(ip),
+            ipv6: IpUsage::Disable,
+            tls_validation_config: TlsValidationConfig::CommonName {
+                common_name: "derp.example.com".to_owned(),
+            },
+            https_port: addr.port(),
+            stun_port: None,
+            stun_only: false,
+            supports_port_80: false,
+        }
+    }
+
+    /// Small packets leave at once, instead of when the one before is acknowledged.
+    #[tokio::test]
+    async fn the_connection_holds_no_small_packets_back() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = server_at(listener.local_addr().unwrap());
+        let conn = dial_server(&server).await.unwrap().unwrap();
+        assert!(conn.nodelay().unwrap());
+    }
 
     #[tokio::test]
     async fn a_cancelled_dial_is_no_result() {

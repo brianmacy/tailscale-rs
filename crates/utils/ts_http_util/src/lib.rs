@@ -7,7 +7,7 @@ pub use http::{
 };
 use http_body_util::{Empty, Full};
 use hyper::body::Incoming;
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, ToSocketAddrs};
 
 mod client;
 mod error;
@@ -134,8 +134,17 @@ pub fn host_header(u: &url::Url) -> Option<(HeaderName, HeaderValue)> {
     Some((HOST, HeaderValue::from_str(u.host_str()?).ok()?))
 }
 
+/// Opens a TCP connection that sends small packets at once (`TCP_NODELAY`), as Go's do.
+///
+/// Otherwise, the system holds each back until the one before is acknowledged, which takes a round trip.
+pub async fn connect_tcp(addr: impl ToSocketAddrs) -> std::io::Result<TcpStream> {
+    let conn = TcpStream::connect(addr).await?;
+    conn.set_nodelay(true)?;
+    Ok(conn)
+}
+
 async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
-    let conn = TcpStream::connect((
+    let conn = connect_tcp((
         url.host_str().ok_or(Error::InvalidInput)?,
         url.port_or_known_default()
             .ok_or(Error::InvalidInput)

@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_derp`, `ts_control`): the connections to DERP servers and to control send small packets at once
+  (`TCP_NODELAY`), as Go's do. Before, the system held a small relayed packet back until the server had acknowledged
+  the one before, so they left in clumps, one per round trip.
 - Added (`ts_runtime`, macOS): the `apple-private-batching` feature sends up to 32 UDP datagrams per system call with
   `sendmsg_x`, which is not public API, so not for the App Store. A UDP flood between two nodes went from 1.66 to
   1.94 Gbit/s (docs/adr/0003-macos-batched-sends.md). Off by default; it does nothing on other systems.

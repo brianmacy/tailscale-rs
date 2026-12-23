@@ -83,7 +83,7 @@ impl TcpDialer for ControlTcpDialer<'_> {
     async fn dial(self, host: &str, port: u16) -> tokio::io::Result<TcpStream> {
         match self {
             ControlTcpDialer::UseDns => {
-                TcpStream::connect(format!("{host}:{port}"))
+                ts_http_util::connect_tcp(format!("{host}:{port}"))
                     .timeout(SETUP_TIMEOUT)
                     .await?
             }
@@ -96,7 +96,7 @@ impl TcpDialer for ControlTcpDialer<'_> {
 
                 match candidate.mode {
                     DialMode::Ip(ip) => {
-                        TcpStream::connect((ip, port))
+                        ts_http_util::connect_tcp((ip, port))
                             .timeout(candidate.timeout)
                             .await?
                     }
@@ -310,6 +310,26 @@ mod tests {
         dialer.update_dial_plan(&DialPlan::Plan(vec![candidate(5.0, 1.8e19)]));
         let next = format!("{:?}", dialer.next_dialer());
         assert_eq!(next, "TcpDialer::Dns", "its time never comes");
+    }
+
+    /// Small requests leave at once, instead of when the one before is acknowledged.
+    #[tokio::test]
+    async fn the_connection_holds_no_small_requests_back() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let candidate = DialCandidate {
+            mode: DialMode::Ip(addr.ip()),
+            timeout: SETUP_TIMEOUT,
+            start_delay_sec: Default::default(),
+            priority: 0,
+        };
+        for plan in [DialPlan::UseDns, DialPlan::Plan(vec![candidate])] {
+            let mut dialer = ControlDialer::default();
+            dialer.update_dial_plan(&plan);
+            let next = dialer.next_dialer();
+            let conn = next.dial("127.0.0.1", addr.port()).await.unwrap();
+            assert!(conn.nodelay().unwrap(), "{plan:?}");
+        }
     }
 
     #[tokio::test(start_paused = true)]
