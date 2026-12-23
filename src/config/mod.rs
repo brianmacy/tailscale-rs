@@ -108,7 +108,8 @@ impl Config {
     /// external modification isn't supported, and we may unilaterally overwrite any
     /// permissions on the specified file, failing if we can't do so. This generally means
     /// unique access to the user `tailscale-rs` is running as, with no group or other ACL
-    /// permissions (`0600` on unix).
+    /// permissions (`0600` on unix). A file of root's is loaded as it is, so that an administrator can
+    /// provide it to a service that runs as another user.
     ///
     /// If you need more control over the permissions on the key file, you should manage
     /// loading and saving of [`PersistState`] yourself and construct [`Config`] directly.
@@ -171,7 +172,8 @@ pub fn auth_key_from_env() -> Option<String> {
 /// file: external modification isn't supported, and we may unilaterally overwrite any
 /// permissions on the specified file, failing if we can't do so. This generally means
 /// unique access to the user `tailscale-rs` is running as, with no group or other ACL
-/// permissions (`0600` on unix).
+/// permissions (`0600` on unix). A file of root's is loaded as it is, so that an administrator can
+/// provide it to a service that runs as another user.
 ///
 /// If you need more control over the permissions on the key file, you should manage loading
 /// and saving of [`PersistState`] yourself and construct [`Config`] directly.
@@ -335,13 +337,20 @@ async fn read_file(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
     cfg_if::cfg_if! {
         if #[cfg(unix)] {
             // As on Windows below: whoever made the file may still have it open.
-            if !unix::is_ours(&f).await? {
+            let owner = unix::Owner::of(&f).await?;
+            if owner == unix::Owner::Other {
                 tracing::error!("key file is owned by another user, refusing to load");
                 return Err(std::io::ErrorKind::PermissionDenied.into());
             }
             // TODO(npry): bail with std::io::Error::other, see
             //  https://github.com/tailscale/tailscale-rs/issues/510
-            if !unix::check_perms(&mut f).await? {
+            if owner == unix::Owner::Root {
+                if unix::is_open_to_others(&f).await? {
+                    tracing::warn!(
+                        "tailscale-rs keyfile of root has dangerous permissions (expected 0640 or less), which only root can fix"
+                    );
+                }
+            } else if !unix::check_perms(&mut f).await? {
                 tracing::warn!(
                     "tailscale-rs keyfile has dangerous permissions (expected 0600): fixing (this will become a hard error in the future)"
                 );
@@ -464,14 +473,24 @@ async fn write_and_rename(tmp_path: &Path, path: &Path, contents: &[u8]) -> std:
 
     tokio::fs::rename(tmp_path, path).await?;
 
-    // Without this the old file may be back after a crash, with keys that control no longer knows.
+    // The new file is in place, so from here on nothing is a failure to save it.
     #[cfg(unix)]
-    {
-        let folder = path.parent().filter(|path| !path.as_os_str().is_empty());
-        let folder = folder.unwrap_or(Path::new("."));
-        tokio::fs::File::open(folder).await?.sync_all().await?;
+    if let Err(e) = sync_folder(path).await {
+        tracing::warn!(
+            error = %e,
+            "key file is saved, but its folder can't be synced: the old file may be back if the system crashes now"
+        );
     }
     Ok(())
+}
+
+/// Syncs the folder of the file. Without this the old file may be back after a crash, with keys that control no
+/// longer knows.
+#[cfg(unix)]
+async fn sync_folder(path: &Path) -> std::io::Result<()> {
+    let folder = path.parent().filter(|path| !path.as_os_str().is_empty());
+    let folder = folder.unwrap_or(Path::new("."));
+    tokio::fs::File::open(folder).await?.sync_all().await
 }
 
 #[cfg(test)]

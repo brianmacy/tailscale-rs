@@ -22,6 +22,10 @@ Put changes for the upcoming release here!
 - Added (`ts_runtime`): `dataplane::DroppedPackets`, through `Runtime`, counts the packets dropped since the node
   started: those an underlay or overlay didn't take in time, disco and STUN packets, and packets for a peer without a
   WireGuard session beyond the 32 that wait for its handshake (`ts_tunnel::Endpoint::dropped_without_session`).
+- Changed (key file, Unix): a key file that belongs to root is loaded by a node that runs as another user, so that an
+  administrator can provide it; before, it was refused. A file of any other user still is. Saving the key file no
+  longer fails when only the sync of its folder does, as in a folder that the node can't read: the new keys are in
+  place by then, and a warning is logged (brianmacy/tailscale-rs#13).
 - Security (`ts_control`): a map response has to arrive within 10 minutes, and not only without a pause of 2 minutes,
   so a connection on which bytes trickle in no longer keeps the node on an old netmap (brianmacy/tailscale-rs#8).
   A dial plan's timeout for a candidate counts up to 30 s, and an extreme start delay in one no longer makes the node
