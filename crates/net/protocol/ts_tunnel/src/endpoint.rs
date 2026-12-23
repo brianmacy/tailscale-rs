@@ -178,7 +178,7 @@ impl Peer {
         self.maybe_start_handshake(endpoint, now, out);
     }
 
-    #[tracing::instrument(skip_all, fields(?session_id, n_packets = packets.len()))]
+    #[tracing::instrument(skip_all, level = "trace", fields(?session_id, n_packets = packets.len()))]
     fn recv(
         &mut self,
         endpoint: &mut EndpointState,
@@ -415,7 +415,7 @@ impl Peer {
         self.no_answer = None;
     }
 
-    #[tracing::instrument(skip_all, fields(now, peer_id = ?self.config.id))]
+    #[tracing::instrument(skip_all, level = "trace", fields(now, peer_id = ?self.config.id))]
     fn maybe_start_handshake(
         &mut self,
         endpoint: &mut EndpointState,

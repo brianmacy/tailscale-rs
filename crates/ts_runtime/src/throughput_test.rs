@@ -142,13 +142,31 @@ async fn flood(time: Duration) -> Flood {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement; run it in release mode"]
 async fn throughput() {
-    let Flood {
+    report(flood(MEASURE).await);
+}
+
+/// As [`throughput`], with logs kept at info, as the apps keep them. Run it on its own (`--exact`): it sets
+/// the process's subscriber.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement; run it in release mode"]
+async fn throughput_logging_at_info() {
+    let logs = tracing_subscriber::fmt()
+        .with_writer(std::io::sink)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    tracing::subscriber::set_global_default(logs).expect("run on its own, with --exact");
+    report(flood(MEASURE).await);
+}
+
+fn report(
+    Flood {
         sent,
         received,
         bytes,
         dropped,
         dropped_on_arrival,
-    } = flood(MEASURE).await;
+    }: Flood,
+) {
     let secs = MEASURE.as_secs_f64();
     println!(
         "throughput: {:.2} Gbit/s received, {:.0} kpkt/s; sent {sent}, received {received} ({:.1}% lost); \

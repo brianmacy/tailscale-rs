@@ -194,7 +194,8 @@ impl ReceiveSession {
     }
 
     /// Decrypt a wireguard transport data message in place.
-    #[tracing::instrument(skip_all, fields(session_id = ?self.session_handle))]
+    // A span per packet costs time at any level that the logs keep, so only at trace.
+    #[tracing::instrument(skip_all, level = "trace", fields(session_id = ?self.session_handle))]
     #[must_use]
     fn decrypt_one(&mut self, pkt: &mut PacketMut) -> bool {
         let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
@@ -543,6 +544,7 @@ mod tests {
     use super::*;
     use crate::{PeerId, Psk, ids::IdMap, messages::Message};
 
+    /// Nor does a packet open a span where the logs keep info, as in the apps: that costs time per packet.
     #[test]
     fn invalid_packets_are_not_logged_loudly() {
         use std::sync::Mutex;
@@ -554,6 +556,7 @@ mod tests {
         let logs = tracing_subscriber::fmt()
             .with_writer(|| LOG.make_writer())
             .with_max_level(tracing::Level::INFO)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
             .finish();
 
         tracing::subscriber::with_default(logs, || {

@@ -156,7 +156,7 @@ impl Netstack {
     }
 
     /// Drop all TCP sockets that have finished closing, and abort those that don't get there.
-    #[tracing::instrument(skip_all)]
+    #[tracing::instrument(skip_all, level = "trace")]
     pub(crate) fn drain_tcp_closes(&mut self, now: Instant) {
         self.pending_tcp_closes
             .retain_mut(|ClosingSocket { handle, unsent }| {
