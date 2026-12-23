@@ -1,6 +1,7 @@
 use alloc::{
     collections::{BTreeMap, VecDeque},
     vec,
+    vec::Vec,
 };
 use core::net::SocketAddr;
 
@@ -10,6 +11,7 @@ use smoltcp::{
     time::Duration,
 };
 
+use super::ClosingSocket;
 use crate::netcore::{
     Netstack,
     command::{
@@ -69,6 +71,85 @@ pub struct TcpListenerState {
 }
 
 impl TcpListenerState {
+    /// Moves the half-open connections that are established by now to those that can be accepted,
+    /// and takes out all that ended while they waited, which would count toward [`MAX_WAITING`].
+    fn sort_waiting(&mut self, sockets: &mut SocketSet<'_>, closes: &mut Vec<ClosingSocket>) {
+        // Iterate the half-open queue, re-queueing any socket handles that are still in
+        // SYN-RECEIVED. Move any sockets in ESTABLISHED or CLOSE-WAIT to the accept queue,
+        // and close all others: those that moved back to LISTEN, and those whose handshake
+        // timed out.
+        self.half_open_queue.retain(|half_open| {
+            let sock = sockets.get_mut::<tcp::Socket>(*half_open);
+            let state = sock.state();
+            let _span = tracing::trace_span!(
+                "half_open_queue",
+                accept_queue_len = self.accept_queue.len(),
+                pending_closes = closes.len(),
+                ?half_open,
+                ?state
+            )
+            .entered();
+
+            match state {
+                tcp::State::SynReceived => {
+                    tracing::trace!("half-open socket unchanged, re-queueing");
+                    true
+                }
+                tcp::State::Established | tcp::State::CloseWait => {
+                    // CLOSE-WAIT indicates the peer half-closed their socket - they closed
+                    // their write half, sent a `FIN` to us, and aren't going to write to
+                    // the stream anymore. It doesn't mean the peer is dropping the stream;
+                    // it's likely waiting for some application-layer response from us that
+                    // it can read from the stream. This is common with small HTTP/1.0 or
+                    // HTTP/1.1 requests: the client completes a TCP handshake, sends a
+                    // small GET request, and immediately closes their write half of the
+                    // stream, but still expects the HTTP server to reply! Thus, we handle
+                    // CLOSE-WAIT and ESTABLISHED identically. For more information, see
+                    // https://www.rfc-editor.org/info/rfc9293/#section-3.6.1.
+                    tracing::trace!("half-open socket ready, moving to accept queue");
+                    sock.set_timeout(None);
+                    self.accept_queue.push_back(*half_open);
+                    false
+                }
+                tcp::State::Listen => {
+                    // Closing a socket that moved back to LISTEN ensures there's only a
+                    // single LISTEN socket at a time for a specific endpoint; dropping the
+                    // socket handle doesn't remove the socket from the socket set, meaning
+                    // smoltcp would have multiple LISTEN sockets open for the same
+                    // endpoint, and likely (depending on socket set order) delivers packets
+                    // to a socket the netstack isn't tracking in any of its queues. In that
+                    // state, TCP handshakes still complete and clients are able to send
+                    // their initial packet(s), because smoltcp is still tracking the
+                    // socket. However, this function does not move the socket through the
+                    // accept loop and surface data to callers, as it has no handle to the
+                    // socket in its queues.
+                    tracing::trace!("half-open socket moved to LISTEN, aborting");
+                    sock.abort();
+                    closes.push((*half_open).into());
+                    false
+                }
+                _ => {
+                    tracing::debug!("handshake given up or reset, aborting");
+                    sock.abort();
+                    closes.push((*half_open).into());
+                    false
+                }
+            }
+        });
+
+        self.accept_queue.retain(|&waiting| {
+            let sock = sockets.get_mut::<tcp::Socket>(waiting);
+            let state = sock.state();
+            let usable = matches!(state, tcp::State::Established | tcp::State::CloseWait);
+            if !usable {
+                tracing::debug!(?waiting, ?state, "connection ended before it was accepted");
+                sock.abort();
+                closes.push(waiting.into());
+            }
+            usable
+        });
+    }
+
     /// Takes out a connection if more than [`MAX_WAITING`] wait: the oldest half-open one of the
     /// address that has the most of them, so that one that only starts connections doesn't keep the
     /// others out. Without a half-open one it is the newest, as the application doesn't keep up.
@@ -77,7 +158,6 @@ impl TcpListenerState {
             return None;
         }
 
-        // Those that are established by now stay in this queue until the next accept.
         let half_open = |handle: SocketHandle| {
             let sock = sockets.get::<tcp::Socket>(handle);
             let remote = sock.remote_endpoint()?;
@@ -146,68 +226,7 @@ impl Netstack {
                     return Error::missing_listener().into();
                 };
 
-                // Iterate the half-open queue, re-queueing any socket handles that are still in
-                // SYN-RECEIVED. Move any sockets in ESTABLISHED or CLOSE-WAIT to the accept queue,
-                // and close all others: those that moved back to LISTEN, and those whose handshake
-                // timed out.
-                listener.half_open_queue.retain(|half_open| {
-                    let sock = self.socket_set.get_mut::<tcp::Socket>(*half_open);
-                    let state = sock.state();
-                    let _span = tracing::trace_span!(
-                        "half_open_queue",
-                        accept_queue_len = listener.accept_queue.len(),
-                        pending_closes = self.pending_tcp_closes.len(),
-                        ?half_open,
-                        ?state
-                    )
-                    .entered();
-
-                    match state {
-                        tcp::State::SynReceived => {
-                            tracing::trace!("half-open socket unchanged, re-queueing");
-                            true
-                        }
-                        tcp::State::Established | tcp::State::CloseWait => {
-                            // CLOSE-WAIT indicates the peer half-closed their socket - they closed
-                            // their write half, sent a `FIN` to us, and aren't going to write to
-                            // the stream anymore. It doesn't mean the peer is dropping the stream;
-                            // it's likely waiting for some application-layer response from us that
-                            // it can read from the stream. This is common with small HTTP/1.0 or
-                            // HTTP/1.1 requests: the client completes a TCP handshake, sends a
-                            // small GET request, and immediately closes their write half of the
-                            // stream, but still expects the HTTP server to reply! Thus, we handle
-                            // CLOSE-WAIT and ESTABLISHED identically. For more information, see
-                            // https://www.rfc-editor.org/info/rfc9293/#section-3.6.1.
-                            tracing::trace!("half-open socket ready, moving to accept queue");
-                            sock.set_timeout(None);
-                            listener.accept_queue.push_back(*half_open);
-                            false
-                        }
-                        tcp::State::Listen => {
-                            // Closing a socket that moved back to LISTEN ensures there's only a
-                            // single LISTEN socket at a time for a specific endpoint; dropping the
-                            // socket handle doesn't remove the socket from the socket set, meaning
-                            // smoltcp would have multiple LISTEN sockets open for the same
-                            // endpoint, and likely (depending on socket set order) delivers packets
-                            // to a socket the netstack isn't tracking in any of its queues. In that
-                            // state, TCP handshakes still complete and clients are able to send
-                            // their initial packet(s), because smoltcp is still tracking the
-                            // socket. However, this function does not move the socket through the
-                            // accept loop and surface data to callers, as it has no handle to the
-                            // socket in its queues.
-                            tracing::trace!("half-open socket moved to LISTEN, aborting");
-                            sock.abort();
-                            self.pending_tcp_closes.push((*half_open).into());
-                            false
-                        }
-                        _ => {
-                            tracing::debug!("handshake given up or reset, aborting");
-                            sock.abort();
-                            self.pending_tcp_closes.push((*half_open).into());
-                            false
-                        }
-                    }
-                });
+                listener.sort_waiting(&mut self.socket_set, &mut self.pending_tcp_closes);
 
                 // De-queue a single socket in the ESTABLISHED/CLOSE_WAIT state from the accept
                 // queue and return it to become a TcpStream.
@@ -332,6 +351,7 @@ impl Netstack {
                 }
             }
 
+            listener.sort_waiting(&mut self.socket_set, &mut self.pending_tcp_closes);
             if let Some(excess) = listener.take_excess(&self.socket_set) {
                 tracing::debug!(listening_on = %listener.local_endpoint, "too many connections wait, resetting one");
                 self.socket_set.get_mut::<tcp::Socket>(excess).abort();

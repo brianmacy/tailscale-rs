@@ -291,3 +291,42 @@ fn half_open_connections_are_limited() {
     let repeated = server.sent(&client.dev.pipe, 1, 1);
     assert!((1..=128).contains(&repeated), "{repeated}");
 }
+
+/// Connections given up long ago don't count as waiting, even if the application accepts none in the
+/// meantime: a new one isn't reset in their place.
+#[test]
+fn abandoned_connections_do_not_keep_a_new_one_out() {
+    let client_ep: SocketAddr = "100.64.0.2:32768".parse().unwrap();
+    let server_ep: SocketAddr = "100.64.0.1:80".parse().unwrap();
+    let (near, far) = Pipe::unbounded();
+    let mut client = Polled::new(client_ep, near);
+    let mut server = Polled::new(server_ep, far);
+    let listener = server.listen(server_ep);
+
+    let flooder = Ipv4Address::new(100, 64, 0, 9);
+    for port in 1..=128 {
+        let packet = syn((flooder, port), (Ipv4Address::new(100, 64, 0, 1), 80));
+        client.dev.pipe.tx.send(packet.into()).unwrap();
+        server.poll(0);
+    }
+    server.sent(&client.dev.pipe, 0, 120);
+    assert_eq!(server.sent(&client.dev.pipe, 121, 300), 0, "all given up");
+
+    let channel = client.stack.command_channel();
+    let mut connect = Box::pin(channel.tcp_connect(client_ep, server_ep));
+    assert!((&mut connect).now_or_never().is_none());
+    for _ in 0..4 {
+        client.poll(301);
+        server.poll(301);
+    }
+    connect
+        .now_or_never()
+        .expect("it is connected")
+        .expect("it was reset");
+
+    let mut accept = Box::pin(listener.accept());
+    assert!((&mut accept).now_or_never().is_none());
+    server.poll(301);
+    let stream = accept.now_or_never().expect("it waits").unwrap();
+    assert_eq!(stream.remote_addr(), client_ep);
+}
