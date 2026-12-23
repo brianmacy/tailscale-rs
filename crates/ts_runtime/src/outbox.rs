@@ -176,10 +176,10 @@ impl Outbox {
                 }
             }
             Waiting::Drop => {
-                let same = entries.iter_mut().filter_map(downcast::<M>);
-                let peers = same.map(|entry| entry.message.peer()).collect::<Vec<_>>();
-                if peers.len() >= MAX_PACKETS {
-                    let most = peers.into_iter().counts().into_iter().max_by_key(|x| x.1);
+                if entries.iter_mut().filter_map(downcast::<M>).count() >= MAX_PACKETS {
+                    let same = entries.iter_mut().filter_map(downcast::<M>);
+                    let peers = same.map(|entry| entry.message.peer()).counts();
+                    let most = peers.into_iter().max_by_key(|x| x.1);
                     let oldest = entries.iter_mut().position(|entry| {
                         let entry = downcast::<M>(entry);
                         entry.is_some_and(|entry| most.is_some_and(|x| x.0 == entry.message.peer()))
