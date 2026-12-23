@@ -15,6 +15,12 @@ use ts_transport::OverlayTransportId;
 
 use crate::{Error, env::Env, task::Task};
 
+/// The most packets from the netstack in one batch for the dataplane.
+const MAX_BATCH: usize = 64;
+
+/// The longest that a batch from the netstack waits for the dataplane to have room, before it is dropped.
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub struct NetstackActor {
     channel: Channel,
 }
@@ -51,8 +57,12 @@ impl kameo::Actor for NetstackActor {
 
         Task::spawn_link(&slf, async move {
             while let Some(buf) = netstack_down_rx.recv_async().await {
+                let batch = take_batch(&buf, &mut netstack_down_rx);
+                // The netstack waits for the dataplane rather than have its packets dropped, which TCP
+                // takes for congestion. Not for long, though: the netstack has other work.
                 if netstack_up
-                    .send_or_drop((id, vec![buf.to_vec().into()]))
+                    .send_within((id, batch), SEND_TIMEOUT)
+                    .await
                     .is_err()
                 {
                     break;
@@ -84,6 +94,18 @@ impl kameo::Actor for NetstackActor {
 
         Ok(Self { channel })
     }
+}
+
+/// `first`, and whatever else the netstack has ready, up to [`MAX_BATCH`] in all: the dataplane and the
+/// sockets handle the packets of a batch together.
+fn take_batch(first: &[u8], rx: &mut netstack::WakingPipeReceiver) -> Vec<PacketMut> {
+    let mut batch = vec![PacketMut::from(first)];
+    while batch.len() < MAX_BATCH
+        && let Some(buf) = rx.recv_ready()
+    {
+        batch.push(PacketMut::from(&buf[..]));
+    }
+    batch
 }
 
 /// Get a netstack command channel.
@@ -126,5 +148,29 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
         {
             tracing::error!(error = %e, "setting netstack ips");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the netstack has ready goes to the dataplane together, in order, not one packet at a time.
+    #[tokio::test]
+    async fn packets_from_the_netstack_go_in_batches() {
+        let (ours, mut theirs) = netstack::WakingPipe::unbounded();
+        for i in 0..100u8 {
+            ours.tx.send_async(&[i; 40]).await;
+        }
+        let theirs = &mut theirs.rx;
+        let mut sizes = vec![];
+        let mut order = vec![];
+        while let Some(first) = theirs.recv_ready() {
+            let batch = take_batch(&first, theirs);
+            sizes.push(batch.len());
+            order.extend(batch.iter().map(|p| p.as_ref()[0]));
+        }
+        assert_eq!(sizes, [64, 36]);
+        assert_eq!(order, (0..100).collect::<Vec<_>>());
     }
 }

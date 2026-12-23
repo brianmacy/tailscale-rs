@@ -162,6 +162,20 @@ impl WakingPipeReceiver {
         ret
     }
 
+    /// Takes a packet if one is there now, without waiting. `None` also when the remote end is gone.
+    pub fn recv_ready(&mut self) -> Option<Bytes> {
+        if let Some(buf) = self.buffered_rx.take() {
+            return Some(buf);
+        }
+
+        let ret = self.rx.try_recv().ok();
+        if ret.is_some() {
+            self.remote_waker.wake();
+        }
+
+        ret
+    }
+
     /// Receive a packet if it's possible to do so without blocking.
     pub fn try_recv(&mut self) -> Option<Bytes> {
         if let Some(buf) = self.buffered_rx.take() {
