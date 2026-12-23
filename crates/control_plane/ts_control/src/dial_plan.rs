@@ -2,6 +2,8 @@ use core::{net::IpAddr, time::Duration};
 
 use ts_control_serde::{ControlDialPlan, ControlIpCandidate};
 
+use crate::client::SETUP_TIMEOUT;
+
 /// A plan to connect to the control plane, supplied as part of a netmap update.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DialPlan {
@@ -25,7 +27,8 @@ pub struct DialCandidate {
 
     /// How long to delay before attempting to use this candidate.
     pub start_delay_sec: Duration,
-    /// Timeout before giving up on this candidate.
+    /// Timeout before giving up on this candidate. From control, it is 30 s at most, as without a
+    /// plan: this node tries the candidates one after the other.
     pub timeout: Duration,
 
     /// The mode with which to connect.
@@ -100,7 +103,7 @@ impl TryFrom<&ControlIpCandidate<'_>> for DialCandidate {
 
         Ok(Self {
             mode,
-            timeout: value.dial_timeout_sec,
+            timeout: value.dial_timeout_sec.min(SETUP_TIMEOUT),
             start_delay_sec: value.dial_start_delay_sec,
             priority: value.priority.clamp(0, 256) as _,
         })

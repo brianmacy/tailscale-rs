@@ -3,7 +3,10 @@ use core::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    time::Instant,
+};
 use ts_control_serde::{MapRequest, MapResponse, PingRequest};
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt};
 use ts_packetfilter as pf;
@@ -15,6 +18,10 @@ use crate::{DialPlan, NodeId, NodeStatus};
 /// Control sends a keep-alive about once a minute, so the connection is dead if nothing arrives for
 /// this long. TCP does not notice by itself while there is nothing to send.
 const CONTROL_SILENCE_LIMIT: Duration = Duration::from_secs(120);
+
+/// How long a single message may take, however steadily it arrives: until it is there, the node goes by
+/// the netmap from before. In Go it is 2 minutes, but for compressed messages, which are several times smaller.
+const MESSAGE_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 /// Error sending a map request to control.
 #[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
@@ -137,12 +144,15 @@ pub struct StateUpdate {
 /// The largest map response that we accept. As in Go (`maxCompressedMapResponseSize`).
 const MAX_MAP_RESPONSE_SIZE: u32 = 256 << 20;
 
-/// Read a message of `len` bytes. The memory for it grows with what arrives, and control may not go silent in between.
+/// Read a message of `len` bytes. The memory for it grows with what arrives, and control may neither go silent in
+/// between nor take longer than [`MESSAGE_LIMIT`].
 async fn read_body(reader: impl AsyncRead + Unpin, len: usize) -> std::io::Result<BytesMut> {
     let mut reader = reader.take(len as u64);
     let mut buf = BytesMut::new();
+    let end = Instant::now() + MESSAGE_LIMIT;
     while buf.len() < len {
-        let read = tokio::time::timeout(CONTROL_SILENCE_LIMIT, reader.read_buf(&mut buf));
+        let deadline = end.min(Instant::now() + CONTROL_SILENCE_LIMIT);
+        let read = tokio::time::timeout_at(deadline, reader.read_buf(&mut buf));
         if read.await?? == 0 {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
         }
@@ -506,6 +516,28 @@ mod test {
         control.write_all(&message[..10]).await.unwrap();
         let waited = tokio::time::timeout(CONTROL_SILENCE_LIMIT * 2, updates.next());
         assert!(waited.await.expect("waits for good").is_none());
+    }
+
+    /// A byte now and then doesn't hold up the node forever either (brianmacy/tailscale-rs#8).
+    #[tokio::test(start_paused = true)]
+    async fn a_message_that_trickles_in_ends_the_stream() {
+        let (ours, mut control) = tokio::io::duplex(1024);
+        let mut updates = core::pin::pin!(map_stream(ours));
+        control.write_u32_le(1 << 20).await.unwrap();
+        let trickle = async {
+            loop {
+                tokio::time::sleep(CONTROL_SILENCE_LIMIT / 2).await;
+                control.write_all(b" ").await.unwrap();
+            }
+        };
+        let start = tokio::time::Instant::now();
+        let given_up = tokio::time::timeout(Duration::from_secs(60 * 60), updates.next());
+        let update = tokio::select! {
+            update = given_up => update.expect("waits for good"),
+            () = trickle => unreachable!(),
+        };
+        assert!(update.is_none());
+        assert_eq!(start.elapsed(), MESSAGE_LIMIT);
     }
 
     fn frame(json: &str) -> Vec<u8> {

@@ -146,16 +146,13 @@ impl ControlDialer {
             DialPlan::UseDns => ControlTcpDialer::UseDns,
             DialPlan::Plan(candidates) => {
                 let mut selected_candidate: Option<(usize, usize, &DialCandidate)> = None;
-                let now = Instant::now();
-
                 // TODO(npry): ensure candidate sorting, optimistically stop early
                 for (i, candidate) in candidates.iter().enumerate() {
                     if self.attempted_candidates.test(i) {
                         continue;
                     }
 
-                    let start_after = self.timestamp + candidate.start_delay_sec;
-                    if start_after > now {
+                    if self.timestamp.elapsed() < candidate.start_delay_sec {
                         continue;
                     }
 
@@ -290,6 +287,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Control's times don't hold the node up for longer than it waits by itself, nor crash it
+    /// (brianmacy/tailscale-rs#19).
+    #[test]
+    fn times_in_a_dial_plan_have_a_limit() {
+        let candidate = |timeout: f64, delay: f64| {
+            let candidate = serde_json::json!({
+                "IP": "192.0.2.1",
+                "DialTimeoutSec": timeout,
+                "DialStartDelaySec": delay,
+            });
+            let candidate = candidate.to_string();
+            let candidate: ts_control_serde::ControlIpCandidate<'_> =
+                serde_json::from_str(&candidate).unwrap();
+            DialCandidate::try_from(candidate).unwrap()
+        };
+        assert_eq!(candidate(5.0, 0.0).timeout.as_secs(), 5);
+        assert_eq!(candidate(1e9, 0.0).timeout, SETUP_TIMEOUT);
+
+        let mut dialer = ControlDialer::default();
+        dialer.update_dial_plan(&DialPlan::Plan(vec![candidate(5.0, 1.8e19)]));
+        let next = format!("{:?}", dialer.next_dialer());
+        assert_eq!(next, "TcpDialer::Dns", "its time never comes");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_silent_server_is_given_up() {

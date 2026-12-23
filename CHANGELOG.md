@@ -22,6 +22,10 @@ Put changes for the upcoming release here!
 - Added (`ts_runtime`): `dataplane::DroppedPackets`, through `Runtime`, counts the packets dropped since the node
   started: those an underlay or overlay didn't take in time, disco and STUN packets, and packets for a peer without a
   WireGuard session beyond the 32 that wait for its handshake (`ts_tunnel::Endpoint::dropped_without_session`).
+- Security (`ts_control`): a map response has to arrive within 10 minutes, and not only without a pause of 2 minutes,
+  so a connection on which bytes trickle in no longer keeps the node on an old netmap (brianmacy/tailscale-rs#8).
+  A dial plan's timeout for a candidate counts up to 30 s, and an extreme start delay in one no longer makes the node
+  panic (brianmacy/tailscale-rs#19).
 - Fixed (`ts_netstack_smoltcp`): connections to a listener that were given up or ended before they were accepted no
   longer count toward its 128 waiting ones while the application accepts none. 128 abandoned ones had each new
   connection reset (brianmacy/tailscale-rs#14).
