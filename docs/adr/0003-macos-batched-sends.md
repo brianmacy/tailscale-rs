@@ -45,3 +45,16 @@ brianmacy/taillightd#17).
   it arrive, and the error says two went. It fails with `quinn-udp`'s handling of partial sends.
 - `a_batch_is_no_larger_than_macos_allows`: 32 is within `kern.ipc.maxsendmsgx`.
 - The direct path's tests and `a_flood_waits_rather_than_being_dropped` pass with and without the feature.
+
+## Update, after the netstack's packets went in batches
+
+The TCP result above was limited by the netstack, which handed the dataplane one packet at a time. With
+batches (see CHANGELOG), the whole branch measured, 5 rounds each, taking turns, load 3.3 to 8.8:
+
+| Build | UDP flood, Gbit/s | TCP, Gbit/s |
+|---|---|---|
+| Without the feature | 1.51 (1.46–1.52) | 0.86 (0.85–0.86) |
+| With it | 1.75 (1.72–1.80), +16 % | 1.03 (1.01–1.03), +20 % |
+
+`recvmsg_x` was rejected on the old TCP test; it should be measured again on this one.
+
