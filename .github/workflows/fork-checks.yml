@@ -73,8 +73,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Linux on x86_64 and arm64, and macOS on Apple silicon: the platforms that the apps run on.
         os:
           - ubuntu-latest
+          - ubuntu-24.04-arm
           - macos-26
     runs-on: ${{ matrix.os }}
     steps:
