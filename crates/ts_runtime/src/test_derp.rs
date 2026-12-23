@@ -1,4 +1,4 @@
-//! The server's side of a DERP connection, for tests: plain TCP on the loopback.
+//! The server's side of a DERP connection, for tests, without TLS.
 
 use crypto_box::{
     SalsaBox, SecretKey,
@@ -6,7 +6,7 @@ use crypto_box::{
 };
 use futures::{SinkExt, StreamExt};
 use tokio::{
-    io::{ReadHalf, WriteHalf},
+    io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf},
     net::{TcpListener, TcpStream},
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
@@ -16,20 +16,20 @@ use ts_keys::{DerpServerPublicKey, NodeKeyPair};
 use zerocopy::{Immutable, IntoBytes};
 
 /// The server's end of a connection with one node.
-pub struct ServerEnd {
+pub struct ServerEnd<Io = TcpStream> {
     /// The frames that the node sends.
-    pub frames: FramedRead<ReadHalf<TcpStream>, Codec>,
-    to_node: FramedWrite<WriteHalf<TcpStream>, Codec>,
+    pub frames: FramedRead<ReadHalf<Io>, Codec>,
+    to_node: FramedWrite<WriteHalf<Io>, Codec>,
 }
 
-impl ServerEnd {
+impl<Io: AsyncRead + AsyncWrite> ServerEnd<Io> {
     /// Sends the node a frame.
     pub async fn send(&mut self, frame: &(impl Body + IntoBytes + Immutable), payload: &[u8]) {
         let raw = RawFrame::from_body(frame, payload.len()).unwrap();
         self.to_node.send((raw, payload)).await.unwrap();
     }
 
-    async fn accept(conn: TcpStream) -> Self {
+    async fn accept(conn: Io) -> Self {
         let (from_node, to_node) = tokio::io::split(conn);
         let mut server = Self {
             frames: FramedRead::new(from_node, Codec),
@@ -54,16 +54,24 @@ impl ServerEnd {
     }
 }
 
-/// A node's connection to a DERP server, and the server's end of it.
+/// Makes a DERP connection from the two ends of any other.
+pub async fn handshake<Io: AsyncRead + AsyncWrite>(
+    keys: &NodeKeyPair,
+    node: Io,
+    server: Io,
+) -> (ts_derp::Client<Io>, ServerEnd<Io>) {
+    let client = ts_derp::Client::handshake(node, keys);
+    let (client, server) = tokio::join!(client, ServerEnd::accept(server));
+    (client.unwrap(), server)
+}
+
+/// A node's connection to a DERP server on the loopback, and the server's end of it.
 pub async fn connect(keys: &NodeKeyPair) -> (ts_derp::Client<TcpStream>, ServerEnd) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let conn = ts_http_util::connect_tcp(listener.local_addr().unwrap());
     let conn = conn.await.unwrap();
     let addrs = ConnAddrs::of(&conn).unwrap();
     let (accepted, _) = listener.accept().await.unwrap();
-    let (client, server) = tokio::join!(
-        ts_derp::Client::handshake(conn, keys),
-        ServerEnd::accept(accepted)
-    );
-    (client.unwrap().with_addrs(addrs), server)
+    let (client, server) = handshake(keys, conn, accepted).await;
+    (client.with_addrs(addrs), server)
 }

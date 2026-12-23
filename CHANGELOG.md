@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_runtime`, `ts_derp`): packets no longer wait for seconds in front of a slow DERP server. Up to 4 MiB
+  could, which is 7 s at 5 Mbit/s. Traffic now waits for at most 100 ms, and then the oldest is dropped and counted;
+  handshakes and disco messages go first. The system also gets no more than 16 KiB ahead of what it can send
+  (docs/adr/0002-backpressure-and-drop-counts.md).
 - Fixed (`ts_runtime`): after a change of the network, the connections to control and to DERP servers are made again
   at once if they were made from an address that is gone, or if another interface leads there now. Before, only two
   minutes of silence ended them, and until then peers couldn't reach the node through its relay. A DERP server that

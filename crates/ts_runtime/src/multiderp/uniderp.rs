@@ -1,11 +1,9 @@
-use std::{
-    convert::Infallible,
-    io,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{convert::Infallible, io, sync::Arc, time::Duration};
 
-use futures::FutureExt;
+use futures::{
+    FutureExt,
+    future::{Fuse, FusedFuture},
+};
 use kameo::{
     actor::{ActorRef, Spawn, WeakActorRef},
     error::ActorStopReason,
@@ -15,9 +13,10 @@ use smol_str::SmolStr;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{Mutex, watch},
+    time::Instant,
 };
 use ts_control::DerpRegion;
-use ts_dataplane::async_tokio::{FromUnderlay, Rx, ToUnderlay, Tx};
+use ts_dataplane::async_tokio::{FromUnderlay, Tx};
 use ts_derp::RegionId;
 use ts_keys::NodeKeyPair;
 use ts_packet::PacketMut;
@@ -30,7 +29,10 @@ use crate::{
     env::Env,
     home_region::home_region,
     kv,
-    multiderp::{Multiderp, SetRegionTransportId},
+    multiderp::{
+        Multiderp, SetRegionTransportId,
+        send_queue::{InFlight, SendQueue},
+    },
     netmon::{NetworkChanges, NetworkWatch},
     task::ErasedTask,
 };
@@ -76,7 +78,7 @@ impl Uniderp {
 
     /// When the server has last sent something, which may have been on an earlier connection.
     #[message]
-    pub fn last_heard(&self) -> Option<tokio::time::Instant> {
+    pub fn last_heard(&self) -> Option<Instant> {
         let last_frame = self.runner_state.last_frame.lock().unwrap();
         last_frame.as_ref().map(|at| *at.borrow())
     }
@@ -89,11 +91,14 @@ async fn start_runner(mut runner: Runner) {
     loop {
         let started = Instant::now();
         let Err(e) = runner.run(&mut network).await;
+        let mut queue = runner.queue.lock().await;
+        queue.set_connected(false);
         tracing::error!(error = %e, region_id = %runner.region_id, "derp client failed, will reconnect");
         tokio::select! {
             () = backoff.wait(started.elapsed()) => {}
             // What failed may work from here.
             () = network.next() => backoff = Backoff::default(),
+            never = queue.keep_filling() => match never {},
         }
     }
 }
@@ -135,7 +140,7 @@ impl kameo::Actor for Uniderp {
             home_derp_rx,
             to_dataplane,
             keys: args.env.keys.node_keys.clone(),
-            from_dataplane: Arc::new(Mutex::new(from_dataplane)),
+            queue: Arc::new(Mutex::new(SendQueue::new(from_dataplane))),
             last_frame: Default::default(),
             network: args.env.network.clone(),
         };
@@ -247,10 +252,10 @@ struct Runner {
     transport_id: UnderlayTransportId,
     home_derp_rx: watch::Receiver<bool>,
     to_dataplane: Tx<FromUnderlay>,
-    from_dataplane: Arc<Mutex<Rx<ToUnderlay>>>,
+    queue: Arc<Mutex<SendQueue>>,
     keys: NodeKeyPair,
     /// When the server has last sent something on the last connection.
-    last_frame: Arc<std::sync::Mutex<Option<watch::Receiver<tokio::time::Instant>>>>,
+    last_frame: Arc<std::sync::Mutex<Option<watch::Receiver<Instant>>>>,
     network: NetworkWatch,
 }
 
@@ -262,57 +267,58 @@ impl Runner {
     /// How long writing one batch of packets to the server may take. A server that takes longer is treated
     /// as gone.
     const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// How many bytes of packets are written at once, or the last one of them more.
+    const WRITE_SIZE: usize = 8 << 10;
     /// How long the server may take to answer after a change of the network, as in Go.
     const PING_TIMEOUT: Duration = Duration::from_secs(3);
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
     async fn run(&mut self, network: &mut NetworkChanges) -> Result<Infallible, ts_derp::Error> {
         loop {
-            let pending = self.wait_for_activity().await;
-            let transport = self.connect(pending).await?;
+            self.wait_for_activity().await;
+            let Some(transport) = network.dial(self.connect()).await else {
+                tracing::info!(region_id = %self.region_id, "the network has changed, dialing again");
+                continue;
+            };
+            let transport = transport?;
             self.run_transport(transport, network).await?;
         }
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
-    async fn wait_for_activity(&mut self) -> Option<(DynEndpoint, Vec<PacketMut>)> {
+    async fn wait_for_activity(&mut self) {
         tracing::trace!("waiting for packet activity or for this to become home derp");
 
-        let mut from_dataplane = self.from_dataplane.lock().await;
+        let mut queue = self.queue.lock().await;
+        queue.set_connected(false);
 
-        while !*self.home_derp_rx.borrow_and_update() {
+        while !*self.home_derp_rx.borrow_and_update() && queue.is_empty() {
             tokio::select! {
-                _ = self.home_derp_rx.changed() => {
+                Ok(()) = self.home_derp_rx.changed() => {
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
                 },
 
-                from_net = from_dataplane.recv() => {
+                more = queue.fill() => {
                     tracing::trace!("received packet to send");
-                    return from_net;
+                    if !more {
+                        return;
+                    }
                 }
             }
         }
-
-        None
     }
 
     #[tracing::instrument(skip_all, level = "trace")]
-    async fn connect(
-        &self,
-        pending: Option<(DynEndpoint, Vec<PacketMut>)>,
-    ) -> Result<ts_derp::DefaultClient, ts_derp::Error> {
+    async fn connect(&self) -> Result<ts_derp::DefaultClient, ts_derp::Error> {
         tracing::trace!("establishing derp connection");
 
         let connect = ts_derp::DefaultClient::connect(&self.region.servers, &self.keys);
-        let transport = tokio::time::timeout(Self::CONNECT_TIMEOUT, connect)
-            .await
-            .map_err(io::Error::from)??;
+        let connect = tokio::time::timeout(Self::CONNECT_TIMEOUT, connect);
+        let transport = tokio::select! {
+            transport = connect => transport.map_err(io::Error::from)??,
+            never = async { self.queue.lock().await.keep_filling().await } => match never {},
+        };
         *self.last_frame.lock().unwrap() = Some(transport.last_frame());
-
-        if let Some((info, pending)) = pending {
-            tracing::trace!("sending queued packet");
-            transport.send([(info, pending)]).await?;
-        }
 
         Ok(transport)
     }
@@ -327,10 +333,39 @@ impl Runner {
         let last_frame = transport.last_frame();
         // When the server was asked for a sign of life.
         let mut pinged: Option<Instant> = None;
-        let mut from_dataplane = self.from_dataplane.lock().await;
+        let mut queue = self.queue.lock().await;
+        queue.set_connected(true);
+
+        // One at a time, and little enough that what is urgent doesn't wait for long. Meanwhile, packets are
+        // received, and those that wait grow old.
+        let send = |packets: Vec<(DynEndpoint, [PacketMut; 1])>, in_flight: InFlight| {
+            let transport = &transport;
+            async move {
+                let sent = tokio::time::timeout(Self::WRITE_TIMEOUT, transport.send(packets));
+                sent.await.map_err(io::Error::from)??;
+                in_flight.sent();
+                Ok::<_, ts_derp::Error>(())
+            }
+        };
+        let mut sending = std::pin::pin!(Fuse::terminated());
 
         loop {
             let span = tracing::trace_span!("derp_loop");
+
+            if sending.is_terminated() {
+                let mut size = 0;
+                let next = std::iter::from_fn(|| {
+                    let (to, packet) = (size < Self::WRITE_SIZE).then(|| queue.pop())??;
+                    size += packet.len();
+                    Some((to, [packet]))
+                });
+                let next = next.collect::<Vec<_>>();
+                if !next.is_empty() {
+                    tracing::trace!(parent: &span, packets = next.len(), "packets to derp server");
+                    let in_flight = queue.in_flight(next.len());
+                    sending.set(send(next, in_flight).fuse());
+                }
+            }
 
             let inactivity_timeout =
                 (!*self.home_derp_rx.borrow()).then(|| last_activity + Self::INACTIVITY_TIMEOUT);
@@ -352,26 +387,19 @@ impl Runner {
                     }
                 },
 
-                from_net = from_dataplane.recv() => {
+                more = queue.fill() => {
                     last_activity = Instant::now();
-
-                    let Some((ep, pkts)) = from_net else {
+                    if !more {
                         tracing::warn!(parent: &span, "transport queue closed");
                         // An error, so that the next attempt waits.
                         return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
-                    };
+                    }
+                },
 
-                    tracing::trace!(parent: &span, ?ep, packets = pkts.len(), "packets to derp server");
-
+                sent = &mut sending => {
+                    last_activity = Instant::now();
                     // A connection that takes nothing more, such as one whose server is gone without a word,
                     // is given up: the next one may work.
-                    let packets = pkts.len();
-                    let sent = tokio::time::timeout(Self::WRITE_TIMEOUT, transport.send([(ep, pkts)])).await;
-                    let Ok(sent) = sent else {
-                        tracing::warn!(parent: &span, packets, "derp server takes nothing, reconnecting");
-                        from_dataplane.dropped().add(packets);
-                        return Err(io::Error::from(io::ErrorKind::TimedOut).into());
-                    };
                     sent?;
                 },
 
@@ -382,7 +410,7 @@ impl Runner {
                     }
                 },
 
-                _ = self.home_derp_rx.changed() => {
+                Ok(()) = self.home_derp_rx.changed() => {
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
                 },
 
@@ -397,7 +425,7 @@ impl Runner {
                 },
 
                 _ = option_timeout(pinged.map(|at| at + Self::PING_TIMEOUT)) => {
-                    if pinged.take().is_some_and(|at| last_frame.borrow().into_std() < at) {
+                    if pinged.take().is_some_and(|at| *last_frame.borrow() < at) {
                         tracing::info!(
                             parent: &span,
                             "no answer since the network has changed, reconnecting"
@@ -412,7 +440,7 @@ impl Runner {
 
 async fn option_timeout(duration: Option<Instant>) {
     match duration {
-        Some(dur) => tokio::time::sleep_until(dur.into()).await,
+        Some(dur) => tokio::time::sleep_until(dur).await,
         None => core::future::pending().await,
     }
 }
@@ -434,8 +462,12 @@ impl Message<Heard> for Uniderp {
 #[cfg(test)]
 mod tests {
     use futures::StreamExt;
-    use tokio::{task::JoinHandle, time::timeout};
-    use ts_dataplane::queue;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        task::JoinHandle,
+        time::timeout,
+    };
+    use ts_dataplane::{async_tokio::ToUnderlay, queue};
     use ts_derp::frame::{Ping, Pong};
 
     use super::*;
@@ -487,7 +519,7 @@ mod tests {
     /// On a node whose home region this is, and what takes packets for its server.
     fn runner(keys: NodeKeyPair, network: NetworkWatch) -> (Runner, Tx<ToUnderlay>) {
         let (to_dataplane, _) = queue::channel("test", 1 << 20);
-        let (to_server, from_dataplane) = queue::channel("test", 1 << 20);
+        let (to_server, from_dataplane) = queue::channel("test", 4 << 20);
         let info = ts_derp::RegionInfo {
             name: "Test".into(),
             code: "test".into(),
@@ -502,7 +534,7 @@ mod tests {
             transport_id: UnderlayTransportId(0),
             home_derp_rx: watch::channel(true).1,
             to_dataplane,
-            from_dataplane: Arc::new(Mutex::new(from_dataplane)),
+            queue: Arc::new(Mutex::new(SendQueue::new(from_dataplane))),
             keys,
             last_frame: Default::default(),
             network,
@@ -543,5 +575,102 @@ mod tests {
         let limit = Runner::PING_TIMEOUT + Duration::from_secs(2);
         let ended = timeout(limit, connected.ends).await;
         ended.expect("it goes on").unwrap().unwrap();
+    }
+
+    /// Passes on what comes at a relay's rate, in bytes per millisecond.
+    async fn slow_link(
+        mut from: impl AsyncRead + Unpin,
+        mut to: impl AsyncWrite + Unpin,
+        rate: usize,
+    ) {
+        let mut buf = vec![0; rate];
+        let mut tick = tokio::time::interval(Duration::from_millis(1));
+        while let Ok(read @ 1..) = from.read(&mut buf).await {
+            tick.tick().await;
+            if to.write_all(&buf[..read]).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// When four times as much is sent as the relay's 5 Mbit/s, what arrives is recent, handshakes don't wait, and
+    /// the relay is still used in full.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_relay_holds_nothing_up_for_long() {
+        const RATE: usize = 625;
+        const SIZE: usize = 1250;
+        let keys = NodeKeyPair::random();
+        let (node, link_in) = tokio::io::duplex(16 << 10);
+        let (link_out, server) = tokio::io::duplex(16 << 10);
+        let (from_node, to_node) = tokio::io::split(link_in);
+        let (from_server, to_server) = tokio::io::split(link_out);
+        tokio::spawn(slow_link(from_node, to_server, RATE));
+        tokio::spawn(slow_link(from_server, to_node, RATE));
+        let (client, mut server) = test_derp::handshake(&keys, node, server).await;
+
+        let network = NetworkWatch::default();
+        let (mut runner, queue) = runner(keys, network.clone());
+        let ends =
+            tokio::spawn(async move { runner.run_transport(client, &mut network.changes()).await });
+
+        let start = Instant::now();
+        let length = Duration::from_secs(5);
+        let sender = tokio::spawn(async move {
+            let to = DynEndpoint::derp(NodeKeyPair::random().public);
+            let mut tick = tokio::time::interval(Duration::from_millis(2));
+            for n in 0.. {
+                tick.tick().await;
+                if start.elapsed() > length {
+                    break;
+                }
+                let sent = start.elapsed().as_micros() as u64;
+                let packet = |typ: u8, size: usize| {
+                    let mut packet = vec![0; size];
+                    packet[0] = typ;
+                    packet[4..12].copy_from_slice(&sent.to_be_bytes());
+                    PacketMut::from(&packet[..])
+                };
+                let mut packets = vec![packet(4, SIZE); 4];
+                if n % 100 == 0 {
+                    packets.push(packet(1, 148));
+                }
+                queue.send_or_drop((to.clone(), packets)).unwrap();
+            }
+            queue
+        });
+
+        let (mut traffic, mut handshakes) = (vec![], vec![]);
+        while start.elapsed() < length {
+            let frame = timeout(length, server.frames.next()).await.unwrap();
+            let frame = frame.unwrap().unwrap();
+            let (_, packet) = frame.get().as_type::<ts_derp::frame::SendPacket>().unwrap();
+            let sent = u64::from_be_bytes(packet[4..12].try_into().unwrap());
+            let waited = start.elapsed() - Duration::from_micros(sent);
+            match packet[0] {
+                4 => traffic.push(waited),
+                _ => handshakes.push(waited),
+            }
+        }
+        let used = traffic.len() * SIZE * 100 / (RATE * length.as_millis() as usize);
+        let worst = |waited: &[Duration]| waited.iter().max().copied();
+        let (n, traffic, handshakes) = (
+            handshakes.len(),
+            worst(&traffic).unwrap(),
+            worst(&handshakes),
+        );
+        println!("traffic {traffic:?}, {n} handshakes {handshakes:?}, {used} % used");
+        assert!(
+            traffic < Duration::from_millis(200),
+            "traffic waited {traffic:?}"
+        );
+        assert!(n >= 24, "{n} of 25 handshakes");
+        assert!(
+            handshakes < Some(Duration::from_millis(100)),
+            "{handshakes:?}"
+        );
+        assert!(used > 90, "{used} % of the relay used");
+        assert!(!ends.is_finished());
+        ends.abort();
+        drop(sender);
     }
 }

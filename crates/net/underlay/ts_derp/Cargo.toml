@@ -34,6 +34,9 @@ url.workspace = true
 yoke = { workspace = true, features = ["alloc", "derive"] }
 zerocopy.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 reqwest.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }

@@ -12,7 +12,7 @@ use tokio::{
 use ts_http_util::{ConnAddrs, connect_tcp};
 use ts_tls_util::ServerName;
 
-use crate::{IpUsage, ServerConnInfo, TlsValidationConfig};
+use crate::{IpUsage, ServerConnInfo, TlsValidationConfig, short_buffer::ShortBuffer};
 
 /// How long a server has to answer before the next one of its region is tried as well. As long as Go gives each
 /// (`dialNodeTimeout`), but here the first one may still win.
@@ -59,6 +59,7 @@ pub async fn dial_region_tls<'c>(
         return Ok(None);
     };
     let addrs = ConnAddrs::of(&conn)?;
+    let conn = ShortBuffer::new(conn);
 
     let tls_conn = match &server.tls_validation_config {
         TlsValidationConfig::CommonName { common_name } => {

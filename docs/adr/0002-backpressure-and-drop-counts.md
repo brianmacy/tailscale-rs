@@ -30,6 +30,13 @@ that wait for its handshake, and those 32 when the handshake failed.
   waiting for every underlay would let one slow DERP server hold up the direct path to every other peer.
   In `a_slow_underlay_that_drops_holds_up_nothing`, a slow underlay that has room for 10 ms in every 50 holds
   up 20 batches, 5 ms apart, for 346 ms in all while it is waited for, and for none once it isn't.
+- **How long packets wait for DERP:** traffic at most 100 ms, and then the oldest goes, not the newest
+  (`multiderp/send_queue.rs`). The dataplane's limit is in bytes, and 4 MiB take 7 s at 5 Mbit/s. Disco messages,
+  handshakes and keep-alives pass the traffic, since without them there is no way to a peer. While there is no
+  connection, the newest 32 packets wait, for up to 5 s. The system would hold hundreds of kilobytes more, so
+  `ts_derp` gives it only 16 KiB beyond what is in flight (`TCP_NOTSENT_LOWAT`). In
+  `a_slow_relay_holds_nothing_up_for_long`, a 5 Mbit/s relay that is sent 20 Mbit/s delivers traffic within 140 ms
+  instead of 3.8 s and growing, handshakes within 42 ms, and still has 97 % of its rate used.
 - **A stuck underlay:** one that has had no room for 50 ms (`STALLED`), such as a socket on an interface that
   is gone, is passed over until it has room again. Its packets are dropped and counted, as before. When it
   became full is kept across the dataplane's steps, so packets that keep arriving from the network don't
