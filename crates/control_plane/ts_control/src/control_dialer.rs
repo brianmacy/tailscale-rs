@@ -8,7 +8,7 @@ use tokio::{
 use tokio_util::future::FutureExt;
 use ts_bitset::BitsetDyn;
 use ts_capabilityversion::CapabilityVersion;
-use ts_http_util::{BytesBody, Http2};
+use ts_http_util::{BytesBody, ConnAddrs, Http2};
 use url::Url;
 
 use crate::{
@@ -21,6 +21,7 @@ pub struct ControlDialer {
     epoch: usize,
     timestamp: Instant,
     attempted_candidates: ts_dynbitset::DynBitset,
+    last_addrs: Option<ConnAddrs>,
 }
 
 impl Default for ControlDialer {
@@ -30,6 +31,7 @@ impl Default for ControlDialer {
             epoch: 0,
             timestamp: Instant::now(),
             attempted_candidates: Default::default(),
+            last_addrs: None,
         }
     }
 }
@@ -185,6 +187,11 @@ impl ControlDialer {
         }
     }
 
+    /// The two ends of the last connection that [`Self::full_connect_next`] made.
+    pub fn last_addrs(&self) -> Option<ConnAddrs> {
+        self.last_addrs
+    }
+
     /// Convenience wrapper for [`next_dialer`][ControlDialer::next_dialer] followed by
     /// [`complete_connection`].
     #[tracing::instrument(skip_all, fields(control_url = %url))]
@@ -206,12 +213,14 @@ impl ControlDialer {
             Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
         })?;
 
-        tracing::debug!(
-            remote_endpoint = ?conn.peer_addr(),
-            "tcp connection to control"
-        );
+        let addrs = ConnAddrs::of(&conn).map_err(|e| {
+            tracing::error!(error = %e, "the connection to control has ended");
+            Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
+        })?;
+        tracing::debug!(remote_endpoint = %addrs.remote, "tcp connection to control");
 
         let client = complete_connection(url, machine_keys, conn).await?;
+        self.last_addrs = Some(addrs);
 
         Ok(client)
     }

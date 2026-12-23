@@ -12,7 +12,10 @@ use kameo::{
     message::{Context, Message, StreamMessage},
 };
 use smol_str::SmolStr;
-use tokio::sync::{Mutex, watch};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::{Mutex, watch},
+};
 use ts_control::DerpRegion;
 use ts_dataplane::async_tokio::{FromUnderlay, Rx, ToUnderlay, Tx};
 use ts_derp::RegionId;
@@ -28,6 +31,7 @@ use crate::{
     home_region::home_region,
     kv,
     multiderp::{Multiderp, SetRegionTransportId},
+    netmon::{NetworkChanges, NetworkWatch},
     task::ErasedTask,
 };
 
@@ -80,12 +84,17 @@ impl Uniderp {
 
 async fn start_runner(mut runner: Runner) {
     let mut backoff = Backoff::default();
+    let mut network = runner.network.changes();
 
     loop {
         let started = Instant::now();
-        let Err(e) = runner.run().await;
+        let Err(e) = runner.run(&mut network).await;
         tracing::error!(error = %e, region_id = %runner.region_id, "derp client failed, will reconnect");
-        backoff.wait(started.elapsed()).await;
+        tokio::select! {
+            () = backoff.wait(started.elapsed()) => {}
+            // What failed may work from here.
+            () = network.next() => backoff = Backoff::default(),
+        }
     }
 }
 
@@ -128,6 +137,7 @@ impl kameo::Actor for Uniderp {
             keys: args.env.keys.node_keys.clone(),
             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
             last_frame: Default::default(),
+            network: args.env.network.clone(),
         };
 
         let task = Task::spawn_link(&slf, start_runner(runner.clone()).boxed()).await;
@@ -241,6 +251,7 @@ struct Runner {
     keys: NodeKeyPair,
     /// When the server has last sent something on the last connection.
     last_frame: Arc<std::sync::Mutex<Option<watch::Receiver<tokio::time::Instant>>>>,
+    network: NetworkWatch,
 }
 
 impl Runner {
@@ -251,13 +262,15 @@ impl Runner {
     /// How long writing one batch of packets to the server may take. A server that takes longer is treated
     /// as gone.
     const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+    /// How long the server may take to answer after a change of the network, as in Go.
+    const PING_TIMEOUT: Duration = Duration::from_secs(3);
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
-    async fn run(&mut self) -> Result<Infallible, ts_derp::Error> {
+    async fn run(&mut self, network: &mut NetworkChanges) -> Result<Infallible, ts_derp::Error> {
         loop {
             let pending = self.wait_for_activity().await;
             let transport = self.connect(pending).await?;
-            self.run_transport(transport).await?;
+            self.run_transport(transport, network).await?;
         }
     }
 
@@ -287,7 +300,7 @@ impl Runner {
     async fn connect(
         &self,
         pending: Option<(DynEndpoint, Vec<PacketMut>)>,
-    ) -> Result<impl UnderlayTransport<Error = ts_derp::Error> + 'static, ts_derp::Error> {
+    ) -> Result<ts_derp::DefaultClient, ts_derp::Error> {
         tracing::trace!("establishing derp connection");
 
         let connect = ts_derp::DefaultClient::connect(&self.region.servers, &self.keys);
@@ -307,9 +320,13 @@ impl Runner {
     #[tracing::instrument(skip_all, fields(transport_id = ?self.transport_id), level = "trace")]
     async fn run_transport(
         &mut self,
-        transport: impl UnderlayTransport<Error = ts_derp::Error>,
+        transport: ts_derp::Client<impl AsyncRead + AsyncWrite + Send>,
+        network: &mut NetworkChanges,
     ) -> Result<(), ts_derp::Error> {
         let mut last_activity = Instant::now();
+        let last_frame = transport.last_frame();
+        // When the server was asked for a sign of life.
+        let mut pinged: Option<Instant> = None;
         let mut from_dataplane = self.from_dataplane.lock().await;
 
         loop {
@@ -368,6 +385,26 @@ impl Runner {
                 _ = self.home_derp_rx.changed() => {
                     tracing::trace!(is_home_derp = *self.home_derp_rx.borrow());
                 },
+
+                () = network.next() => {
+                    if transport.addrs().is_some_and(|addrs| !network.carries(&addrs)) {
+                        tracing::info!(parent: &span, "the network has changed, reconnecting");
+                        return Ok(());
+                    }
+                    // The same address may be in another network.
+                    transport.ping().await?;
+                    pinged = Some(Instant::now());
+                },
+
+                _ = option_timeout(pinged.map(|at| at + Self::PING_TIMEOUT)) => {
+                    if pinged.take().is_some_and(|at| last_frame.borrow().into_std() < at) {
+                        tracing::info!(
+                            parent: &span,
+                            "no answer since the network has changed, reconnecting"
+                        );
+                        return Ok(());
+                    }
+                },
             }
         }
     }
@@ -391,5 +428,120 @@ impl Message<Heard> for Uniderp {
     async fn handle(&mut self, _: Heard, _: &mut Context<Self, Self::Reply>) {
         let now = watch::Sender::new(tokio::time::Instant::now());
         *self.runner_state.last_frame.lock().unwrap() = Some(now.subscribe());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+    use tokio::{task::JoinHandle, time::timeout};
+    use ts_dataplane::queue;
+    use ts_derp::frame::{Ping, Pong};
+
+    use super::*;
+    use crate::{
+        netmon,
+        test_derp::{self, ServerEnd},
+        test_util,
+    };
+
+    /// A connection to a DERP server, whose task ends when it is time to connect again.
+    struct Connected {
+        server: ServerEnd,
+        network: NetworkWatch,
+        _to_server: Tx<ToUnderlay>,
+        ends: JoinHandle<Result<(), ts_derp::Error>>,
+    }
+
+    impl Connected {
+        /// Starts on a network with these addresses.
+        async fn start(addrs: &[&str]) -> Self {
+            let network = NetworkWatch::default();
+            network.set(&Arc::new(test_util::network(addrs)));
+            let keys = NodeKeyPair::random();
+            let (client, server) = test_derp::connect(&keys).await;
+            let (mut runner, to_server) = runner(keys, network.clone());
+            let mut changes = network.changes();
+            let ends =
+                tokio::spawn(async move { runner.run_transport(client, &mut changes).await });
+            Self {
+                server,
+                network,
+                _to_server: to_server,
+                ends,
+            }
+        }
+
+        fn change(&self, state: netmon::State) {
+            self.network.set(&Arc::new(state));
+        }
+
+        async fn asked_for_a_sign_of_life(&mut self) -> Ping {
+            let frame = timeout(Duration::from_secs(2), self.server.frames.next()).await;
+            let frame = frame.expect("no ping").unwrap().unwrap();
+            let (&ping, _) = frame.get().as_type::<Ping>().expect("another frame");
+            ping
+        }
+    }
+
+    /// On a node whose home region this is, and what takes packets for its server.
+    fn runner(keys: NodeKeyPair, network: NetworkWatch) -> (Runner, Tx<ToUnderlay>) {
+        let (to_dataplane, _) = queue::channel("test", 1 << 20);
+        let (to_server, from_dataplane) = queue::channel("test", 1 << 20);
+        let info = ts_derp::RegionInfo {
+            name: "Test".into(),
+            code: "test".into(),
+            no_measure_no_home: false,
+        };
+        let runner = Runner {
+            region_id: RegionId(1.try_into().unwrap()),
+            region: DerpRegion {
+                info,
+                servers: vec![],
+            },
+            transport_id: UnderlayTransportId(0),
+            home_derp_rx: watch::channel(true).1,
+            to_dataplane,
+            from_dataplane: Arc::new(Mutex::new(from_dataplane)),
+            keys,
+            last_frame: Default::default(),
+            network,
+        };
+        (runner, to_server)
+    }
+
+    /// Without its address, nothing of the connection arrives any more, which would take two minutes to notice.
+    #[tokio::test]
+    async fn a_connection_without_its_address_is_made_again() {
+        let connected = Connected::start(&["127.0.0.1/8"]).await;
+        connected.change(test_util::network(&["192.0.2.1/24"]));
+        let ended = timeout(Duration::from_secs(2), connected.ends).await;
+        ended.expect("it goes on").unwrap().unwrap();
+    }
+
+    /// Another address, as of a container's bridge, does not end it, if the server still answers.
+    #[tokio::test]
+    async fn a_connection_that_works_outlives_a_change() {
+        let mut connected = Connected::start(&["127.0.0.1/8"]).await;
+        for third in 0..2 {
+            let other = format!("192.0.2.{third}/32");
+            connected.change(test_util::network(&["127.0.0.1/8", &other]));
+            let ping = connected.asked_for_a_sign_of_life().await;
+            connected.server.send(&Pong::from(ping), &[]).await;
+        }
+        tokio::time::sleep(Runner::PING_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(!connected.ends.is_finished());
+        connected.ends.abort();
+    }
+
+    /// The same address can be in another network, from where the server hears nothing of it.
+    #[tokio::test]
+    async fn a_connection_without_an_answer_after_a_change_is_made_again() {
+        let mut connected = Connected::start(&["127.0.0.1/8"]).await;
+        connected.change(test_util::network(&["127.0.0.1/8", "192.0.2.1/32"]));
+        connected.asked_for_a_sign_of_life().await;
+        let limit = Runner::PING_TIMEOUT + Duration::from_secs(2);
+        let ended = timeout(limit, connected.ends).await;
+        ended.expect("it goes on").unwrap().unwrap();
     }
 }

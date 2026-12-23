@@ -6,6 +6,12 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_runtime`): after a change of the network, the connections to control and to DERP servers are made again
+  at once if they were made from an address that is gone, or if another interface leads there now. Before, only two
+  minutes of silence ended them, and until then peers couldn't reach the node through its relay. A DERP server that
+  can still be reached is asked for a sign of life, and has 3 s for it, as in Go. The network's return also ends the
+  wait between attempts to connect, which can be 45 s, and a sign-in goes on where it was, with the same URL.
+  An attempt that began before the change is made again too, instead of taking its full 15 s.
 - Fixed (`ts_derp`): a DERP server that doesn't answer no longer keeps a node from the other servers of its region.
   The next one is tried after 1.5 s, as in Go; before, the first took all 15 s that connecting may take, each time.
 - Fixed (`ts_derp`, `ts_control`): the connections to DERP servers and to control send small packets at once

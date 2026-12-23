@@ -21,6 +21,7 @@ ts_control.workspace = true
 ts_tka.workspace = true
 ts_dataplane.workspace = true
 ts_disco_protocol.workspace = true
+ts_http_util.workspace = true
 ts_keys.workspace = true
 ts_kv_store.workspace = true
 ts_kv_store_kameo.workspace = true
@@ -83,6 +84,7 @@ ts_noise.workspace = true
 ts_portmapper = { workspace = true, features = ["test-router"] }
 
 base64.workspace = true
+crypto_box.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }

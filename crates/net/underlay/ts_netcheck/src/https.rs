@@ -120,8 +120,9 @@ pub async fn measure_https_latency<'c>(
     let mut servers = servers.into_iter();
 
     loop {
-        let (conn, server, remote) = match ts_derp::dial::dial_region_tls(&mut servers).await {
-            Ok(Some(x)) => x,
+        let dialed = ts_derp::dial::dial_region_tls(&mut servers).await;
+        let (conn, server, remote) = match dialed {
+            Ok(Some((conn, server, addrs))) => (conn, server, addrs.remote),
             Ok(None) => {
                 tracing::debug!("ran out of servers to dial");
                 return None;
@@ -256,7 +257,7 @@ mod test {
 
         let info = info();
 
-        let (conn, server, remote) = ts_derp::dial::dial_region_tls([&info])
+        let (conn, server, addrs) = ts_derp::dial::dial_region_tls([&info])
             .await
             .unwrap()
             .unwrap();
@@ -265,7 +266,7 @@ mod test {
         for _ in 0..10 {
             let latency = measure_http_request(server, &client, true).await.unwrap();
 
-            tracing::info!(?latency, %remote);
+            tracing::info!(?latency, remote = %addrs.remote);
         }
     }
 }

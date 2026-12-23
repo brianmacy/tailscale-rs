@@ -8,7 +8,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use tokio_util::codec::{FramedRead, FramedWrite};
-use ts_http_util::Client as _;
+use ts_http_util::{Client as _, ConnAddrs};
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_packet::PacketMut;
 use ts_transport::{BatchRecvIter, BatchSendIter, DynEndpoint, UnderlayTransport};
@@ -35,18 +35,19 @@ pub struct Client<Io> {
     read_conn: Mutex<FramedRead<ReadHalf<Io>, frame::Codec>>,
     write_conn: Mutex<FramedWrite<WriteHalf<Io>, frame::Codec>>,
     last_frame: watch::Sender<Instant>,
+    addrs: Option<ConnAddrs>,
 }
 
 /// Establish and upgrade a http connection to the derp region.
 #[tracing::instrument(skip_all, err)]
 pub async fn connect<'c>(
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
-) -> Result<Option<DefaultIo>, Error> {
-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await? else {
+) -> Result<Option<(DefaultIo, ConnAddrs)>, Error> {
+    let Some((conn, _, addrs)) = crate::dial::dial_region_tls(region).await? else {
         return Ok(None);
     };
 
-    let url = Url::parse(&format!("https://{addr}/derp"))?;
+    let url = Url::parse(&format!("https://{}/derp", addrs.remote))?;
 
     let client = ts_http_util::http1::connect(conn).await?;
 
@@ -59,7 +60,7 @@ pub async fn connect<'c>(
         .map_err(tokio::io::Error::other)
         .map_err(Error::from)?;
 
-    Ok(Some(upgraded))
+    Ok(Some((upgraded, addrs)))
 }
 
 impl<Io> Client<Io>
@@ -123,7 +124,26 @@ where
             read_conn: Mutex::new(fr),
             write_conn: Mutex::new(fw),
             last_frame: watch::Sender::new(Instant::now()),
+            addrs: None,
         })
+    }
+
+    /// Notes the ends of the TCP connection that carries this one, see [`Self::addrs`].
+    pub fn with_addrs(self, addrs: ConnAddrs) -> Self {
+        Self {
+            addrs: Some(addrs),
+            ..self
+        }
+    }
+
+    /// The ends of the TCP connection that carries this one, if they are known.
+    pub fn addrs(&self) -> Option<ConnAddrs> {
+        self.addrs
+    }
+
+    /// Asks the server for a sign of life. [`Self::last_frame`] tells when it came, if someone receives.
+    pub async fn ping(&self) -> Result<(), Error> {
+        self.send_frame(&Ping::default()).await
     }
 
     /// When the server has last sent something, including keep-alives. The value stays when the
@@ -262,9 +282,10 @@ impl Client<DefaultIo> {
         region: impl IntoIterator<Item = &'c ServerConnInfo>,
         node_keypair: &NodeKeyPair,
     ) -> Result<Self, Error> {
-        let conn = connect(region).await?.ok_or(Error::NoServerReachable)?;
+        let (conn, addrs) = connect(region).await?.ok_or(Error::NoServerReachable)?;
 
-        Client::handshake(conn, node_keypair).await
+        let client = Client::handshake(conn, node_keypair).await?;
+        Ok(client.with_addrs(addrs))
     }
 }
 
@@ -376,6 +397,7 @@ mod tests {
             read_conn: Mutex::new(FramedRead::new(read, frame::Codec)),
             write_conn: Mutex::new(FramedWrite::new(write, frame::Codec)),
             last_frame: watch::Sender::new(Instant::now()),
+            addrs: None,
         }
     }
 

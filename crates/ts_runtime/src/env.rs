@@ -25,6 +25,7 @@ use crate::{
     disco::Disco,
     error::ResultExt,
     kv,
+    netmon::NetworkWatch,
     outbox::{BusMessage, Waiting},
     registry,
     registry::{ErasedWeakRef, Forward, Registry},
@@ -41,6 +42,8 @@ pub struct Env {
     pub registry: ActorRef<Registry>,
 
     pub keys: Arc<ts_keys::NodeState>,
+    /// For tasks that hold connections. Actors can subscribe to [`State`][crate::netmon::State].
+    pub network: NetworkWatch,
     /// The [`SharedKey`] with each peer that disco messages came from or went to.
     disco_shared: Arc<Mutex<HashMap<DiscoPublicKey, Arc<SharedKey>>>>,
 
@@ -55,6 +58,7 @@ impl Env {
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
+            network: Default::default(),
             disco_shared: Default::default(),
             notifier,
         }

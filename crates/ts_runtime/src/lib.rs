@@ -59,6 +59,8 @@ mod tailnet_lock;
 mod task;
 #[cfg(any(test, feature = "test-util"))]
 mod test_control;
+#[cfg(test)]
+mod test_derp;
 #[cfg(any(test, feature = "test-util"))]
 mod test_node;
 #[cfg(test)]

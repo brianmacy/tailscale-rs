@@ -1,7 +1,8 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    ops::Range,
     sync::{Arc, atomic::AtomicUsize},
     time::Duration,
 };
@@ -14,6 +15,8 @@ use kameo::{
     message::{Context, Message, StreamMessage},
 };
 use smol_str::ToSmolStr;
+use tokio::{sync::watch, time::Instant};
+use ts_http_util::ConnAddrs;
 use ts_netcheck::IpVersions;
 use ts_netmon::{Event, Family, InterfaceId, Netmon};
 
@@ -214,6 +217,150 @@ pub fn is_tailscale(ip: &IpAddr) -> bool {
     }
 }
 
+/// How long after a change connections are checked. Several changes often come together, and nodes that lost the same
+/// network shouldn't all reconnect at once, so it differs by chance.
+const SETTLE: Range<Duration> = Duration::from_millis(100)..Duration::from_millis(500);
+/// How long an attempt to connect has when the network changes meanwhile.
+const DIAL_AT_LEAST: Duration = Duration::from_secs(2);
+
+/// The network as it is now, for tasks that hold connections.
+#[derive(Clone, Default)]
+pub struct NetworkWatch(watch::Sender<Known>);
+
+/// What is known of the network.
+#[derive(Debug, Default)]
+struct Known {
+    state: Option<Arc<State>>,
+    /// The addresses that we have or had.
+    had: HashSet<IpAddr>,
+}
+
+impl NetworkWatch {
+    /// Notes the state. Only another [`Network`] counts as a change.
+    pub fn set(&self, state: &Arc<State>) {
+        self.0.send_if_modified(|known| {
+            known
+                .had
+                .extend(state.up_addrs().map(|(_, addr)| addr.addr()));
+            let known = known.state.replace(state.clone());
+            known.is_none_or(|known| Network::from(&*known) != Network::from(&**state))
+        });
+    }
+
+    /// The changes from now on.
+    pub fn changes(&self) -> NetworkChanges {
+        NetworkChanges {
+            known: self.0.subscribe(),
+            due: None,
+        }
+    }
+}
+
+/// Changes of the network. A copy has those that this one hasn't told of yet.
+#[derive(Debug, Clone)]
+pub struct NetworkChanges {
+    known: watch::Receiver<Known>,
+    /// When to tell of the change that has come.
+    due: Option<Instant>,
+}
+
+impl NetworkChanges {
+    /// Waits until the network has changed, and a little longer. Nothing is lost if this is cancelled.
+    pub async fn next(&mut self) {
+        let due = match self.due {
+            Some(due) => due,
+            None => {
+                if self.known.changed().await.is_err() {
+                    // The node is stopping.
+                    return std::future::pending().await;
+                }
+                let settle = rand::random_range(SETTLE);
+                *self.due.insert(Instant::now() + settle)
+            }
+        };
+        tokio::time::sleep_until(due).await;
+        self.due = None;
+        self.known.mark_unchanged();
+    }
+
+    /// Makes a connection, or returns `None` if the network changes meanwhile: nothing arrives any more on one
+    /// that is made from an address that is gone. An attempt has at least [`DIAL_AT_LEAST`], so that a network
+    /// that keeps changing doesn't end them all.
+    pub async fn dial<T>(&mut self, dial: impl Future<Output = T>) -> Option<T> {
+        let at_least = Instant::now() + DIAL_AT_LEAST;
+        let mut dial = std::pin::pin!(dial);
+        tokio::select! {
+            dialed = &mut dial => return Some(dialed),
+            () = self.next() => {}
+        }
+        let dialed = tokio::time::timeout_at(at_least, dial).await.ok();
+        if dialed.is_some() {
+            // Whether the connection outlived the change is still to be checked.
+            self.due = Some(Instant::now());
+        }
+        dialed
+    }
+
+    /// Waits until a change leaves this connection without its way to the other end.
+    pub async fn lost(&mut self, conn: &ConnAddrs) {
+        loop {
+            self.next().await;
+            if !self.carries(conn) {
+                return;
+            }
+        }
+    }
+
+    /// Whether packets of this connection still leave from the address that it was made from, as far as we know.
+    pub fn carries(&self, conn: &ConnAddrs) -> bool {
+        let known = self.known.borrow();
+        let local = conn.local.ip();
+        // While the node starts, the state is not complete yet.
+        if !known.had.contains(&local) {
+            return true;
+        }
+        let source = source_address(conn.remote);
+        known.state.as_ref().is_none_or(|state| {
+            let source = source.inspect_err(|error| {
+                tracing::debug!(%error, remote = %conn.remote, "no way to the other end of a connection");
+            });
+            state.carries(local, source.ok())
+        })
+    }
+}
+
+/// The address from which the system would send to `remote` now. This sends nothing.
+fn source_address(remote: SocketAddr) -> io::Result<IpAddr> {
+    let any = match remote {
+        SocketAddr::V4(_) => IpAddr::from(Ipv4Addr::UNSPECIFIED),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let socket = UdpSocket::bind((any, 0))?;
+    socket.connect(remote)?;
+    Ok(socket.local_addr()?.ip())
+}
+
+impl State {
+    /// Whether a connection from our address `local` can go on, now that the system would make a new one to the
+    /// same place from `source`, if it has a way there at all.
+    ///
+    /// It can't when we don't have its address any more. When another interface leads there now, as after a cable
+    /// was plugged in, it is better made again too, as in Go (`maybeCloseDERPsOnRebind`). Another address of the
+    /// same interface changes nothing: IPv6 has new ones all the time. Nor does Tailscale's: our own connections
+    /// don't belong into the tunnel.
+    fn carries(&self, local: IpAddr, source: Option<IpAddr>) -> bool {
+        let interface = |ip: IpAddr| {
+            let mut addrs = self.up_addrs().filter(|(_, addr)| addr.addr() == ip);
+            addrs.next().map(|(id, _)| id)
+        };
+        let Some(ours) = interface(local) else {
+            return false;
+        };
+        let source = source.filter(|ip| !is_tailscale(ip));
+        source.and_then(interface).is_none_or(|new| new == ours)
+    }
+}
+
 impl Actor for NetmonActor {
     type Args = (Env, Arc<dyn Netmon>);
     type Error = io::Error;
@@ -290,10 +437,9 @@ impl Message<StreamMessage<Vec<io::Result<Event>>, (), ()>> for NetmonActor {
 
         tracing::debug!(n_coalesced_events = events.len(), "netmon mutation");
 
-        self.env
-            .publish(Arc::new(self.state.clone()))
-            .await
-            .unwrap();
+        let state = Arc::new(self.state.clone());
+        self.env.network.set(&state);
+        self.env.publish(state).await.unwrap();
     }
 }
 
@@ -453,6 +599,125 @@ mod tests {
         check(&["100.64.0.1/32", "fd7a:115c:a1e0::1/128"], false, false);
         check(&["192.0.2.1/24", "fe80::1/64"], true, false);
         check(&["192.0.2.1/24", "2001:db8::1/64"], true, true);
+    }
+
+    /// The state with one more interface, that has this address.
+    fn add_interface(state: &mut State, addr: &str) -> InterfaceId {
+        let first = state.interfaces.values().next().unwrap().clone();
+        let id = InterfaceId::new(state.id.ty.clone(), 2);
+        let addr: IpNet = addr.parse().unwrap();
+        let interface = ts_netmon::Interface {
+            id: id.clone(),
+            ..first
+        };
+        state.interfaces.insert(id.clone(), interface);
+        let addrs = [(addr.addr().into(), addr.prefix_len())];
+        state.addrs.insert(id.clone(), addrs.into());
+        id
+    }
+
+    #[test]
+    fn a_connection_lasts_while_its_way_does() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut state = test_util::network(&["192.0.2.1/24", "2001:db8::1/64", "2001:db8::2/64"]);
+        let wired = add_interface(&mut state, "192.0.2.9/24");
+        let tunnel = "100.64.0.1/10".parse::<IpNet>().unwrap();
+        let addrs = state.addrs.get_mut(&wired).unwrap();
+        addrs.insert(tunnel.addr().into(), 10);
+
+        for (local, source, carries) in [
+            ("192.0.2.1", Some("192.0.2.1"), true),
+            ("192.0.2.1", Some("192.0.2.9"), false),
+            ("192.0.2.1", Some("100.64.0.1"), true),
+            // It may come back.
+            ("192.0.2.1", None, true),
+            ("192.0.2.5", Some("192.0.2.1"), false),
+            ("192.0.2.5", None, false),
+            // The system prefers a newer address of the same interface.
+            ("2001:db8::1", Some("2001:db8::2"), true),
+        ] {
+            let carried = state.carries(ip(local), source.map(ip));
+            assert_eq!(carried, carries, "from {local}, now {source:?}");
+        }
+        state.interfaces.get_mut(&wired).unwrap().up = false;
+        assert!(!state.carries(ip("192.0.2.9"), None));
+    }
+
+    #[test]
+    fn the_system_tells_the_source_address() {
+        let remote: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        assert_eq!(source_address(remote).unwrap(), remote.ip());
+    }
+
+    /// The state is put together from many events, so the first ones can lack addresses that we have, above all
+    /// while the system is busy.
+    #[test]
+    fn an_address_that_was_never_there_is_not_gone() {
+        let watch = NetworkWatch::default();
+        let conn = ConnAddrs {
+            local: "127.0.0.1:1".parse().unwrap(),
+            remote: "127.0.0.1:2".parse().unwrap(),
+        };
+        let changes = watch.changes();
+        let carries = |addrs: &[&str]| {
+            watch.set(&Arc::new(test_util::network(addrs)));
+            changes.carries(&conn)
+        };
+        assert!(carries(&[]));
+        assert!(carries(&["192.0.2.1/24"]));
+        assert!(carries(&["192.0.2.1/24", "127.0.0.1/8"]));
+        assert!(!carries(&["192.0.2.1/24"]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_ends_a_dial_that_takes_long() {
+        let watch = NetworkWatch::default();
+        let mut changes = watch.changes();
+        let change = |addr| watch.set(&Arc::new(test_util::network(&[addr])));
+        let sleep = |secs| tokio::time::sleep(Duration::from_secs(secs));
+        let start = Instant::now();
+
+        change("192.0.2.1/24");
+        assert!(changes.dial(sleep(1)).await.is_some(), "it has 2 s");
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        changes.next().await;
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(1),
+            "and is checked then"
+        );
+
+        assert!(changes.dial(sleep(10)).await.is_some(), "nothing changes");
+        change("192.0.2.2/24");
+        assert!(changes.dial(sleep(10)).await.is_none());
+        assert_eq!(start.elapsed(), Duration::from_secs(11) + DIAL_AT_LEAST);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_another_network_is_a_change() {
+        let watch = NetworkWatch::default();
+        let mut state = test_util::network(&["192.0.2.1/24"]);
+        watch.set(&Arc::new(state.clone()));
+        let mut changes = watch.changes();
+        let start = Instant::now();
+        let within = Duration::from_secs(60);
+
+        test_util::add_default_route(&mut state, "192.0.2.254");
+        state.default_route_interface_v4 = None;
+        watch.set(&Arc::new(state.clone()));
+        assert!(tokio::time::timeout(within, changes.next()).await.is_err());
+
+        // A change isn't lost when the wait for it is cancelled, and two at once are told once.
+        add_interface(&mut state, "192.0.2.9/24");
+        watch.set(&Arc::new(state.clone()));
+        let soon = SETTLE.start / 2;
+        assert!(tokio::time::timeout(soon, changes.next()).await.is_err());
+        state.addrs.clear();
+        watch.set(&Arc::new(state));
+        changes.next().await;
+        let waited = start.elapsed() - within;
+        assert!(SETTLE.start <= waited && waited <= SETTLE.end, "{waited:?}");
+        assert!(tokio::time::timeout(within, changes.next()).await.is_err());
     }
 
     #[test]

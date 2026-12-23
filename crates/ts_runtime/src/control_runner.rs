@@ -24,6 +24,7 @@ use ts_control::{
     RegistrationError, Service, ServiceProto, StateUpdate,
     client::{HttpConn, MapStreamError, handle_ping, map_stream, send_map_request},
 };
+use ts_http_util::ConnAddrs;
 use ts_netcheck::Report;
 
 use crate::{
@@ -33,6 +34,7 @@ use crate::{
     env::Env,
     home_region::home_region,
     kv,
+    netmon::NetworkChanges,
     outbox::{BusMessage, Waiting},
     port_mapper::PortMapped,
     tailnet_lock,
@@ -75,6 +77,8 @@ pub struct ControlRunner {
 
     /// Runs while control has asked to wait, and has the actor reconnect after that.
     waiting: Option<AbortOnDropHandle<()>>,
+    /// Has the actor reconnect when the network has changed so that the connection is lost.
+    lost: Option<AbortOnDropHandle<()>>,
     /// The port of this node's PeerAPI, advertised as its services.
     peerapi_port: Option<u16>,
     /// When this connection brought its first update.
@@ -179,7 +183,7 @@ enum RegState {
         pending_auth_requests: Vec<ReplySender<AuthResponse>>,
     },
     AuthRequired(url::Url),
-    Registered(HttpConn),
+    Registered(Dialed),
     AuthKeyRejected,
     /// Waiting for an admin to approve the node.
     AwaitingApproval,
@@ -296,10 +300,53 @@ pub enum ControlRunnerError {
 #[derive(Clone)]
 struct AuthRequired(url::Url);
 
-struct RegisterResult(Result<HttpConn, RegistrationError>);
+struct RegisterResult(Result<Dialed, RegistrationError>);
 
-/// The time that control asked to wait is over.
+/// The time that control asked to wait is over, or the connection is lost.
 struct Reconnect;
+
+/// A connection to control, and what tells when it is lost.
+#[derive(Clone)]
+struct Dialed {
+    conn: HttpConn,
+    addrs: ConnAddrs,
+    /// Those since before the connection was made.
+    network: NetworkChanges,
+}
+
+/// Control did not answer a request.
+enum Unanswered {
+    /// In [`ANSWER_TIMEOUT`].
+    InTime,
+    /// The network has changed, and the connection is gone with the old one.
+    Lost,
+}
+
+impl core::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::InTime => "there was no answer in time",
+            Self::Lost => "the network has changed",
+        })
+    }
+}
+
+impl Dialed {
+    /// Waits until the network has changed so that nothing gets through any more, which would otherwise take
+    /// minutes to notice.
+    async fn lost(&self) {
+        self.network.clone().lost(&self.addrs).await;
+    }
+
+    /// Waits for the answer to a request on this connection.
+    async fn answer<T>(&self, request: impl Future<Output = T>) -> Result<T, Unanswered> {
+        tokio::select! {
+            answer = request => Ok(answer),
+            () = tokio::time::sleep(ANSWER_TIMEOUT) => Err(Unanswered::InTime),
+            () = self.lost() => Err(Unanswered::Lost),
+        }
+    }
+}
 
 /// Ends the task that signs in, so that a sign-in in the browser that is finished later has no effect here,
 /// and has control expire the node key, as Go's `TryLogout` does in every state: control may know
@@ -367,11 +414,9 @@ impl kameo::Actor for ControlRunner {
                     let mut sign_outs = sign_outs.lock().await;
                     let mut client = None;
                     let signing_in = async {
-                        let conn = dial(&params).await;
-                        client = Some(conn.clone());
-                        sign_in(&params, &conn, &aref)
-                            .await
-                            .map(|r| r.map(|()| conn))
+                        let client = client.insert(dial(&params).await);
+                        let result = sign_in(&params, client, &aref).await;
+                        result.map(|r| r.map(|()| client.clone()))
                     };
                     let result = tokio::select! {
                         biased;
@@ -393,7 +438,7 @@ impl kameo::Actor for ControlRunner {
                         Err(sign_out) => {
                             tracing::info!("signing out, which ends the sign-in");
                             let answer = match client {
-                                Some(conn) => expire_key(&params, &conn).await,
+                                Some(client) => expire_key(&params, &client.conn).await,
                                 None => expire_key_dialing(&params).await,
                             };
                             if sign_out.done.send(answer).is_err() {
@@ -426,6 +471,7 @@ impl kameo::Actor for ControlRunner {
             net_info: Default::default(),
             derp_latency: vec![],
             waiting: None,
+            lost: None,
             peerapi_port: None,
             updates_since: None,
             signing_in,
@@ -442,7 +488,7 @@ async fn expire_key_dialing(params: &Params) -> LoggedOut {
     };
     let dialed = params.env.ask::<DialerActor, _>(None, dial, true);
     match tokio::time::timeout(ANSWER_TIMEOUT, dialed).await {
-        Ok(Ok(conn)) => expire_key(params, &conn).await,
+        Ok(Ok(dialed)) => expire_key(params, &dialed.conn).await,
         Ok(Err(error)) => {
             tracing::warn!(%error, "signing out: control can't be reached");
             LoggedOut::Failed("there is no connection to the control server".to_owned())
@@ -468,10 +514,11 @@ async fn expire_key(params: &Params, conn: &HttpConn) -> LoggedOut {
     }
 }
 
-/// Registers the node, and waits as long as the user or an admin takes. `None` if the runner is gone.
+/// Registers the node, and waits as long as the user or an admin takes. `None` if the runner is gone. When the network
+/// changes so that the connection is lost, this makes another one and goes on.
 async fn sign_in(
     params: &Params,
-    client: &HttpConn,
+    client: &mut Dialed,
     runner: &WeakActorRef<ControlRunner>,
 ) -> Option<Result<(), RegistrationError>> {
     let mut followup = None;
@@ -480,15 +527,23 @@ async fn sign_in(
     loop {
         let waited = followup.is_some();
         let asked = Instant::now();
-        let result = ts_control::register(
-            &params.current_config(),
+        let config = params.current_config();
+        let register = ts_control::register(
+            &config,
             &params.config.server_url,
             params.auth_key.as_deref(),
             followup.clone(),
             &params.env.keys,
-            client,
-        )
-        .await;
+            &client.conn,
+        );
+        let result = tokio::select! {
+            result = register => result,
+            () = client.lost() => {
+                tracing::info!("the network has changed: signing in over a new connection");
+                *client = dial(params).await;
+                continue;
+            }
+        };
 
         match next_step(&result, waited, params.auth_key.is_some()) {
             Next::Report => return Some(result.map(|_| ())),
@@ -522,8 +577,9 @@ async fn sign_in(
 }
 
 /// Connects to control, however many attempts it takes.
-async fn dial(params: &Params) -> HttpConn {
+async fn dial(params: &Params) -> Dialed {
     let mut backoff = Backoff::default();
+    let mut network = params.env.network.changes();
     loop {
         let dial = DialNext {
             url: params.config.server_url.clone(),
@@ -532,7 +588,11 @@ async fn dial(params: &Params) -> HttpConn {
             Ok(client) => return client,
             Err(e) => tracing::error!(error = %e, "could not reach control, will retry"),
         }
-        backoff.wait(Duration::ZERO).await;
+        tokio::select! {
+            () = backoff.wait(Duration::ZERO) => {}
+            // What failed may work from here.
+            () = network.next() => backoff = Backoff::default(),
+        }
     }
 }
 
@@ -545,7 +605,7 @@ impl ControlRunner {
     #[message]
     pub async fn logout(&mut self) -> LoggedOut {
         let answer = match &self.state {
-            RegState::Registered(conn) => return expire_key(&self.params, conn).await,
+            RegState::Registered(dialed) => return expire_key(&self.params, &dialed.conn).await,
             RegState::NotRegistered { .. }
             | RegState::AuthRequired(_)
             | RegState::AwaitingApproval => {
@@ -669,8 +729,8 @@ impl ControlRunner {
     #[message]
     pub fn control_connection(&mut self) -> Option<(HttpConn, url::Url)> {
         match &self.state {
-            RegState::Registered(conn) => {
-                Some((conn.clone(), self.params.config.server_url.clone()))
+            RegState::Registered(dialed) => {
+                Some((dialed.conn.clone(), self.params.config.server_url.clone()))
             }
             _ => None,
         }
@@ -798,7 +858,7 @@ impl ControlRunner {
             tracing::debug!("control asked to wait: it hears of the change when we reconnect");
             return;
         }
-        let RegState::Registered(conn) = &self.state else {
+        let RegState::Registered(dialed) = &self.state else {
             tracing::debug!("attempt to update map request while not registered");
             return;
         };
@@ -807,19 +867,19 @@ impl ControlRunner {
             send_map_request(
                 req,
                 &self.params.config.server_url.join("machine/map").unwrap(),
-                conn,
+                &dialed.conn,
             )
             .await
         });
 
-        match tokio::time::timeout(ANSWER_TIMEOUT, update).await {
+        match dialed.answer(update).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
                 tracing::error!(error = %e, "could not update control, will reconnect");
                 self.reconnect_after(&e, ctx);
             }
-            Err(_) => {
-                tracing::error!("control did not answer an update, will reconnect");
+            Err(why) => {
+                tracing::error!(%why, "could not update control, will reconnect");
                 ctx.stop();
             }
         }
@@ -839,7 +899,16 @@ impl ControlRunner {
         if self.waiting.is_none() {
             let worked_for = self.updates_since.map_or(Duration::ZERO, |at| at.elapsed());
             let pause = self.params.kept().backoff.next_delay(worked_for);
-            self.reconnect_in(pause, ctx);
+            let params = self.params.clone();
+            let mut network = params.env.network.changes();
+            let now = async move {
+                tokio::select! {
+                    () = tokio::time::sleep(pause) => {}
+                    // What failed may work from here.
+                    () = network.next() => params.kept().backoff = Backoff::default(),
+                }
+            };
+            self.wait_until(now, ctx);
         }
     }
 
@@ -851,16 +920,34 @@ impl ControlRunner {
         if self.waiting.is_some() {
             return;
         }
-        let actor = ctx.actor_ref().downgrade();
-        self.waiting = Some(AbortOnDropHandle::new(tokio::spawn(async move {
-            tokio::time::sleep(wait).await;
-            if let Some(actor) = actor.upgrade()
-                && let Err(error) = actor.tell(Reconnect).await
-            {
-                tracing::debug!(%error, "the control runner has stopped");
-            }
-        })));
+        self.wait_until(tokio::time::sleep(wait), ctx);
     }
+
+    /// Reconnects once `now` is done, and not before, whatever the network does.
+    fn wait_until(
+        &mut self,
+        now: impl Future<Output = ()> + Send + 'static,
+        ctx: &mut Context<Self, ()>,
+    ) {
+        self.lost = None;
+        self.waiting = Some(reconnect_when(now, ctx));
+    }
+}
+
+/// Stops the actor, so that it reconnects, once `now` is done.
+fn reconnect_when(
+    now: impl Future<Output = ()> + Send + 'static,
+    ctx: &mut Context<ControlRunner, ()>,
+) -> AbortOnDropHandle<()> {
+    let actor = ctx.actor_ref().downgrade();
+    AbortOnDropHandle::new(tokio::spawn(async move {
+        now.await;
+        if let Some(actor) = actor.upgrade()
+            && let Err(error) = actor.tell(Reconnect).await
+        {
+            tracing::debug!(%error, "the control runner has stopped");
+        }
+    }))
 }
 
 impl Message<Reconnect> for ControlRunner {
@@ -915,7 +1002,7 @@ impl Message<ApprovalRequired> for ControlRunner {
 impl Message<RegisterResult> for ControlRunner {
     type Reply = ();
 
-    #[tracing::instrument(skip_all, fields(result = ?msg.0))]
+    #[tracing::instrument(skip_all, fields(result = ?msg.0.as_ref().map(|dialed| &dialed.conn)))]
     async fn handle(&mut self, msg: RegisterResult, ctx: &mut Context<Self, Self::Reply>) {
         if self.signed_out {
             tracing::info!("signed out: the end of the sign-in comes too late");
@@ -926,8 +1013,8 @@ impl Message<RegisterResult> for ControlRunner {
             return;
         }
 
-        let conn = match msg.0 {
-            Ok(conn) => conn,
+        let dialed = match msg.0 {
+            Ok(dialed) => dialed,
             Err(RegistrationError::MachineNotAuthorized(None)) => {
                 tracing::error!("auth key rejected");
                 self.state
@@ -959,15 +1046,17 @@ impl Message<RegisterResult> for ControlRunner {
             }
         };
 
-        self.state
-            .update(RegState::Registered(conn.clone()), AuthResponse::Authorized);
+        self.state.update(
+            RegState::Registered(dialed.clone()),
+            AuthResponse::Authorized,
+        );
 
         let reader = self
             .with_map_request(true, async |req| {
                 let map_url = self.params.config.server_url.join("machine/map").unwrap();
 
-                let request = send_map_request(req, &map_url, &conn);
-                tokio::time::timeout(ANSWER_TIMEOUT, request).await
+                let request = send_map_request(req, &map_url, &dialed.conn);
+                dialed.answer(request).await
             })
             .await;
         let reader = match reader {
@@ -977,12 +1066,21 @@ impl Message<RegisterResult> for ControlRunner {
                 self.reconnect_after(&e, ctx);
                 return;
             }
-            Err(_) => {
-                tracing::error!("control did not send the netmap, will reconnect");
-                self.reconnect(ctx);
+            Err(why) => {
+                tracing::error!(%why, "control did not send the netmap, will reconnect");
+                match why {
+                    Unanswered::InTime => self.reconnect(ctx),
+                    Unanswered::Lost => ctx.stop(),
+                }
                 return;
             }
         };
+
+        let lost = async move {
+            dialed.lost().await;
+            tracing::info!("the network has changed: connecting to control again");
+        };
+        self.lost = Some(reconnect_when(lost, ctx));
 
         let stream = map_stream(reader).map(Arc::new);
 
@@ -1033,12 +1131,12 @@ impl Message<UpdateMessage> for ControlRunner {
 
         self.updates_since.get_or_insert_with(Instant::now);
 
-        if let RegState::Registered(conn) = &self.state {
-            let pong = handle_ping(&msg, &self.params.config.server_url, conn);
-            match tokio::time::timeout(ANSWER_TIMEOUT, pong).await {
+        if let RegState::Registered(dialed) = &self.state {
+            let pong = handle_ping(&msg, &self.params.config.server_url, &dialed.conn);
+            match dialed.answer(pong).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => tracing::warn!(%error, "answering a ping of control"),
-                Err(_) => tracing::warn!("control did not take the answer to its ping"),
+                Err(why) => tracing::warn!(%why, "control did not take the answer to its ping"),
             }
         }
 
@@ -1146,13 +1244,13 @@ impl ControlRunner {
     /// long to answer, and updates must not wait for it (brianmacy/tailscale-rs#23). Until this
     /// node has the chain of a locked tailnet, it asks again, less and less often.
     fn sync_tailnet_lock(&mut self, self_node: Option<Node>, ctx: &mut Context<Self, ()>) {
-        let RegState::Registered(conn) = &self.state else {
+        let RegState::Registered(dialed) = &self.state else {
             return;
         };
         let control = tailnet_lock::Control {
             node_key: self.params.env.keys.node_keys.public,
             url: self.params.config.server_url.clone(),
-            conn: conn.clone(),
+            conn: dialed.conn.clone(),
         };
         let lock = self.params.tailnet_lock.clone();
         let actor = ctx.actor_ref().downgrade();
@@ -1313,10 +1411,22 @@ impl kameo::Actor for DialerActor {
 #[kameo::messages]
 impl DialerActor {
     #[message]
-    async fn dial_next(&mut self, url: url::Url) -> Result<HttpConn, ts_control::Error> {
-        self.dialer
-            .full_connect_next(&url, &self.env.keys.machine_keys)
-            .await
+    async fn dial_next(&mut self, url: url::Url) -> Result<Dialed, ts_control::Error> {
+        let mut network = self.env.network.changes();
+        let keys = &self.env.keys.machine_keys;
+        let conn = loop {
+            let dial = self.dialer.full_connect_next(&url, keys);
+            match network.dial(dial).await {
+                Some(dialed) => break dialed?,
+                None => tracing::info!("the network has changed: dialing control again"),
+            }
+        };
+        let addrs = self.dialer.last_addrs();
+        Ok(Dialed {
+            conn,
+            addrs: addrs.expect("those of the connection that was just made"),
+            network,
+        })
     }
 
     #[message]
@@ -1345,8 +1455,9 @@ mod tests {
 
     use super::*;
     use crate::{
-        home_region,
+        home_region, netmon,
         test_control::{Requests, TestControl, TkaAnswers},
+        test_util,
     };
 
     /// The parent of the actors, which starts them again when they stop.
@@ -1436,6 +1547,84 @@ mod tests {
         control.wait_for(|requests| requests.streams == 2).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(*seen.lock().unwrap(), [true, false, true]);
+    }
+
+    /// The state of a network where we have this address.
+    fn network(addr: &str) -> Arc<netmon::State> {
+        Arc::new(test_util::network(&[addr]))
+    }
+
+    /// Without its address, nothing of the connection arrives any more, which would take two minutes to notice.
+    /// Other changes don't matter.
+    #[tokio::test]
+    async fn a_connection_without_its_address_is_made_again() {
+        let (_node, env, control) = start().await;
+        let ours = Arc::new(test_util::network(&["127.0.0.1/8", "192.0.2.1/24"]));
+        for state in [network("127.0.0.1/8"), ours] {
+            env.network.set(&state);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(control.requests().streams, 1);
+
+        env.network.set(&network("192.0.2.1/24"));
+        let start = tokio::time::Instant::now();
+        control.wait_for(|requests| requests.streams == 2).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(control.requests().streams, 2, "once is enough");
+    }
+
+    /// That goes for a request that waits for its answer, too.
+    #[tokio::test]
+    async fn a_request_ends_with_the_network() {
+        let (_node, env, control) = start().await;
+        control.answer_updates(false);
+        env.publish(endpoints(1)).await.unwrap();
+        control.wait_for(|requests| requests.updates == 1).await;
+        env.network.set(&network("127.0.0.1/8"));
+        env.network.set(&network("192.0.2.1/24"));
+        let start = tokio::time::Instant::now();
+        control.wait_for(|requests| requests.streams == 2).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// The user can still finish a sign-in that they began on another network.
+    #[tokio::test]
+    async fn a_sign_in_outlives_the_network() {
+        let control = TestControl::start().await;
+        control.hold_sign_ins();
+        let env = Env::new(NodeState::generate());
+        let config = ts_control::Config {
+            server_url: control.url.clone(),
+            ..Default::default()
+        };
+        let _node = Node::spawn(Params::new(config, None, env.clone()));
+        control.wait_for(|requests| requests.followups == 1).await;
+        env.network.set(&network("127.0.0.1/8"));
+        env.network.set(&network("192.0.2.1/24"));
+        let requests = control.wait_for(|requests| requests.followups == 2).await;
+        assert_eq!(requests.registers, 3, "it asked for another URL");
+    }
+
+    /// A node that was offline for long is back soon after there is a network again.
+    #[tokio::test]
+    async fn a_new_network_ends_the_wait_between_attempts() {
+        // Held all along, but it refuses connections until it listens.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let env = Env::new(NodeState::generate());
+        let config = ts_control::Config {
+            server_url: format!("http://{addr}").parse().unwrap(),
+            ..Default::default()
+        };
+        let _node = Node::spawn(Params::new(config, None, env.clone()));
+        // The attempts come after about 0, 1, 3 and 7 s, or up to a half later.
+        tokio::time::sleep(Duration::from_millis(4800)).await;
+        let listener = socket.listen(8).unwrap();
+        env.network.set(&network("127.0.0.1/8"));
+        let dialed = tokio::time::timeout(Duration::from_secs(1), listener.accept());
+        dialed.await.expect("no attempt").unwrap();
     }
 
     /// The old connection must not live on, as control ends its stream in favor of the new one.
@@ -2011,8 +2200,12 @@ mod tests {
             AuthResponse::Authorized
         );
 
+        // Not even another network is a reason to come back earlier.
+        env.network.set(&network("127.0.0.1/8"));
+        env.network.set(&network("192.0.2.1/24"));
         env.publish(endpoints(1)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(control.requests().registers, 1);
         assert_eq!(control.requests().updates, 0);
         assert_eq!(control.requests().streams, 0);
 
@@ -2336,6 +2529,7 @@ mod tests {
             net_info: Default::default(),
             derp_latency: vec![],
             waiting: None,
+            lost: None,
             peerapi_port: None,
             updates_since: None,
             signing_in: mpsc::channel(1).0,

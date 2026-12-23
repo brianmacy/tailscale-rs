@@ -1,0 +1,69 @@
+//! The server's side of a DERP connection, for tests: plain TCP on the loopback.
+
+use crypto_box::{
+    SalsaBox, SecretKey,
+    aead::{Aead, AeadCore, OsRng},
+};
+use futures::{SinkExt, StreamExt};
+use tokio::{
+    io::{ReadHalf, WriteHalf},
+    net::{TcpListener, TcpStream},
+};
+use tokio_util::codec::{FramedRead, FramedWrite};
+use ts_derp::frame::{Body, ClientInfo, Codec, Magic, RawFrame, ServerInfo, ServerKey};
+use ts_http_util::ConnAddrs;
+use ts_keys::{DerpServerPublicKey, NodeKeyPair};
+use zerocopy::{Immutable, IntoBytes};
+
+/// The server's end of a connection with one node.
+pub struct ServerEnd {
+    /// The frames that the node sends.
+    pub frames: FramedRead<ReadHalf<TcpStream>, Codec>,
+    to_node: FramedWrite<WriteHalf<TcpStream>, Codec>,
+}
+
+impl ServerEnd {
+    /// Sends the node a frame.
+    pub async fn send(&mut self, frame: &(impl Body + IntoBytes + Immutable), payload: &[u8]) {
+        let raw = RawFrame::from_body(frame, payload.len()).unwrap();
+        self.to_node.send((raw, payload)).await.unwrap();
+    }
+
+    async fn accept(conn: TcpStream) -> Self {
+        let (from_node, to_node) = tokio::io::split(conn);
+        let mut server = Self {
+            frames: FramedRead::new(from_node, Codec),
+            to_node: FramedWrite::new(to_node, Codec),
+        };
+        let key = SecretKey::generate(&mut OsRng);
+        let hello = ServerKey {
+            magic: Magic::MAGIC,
+            key: DerpServerPublicKey::from_bytes(key.public_key().to_bytes()),
+        };
+        server.send(&hello, &[]).await;
+        let info = server.frames.next().await.unwrap().unwrap();
+        let (&ClientInfo { key: node, .. }, _) = info.get().as_type().unwrap();
+        let sealed = SalsaBox::new(&node.to_crypto_box(), &key);
+        let nonce = SalsaBox::generate_nonce(&mut OsRng);
+        let payload = sealed.encrypt(&nonce, &br#"{"version":2}"#[..]).unwrap();
+        let info = ServerInfo {
+            nonce: nonce.into(),
+        };
+        server.send(&info, &payload).await;
+        server
+    }
+}
+
+/// A node's connection to a DERP server, and the server's end of it.
+pub async fn connect(keys: &NodeKeyPair) -> (ts_derp::Client<TcpStream>, ServerEnd) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let conn = ts_http_util::connect_tcp(listener.local_addr().unwrap());
+    let conn = conn.await.unwrap();
+    let addrs = ConnAddrs::of(&conn).unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    let (client, server) = tokio::join!(
+        ts_derp::Client::handshake(conn, keys),
+        ServerEnd::accept(accepted)
+    );
+    (client.unwrap().with_addrs(addrs), server)
+}

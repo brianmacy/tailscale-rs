@@ -1,6 +1,6 @@
 //! Logic for connecting to a derp server.
 
-use core::net::{IpAddr, SocketAddr};
+use core::net::IpAddr;
 use std::{io, time::Duration};
 
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -9,7 +9,7 @@ use tokio::{
     net::TcpStream,
     task::JoinSet,
 };
-use ts_http_util::connect_tcp;
+use ts_http_util::{ConnAddrs, connect_tcp};
 use ts_tls_util::ServerName;
 
 use crate::{IpUsage, ServerConnInfo, TlsValidationConfig};
@@ -51,14 +51,14 @@ pub async fn dial_region_tls<'c>(
     Option<(
         impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         &'c ServerConnInfo,
-        SocketAddr,
+        ConnAddrs,
     )>,
     Error,
 > {
     let Some((conn, server)) = dial_region_tcp(servers).await else {
         return Ok(None);
     };
-    let remote_addr = conn.peer_addr()?;
+    let addrs = ConnAddrs::of(&conn)?;
 
     let tls_conn = match &server.tls_validation_config {
         TlsValidationConfig::CommonName { common_name } => {
@@ -90,7 +90,7 @@ pub async fn dial_region_tls<'c>(
         }
     };
 
-    Ok(Some((tls_conn, server, remote_addr)))
+    Ok(Some((tls_conn, server, addrs)))
 }
 
 /// Attempt to establish a TCP connection to one of the listed servers.
@@ -242,7 +242,7 @@ async fn dial_by_ipusage(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::{net::SocketAddr, time::Instant};
 
     use tokio::net::{TcpListener, TcpSocket};
 

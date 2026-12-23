@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+use std::net::SocketAddr;
+
 use bytes::Bytes;
 use http::header::{CONNECTION, UPGRADE};
 pub use http::{
@@ -141,6 +143,25 @@ pub async fn connect_tcp(addr: impl ToSocketAddrs) -> std::io::Result<TcpStream>
     let conn = TcpStream::connect(addr).await?;
     conn.set_nodelay(true)?;
     Ok(conn)
+}
+
+/// The two ends of a TCP connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnAddrs {
+    /// Our end.
+    pub local: SocketAddr,
+    /// The other one.
+    pub remote: SocketAddr,
+}
+
+impl ConnAddrs {
+    /// Those of this connection.
+    pub fn of(conn: &TcpStream) -> std::io::Result<Self> {
+        Ok(Self {
+            local: conn.local_addr()?,
+            remote: conn.peer_addr()?,
+        })
+    }
 }
 
 async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {

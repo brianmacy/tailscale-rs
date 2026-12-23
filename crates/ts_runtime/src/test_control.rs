@@ -50,6 +50,8 @@ pub struct Requests {
     pub logouts: usize,
     /// How often the node registered, rate-limited or not.
     pub registers: usize,
+    /// How many of these waited on a sign-in URL.
+    pub followups: usize,
     /// How often the node was asked to wait.
     pub asked_to_wait: usize,
     /// How often the node asked for a stream of netmaps, so how often it connected.
@@ -86,6 +88,8 @@ struct State {
     limited: Mutex<Limited>,
     /// Whether registrations are sent to a sign-in URL that is gone when the node waits on it.
     sign_ins_fail: AtomicBool,
+    /// Whether waiting on a sign-in URL lasts for ever.
+    sign_ins_held: AtomicBool,
     /// The DNS records the node asked for, as it sent them.
     dns_records: Mutex<Vec<Value>>,
     /// Tailnet Lock, while it is on.
@@ -162,6 +166,7 @@ impl TestControl {
             netmaps: Default::default(),
             limited: Default::default(),
             sign_ins_fail: Default::default(),
+            sign_ins_held: Default::default(),
             dns_records: Default::default(),
             tka: Default::default(),
             tka_secret: Default::default(),
@@ -243,6 +248,11 @@ impl TestControl {
     /// the sign-in URL.
     pub fn fail_sign_ins(&self) {
         self.state.sign_ins_fail.store(true, Ordering::Relaxed);
+    }
+
+    /// From now on, asks for a sign-in on each registration, which nobody ever finishes.
+    pub fn hold_sign_ins(&self) {
+        self.state.sign_ins_held.store(true, Ordering::Relaxed);
     }
 
     /// Answers the next update with an error.
@@ -488,12 +498,16 @@ async fn http2_request(
             });
             return Ok(response(StatusCode::OK, resign.to_string()));
         }
-        let sign_in = state.sign_ins_fail.load(Ordering::Relaxed);
-        if sign_in
-            && request["Followup"]
-                .as_str()
-                .is_some_and(|url| !url.is_empty())
-        {
+        let held = state.sign_ins_held.load(Ordering::Relaxed);
+        let sign_in = held || state.sign_ins_fail.load(Ordering::Relaxed);
+        let followup = request["Followup"].as_str();
+        if sign_in && followup.is_some_and(|url| !url.is_empty()) {
+            state
+                .requests
+                .send_modify(|requests| requests.followups += 1);
+            if held {
+                std::future::pending().await
+            }
             return Ok(response(StatusCode::GONE, "no such sign-in".into()));
         }
         let registered = json!({
