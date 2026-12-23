@@ -79,8 +79,9 @@ const REPAIR_TIMEOUT: Duration = Duration::from_secs(60);
 /// How many packets are read at once. As in wireguard-go (`IdealBatchSize`).
 const MAX_BATCH: usize = 128;
 
-/// No more packets are added to a batch of this many bytes.
-const MAX_BATCH_BYTES: usize = 128 << 10;
+/// No more packets are added to a batch of this many bytes. With 128 KiB, the batches that GRO fills on
+/// Linux were cut short often enough to cost 4 % of a UDP flood.
+const MAX_BATCH_BYTES: usize = 256 << 10;
 
 /// How often we look for such sockets.
 const REPAIR_CHECK_INTERVAL: Duration = Duration::from_secs(10);
