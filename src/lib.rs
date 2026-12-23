@@ -274,6 +274,7 @@ impl Device {
             keys,
             udp_buffer_size: config.udp_buffer_size,
             udp_message_count: config.udp_message_count,
+            tcp: config.tcp.clone(),
             udp_port: config.udp_port,
             port_mapping: config.port_mapping,
         });
@@ -764,6 +765,8 @@ pub mod netstack {
     pub use ts_netstack_smoltcp::netcore::Error;
     #[doc(inline)]
     pub use ts_netstack_smoltcp::netcore::InternalErrorKind;
+    #[doc(inline)]
+    pub use ts_netstack_smoltcp::netcore::TcpOptions;
     #[doc(inline)]
     pub use ts_netstack_smoltcp::netsock::{TcpListener, TcpStream, UdpSocket};
 }

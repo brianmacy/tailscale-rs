@@ -11,7 +11,7 @@ use smoltcp::{
 use ts_netstack_smoltcp::{
     Netstack, WakingPipe, WakingPipeDev,
     netcore::{self, Channel, Error, HasChannel, NetstackControl, Pipe, PipeDev},
-    netsock::{CreateSocket, TcpListener},
+    netsock::{CreateSocket, TcpListener, TcpStream},
 };
 
 /// Creates blocking client and server netstacks connected by a [`WakingPipe`], running each
@@ -142,6 +142,43 @@ impl Polled {
     }
 }
 
+/// A client and a server with a connection between them, which the listener has yet to accept.
+fn connected() -> (Polled, Polled, TcpStream, TcpListener) {
+    let client_ep: SocketAddr = "100.64.0.2:32768".parse().unwrap();
+    let server_ep: SocketAddr = "100.64.0.1:80".parse().unwrap();
+    let (near, far) = Pipe::unbounded();
+    let mut client = Polled::new(client_ep, near);
+    let mut server = Polled::new(server_ep, far);
+
+    let listener = server.listen(server_ep);
+
+    let channel = client.stack.command_channel();
+    let mut connect = Box::pin(channel.tcp_connect(client_ep, server_ep));
+    assert!((&mut connect).now_or_never().is_none());
+    for _ in 0..4 {
+        client.poll(0);
+        server.poll(0);
+    }
+    let stream = (&mut connect)
+        .now_or_never()
+        .expect("it is connected")
+        .unwrap();
+    drop(connect);
+    (client, server, stream, listener)
+}
+
+/// Each keystroke leaves at once, even while the one before isn't acknowledged yet.
+#[test]
+fn small_packets_do_not_wait() {
+    let (mut client, server, stream, _listener) = connected();
+    for key in [b"a", b"b"] {
+        let mut send = Box::pin(stream.send(key));
+        assert!((&mut send).now_or_never().is_none());
+        assert_eq!(client.sent(&server.dev.pipe, 0, 1), 1);
+        assert_eq!(send.now_or_never().expect("it is sent"), Ok(1));
+    }
+}
+
 /// A caller that gives up on connecting, as a timeout does, ends the connection: it does not go on
 /// asking an address that never answers, nor keep its buffers.
 #[test]
@@ -192,22 +229,7 @@ fn a_handshake_not_finished_ends() {
 /// its `FIN`.
 #[test]
 fn a_stream_dropped_on_a_dead_path_ends() {
-    let client_ep: SocketAddr = "100.64.0.2:32768".parse().unwrap();
-    let server_ep: SocketAddr = "100.64.0.1:80".parse().unwrap();
-    let (near, far) = Pipe::unbounded();
-    let mut client = Polled::new(client_ep, near);
-    let mut server = Polled::new(server_ep, far);
-
-    let _listener = server.listen(server_ep);
-
-    let channel = client.stack.command_channel();
-    let mut connect = Box::pin(channel.tcp_connect(client_ep, server_ep));
-    assert!((&mut connect).now_or_never().is_none());
-    for _ in 0..4 {
-        client.poll(0);
-        server.poll(0);
-    }
-    let stream = connect.now_or_never().expect("it is connected").unwrap();
+    let (mut client, server, stream, _listener) = connected();
 
     // The server is polled no more.
     drop(stream);

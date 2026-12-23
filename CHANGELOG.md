@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_netstack_smoltcp`): the netstack's TCP sends small packets at once, as Go's does, so keystrokes in an
+  SSH session no longer wait for a round trip. `Config::tcp` (`netstack::TcpOptions`) can switch Nagle's algorithm
+  back on.
 - Fixed (`ts_runtime`, `ts_derp`): packets no longer wait for seconds in front of a slow DERP server. Up to 4 MiB
   could, which is 7 s at 5 Mbit/s. Traffic now waits for at most 100 ms, and then the oldest is dropped and counted;
   handshakes and disco messages go first. The system also gets no more than 16 KiB ahead of what it can send

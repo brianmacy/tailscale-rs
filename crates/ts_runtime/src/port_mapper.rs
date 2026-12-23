@@ -525,6 +525,7 @@ mod tests {
             keys: NodeState::generate(),
             udp_buffer_size: 4096,
             udp_message_count: 32,
+            tcp: Default::default(),
             udp_port: PORT,
             port_mapping: true,
         });

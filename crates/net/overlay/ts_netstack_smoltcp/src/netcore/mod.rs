@@ -29,7 +29,7 @@ pub use command::{
     Channel, ChannelClosedError, Command, Error, HasChannel, InternalErrorKind, Request, Response,
     raw, request, request_blocking, request_nonblocking, stack_control, tcp, udp,
 };
-pub use config::Config;
+pub use config::{Config, TcpOptions};
 pub use pipe::{Pipe, PipeDev};
 pub use socket_impl::tcp::ListenerHandle as TcpListenerHandle;
 pub use stack_control_impl::NetstackControl;

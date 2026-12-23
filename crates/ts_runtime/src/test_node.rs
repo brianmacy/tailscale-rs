@@ -116,6 +116,7 @@ impl TestNode {
             keys: keys.clone(),
             udp_buffer_size: 4096,
             udp_message_count: 32,
+            tcp: Default::default(),
             udp_port: port,
             port_mapping: false,
         });

@@ -111,6 +111,8 @@ pub struct Config {
     pub udp_buffer_size: usize,
     /// Datagrams each direction of each UDP socket can hold.
     pub udp_message_count: usize,
+    /// How the netstack's TCP connections behave.
+    pub tcp: netstack::netcore::TcpOptions,
     /// The UDP port for traffic with peers, or 0 for any.
     pub udp_port: u16,
     /// Whether to ask the router for a port through which peers can reach us.
@@ -191,6 +193,7 @@ impl kameo::Actor for Runtime {
                 env.clone(),
                 netstack::netcore::Config {
                     tcp_buffer_size: 64 * 1024,
+                    tcp: config.tcp,
                     udp_buffer_size: config.udp_buffer_size,
                     udp_message_count: config.udp_message_count,
                     command_channel_capacity: Some(128),

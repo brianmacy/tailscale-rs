@@ -1,3 +1,12 @@
+/// How TCP connections behave.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct TcpOptions {
+    /// Whether a small packet waits until the one before is acknowledged, so that more data can join it (Nagle's
+    /// algorithm). That saves packets when an application writes little at a time, but keystrokes in an SSH
+    /// session then take an extra round trip. Off by default, as in Go's netstack.
+    pub nagle: bool,
+}
+
 /// Netstack configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Config {
@@ -19,6 +28,8 @@ pub struct Config {
 
     /// The default size of buffer allocated for each TCP socket created.
     pub tcp_buffer_size: usize,
+    /// How TCP connections behave.
+    pub tcp: TcpOptions,
 
     /// The default size of buffer allocated for each raw socket.
     pub raw_buffer_size: usize,
@@ -39,6 +50,7 @@ impl Default for Config {
             udp_message_count: 32,
 
             tcp_buffer_size: 1024 * 16,
+            tcp: TcpOptions::default(),
 
             raw_buffer_size: 1024 * 4,
             raw_message_count: 32,
