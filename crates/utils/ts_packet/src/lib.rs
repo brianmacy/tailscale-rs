@@ -602,7 +602,7 @@ unsafe impl yoke::CloneableCart for Packet {}
 
 impl Buf for PacketMut {
     fn remaining(&self) -> usize {
-        self.contents.remaining_mut()
+        self.contents.remaining()
     }
 
     fn chunk(&self) -> &[u8] {
@@ -723,6 +723,17 @@ mod tests {
     use ts_util::fmt::{AsHexExt, HexCase};
 
     use super::*;
+
+    /// What is left to read is what the packet holds, not the room to write more.
+    #[test]
+    fn what_remains_to_read_is_the_contents() {
+        let mut packet = PacketMut::from(&[1, 2, 3, 4]);
+        assert_eq!(Buf::remaining(&packet), 4);
+        assert_eq!(packet.get_u16(), 0x0102);
+        assert_eq!(Buf::remaining(&packet), 2);
+        assert_eq!(packet.copy_to_bytes(2).as_ref(), &[3, 4]);
+        assert!(!packet.has_remaining());
+    }
 
     /// Simple byte sequence for testing hexdumps, etc.
     const BYTE_SEQUENCE_1: &[u8] = &[
