@@ -381,7 +381,10 @@ impl DirectActor {
 
     /// Sends packets several at a time, unless the address has a socket of its own. Returns what is left to
     /// send one by one: what follows a failure, which [`Self::send`] may mend.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "apple-private-batching")
+    ))]
     async fn send_batch<'a, P: AsRef<[u8]>>(&self, pkts: &'a [P], addr: SocketAddr) -> &'a [P] {
         if self.repairs.contains_key(&addr) {
             return pkts;
@@ -1003,7 +1006,10 @@ impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
         // hold up this actor: the dataplane already passes it over after a moment.
         let deadline = tokio::time::Instant::now() + SEND_TIMEOUT;
         let rest = &pkts[..];
-        #[cfg(target_os = "linux")]
+        #[cfg(any(
+            target_os = "linux",
+            all(target_os = "macos", feature = "apple-private-batching")
+        ))]
         let rest = match tokio::time::timeout_at(deadline, self.send_batch(rest, addr)).await {
             Ok(rest) => rest,
             Err(_) => {

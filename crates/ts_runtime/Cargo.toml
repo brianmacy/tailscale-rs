@@ -116,6 +116,9 @@ classical-fallback = ["ts_tunnel/classical-fallback"]
 # Does nothing. Leaving the classical handshake out is the default now. For one release, so that
 # crates that ask for it still build.
 post-quantum-only = []
+# On macOS, sends up to 32 UDP datagrams per system call with `sendmsg_x`, which is not public API, so not for
+# the App Store. Nothing elsewhere.
+apple-private-batching = []
 
 [lints]
 workspace = true

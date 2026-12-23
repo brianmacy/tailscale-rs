@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (`ts_runtime`, macOS): the `apple-private-batching` feature sends up to 32 UDP datagrams per system call with
+  `sendmsg_x`, which is not public API, so not for the App Store. A UDP flood between two nodes went from 1.66 to
+  1.94 Gbit/s (docs/adr/0003-macos-batched-sends.md). Off by default; it does nothing on other systems.
 - Changed (`ts_runtime`, Linux): the direct path's sockets get 7 MB buffers past `net.core.rmem_max` and `wmem_max`
   where the process may (`CAP_NET_ADMIN`, as an exit node running as root), as Go does. Fewer datagrams are lost when
   a burst arrives while the node is busy.

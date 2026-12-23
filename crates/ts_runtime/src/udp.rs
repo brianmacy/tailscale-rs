@@ -185,8 +185,9 @@ const DATAGRAM: usize = u16::MAX as usize;
 
 /// Sends and receives several datagrams per system call where the system offers it. On Linux, it receives
 /// with `recvmmsg`, and same-sized datagrams are joined into one for the system to split (GSO) and joined
-/// on arrival (GRO), where the system and the network card can. Elsewhere, and if Linux refuses what that
-/// needs, one datagram per call.
+/// on arrival (GRO), where the system and the network card can. On macOS with the `apple-private-batching`
+/// feature, it sends up to 32 datagrams per call with `sendmsg_x`, which is not public API. Elsewhere, and if
+/// Linux refuses what that needs, one datagram per call.
 pub struct Batch {
     #[cfg(target_os = "linux")]
     state: Option<quinn_udp::UdpSocketState>,
@@ -318,6 +319,126 @@ impl Batch {
             start = end;
         }
         Ok(())
+    }
+
+    /// Sends `packets` to `to`, up to [`apple::MOST`] per system call. On an error, it says how many it sent
+    /// before.
+    #[cfg(all(target_os = "macos", feature = "apple-private-batching"))]
+    pub async fn send(
+        &self,
+        sock: &UdpSocket,
+        packets: &[impl AsRef<[u8]>],
+        to: SocketAddr,
+    ) -> Result<(), (usize, io::Error)> {
+        apple::send(sock, packets, to).await
+    }
+}
+
+/// Sending with `sendmsg_x`, which macOS has had since 10.11 but doesn't document: what XNU's
+/// `sys/socket.h` declares for it, outside the SDK. `quinn-udp` has it too, but
+/// takes a call that sent only some of the datagrams as a success. Receiving stays one datagram per call:
+/// `recvmsg_x` made TCP through the tunnel slower (docs/adr/0003-macos-batched-sends.md).
+#[cfg(all(target_os = "macos", feature = "apple-private-batching"))]
+mod apple {
+    use std::{
+        io::{self, IoSlice},
+        net::SocketAddr,
+        os::fd::AsRawFd,
+    };
+
+    use tokio::{io::Interest, net::UdpSocket};
+
+    /// The most datagrams per call. macOS takes up to `kern.ipc.maxsendmsgx`, 256 by default.
+    pub const MOST: usize = 32;
+
+    /// One datagram for `sendmsg_x`: `struct msghdr_x`.
+    #[repr(C)]
+    struct MsghdrX {
+        msg_name: *mut libc::c_void,
+        msg_namelen: libc::socklen_t,
+        msg_iov: *mut libc::iovec,
+        msg_iovlen: libc::c_int,
+        msg_control: *mut libc::c_void,
+        msg_controllen: libc::socklen_t,
+        msg_flags: libc::c_int,
+        msg_datalen: libc::size_t,
+    }
+
+    unsafe extern "C" {
+        /// Sends up to `cnt` datagrams, and returns how many it sent, or -1 if none.
+        fn sendmsg_x(
+            s: libc::c_int,
+            msgp: *const MsghdrX,
+            cnt: libc::c_uint,
+            flags: libc::c_int,
+        ) -> libc::ssize_t;
+    }
+
+    /// Sends `packets` to `to`, as many at once as the system takes, once the socket can. On an error,
+    /// it says how many it sent before.
+    pub async fn send(
+        sock: &UdpSocket,
+        packets: &[impl AsRef<[u8]>],
+        to: SocketAddr,
+    ) -> Result<(), (usize, io::Error)> {
+        let mut start = 0;
+        while start < packets.len() {
+            let end = packets.len().min(start + MOST);
+            let sent = sock.try_io(Interest::WRITABLE, || {
+                try_send(sock, &packets[start..end], to)
+            });
+            match sent {
+                Ok(n) => start += n,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    sock.writable().await.map_err(|e| (start, e))?;
+                }
+                Err(error) => return Err((start, error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// One call: says how many went.
+    pub fn try_send(
+        sock: &UdpSocket,
+        packets: &[impl AsRef<[u8]>],
+        to: SocketAddr,
+    ) -> io::Result<usize> {
+        let addr = socket2::SockAddr::from(to);
+        let mut iovs = packets
+            .iter()
+            .map(|p| IoSlice::new(p.as_ref()))
+            .collect::<Vec<_>>();
+        let hdrs = iovs
+            .iter_mut()
+            .map(|iov| MsghdrX {
+                msg_name: addr.as_ptr().cast_mut().cast(),
+                msg_namelen: addr.len(),
+                // An `IoSlice` is an `iovec` on Unix.
+                msg_iov: (&raw mut *iov).cast(),
+                msg_iovlen: 1,
+                msg_control: core::ptr::null_mut(),
+                msg_controllen: 0,
+                msg_flags: 0,
+                msg_datalen: iov.len(),
+            })
+            .collect::<Vec<_>>();
+        // SAFETY: each header points to the address and to one `iovec`, which live until the call
+        // returns, and the call reads `hdrs.len()` of them, which is the count given. It writes nothing.
+        let sent = unsafe {
+            sendmsg_x(
+                sock.as_raw_fd(),
+                hdrs.as_ptr(),
+                hdrs.len() as libc::c_uint,
+                0,
+            )
+        };
+        match sent {
+            ..0 => Err(io::Error::last_os_error()),
+            // Not documented; as if the socket were busy, so that it waits.
+            0 => Err(io::ErrorKind::WouldBlock.into()),
+            sent => Ok(sent as usize),
+        }
     }
 }
 
@@ -560,6 +681,57 @@ mod tests {
         let (numbers, first) = sent_and_received(Batch::without_offloads).await;
         assert_eq!(numbers, (0..64).collect::<Vec<_>>());
         assert_eq!(first, 1);
+    }
+
+    /// A datagram that macOS refuses, here one larger than UDP allows, ends a batch: the call sends those
+    /// before it, and the next one fails with it. The caller learns how many went, so that it can send the
+    /// rest on its own.
+    #[cfg(all(target_os = "macos", feature = "apple-private-batching"))]
+    #[tokio::test]
+    async fn a_batch_that_fails_partway_says_how_many_went() {
+        let localhost = IpAddr::from([127, 0, 0, 1]);
+        let (sender, receiver) = (bind(localhost, 0).unwrap(), bind(localhost, 0).unwrap());
+        let to = receiver.local_addr().unwrap();
+        let packets = [
+            vec![1u8; 1000],
+            vec![2; 1000],
+            vec![3; 70_000],
+            vec![4; 1000],
+        ];
+
+        assert_eq!(apple::try_send(&sender, &packets, to).unwrap(), 2);
+        let (sent, error) = Batch::new(&sender)
+            .send(&sender, &packets, to)
+            .await
+            .unwrap_err();
+        assert_eq!(sent, 2, "{error}");
+        assert_eq!(error.raw_os_error(), Some(libc::EMSGSIZE), "{error}");
+
+        let mut buf = vec![0; DATAGRAM];
+        for first in [1, 2, 1, 2] {
+            let (n, _) = receiver.recv_from(&mut buf).await.unwrap();
+            assert_eq!((n, buf[0]), (1000, first));
+        }
+    }
+
+    /// macOS takes as many datagrams per call as we give it.
+    #[cfg(all(target_os = "macos", feature = "apple-private-batching"))]
+    #[test]
+    fn a_batch_is_no_larger_than_macos_allows() {
+        let mut most: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>();
+        // SAFETY: the name is a C string, and the value is written to a local variable of the length given.
+        let result = unsafe {
+            libc::sysctlbyname(
+                c"kern.ipc.maxsendmsgx".as_ptr(),
+                (&raw mut most).cast(),
+                &mut len,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        assert!(apple::MOST <= most as usize, "{most}");
     }
 
     #[cfg(target_os = "linux")]
