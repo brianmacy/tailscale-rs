@@ -165,6 +165,7 @@ type Receiver =
 
 struct Socket {
     sock: Arc<UdpSocket>,
+    batch: Arc<udp::Batch>,
     receiver: Receiver,
 }
 
@@ -179,8 +180,12 @@ impl Socket {
     async fn bind(ip: IpAddr, ports: &[u16], actor: &ActorRef<DirectActor>) -> io::Result<Self> {
         let (sock, batch) = batched(Self::open(ip, ports).await?);
         tracing::debug!(local_addr = ?sock.local_addr(), "direct udp socket bound");
-        let receiver = Self::receive(&sock, batch, actor);
-        Ok(Self { sock, receiver })
+        let receiver = Self::receive(&sock, batch.clone(), actor);
+        Ok(Self {
+            sock,
+            batch,
+            receiver,
+        })
     }
 
     async fn open(ip: IpAddr, ports: &[u16]) -> io::Result<UdpSocket> {
@@ -197,9 +202,14 @@ impl Socket {
     fn connect(&self, addr: SocketAddr, actor: &ActorRef<DirectActor>) -> io::Result<Self> {
         let (sock, batch) = batched(udp::connect_from(&self.sock, addr)?);
         // If it fails, we go back to the shared socket. That has to outlive errors, this one doesn't.
-        let received = udp_rx(sock.clone(), batch).take_while(|rx| future::ready(rx.0.is_ok()));
+        let received =
+            udp_rx(sock.clone(), batch.clone()).take_while(|rx| future::ready(rx.0.is_ok()));
         let receiver = actor.attach_stream(received.boxed(), (), ());
-        Ok(Self { sock, receiver })
+        Ok(Self {
+            sock,
+            batch,
+            receiver,
+        })
     }
 
     fn receive(
@@ -240,8 +250,8 @@ impl Socket {
             Ok(sock) => self.sock = Arc::new(sock),
             Err(error) => tracing::error!(%ip, %error, "opening a udp socket"),
         }
-        let batch = Arc::new(udp::Batch::new(&self.sock));
-        self.receiver = Self::receive(&self.sock, batch, actor);
+        self.batch = Arc::new(udp::Batch::new(&self.sock));
+        self.receiver = Self::receive(&self.sock, self.batch.clone(), actor);
         Ok(())
     }
 }
@@ -359,6 +369,25 @@ impl DirectActor {
         }
         // At once, so that the system takes what the peer sends for an answer.
         self.try_send(buf, addr).await
+    }
+
+    /// Sends packets several at a time, unless the address has a socket of its own. Returns what is left to
+    /// send one by one: what follows a failure, which [`Self::send`] may mend.
+    #[cfg(target_os = "linux")]
+    async fn send_batch<'a, P: AsRef<[u8]>>(&self, pkts: &'a [P], addr: SocketAddr) -> &'a [P] {
+        if self.repairs.contains_key(&addr) {
+            return pkts;
+        }
+        let Some(socket) = self.socket(addr.is_ipv4()) else {
+            return pkts;
+        };
+        match socket.batch.send(&socket.sock, pkts, addr).await {
+            Ok(()) => &[],
+            Err((sent, error)) => {
+                tracing::debug!(%error, sent, "sending a batch of packets");
+                &pkts[sent..]
+            }
+        }
     }
 
     /// Sends a packet from the address's own socket if it has one, otherwise from the shared one.
@@ -935,8 +964,11 @@ impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
 
         tracing::trace!(?ep_info, selected_addr = %addr, n_pkts = pkts.len(), "udp tx batch");
 
-        for pkt in pkts {
-            if let Err(e) = self.send(&pkt, addr, ctx.actor_ref()).await {
+        let rest = &pkts[..];
+        #[cfg(target_os = "linux")]
+        let rest = self.send_batch(rest, addr).await;
+        for pkt in rest {
+            if let Err(e) = self.send(pkt, addr, ctx.actor_ref()).await {
                 tracing::error!(error = %e, "sending packet");
             }
         }

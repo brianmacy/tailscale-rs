@@ -152,14 +152,20 @@ pub fn connect_from(_: &UdpSocket, _: SocketAddr) -> io::Result<UdpSocket> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-/// The size of one receive buffer: the largest datagram there is.
+/// The size of one receive buffer: the largest datagram there is. Datagrams that the system joins (GRO) fit
+/// too, as it joins no more than that.
 const DATAGRAM: usize = u16::MAX as usize;
 
-/// Receives several datagrams per system call where the system offers it: on Linux, with `recvmmsg`.
-/// Elsewhere, and if Linux refuses what that needs, one datagram per call.
+/// Sends and receives several datagrams per system call where the system offers it. On Linux, it receives
+/// with `recvmmsg`, and same-sized datagrams are joined into one for the system to split (GSO) and joined
+/// on arrival (GRO), where the system and the network card can. Elsewhere, and if Linux refuses what that
+/// needs, one datagram per call.
 pub struct Batch {
     #[cfg(target_os = "linux")]
     state: Option<quinn_udp::UdpSocketState>,
+    /// Whether to join datagrams to send.
+    #[cfg(target_os = "linux")]
+    gso: bool,
 }
 
 impl Batch {
@@ -171,7 +177,21 @@ impl Batch {
                 tracing::warn!(%error, "one udp datagram per system call, which is slower");
             })
             .ok();
-        Self { state }
+        Self { state, gso: true }
+    }
+
+    /// As [`Self::new`], but each datagram is sent and received on its own, as where the system can't join
+    /// them.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn without_offloads(sock: &UdpSocket) -> Self {
+        use std::os::fd::AsFd;
+
+        let batch = Self::new(sock);
+        linux::set(sock.as_fd(), libc::SOL_UDP, libc::UDP_GRO, 0).unwrap();
+        Self {
+            gso: false,
+            ..batch
+        }
     }
 
     /// What `sock` needs: nothing here.
@@ -186,6 +206,8 @@ impl Batch {
         Self {
             #[cfg(target_os = "linux")]
             state: None,
+            #[cfg(target_os = "linux")]
+            gso: false,
         }
     }
 
@@ -221,6 +243,56 @@ impl Batch {
         let (n, from) = sock.try_recv_from(buf)?;
         into.push((from, PacketMut::from(&buf[..n])));
         Ok(n)
+    }
+
+    /// Sends `packets` to `to`. On an error, it says how many it sent before.
+    #[cfg(target_os = "linux")]
+    pub async fn send(
+        &self,
+        sock: &UdpSocket,
+        packets: &[impl AsRef<[u8]>],
+        to: SocketAddr,
+    ) -> Result<(), (usize, io::Error)> {
+        let Some(state) = &self.state else {
+            for (i, packet) in packets.iter().enumerate() {
+                sock.send_to(packet.as_ref(), to)
+                    .await
+                    .map_err(|e| (i, e))?;
+            }
+            return Ok(());
+        };
+        let mut start = 0;
+        let mut joined = vec![];
+        while start < packets.len() {
+            // It asks the system each time: it stops after a network card refused.
+            let most = if self.gso {
+                state.max_gso_segments()
+            } else {
+                1
+            };
+            let end = start + linux::joinable(&packets[start..], most);
+            let (contents, segment_size) = if end - start == 1 {
+                (packets[start].as_ref(), None)
+            } else {
+                joined.clear();
+                for packet in &packets[start..end] {
+                    joined.extend_from_slice(packet.as_ref());
+                }
+                (&joined[..], Some(packets[start].as_ref().len()))
+            };
+            let transmit = quinn_udp::Transmit {
+                destination: to,
+                ecn: None,
+                contents,
+                segment_size,
+                src_ip: None,
+            };
+            linux::send(state, sock, &transmit)
+                .await
+                .map_err(|e| (start, e))?;
+            start = end;
+        }
+        Ok(())
     }
 }
 
@@ -259,9 +331,45 @@ mod linux {
         for (&(level, name), value) in mtu.iter().zip(before) {
             set(fd, level, name, value)?;
         }
-        // Each datagram on its own.
-        set(fd, libc::SOL_UDP, libc::UDP_GRO, 0)?;
         Ok(state)
+    }
+
+    /// The most that the system takes in one datagram to split, IPv6's header and UDP's left out.
+    const JOINED: usize = u16::MAX as usize - 48;
+
+    /// How many of `packets`, from the first on, can be sent as one: up to `most` of the first one's size,
+    /// and the last may be smaller.
+    pub fn joinable(packets: &[impl AsRef<[u8]>], most: usize) -> usize {
+        let size = packets[0].as_ref().len();
+        let mut bytes = size;
+        let mut n = 1;
+        for packet in &packets[1..packets.len().min(most)] {
+            let len = packet.as_ref().len();
+            if len > size || bytes + len > JOINED {
+                break;
+            }
+            bytes += len;
+            n += 1;
+            if len < size {
+                break;
+            }
+        }
+        n
+    }
+
+    /// Sends one datagram, or several joined, once the socket can take it.
+    pub async fn send(
+        state: &UdpSocketState,
+        sock: &UdpSocket,
+        transmit: &quinn_udp::Transmit<'_>,
+    ) -> io::Result<()> {
+        loop {
+            sock.writable().await?;
+            match sock.try_io(Interest::WRITABLE, || state.try_send(sock.into(), transmit)) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+        }
     }
 
     pub fn try_recv(
@@ -375,6 +483,71 @@ mod tests {
             assert!(batch.state.is_some(), "{ip}");
             assert_eq!(values(), before, "{ip}");
         }
+    }
+
+    /// Sends 64 numbered datagrams of 1200 bytes from `sender` to `receiver` and receives them, one system
+    /// call at a time. Returns the numbers, and how many came with the first call.
+    #[cfg(target_os = "linux")]
+    async fn sent_and_received(offloads: fn(&UdpSocket) -> Batch) -> (Vec<u16>, usize) {
+        let localhost = IpAddr::from([127, 0, 0, 1]);
+        let (sender, receiver) = (bind(localhost, 0).unwrap(), bind(localhost, 0).unwrap());
+        let (out, into) = (offloads(&sender), offloads(&receiver));
+        let packets = (0..64u16)
+            .map(|i| i.to_be_bytes().repeat(600))
+            .collect::<Vec<_>>();
+        out.send(&sender, &packets, receiver.local_addr().unwrap())
+            .await
+            .unwrap();
+
+        let (mut buf, mut received, mut first) = (into.buffer(), vec![], None);
+        while received.len() < packets.len() {
+            receiver.readable().await.unwrap();
+            match into.try_recv(&receiver, &mut buf, 1, &mut received) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => result.unwrap(),
+            };
+            first.get_or_insert(received.len());
+        }
+        let numbers = received
+            .iter()
+            .map(|(from, p)| {
+                assert_eq!(*from, sender.local_addr().unwrap());
+                assert_eq!(p.as_ref().len(), 1200);
+                u16::from_be_bytes([p.as_ref()[0], p.as_ref()[1]])
+            })
+            .collect();
+        (numbers, first.unwrap())
+    }
+
+    /// The system splits what we send joined (GSO), and joins it again on arrival (GRO).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn one_system_call_sends_and_receives_several_datagrams() {
+        let (numbers, first) = sent_and_received(Batch::new).await;
+        assert_eq!(numbers, (0..64).collect::<Vec<_>>());
+        assert!(first > 1, "{first} at once");
+    }
+
+    /// As where the system or the network card can't.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn without_offloads_each_datagram_goes_alone() {
+        let (numbers, first) = sent_and_received(Batch::without_offloads).await;
+        assert_eq!(numbers, (0..64).collect::<Vec<_>>());
+        assert_eq!(first, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn datagrams_of_one_size_are_joined() {
+        let sized = |sizes: &[usize]| sizes.iter().map(|&n| vec![0u8; n]).collect::<Vec<_>>();
+        assert_eq!(linux::joinable(&sized(&[1200, 1200, 800, 1200]), 64), 3);
+        assert_eq!(linux::joinable(&sized(&[1200, 1300, 1200]), 64), 1);
+        assert_eq!(linux::joinable(&sized(&[800, 1200]), 64), 1);
+        assert_eq!(linux::joinable(&sized(&[1200; 10]), 4), 4);
+        assert_eq!(linux::joinable(&sized(&[1200; 10]), 1), 1);
+        // No more than the system takes at once.
+        assert_eq!(linux::joinable(&sized(&[1200; 64]), 64), 54);
     }
 
     /// Our sockets get buffers as large as the system gives a socket that asks for `BUFFER_SIZE`, and that is
