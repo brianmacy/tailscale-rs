@@ -19,5 +19,5 @@ pub use crate::{
     endpoint::{Endpoint, Event, EventResult, RecvResult, SendResult},
     load::Source,
     messages::{data_receiver, is_handshake_retry},
-    session::{OpenJob, Opened, RecvKey, SealJob},
+    session::{OpenJob, Opened, RecvKey, SealJob, Sender, Until},
 };

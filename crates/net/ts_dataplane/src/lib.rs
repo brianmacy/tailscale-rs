@@ -5,7 +5,7 @@ extern crate ts_disco_protocol as disco;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -18,6 +18,7 @@ use ts_tunnel::{Endpoint, NodeKeyPair, Source};
 
 mod arrivals;
 pub mod async_tokio;
+mod departures;
 mod flows;
 mod group;
 mod header;
@@ -61,8 +62,9 @@ pub struct DataPlane {
     /// The packet filter. Set it with [`DataPlane::set_packet_filter`].
     pub packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
 
-    /// The flows this node sent or the rules let in, whose later packets the packet filter lets in.
-    flows: flows::Flows,
+    /// The flows this node sent or the rules let in, whose later packets the packet filter lets in. Behind
+    /// a lock of its own, as the outbound task notes what it sends without the dataplane's.
+    flows: Arc<Mutex<flows::Flows>>,
 
     /// This node's peer API, at each of its own addresses. New TCP connections to it get in
     /// whatever the rules say, as in Go's `tstun`: the API decides itself who may use what.
@@ -103,7 +105,7 @@ impl DataPlane {
     }
 
     /// Pad `packets` to a 16-byte boundary, as required by `ts_tunnel`.
-    fn pad_packets(packets: &mut Vec<PacketMut>) {
+    fn pad_packets(packets: &mut [PacketMut]) {
         const PAD_ALIGN: usize = 16;
         for p in packets {
             let m = p.len() % PAD_ALIGN;
@@ -132,13 +134,27 @@ impl DataPlane {
     /// what the new rules refuse does not go on.
     pub fn set_packet_filter(&mut self, filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>) {
         self.packet_filter = filter;
-        self.flows.rules_changed();
+        self.flows().rules_changed();
     }
 
     /// Puts in a new source filter. As with new rules, the flows that peers opened are forgotten.
     pub fn set_source_filter(&mut self, filter: Arc<ts_bart::Table<PeerId>>) {
         self.src_filter_in = filter;
-        self.flows.rules_changed();
+        self.flows().rules_changed();
+    }
+
+    fn flows(&self) -> MutexGuard<'_, flows::Flows> {
+        lock(&self.flows)
+    }
+
+    /// Notes the flows that the packets open or keep open, so that their answers are let in.
+    fn note_flows(flows: &Mutex<flows::Flows>, packets: &[PacketMut], now: Instant) {
+        let mut flows = lock(flows);
+        for packet in packets {
+            if let Some(header) = header::Header::of(packet.as_ref()) {
+                flows.sent(&header, now);
+            }
+        }
     }
 
     /// Whether data sealed for `peer` while it had `key` may still go out: not if the peer is gone or has
@@ -169,12 +185,12 @@ impl DataPlane {
     /// jobs are in the order of their nonces, and should be sent in that order.
     #[tracing::instrument(skip_all, level = "trace", fields(n_packets = packets.len()))]
     pub fn process_outbound_later(&mut self, packets: Vec<PacketMut>) -> OutboundLater {
-        let now = Instant::now();
-        for packet in &packets {
-            if let Some(header) = header::Header::of(packet.as_ref()) {
-                self.flows.sent(&header, now);
-            }
-        }
+        Self::note_flows(&self.flows, &packets, Instant::now());
+        self.route_outbound_later(packets)
+    }
+
+    /// As [`Self::process_outbound_later`], for packets whose flows are noted already.
+    fn route_outbound_later(&mut self, packets: Vec<PacketMut>) -> OutboundLater {
         let overlay_router::outbound::Result {
             to_wireguard,
             loopback,
@@ -191,10 +207,49 @@ impl DataPlane {
             })
             .collect::<Vec<_>>();
 
+        let sent = self.wireguard.send_later(Instant::now(), to_wireguard);
+        let (to_peers, sealing) = self.send_result(sent);
+        self.ensure_events(now);
+
+        OutboundLater {
+            to_peers,
+            loopback,
+            sealing,
+        }
+    }
+
+    /// What follows data that was sent without the dataplane, with nonces from a snapshot: for each peer,
+    /// when it was sent first and last. See [`ts_tunnel::Endpoint::sent_later`]. The handshakes that this
+    /// starts come back.
+    fn sent_later(
+        &mut self,
+        notes: impl IntoIterator<Item = (ts_tunnel::PeerId, (Instant, Instant))>,
+    ) -> underlay_router::outbound::Result {
+        let now = Instant::now();
+        let mut to_peers = underlay_router::outbound::Result::new();
+        for (peer, (first, last)) in notes {
+            let active = self.active_peers.entry(PeerId(peer.0)).or_insert(last);
+            *active = (*active).max(last);
+            let sent = self.wireguard.sent_later(peer, (first, last), now);
+            let (handshakes, sealing) = self.send_result(sent);
+            debug_assert!(sealing.is_empty(), "no data waits");
+            for (to, packets) in handshakes {
+                to_peers.entry(to).or_default().extend(packets);
+            }
+        }
+        self.ensure_events(now);
+        to_peers
+    }
+
+    /// Where what the tunnel sends goes: the packets that are ready, and the data to seal.
+    fn send_result(
+        &self,
+        sent: ts_tunnel::SendResult,
+    ) -> (underlay_router::outbound::Result, Vec<Sealing>) {
         let ts_tunnel::SendResult {
             to_peers: encrypted,
             sealing,
-        } = self.wireguard.send_later(Instant::now(), to_wireguard);
+        } = sent;
 
         let to_peers = self
             .ur_out
@@ -210,14 +265,7 @@ impl DataPlane {
                 Some((peer, to?, job))
             })
             .collect();
-
-        self.ensure_events(now);
-
-        OutboundLater {
-            to_peers,
-            loopback,
-            sealing,
-        }
+        (to_peers, sealing)
     }
 
     /// Processes packets received from elsewhere, which all came from the given address, opened at
@@ -296,7 +344,7 @@ impl DataPlane {
         } = received;
         let now = Instant::now();
 
-        let flows = &mut self.flows;
+        let mut flows = lock(&self.flows);
         let peer_api = &self.peer_api;
         let to_local = to_local
             .into_iter()
@@ -409,6 +457,7 @@ impl DataPlane {
 
         // Usually one peer's: its vector is routed as it is, rather than a new one grown from it.
         let mut to_local: Vec<Vec<PacketMut>> = to_local.collect();
+        drop(flows);
         let to_local = if to_local.len() == 1 {
             to_local.pop().unwrap_or_default()
         } else {
@@ -518,6 +567,18 @@ impl DataPlane {
     }
 }
 
+/// Data to seal, with its peer and where it goes.
+pub type Sealing = (
+    ts_tunnel::PeerId,
+    (ts_transport::UnderlayTransportId, DynEndpoint),
+    ts_tunnel::SealJob,
+);
+
+/// Takes a lock that a panic may have left: what it guards stays whole between calls.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// What [`DataPlane::process_outbound_later`] leaves to the caller.
 pub struct OutboundLater {
     /// Packets ready to go: handshakes and keepalives.
@@ -525,11 +586,7 @@ pub struct OutboundLater {
     /// Packets for this node itself.
     pub loopback: overlay_router::inbound::Result,
     /// Data to seal, with its peer and where it goes; in the order of its nonces for each peer.
-    pub sealing: Vec<(
-        ts_tunnel::PeerId,
-        (ts_transport::UnderlayTransportId, DynEndpoint),
-        ts_tunnel::SealJob,
-    )>,
+    pub sealing: Vec<Sealing>,
 }
 
 /// A received batch that [`DataPlane::process_inbound_later`] took as far as it could without

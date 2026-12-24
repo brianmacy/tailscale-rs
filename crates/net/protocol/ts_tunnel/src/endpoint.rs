@@ -19,7 +19,9 @@ use crate::{
     macs::MACReceiver,
     messages::{HandshakeHeader, Message, MessageMut, ResponseMut, SessionId},
     queue::Queue,
-    session::{Changes, OpenJob, Opened, RecvKey, SESSION_LIFETIME, SealJob, Session},
+    session::{
+        Changes, OpenJob, Opened, RecvKey, SESSION_LIFETIME, SealJob, Sender, Session, Until,
+    },
     time::{TAI64N, TAI64NClock},
 };
 
@@ -80,6 +82,8 @@ struct Peer {
     send_another_keepalive: bool,
     /// Runs since the first data that we have sent after the peer's last packet.
     no_answer: Option<Handle<Event>>,
+    /// When the peer's last packet came, for data sent without the endpoint: see [`Endpoint::sent_later`].
+    answered_at: Option<Instant>,
     handshake_on_next_send: bool,
     /// Until when the peer can have a session that we don't: one from before we restarted, or the
     /// last one we agreed on, which we drop if the peer is removed.
@@ -113,6 +117,7 @@ impl From<PeerConfig> for Peer {
             queue: Default::default(),
             send_another_keepalive: false,
             no_answer: None,
+            answered_at: None,
             handshake_on_next_send: false,
             unknown_sessions_until: Instant::now() + SESSION_LIFETIME,
             unknown_session_handshake: None,
@@ -155,6 +160,45 @@ impl Peer {
             );
             self.no_answer = Some(scheduler.add(tr, Event::NoAnswer(self.config.id)));
         }
+    }
+
+    /// No handshake waits for the next data any more: the peer may be sent to without the endpoint again.
+    fn no_handshake_on_next_send(&mut self, endpoint: &EndpointState) {
+        if core::mem::take(&mut self.handshake_on_next_send) {
+            endpoint.sessions_changes.add();
+        }
+    }
+
+    /// What sends data to the peer without the endpoint, and until when, if sending takes nothing but
+    /// nonces till then: there is a live session, not due for a new one, and no handshake waits to be
+    /// started or for data to go with it. What [`Self::send`] does besides then waits for
+    /// [`Self::sent_later`].
+    fn sender(&self, now: Instant) -> Option<(Sender, Until)> {
+        if !self.queue.is_empty() || self.handshake_on_next_send {
+            return None;
+        }
+        self.session.sender(now)
+    }
+
+    /// What [`Self::send`] does besides reserving nonces, for data that was sent without the endpoint, first
+    /// at `first` and last at `last`, with what [`Self::sender`] gave.
+    fn sent_later(
+        &mut self,
+        endpoint: &mut EndpointState,
+        (first, last): (Instant, Instant),
+        now: Instant,
+        out: &mut SendResult,
+    ) {
+        // It waits for an answer from the first sent after the last answer: none, if that came after all.
+        match self.answered_at {
+            Some(answered) if answered >= last => {}
+            Some(answered) if answered >= first => self.data_sent(&mut endpoint.scheduler, last),
+            _ => self.data_sent(&mut endpoint.scheduler, first),
+        }
+        if self.handshake_on_next_send {
+            self.restart_handshake(endpoint, now, out);
+        }
+        self.maybe_start_handshake(endpoint, now, out);
     }
 
     // TODO: consider replacing outparam with plain SendResult that supports merging.
@@ -214,6 +258,7 @@ impl Peer {
     ) {
         if !packets.is_empty() {
             self.no_answer = None;
+            self.answered_at = Some(now);
             self.keepalive_after(&packets, &mut endpoint.scheduler, now);
             out.queue_to_local(self.config.id, packets);
             self.maybe_start_handshake(endpoint, now, out);
@@ -406,7 +451,7 @@ impl Peer {
 
         match self.handshake.timeout(endpoint, &self.config, now) {
             Ok(packet) => {
-                self.handshake_on_next_send = false;
+                self.no_handshake_on_next_send(endpoint);
                 out.queue_to_peer(self.config.id, [packet]);
             }
             Err(TimeoutError::WrongHandshakeState) => {}
@@ -520,7 +565,7 @@ impl Peer {
         tracing::debug!("the peer sends for a session we don't have, starting a handshake");
         self.unknown_session_handshake = Some(now);
         self.answer_at_source = true;
-        self.handshake_on_next_send = false;
+        self.no_handshake_on_next_send(endpoint);
         let packet = self.handshake.initiate(endpoint, &self.config, now);
         out.to_source.push(packet);
     }
@@ -543,7 +588,7 @@ impl Peer {
         now: Instant,
         out: &mut impl QueueToPeer,
     ) {
-        self.handshake_on_next_send = false;
+        self.no_handshake_on_next_send(endpoint);
         self.answer_at_source = false;
         let packet = self.handshake.initiate(endpoint, &self.config, now);
         out.queue_to_peer(self.config.id, [packet]);
@@ -835,6 +880,8 @@ impl Endpoint {
             && peer.session.is_some()
         {
             peer.handshake_on_next_send = true;
+            // It isn't sent to without the endpoint any more.
+            self.state.sessions_changes.add();
         }
     }
 
@@ -1084,10 +1131,47 @@ impl Endpoint {
         self.state.scheduler.next_dispatch_range()
     }
 
-    /// A number that changes whenever a session begins or ends or a peer goes, so whenever
-    /// [`Self::recv_keys`] may give something else. Cheap: to tell whether those keys must be taken again.
+    /// A number that changes whenever a session begins or ends, a peer goes, or a handshake starts or stops
+    /// waiting for the next data, so whenever [`Self::recv_keys`] or [`Self::fast_senders`] may give something
+    /// else but for time passing. Cheap: to tell whether they must be asked again.
     pub fn sessions_version(&self) -> u64 {
         self.state.sessions_changes.count()
+    }
+
+    /// Each peer's key.
+    pub fn peer_keys(&self) -> impl Iterator<Item = (PeerId, NodePublicKey)> + '_ {
+        self.peers.iter().map(|(id, peer)| (*id, peer.config.key))
+    }
+
+    /// For each peer to which data may be sent without the endpoint for a while: its key, what reserves the
+    /// nonces, and until when. Till then, sending to it takes nothing but nonces: there is a live session,
+    /// not due for a new one, and no handshake waits to be started. What else sending does, such as the
+    /// timer that waits for an answer, follows with [`Self::sent_later`], which must be called soon after.
+    /// Anything that changes a peer, its sessions or its handshakes may end that sooner: ask again then.
+    pub fn fast_senders(
+        &self,
+        now: Instant,
+    ) -> impl Iterator<Item = (PeerId, NodePublicKey, Sender, Until)> + '_ {
+        self.peers.iter().filter_map(move |(id, peer)| {
+            let (sender, until) = peer.sender(now)?;
+            Some((*id, peer.config.key, sender, until))
+        })
+    }
+
+    /// What [`Self::send`] does besides reserving nonces, for data that was sent to `peer` with what
+    /// [`Self::fast_senders`] gave, first at `first` and last at `last`: the timer that waits for an answer,
+    /// and the handshakes that are due.
+    pub fn sent_later(
+        &mut self,
+        peer: PeerId,
+        (first, last): (Instant, Instant),
+        now: Instant,
+    ) -> SendResult {
+        let mut out = SendResult::default();
+        if let Some(p) = self.peers.get_mut(&peer) {
+            p.sent_later(&mut self.state, (first, last), now, &mut out);
+        }
+        out
     }
 
     /// What opens the data of each session that may receive, with its peer, for opening without the endpoint.
@@ -2577,6 +2661,114 @@ mod tests {
         p.recv_at_b(t.at(200));
         p.event_b(t.at(212));
         p.assert_b_to_a([TransportData]);
+    }
+
+    /// Data sent with a peer's sender, without the endpoint, and data sent through it share the session's
+    /// nonces: the peer takes all of it, in order, none as seen before.
+    #[test]
+    fn a_sender_shares_the_sessions_nonces() {
+        let (mut p, t) = connected();
+        let (peer, _, sender, until) = p.a.fast_senders(t.at(3)).next().expect("a live session");
+        assert_eq!(peer, PeerId(1));
+        assert!(until.at > t.at(3));
+
+        p.send_from_a(t.at(4), [packet(2)]);
+        p.a_to_b.extend(sender.reserve(vec![packet(3)]).seal());
+        p.send_from_a(t.at(4), [packet(4)]);
+        p.a_to_b.extend(sender.reserve(vec![packet(5)]).seal());
+        p.recv_at_b(t.at(5));
+        p.assert_received_at_b([packet(2), packet(3), packet(4), packet(5)]);
+
+        // The same packets again are refused: each nonce was used once.
+        let (_, _, sender, _) = p.a.fast_senders(t.at(5)).next().unwrap();
+        let again = sender.reserve(vec![packet(6)]).seal();
+        p.a_to_b.extend(again.iter().cloned());
+        p.a_to_b.extend(again);
+        p.recv_at_b(t.at(6));
+        p.assert_received_at_b([packet(6)]);
+    }
+
+    /// No sender without a live session, nor while a handshake waits to be started; and none past the time
+    /// when the initiator's session is due for a new one, or expires.
+    #[test]
+    fn a_sender_only_while_sending_takes_nothing_else() {
+        let p = EndpointPair::new();
+        let t = TestClock::new();
+        assert_eq!(p.a.fast_senders(t.at(0)).count(), 0, "no session");
+
+        let (mut p, t) = connected();
+        // A started it: due for a new one after SESSION_FRESH_LIFETIME.
+        let (.., until) = p.a.fast_senders(t.at(3)).next().unwrap();
+        let fresh = crate::session::SESSION_FRESH_LIFETIME;
+        assert!(until.at <= t.at(3) + fresh);
+        let (.., until) = p.b.fast_senders(t.at(3)).next().unwrap();
+        assert!(until.at <= t.at(3) + SESSION_LIFETIME);
+        assert!(until.at > t.at(3) + fresh, "B didn't start it");
+        // Once the time is up, it isn't one: whoever asks then always gets a time still to come.
+        let due = t.at(3) + fresh + Duration::from_secs(1);
+        assert_eq!(p.a.fast_senders(due).count(), 0, "due for a new one");
+        assert_eq!(p.b.fast_senders(due).count(), 1);
+
+        let version = p.a.sessions_version();
+        p.a.handshake_on_next_send(PeerId(1));
+        assert_ne!(p.a.sessions_version(), version, "asked again");
+        assert_eq!(p.a.fast_senders(t.at(4)).count(), 0, "a handshake waits");
+        // What sending does besides, later: the handshake starts.
+        let version = p.a.sessions_version();
+        let out = p.a.sent_later(PeerId(1), (t.at(4), t.at(4)), t.at(5));
+        assert!(!out.to_peers.is_empty(), "the handshake is sent");
+        assert_ne!(p.a.sessions_version(), version, "asked again");
+        assert_eq!(
+            p.a.fast_senders(t.at(5)).count(),
+            1,
+            "the session stays in use until the handshake completes"
+        );
+    }
+
+    /// Data sent without the endpoint and not answered starts a new handshake, as data sent through it does;
+    /// answered after it was sent, it doesn't.
+    #[test]
+    fn sent_later_waits_for_an_answer() {
+        let (mut p, t) = connected();
+        let (.., sender, _) = p.a.fast_senders(t.at(4)).next().unwrap();
+        p.a_to_b.extend(sender.reserve(vec![packet(2)]).seal());
+        p.drop_a_to_b();
+        assert!(
+            p.a.sent_later(PeerId(1), (t.at(4), t.at(4)), t.at(4))
+                .to_peers
+                .is_empty()
+        );
+        p.event_a(t.at(4 + 30));
+        p.assert_a_to_b([PacketMatcher::HandshakeInitiation]);
+
+        let (mut p, t) = connected();
+        let (.., sender, _) = p.a.fast_senders(t.at(4)).next().unwrap();
+        p.a_to_b.extend(sender.reserve(vec![packet(2)]).seal());
+        // B answers before what was sent is noted.
+        p.send_from_b(t.at(5), [packet(3)]);
+        p.recv_at_a(t.at(5));
+        let out = p.a.sent_later(PeerId(1), (t.at(4), t.at(4)), t.at(6));
+        assert!(out.to_peers.is_empty());
+        p.event_a(t.at(6 + 30));
+        // A keepalive for B's data, but no handshake.
+        let initiation = |packet: &PacketMut| packet.as_ref().first() == Some(&1);
+        assert!(!p.a_to_b.iter().any(initiation));
+
+        // Sent again after the answer: that waits for one.
+        let (mut p, t) = connected();
+        let (.., sender, _) = p.a.fast_senders(t.at(4)).next().unwrap();
+        p.a_to_b.extend(sender.reserve(vec![packet(2)]).seal());
+        p.send_from_b(t.at(5), [packet(3)]);
+        p.recv_at_a(t.at(5));
+        p.a_to_b.extend(sender.reserve(vec![packet(4)]).seal());
+        p.drop_a_to_b();
+        let out = p.a.sent_later(PeerId(1), (t.at(4), t.at(6)), t.at(7));
+        assert!(out.to_peers.is_empty());
+        p.event_a(t.at(6 + 30));
+        assert!(
+            p.a_to_b.iter().any(initiation),
+            "unanswered: a new handshake"
+        );
     }
 
     /// The version of the sessions changes as one begins, as it ends with no event but its expiry, and as a peer

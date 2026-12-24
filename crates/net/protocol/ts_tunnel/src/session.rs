@@ -52,6 +52,53 @@ fn seal_one(cipher: &LessSafeKey, receiver_id: SessionId, nonce: Nonce, packet: 
     header.write_to_prefix(packet.as_mut()).unwrap();
 }
 
+/// What sends on a session without the endpoint: its key, and the session's nonces, which it shares with the
+/// session. What it reserves is never used again, by it or by the session; see
+/// [`crate::Endpoint::fast_senders`] for when it may be used without the endpoint.
+#[derive(Clone)]
+pub struct Sender {
+    cipher: Arc<LessSafeKey>,
+    receiver_id: SessionId,
+    nonce: Arc<NonceGenerator>,
+}
+
+impl Sender {
+    /// Reserves nonces for the packets, in order, to be sealed later, perhaps on another thread.
+    pub fn reserve(&self, packets: Vec<PacketMut>) -> SealJob {
+        SealJob {
+            cipher: self.cipher.clone(),
+            receiver_id: self.receiver_id,
+            first: self.nonce.batch(packets.len()).cur,
+            packets,
+        }
+    }
+}
+
+/// Until when a session may be sent on without the endpoint: by the monotonic clock, and by the wall clock, which
+/// goes on while the system sleeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Until {
+    /// By the monotonic clock.
+    pub at: Instant,
+    /// By the wall clock.
+    pub wall: SystemTime,
+}
+
+impl Until {
+    /// Whether it is still before this by both clocks.
+    pub fn is_after(&self, now: Instant, wall: SystemTime) -> bool {
+        now < self.at && wall < self.wall
+    }
+
+    /// The sooner of the two by each clock.
+    pub fn min(self, other: Until) -> Until {
+        Until {
+            at: self.at.min(other.at),
+            wall: self.wall.min(other.wall),
+        }
+    }
+}
+
 /// Packets for a peer with the nonces reserved for them, in order. It can be sealed on any thread
 /// and holds none of the session's state, which may end meanwhile. Its nonces are used up whether it
 /// is sealed or dropped, so none is ever used twice.
@@ -551,7 +598,7 @@ pub struct BidiSession {
 
     send_id: SessionId,
     send_cipher: Arc<LessSafeKey>,
-    send_nonce: NonceGenerator,
+    send_nonce: Arc<NonceGenerator>,
 
     is_initiator: bool,
 }
@@ -620,11 +667,33 @@ impl BidiSession {
 
     /// Reserves nonces for the packets, in order, to be sealed later, perhaps on another thread.
     pub fn reserve(&self, packets: Vec<PacketMut>) -> SealJob {
-        SealJob {
+        self.sender().reserve(packets)
+    }
+
+    /// What reserves nonces for this session without it.
+    pub fn sender(&self) -> Sender {
+        Sender {
             cipher: self.send_cipher.clone(),
             receiver_id: self.send_id,
-            first: self.send_nonce.batch(packets.len()).cur,
-            packets,
+            nonce: self.send_nonce.clone(),
+        }
+    }
+
+    /// Until when sending on this session takes nothing but nonces: it is not expired and, if we started it,
+    /// not due for a new one; by the monotonic and the wall clock, as [`Self::expired`] and
+    /// [`Self::needs_rotation`].
+    pub fn plain_sending_until(&self) -> Until {
+        let created = self.recv.created;
+        if self.is_initiator {
+            Until {
+                at: self.recv.expiry.min(self.rotation_time()),
+                wall: created + SESSION_FRESH_LIFETIME,
+            }
+        } else {
+            Until {
+                at: self.recv.expiry,
+                wall: created + SESSION_LIFETIME,
+            }
         }
     }
 
@@ -790,6 +859,16 @@ impl Session {
         let session = self.0.as_mut().ok_or(())?;
         session.cur.encrypt(packets);
         Ok(())
+    }
+
+    /// What reserves nonces on the current session without it, and until when sending takes nothing else: see
+    /// [`BidiSession::plain_sending_until`]. `None` without a live session.
+    pub fn sender(&self, now: Instant) -> Option<(Sender, Until)> {
+        let session = self.0.as_ref()?;
+        let until = session.cur.plain_sending_until();
+        until
+            .is_after(now, SystemTime::now())
+            .then(|| (session.cur.sender(), until))
     }
 
     /// Reserves nonces for packets to the peer, to be sealed later: see [`BidiSession::reserve`].

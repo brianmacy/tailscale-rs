@@ -279,11 +279,42 @@ These fail when a batch costs more; their limits are the CI limits.
   so nothing is made or zeroed between reads in steady state (`udp::tests`).
 - Tests: `lanes.rs` (one peer held up while the socket goes on being read and another's packets arrive; a large
   read taken as far as it fits; a refilled lane; the keys of expired sessions; four flooding peers and a fifth
-  that still gets its packets through), `arrivals::tests` (taken bytes freed when a round is cut off), `spread.rs` (8 peers with 16
-  packets each, opened and sealed on several workers), the tunnel's
+  that still gets its packets through), `arrivals::tests` (taken bytes freed when a round is cut off),
+  `spread.rs` (8 peers with 16 packets each, opened and sealed on several workers), the tunnel's
   `sessions_version_changes_as_sessions_begin_and_end`, and `flood_test`. The expiry is tested through
   `inner()`, as the async dataplane's clock can't be moved on.
 - Checked once, not measured: TCP and UDP through two nodes on this machine drop nothing `from_underlay`.
+
+### Sending without the lock
+
+- The outbound task reads the routes, the queues to the underlays and the peers from a snapshot (`departures`),
+  which the dataplane publishes under its lock: the peers when the tunnel's version of its sessions changes or
+  the first peer's time in it is up by either clock, and all of it after every use of `inner()` and when an
+  underlay is added. A peer is in it only while its time is still to come, so a session due for a new one
+  doesn't have the table made again on every batch.
+  The tunnel's version now also changes when a handshake starts or stops waiting for the next data.
+- A peer that has a live session, not due for a new one, and no handshake waiting for the next data is sent
+  to with nothing but the session's nonces, which the snapshot's sender shares with the session. Its time is
+  checked once per batch by the monotonic clock and by the wall clock: the first stands still while the
+  system sleeps, and after a sleep a session past its lifetime goes the slow way, which starts a handshake,
+  as before. What else
+  sending does (the timer that waits for an answer, from the first data sent after the last answer; the
+  handshakes that are due; the active peers) follows
+  under the lock: at once if the lock is free, otherwise within 20 ms. The rest goes the slow way, under the
+  lock, as before: data for a peer without a session, for this node itself, and timer events. The flows have
+  a lock of their own, so both tasks note them without the dataplane's.
+- A peer goes one way or the other for a whole batch, and batches go in turn on one task into the same queue
+  per peer, so each peer's nonces stay in the order its data is sent, whichever way each batch went.
+- What was sealed goes out only if the latest snapshot still has its peer with the key it was sealed for, and
+  it is passed on without the lock. Each step takes the latest snapshot after its wait, so a peer that is
+  removed or has a new key gets nothing more from then on.
+- The timer that the outbound task waits for is the one it read when it last held the lock; whoever sets a
+  sooner one wakes it, as before.
+- Tests: `departures.rs` (batches by turns with and without the lock while others are still being sealed,
+  all in order; a removed peer gets nothing more), `departures::tests` (sealed data checked against the latest
+  snapshot after a new key and a removal; a sender past its time by the wall clock alone; the table made
+  once beside a session due for a new one), and the tunnel's `a_sender_shares_the_sessions_nonces`,
+  `a_sender_only_while_sending_takes_nothing_else` and `sent_later_waits_for_an_answer`.
 
 ## Measurements
 

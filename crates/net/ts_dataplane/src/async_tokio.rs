@@ -15,7 +15,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     convert::Infallible,
     ops::DerefMut,
-    sync::{Arc, atomic::AtomicU32},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
 };
 
 use tokio::sync::{Mutex, watch};
@@ -26,6 +29,7 @@ use ts_tunnel::NodeKeyPair;
 use crate::{
     InboundLater, InboundResult, OutboundLater,
     arrivals::{self, Lane, Taken},
+    departures::{self, Departures},
     queue,
     queue::Dropped,
     underlay_router,
@@ -102,6 +106,10 @@ pub struct DataPlane {
     // never send to them.
     arrivals: Arrivals,
     overlay_up: Tx<FromOverlay>,
+    /// What the outbound task sends by without the lock.
+    departures: Departures,
+    /// The dataplane's flows, which the outbound task notes without its lock.
+    flows: Arc<std::sync::Mutex<crate::flows::Flows>>,
 
     next_underlay_transport: AtomicU32,
     next_overlay_transport: AtomicU32,
@@ -156,19 +164,38 @@ struct CoreState {
     /// The timer event that the outbound task waits for, as it last read it.
     sleeping_until: Option<std::time::Instant>,
 
-    /// The tunnel's sessions version that the receiving tasks' table was last made from.
+    /// The tunnel's sessions version that the receiving tasks' table and the outbound task's snapshot were last
+    /// made from.
     published_sessions: Option<u64>,
 }
 
 impl CoreState {
     /// Gives the receiving tasks the sessions that may receive, if they began or ended since the last time.
     /// Cheap if they didn't: called after anything that may change them.
-    fn publish_sessions(&mut self, arrivals: &Arrivals) {
+    fn publish(&mut self, arrivals: &Arrivals, departures: &Departures) {
         let version = self.sync.wireguard.sessions_version();
-        if self.published_sessions != Some(version) {
+        let now = std::time::Instant::now();
+        let changed = self.published_sessions != Some(version);
+        if changed {
             arrivals.shared.publish(self.sync.wireguard.recv_keys());
             self.published_sessions = Some(version);
         }
+        departures.publish_peers(&self.sync, now, changed);
+    }
+
+    /// Publishes the routes and the underlays to the outbound task anew.
+    fn publish_routes(&self, departures: &Departures) {
+        departures.publish_routes(departures::Routes {
+            overlay: self.sync.or_out.clone(),
+            underlay: self.sync.ur_out.clone(),
+            transports: self.underlay_transports.clone(),
+            waited_for: self
+                .underlay_transports
+                .iter()
+                .filter(|(id, _)| self.waited_for.contains(id))
+                .map(|(id, tx)| (*id, tx.clone()))
+                .collect(),
+        });
     }
 
     /// Wakes the outbound task if a timer event is now due sooner than the one it waits for. Called with the
@@ -198,7 +225,17 @@ struct OutState {
     sealing: PerPeer<Sealing>,
     /// Woken as chunks on other workers are done.
     done: work::Done,
+    /// The next timer event, as it was when the lock was last held.
+    next_event: Option<std::time::Instant>,
+    /// The peers sent to without the lock, with when first and last, for what follows sending; see
+    /// [`crate::DataPlane::sent_later`].
+    notes: HashMap<ts_tunnel::PeerId, (std::time::Instant, std::time::Instant)>,
+    /// Since when `notes` waits.
+    notes_since: Option<std::time::Instant>,
 }
+
+/// How long what follows sending may wait for the lock, at most: the timers that it sets are for seconds.
+const NOTES_DUE: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// An underlay that has no room, as far as it has taken nothing since; see [`OutState::full_since`].
 struct Stalled {
@@ -328,9 +365,12 @@ impl DataPlane {
         let (peer_tx, peer_rx) = watch::channel(Default::default());
 
         let sync = crate::DataPlane::new(my_key);
+        let flows = sync.flows.clone();
 
         let dp = Self {
             arrivals,
+            departures: Default::default(),
+            flows,
             overlay_up,
 
             next_overlay_transport: Default::default(),
@@ -359,6 +399,9 @@ impl DataPlane {
                 full_since: HashMap::new(),
                 sealing: Default::default(),
                 done: Default::default(),
+                next_event: None,
+                notes: HashMap::new(),
+                notes_since: None,
             }),
             in_state: Mutex::new(InState {
                 from_underlay: underlay_up,
@@ -390,6 +433,7 @@ impl DataPlane {
             if backpressure == Backpressure::Wait {
                 rest.waited_for.insert(id);
             }
+            rest.publish_routes(&self.departures);
         }
 
         self.transports_changed.notify_waiters();
@@ -480,36 +524,34 @@ impl DataPlane {
     ///
     /// It waits without the lock on the state that callers change, so that they can add and remove
     /// transports at any time; `transports_changed` ends the wait when the underlays that are waited for
-    /// change. The state is locked only to decide what to do with a batch, and to pass on what was sealed.
-    /// Sealing happens without it: here, or for larger batches on other workers, see the `work` module.
+    /// change. Packets for peers with a live session are routed and given their nonces from a snapshot, without
+    /// the lock: see the `departures` module. The lock is taken, if it is free, for what follows sending, and
+    /// waited for only for the rest: packets that go the slow way, timer events, changes, and what follows
+    /// sending once it has waited [`NOTES_DUE`]. Sealing happens without it: here, or for larger batches on
+    /// other workers, see the `work` module; and so does passing on what was sealed.
     #[tracing::instrument(skip_all, level = "trace")]
     async fn step_out(&self) {
         enum Woken {
             Packets(Vec<PacketMut>),
             Event,
+            Done,
             Other,
         }
 
         let mut out_state = self.out_state.lock().await;
-        let (next_event, waited_for) = {
-            let mut state = self.core_state.lock().await;
-            let waited_for = state
-                .underlay_transports
-                .iter()
-                .filter(|(id, _)| state.waited_for.contains(id))
-                .map(|(id, tx)| (*id, tx.clone()))
-                .collect::<Vec<_>>();
-            let next_event = state.sync.next_event();
-            state.sleeping_until = next_event;
-            (next_event, waited_for)
-        };
+        // For the underlays that are waited for: a change of them ends the wait.
+        let snapshot = self.departures.load();
+        let next_event = out_state.next_event;
+        let notes_due = out_state.notes_since.map(|since| since + NOTES_DUE);
 
         let OutState {
             from_overlay,
             full_since,
             sealing,
             done,
+            ..
         } = &mut *out_state;
+        let waited_for = &snapshot.routes.waited_for;
         // What is already being sealed counts as waiting, too.
         let sealing_full = sealing.is_full();
         let working = !sealing.is_empty();
@@ -526,7 +568,7 @@ impl DataPlane {
             loop {
                 let now = tokio::time::Instant::now();
                 let mut waiting = false;
-                for (id, tx) in &waited_for {
+                for (id, tx) in waited_for {
                     if tx.has_room(room) {
                         full_since.remove(id);
                         continue;
@@ -569,7 +611,7 @@ impl DataPlane {
                 tracing::trace!(n_overlay_pkts = packets.len());
                 Woken::Packets(packets)
             }
-            _ = done.notified(), if working => Woken::Other,
+            _ = done.notified(), if working => Woken::Done,
             _ = self.transports_changed.notified() => {
                 tracing::trace!("transports changed");
                 Woken::Other
@@ -579,56 +621,105 @@ impl DataPlane {
                 tracing::trace!("event");
                 Woken::Event
             }
+            _ = option_sleep_until(notes_due.map(Into::into)) => Woken::Other,
         };
 
-        let mut core = self.core_state.lock().await;
-        let active_peer_count = core.sync.active_peers.len();
-        let mut possible_gc = false;
+        // Without the lock: the flows, the routes, and the nonces of peers with a live session. By the snapshot
+        // as it is now: peers or routes may have changed during the wait.
+        let snapshot = self.departures.load();
+        let now = std::time::Instant::now();
+        let mut fast = departures::Fast::default();
+        let event = matches!(woken, Woken::Event);
+        let quick = matches!(woken, Woken::Packets(_) | Woken::Done);
+        if let Woken::Packets(packets) = woken {
+            crate::DataPlane::note_flows(&self.flows, &packets, now);
+            fast = if self.departures.slow_only.load(Relaxed) {
+                departures::Fast {
+                    slow: packets,
+                    ..Default::default()
+                }
+            } else {
+                snapshot.send(packets, now)
+            };
+            self.departures
+                .sent_fast
+                .fetch_add(fast.sealing.len(), Relaxed);
+            for peer in core::mem::take(&mut fast.sent) {
+                let (_, last) = out_state.notes.entry(peer).or_insert((now, now));
+                *last = now;
+            }
+            out_state.notes_since.get_or_insert(now);
+        }
+        let notes_due = out_state
+            .notes_since
+            .is_some_and(|since| now >= since + NOTES_DUE);
 
-        let mut to_seal = vec![];
-        match woken {
-            Woken::Packets(packets) => {
+        let core = if quick && fast.slow.is_empty() && !notes_due {
+            self.core_state.try_lock().ok()
+        } else {
+            Some(self.core_state.lock().await)
+        };
+        let mut to_seal: Vec<(crate::Sealing, Option<ts_tunnel::NodePublicKey>)> = fast
+            .sealing
+            .into_iter()
+            .map(|(job, key)| (job, Some(key)))
+            .collect();
+        if let Some(mut core) = core {
+            let active_peer_count = core.sync.active_peers.len();
+
+            // What follows the data sent without the lock: the timer that waits for an answer, and the
+            // handshakes that are due.
+            out_state.notes_since = None;
+            let handshakes = core.sync.sent_later(out_state.notes.drain());
+            write_to_underlay(&core.underlay_transports, handshakes).await;
+
+            if event {
+                let to_peers = core.sync.process_events();
+                write_to_underlay(&core.underlay_transports, to_peers).await;
+            }
+            if !fast.slow.is_empty() {
                 let OutboundLater {
                     to_peers,
                     loopback,
                     sealing,
-                } = core.sync.process_outbound_later(packets);
-                write_to_underlay(&core, to_peers).await;
+                } = core.sync.route_outbound_later(fast.slow);
+                write_to_underlay(&core.underlay_transports, to_peers).await;
                 write_to_overlay(&core, loopback).await;
-                to_seal = sealing;
+                self.departures.sent_slow.fetch_add(sealing.len(), Relaxed);
+                to_seal.extend(sealing.into_iter().map(|job| {
+                    let key = core.sync.wireguard.peer_key(job.0);
+                    (job, key)
+                }));
             }
-            Woken::Event => {
-                let to_peers = core.sync.process_events();
-                possible_gc = true;
-                write_to_underlay(&core, to_peers).await;
-            }
-            Woken::Other => {}
+
+            // Sending, and the timers, may have ended sessions.
+            core.publish(&self.arrivals, &self.departures);
+            let next_event = core.sync.next_event();
+            core.sleeping_until = next_event;
+            out_state.next_event = next_event;
+            publish_active_peers(&core, active_peer_count, event);
         }
 
         // The crypto, without the lock.
         if !to_seal.is_empty() {
-            let keys: HashMap<_, _> = to_seal
-                .iter()
-                .map(|(peer, ..)| (*peer, core.sync.wireguard.peer_key(*peer)))
-                .collect();
-            drop(core);
             let OutState { sealing, done, .. } = &mut *out_state;
-            let jobs = to_seal.into_iter().map(|(peer, to, job)| ((peer, to), job));
-            for ((peer, to), work, bytes) in work::start(jobs, weigh, done) {
-                let key = keys[&peer];
+            let jobs = to_seal
+                .into_iter()
+                .map(|((peer, to, job), key)| ((peer, to, key), job));
+            for ((peer, to, key), work, bytes) in work::start(jobs, weigh, done) {
                 sealing.push(peer, Sealing { to, key, work }, bytes);
             }
-            core = self.core_state.lock().await;
         }
 
         // What is done goes on, in order for each peer, and together where it goes the same way: one batch
-        // to an underlay is one GSO train.
+        // to an underlay is one GSO train. Only for a peer that the latest snapshot has with the same key.
+        let latest = self.departures.load();
         let mut sealed: underlay_router::outbound::Result = HashMap::new();
         for (peer, sealing) in out_state.sealing.pop_done(|s| s.work.is_done()) {
             let Some(packets) = sealing.work.take() else {
                 continue;
             };
-            if !core.sync.still_sealing_for(peer, sealing.key) {
+            if !latest.peers.still_sealing_for(peer, sealing.key) {
                 tracing::trace!(
                     ?peer,
                     n_packets = packets.len(),
@@ -644,12 +735,8 @@ impl DataPlane {
             }
         }
         if !sealed.is_empty() {
-            write_to_underlay(&core, sealed).await;
+            write_to_underlay(&latest.routes.transports, sealed).await;
         }
-
-        // Sending, and the timers, may have ended sessions.
-        core.publish_sessions(&self.arrivals);
-        publish_active_peers(&core, active_peer_count, possible_gc);
     }
 
     /// One step for packets from underlays: those that the receiving tasks left in lanes, and the rest from
@@ -676,7 +763,7 @@ impl DataPlane {
             let jobs = core::mem::take(&mut later.received.opening);
             // Handshakes, disco and STUN go on at once; the data, once it is opened.
             let result = core.sync.finish_inbound(later, []);
-            core.publish_sessions(&self.arrivals);
+            core.publish(&self.arrivals, &self.departures);
             deliver_inbound(&core, (underlay_id, ep.clone()), result).await;
             core.wake_if_sooner(&self.events_changed);
             // Data for sessions that the receiving tasks didn't know of yet: behind what its peer has waiting.
@@ -738,7 +825,7 @@ impl DataPlane {
             // A handshake or data may have set a timer sooner than the one that the outbound task waits for,
             // or found a session expired.
             core.wake_if_sooner(&self.events_changed);
-            core.publish_sessions(&self.arrivals);
+            core.publish(&self.arrivals, &self.departures);
             publish_active_peers(&core, active_peer_count, false);
         }
         // Passed on: its room is free. Also if this is cut off before.
@@ -746,6 +833,22 @@ impl DataPlane {
         if more {
             shared.wake.notify_one();
         }
+    }
+
+    /// How many batches for a peer this dataplane sent without the lock, and how many with it, so far. For
+    /// tests.
+    #[doc(hidden)]
+    pub fn sent_fast_and_slow(&self) -> (usize, usize) {
+        (
+            self.departures.sent_fast.load(Relaxed),
+            self.departures.sent_slow.load(Relaxed),
+        )
+    }
+
+    /// Sends all packets the slow way, under the lock, while `on`. For tests.
+    #[doc(hidden)]
+    pub fn send_slow_only(&self, on: bool) {
+        self.departures.slow_only.store(on, Relaxed);
     }
 
     /// How many chunks of crypto all dataplanes in the process ran on other workers so far. For tests.
@@ -790,6 +893,7 @@ impl DataPlane {
             core: self.core_state.lock().await,
             events_changed: &self.events_changed,
             arrivals: &self.arrivals,
+            departures: &self.departures,
         }
     }
 }
@@ -800,6 +904,7 @@ struct Inner<'a> {
     core: tokio::sync::MutexGuard<'a, CoreState>,
     events_changed: &'a tokio::sync::Notify,
     arrivals: &'a Arrivals,
+    departures: &'a Departures,
 }
 
 impl core::ops::Deref for Inner<'_> {
@@ -818,7 +923,11 @@ impl DerefMut for Inner<'_> {
 
 impl Drop for Inner<'_> {
     fn drop(&mut self) {
-        self.core.publish_sessions(self.arrivals);
+        // Routes or peers may have changed, which the sessions version doesn't tell.
+        self.core.publish(self.arrivals, self.departures);
+        self.core.publish_routes(self.departures);
+        self.departures
+            .publish_peers(&self.core.sync, std::time::Instant::now(), true);
         self.core.wake_if_sooner(self.events_changed);
     }
 }
@@ -897,7 +1006,7 @@ async fn deliver_inbound(
         tracing::warn!("stun packets dropped: no receiver");
     }
 
-    write_to_underlay(core, to_peers).await;
+    write_to_underlay(&core.underlay_transports, to_peers).await;
     write_to_overlay(core, to_local).await;
 }
 
@@ -912,11 +1021,14 @@ async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, 
     }
 }
 
-async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::Result) {
+async fn write_to_underlay(
+    transports: &HashMap<UnderlayTransportId, Tx<ToUnderlay>>,
+    packets: underlay_router::outbound::Result,
+) {
     for ((tid, endpoint), packets) in packets {
         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
 
-        if let Some(queue) = slf.underlay_transports.get(&tid)
+        if let Some(queue) = transports.get(&tid)
             && queue.send_or_drop((endpoint, packets)).is_err()
         {
             tracing::debug!(underlay_id = ?tid, "underlay transport is gone, packets dropped");

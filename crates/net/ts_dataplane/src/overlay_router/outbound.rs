@@ -25,7 +25,7 @@ pub enum RouteAction {
 }
 
 /// Routes packets that originate from the local device.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Router {
     table: Table<RouteAction>,
 }
