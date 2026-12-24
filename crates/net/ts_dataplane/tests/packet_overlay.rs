@@ -101,8 +101,8 @@ fn udp(src: IpAddr, dst: IpAddr, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn raw_packets_cross_wireguard_between_overlays() {
+/// Two dataplanes with an underlay of two channels between them, running, each with the other as its peer.
+async fn connected() -> (Node, Node) {
     let (a_key, b_key) = (NodeKeyPair::random(), NodeKeyPair::random());
     let (a, ..) = DataPlane::new(a_key.clone());
     let (b, ..) = DataPlane::new(b_key.clone());
@@ -139,11 +139,18 @@ async fn raw_packets_cross_wireguard_between_overlays() {
     let a_addrs = [net("100.64.0.1/32"), net("fd7a:115c:a1e0::1/128")];
     let b_addrs = [net("100.64.0.2/32"), net("fd7a:115c:a1e0::2/128")];
     let a_node = configure(&a, a_addrs, b_addrs, &b_key, a_under).await;
-    let mut b_node = configure(&b, b_addrs, a_addrs, &a_key, b_under).await;
+    let b_node = configure(&b, b_addrs, a_addrs, &a_key, b_under).await;
 
     for dp in [a.clone(), b.clone()] {
         tokio::spawn(async move { dp.run().await });
     }
+
+    (a_node, b_node)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_packets_cross_wireguard_between_overlays() {
+    let (a_node, mut b_node) = connected().await;
 
     for (src, dst) in [
         ("100.64.0.1", "100.64.0.2"),
@@ -194,4 +201,57 @@ async fn raw_packets_cross_wireguard_between_overlays() {
             .await
             .is_err()
     );
+}
+
+/// A batch larger than a crypto chunk is sealed and opened in parts, on several workers at once where there
+/// are cores to spare, which finish in any order. Its packets still arrive, all of them and in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_batch_arrives_whole_and_in_order() {
+    let (a_node, mut b_node) = connected().await;
+    let (src, dst) = ("100.64.0.1".parse().unwrap(), "100.64.0.2".parse().unwrap());
+    let packet = |i: u32| {
+        let mut packet = PacketMut::new(0);
+        packet.extend_from_slice(&udp(src, dst, &i.to_be_bytes()));
+        packet
+    };
+
+    // Until the session is up.
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            a_node
+                .up
+                .send((a_node.overlay_id, vec![packet(u32::MAX)]))
+                .await
+                .unwrap();
+            if let Ok(Some(_)) =
+                tokio::time::timeout(Duration::from_millis(200), b_node.down.recv()).await
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the session comes up");
+    while tokio::time::timeout(Duration::from_millis(200), b_node.down.recv())
+        .await
+        .is_ok()
+    {}
+
+    const N: u32 = 300;
+    for round in 0..20 {
+        let batch = (0..N).map(packet).collect();
+        a_node.up.send((a_node.overlay_id, batch)).await.unwrap();
+        let mut arrived = vec![];
+        while arrived.len() < N as usize {
+            let batch = tokio::time::timeout(PATIENCE, b_node.down.recv())
+                .await
+                .expect("the rest arrives")
+                .unwrap();
+            arrived.extend(batch.iter().map(|p| {
+                let payload = &p.as_ref()[p.len() - 4..];
+                u32::from_be_bytes(payload.try_into().unwrap())
+            }));
+        }
+        assert_eq!(arrived, (0..N).collect::<Vec<_>>(), "round {round}");
+    }
 }

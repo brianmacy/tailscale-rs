@@ -19,4 +19,5 @@ pub use crate::{
     endpoint::{Endpoint, Event, EventResult, RecvResult, SendResult},
     load::Source,
     messages::is_handshake_retry,
+    session::{OpenJob, Opened, SealJob},
 };

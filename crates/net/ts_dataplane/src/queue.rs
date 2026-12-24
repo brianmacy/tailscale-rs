@@ -15,7 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use ts_packet::PacketMut;
 
 /// What a packet takes in addition to its content, roughly.
-const PACKET_OVERHEAD: usize = 128;
+pub(crate) const PACKET_OVERHEAD: usize = 128;
 
 /// The least time between two lines in the log about dropped packets.
 const LOG_INTERVAL: Duration = Duration::from_secs(10);

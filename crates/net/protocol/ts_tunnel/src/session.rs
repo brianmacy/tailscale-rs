@@ -1,6 +1,6 @@
 use core::fmt::{Debug, Formatter};
 use std::{
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -22,13 +22,191 @@ use crate::{
 
 type SessionKey = chacha20poly1305::Key;
 
-fn transport_cipher(key: &SessionKey) -> LessSafeKey {
+fn transport_cipher(key: &SessionKey) -> Arc<LessSafeKey> {
     // `UnboundKey::new` only fails if the key length is wrong for the algorithm, and
     // `SessionKey` is statically 32 bytes.
     let key = UnboundKey::new(&CHACHA20_POLY1305, key.as_slice())
         .expect("session key is the right length for ChaCha20-Poly1305");
-    LessSafeKey::new(key)
+    Arc::new(LessSafeKey::new(key))
 }
+
+/// Seals a packet in place under `nonce`, with the header in front and the tag behind.
+fn seal_one(cipher: &LessSafeKey, receiver_id: SessionId, nonce: Nonce, packet: &mut PacketMut) {
+    let header = TransportDataHeader {
+        receiver_id,
+        nonce: nonce.counter,
+        ..Default::default()
+    };
+    // Sealing only fails for inputs over ChaCha20-Poly1305's per-nonce limit (~256 GiB),
+    // far beyond any packet.
+    let tag = cipher
+        .seal_in_place_separate_tag(nonce.into(), Aad::empty(), packet.as_mut())
+        .expect("packet fits within the AEAD's per-nonce length limit");
+    packet.extend_from_slice(tag.as_ref());
+    packet.grow_front(size_of_val(&header));
+    // Write only fails if the packet is too small, and we just extended it to have
+    // enough space.
+    header.write_to_prefix(packet.as_mut()).unwrap();
+}
+
+/// Packets for a peer with the nonces reserved for them, in order. It can be sealed on any thread
+/// and holds none of the session's state, which may end meanwhile. Its nonces are used up whether it
+/// is sealed or dropped, so none is ever used twice.
+pub struct SealJob {
+    cipher: Arc<LessSafeKey>,
+    receiver_id: SessionId,
+    first: u64,
+    packets: Vec<PacketMut>,
+}
+
+impl SealJob {
+    /// Seals the packets in place, in order.
+    pub fn seal(mut self) -> Vec<PacketMut> {
+        for (packet, nonce) in self.packets.iter_mut().zip(self.first..) {
+            seal_one(&self.cipher, self.receiver_id, nonce.into(), packet);
+        }
+        self.packets
+    }
+
+    /// The packets, not yet sealed.
+    pub fn packets(&self) -> &[PacketMut] {
+        &self.packets
+    }
+
+    /// Splits off the packets from `at` on, with their nonces, as a job of their own.
+    pub fn split_off(&mut self, at: usize) -> SealJob {
+        let at = at.min(self.packets.len());
+        SealJob {
+            cipher: self.cipher.clone(),
+            receiver_id: self.receiver_id,
+            first: self.first + at as u64,
+            packets: self.packets.split_off(at),
+        }
+    }
+}
+
+impl Debug for SealJob {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealJob")
+            .field("receiver_id", &self.receiver_id)
+            .field("first", &self.first)
+            .field("packets", &self.packets.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for SealJob {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cipher, &other.cipher)
+            && (self.receiver_id, self.first) == (other.receiver_id, other.first)
+            && self.packets == other.packets
+    }
+}
+
+impl Eq for SealJob {}
+
+/// Received packets for one session that passed the cheap checks: the receiver id, and the replay
+/// window as it was. It can be opened on any thread; nothing that it does changes any state.
+pub struct OpenJob {
+    cipher: Arc<LessSafeKey>,
+    session: SessionId,
+    packets: Vec<PacketMut>,
+}
+
+/// What an [`OpenJob`] found authentic, with each packet's counter. Only
+/// [`Endpoint::commit`](crate::Endpoint::commit) lets them through: the session must still be there, and each counter
+/// must still be new.
+pub struct Opened {
+    cipher: Arc<LessSafeKey>,
+    session: SessionId,
+    packets: Vec<(u64, PacketMut)>,
+}
+
+impl OpenJob {
+    /// Opens the packets in place. Those that aren't authentic are left out.
+    pub fn open(self) -> Opened {
+        let Self {
+            cipher,
+            session,
+            packets,
+        } = self;
+        let packets = packets
+            .into_iter()
+            .filter_map(|mut pkt| {
+                let (header, _) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()).ok()?;
+                let counter = header.nonce.into();
+                let nonce = Nonce::from(header.nonce);
+                pkt.truncate_front(size_of::<TransportDataHeader>());
+                match cipher.open_in_place(nonce.into(), Aad::empty(), pkt.as_mut()) {
+                    Ok(plaintext) => {
+                        let len = plaintext.len();
+                        pkt.truncate(len);
+                        Some((counter, pkt))
+                    }
+                    Err(e) => {
+                        tracing::debug!(err = %e, "decryption failed");
+                        None
+                    }
+                }
+            })
+            .collect();
+        Opened {
+            cipher,
+            session,
+            packets,
+        }
+    }
+
+    /// How many packets it has.
+    pub fn len(&self) -> usize {
+        self.packets.len()
+    }
+
+    /// Splits off the packets from `at` on as a job of their own. Commit both in order.
+    pub fn split_off(&mut self, at: usize) -> OpenJob {
+        OpenJob {
+            cipher: self.cipher.clone(),
+            session: self.session,
+            packets: self.packets.split_off(at.min(self.packets.len())),
+        }
+    }
+
+    /// The packets, not yet opened.
+    pub fn packets(&self) -> &[PacketMut] {
+        &self.packets
+    }
+
+    /// Whether it has none.
+    pub fn is_empty(&self) -> bool {
+        self.packets.is_empty()
+    }
+}
+
+impl Opened {
+    /// The session that the packets are for.
+    pub fn session(&self) -> SessionId {
+        self.session
+    }
+}
+
+impl Debug for OpenJob {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenJob")
+            .field("session", &self.session)
+            .field("packets", &self.packets.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for OpenJob {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cipher, &other.cipher)
+            && self.session == other.session
+            && self.packets == other.packets
+    }
+}
+
+impl Eq for OpenJob {}
 
 /// A generator of monotonically increasing 64-bit nonces.
 #[derive(Default)]
@@ -145,7 +323,7 @@ pub const SESSION_CLEANUP_GRACE: Duration = Duration::from_secs(5);
 
 /// Established session that can only receive.
 pub struct ReceiveSession {
-    cipher: LessSafeKey,
+    cipher: Arc<LessSafeKey>,
     session_handle: SessionHandle,
     expiry: Instant,
     /// When the session was made, by the wall clock, which goes on while the system sleeps.
@@ -188,13 +366,69 @@ impl ReceiveSession {
     /// Decrypt wireguard transport data messages in place.
     ///
     /// Returns the packets which successfully decrypted.
-    pub fn decrypt(&mut self, mut packets: Vec<PacketMut>) -> Vec<PacketMut> {
-        packets.retain_mut(|packet| self.decrypt_one(packet));
-        packets
+    pub fn decrypt(&mut self, packets: Vec<PacketMut>) -> Vec<PacketMut> {
+        let opened = self.prepare(packets).open();
+        self.commit(opened)
+    }
+
+    /// Takes the packets that may be for this session, to be opened, perhaps on another thread. Those
+    /// with another receiver id, or a counter that the replay window has already seen, are dropped.
+    /// Nothing changes until [`Self::commit`].
+    pub fn prepare(&self, mut packets: Vec<PacketMut>) -> OpenJob {
+        let id = self.id();
+        packets.retain(|pkt| {
+            let Ok((header, _)) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()) else {
+                tracing::debug!("decode as transport packet failed");
+                return false;
+            };
+            if header.receiver_id != id {
+                // Passing the wrong packet to a session is a programmer error.
+                tracing::error!(message_session_id = ?header.receiver_id, "wrong receiver id");
+                debug_assert!(false, "prepare given packet with wrong receiver ID");
+                return false;
+            }
+            let fresh = self.window.check(header.nonce.into());
+            if !fresh {
+                tracing::trace!("reject old/replayed packet");
+            }
+            fresh
+        });
+        OpenJob {
+            cipher: self.cipher.clone(),
+            session: id,
+            packets,
+        }
+    }
+
+    /// Lets through what was opened for this session and whose counter is still new, in order, and
+    /// marks each counter as seen. A replay that was opened twice, in two batches at once, gets
+    /// through once.
+    pub fn commit(&mut self, opened: Opened) -> Vec<PacketMut> {
+        // The id names one session at a time, but only the cipher proves that it is the same one.
+        if opened.session != self.id() || !Arc::ptr_eq(&opened.cipher, &self.cipher) {
+            tracing::debug!(
+                n_packets = opened.packets.len(),
+                "opened for a session that has gone"
+            );
+            return vec![];
+        }
+        opened
+            .packets
+            .into_iter()
+            .filter_map(|(counter, pkt)| {
+                if !self.window.check(counter) {
+                    tracing::trace!("reject replayed packet");
+                    return None;
+                }
+                self.window.set(counter);
+                Some(pkt)
+            })
+            .collect()
     }
 
     /// Decrypt a wireguard transport data message in place.
     // A span per packet costs time at any level that the logs keep, so only at trace.
+    #[cfg(test)]
     #[tracing::instrument(skip_all, level = "trace", fields(session_id = ?self.session_handle))]
     #[must_use]
     fn decrypt_one(&mut self, pkt: &mut PacketMut) -> bool {
@@ -275,7 +509,7 @@ pub struct BidiSession {
     recv: ReceiveSession,
 
     send_id: SessionId,
-    send_cipher: LessSafeKey,
+    send_cipher: Arc<LessSafeKey>,
     send_nonce: NonceGenerator,
 
     is_initiator: bool,
@@ -339,22 +573,17 @@ impl BidiSession {
         let packets = packets.into_iter();
         let nonce = self.send_nonce.batch(packets.len());
         for (packet, nonce) in packets.zip(nonce) {
-            let header = TransportDataHeader {
-                receiver_id: self.send_id,
-                nonce: nonce.counter,
-                ..Default::default()
-            };
-            // Sealing only fails for inputs over ChaCha20-Poly1305's per-nonce limit (~256 GiB),
-            // far beyond any packet.
-            let tag = self
-                .send_cipher
-                .seal_in_place_separate_tag(nonce.into(), Aad::empty(), packet.as_mut())
-                .expect("packet fits within the AEAD's per-nonce length limit");
-            packet.extend_from_slice(tag.as_ref());
-            packet.grow_front(size_of_val(&header));
-            // Write only fails if the packet is too small, and we just extended it to have
-            // enough space.
-            header.write_to_prefix(packet.as_mut()).unwrap();
+            seal_one(&self.send_cipher, self.send_id, nonce, packet);
+        }
+    }
+
+    /// Reserves nonces for the packets, in order, to be sealed later, perhaps on another thread.
+    pub fn reserve(&self, packets: Vec<PacketMut>) -> SealJob {
+        SealJob {
+            cipher: self.send_cipher.clone(),
+            receiver_id: self.send_id,
+            first: self.send_nonce.batch(packets.len()).cur,
+            packets,
         }
     }
 
@@ -493,6 +722,21 @@ impl Session {
         let session = self.0.as_mut().ok_or(())?;
         session.cur.encrypt(packets);
         Ok(())
+    }
+
+    /// Reserves nonces for packets to the peer, to be sealed later: see [`BidiSession::reserve`].
+    ///
+    /// Gives the packets back if no session is available for transmission.
+    pub fn reserve(
+        &mut self,
+        packets: Vec<PacketMut>,
+        now: Instant,
+    ) -> Result<SealJob, Vec<PacketMut>> {
+        self.cleanup_expired(now);
+        match self.0.as_mut() {
+            Some(session) => Ok(session.cur.reserve(packets)),
+            None => Err(packets),
+        }
     }
 
     /// Get the ReceiveSession for the given receiving ID, if any.
@@ -725,6 +969,183 @@ mod tests {
 
         assert!(bidi.expired(now + SESSION_LIFETIME + epsilon));
         assert!(bidi.needs_rotation(now + SESSION_LIFETIME + epsilon));
+    }
+
+    /// A session that sends and one that receives what it sends, under the same key (only ever used one way).
+    fn one_way(endpoint: &mut EndpointState) -> (BidiSession, ReceiveSession) {
+        let k: [u8; 32] = rand::random();
+        let mut ids = IdMap::default();
+        let initiator_cfg = PeerConfig::new(PeerId(1), NodePublicKey::default(), Psk::default());
+        let initiator_session = ids.allocate_session(initiator_cfg.id);
+        let responder_cfg = PeerConfig::new(PeerId(2), NodePublicKey::default(), Psk::default());
+        let responder_session = ids.allocate_session(responder_cfg.id);
+        let responder_session_id = responder_session.id();
+        let now = Instant::now();
+        let send = BidiSession::new_initiator(
+            endpoint,
+            &responder_cfg,
+            ts_noise::core::Session {
+                initiator_to_responder: k.into(),
+                responder_to_initiator: k.into(),
+                role: Role::Initiator,
+            },
+            initiator_session,
+            responder_session_id,
+            now,
+        );
+        let recv = ReceiveSession::new(endpoint, &initiator_cfg, k.into(), responder_session, now);
+        (send, recv)
+    }
+
+    fn numbered(range: core::ops::Range<u8>) -> Vec<PacketMut> {
+        range.map(|i| PacketMut::from(&[i; 16][..])).collect()
+    }
+
+    fn counters(packets: &[PacketMut]) -> Vec<u64> {
+        packets
+            .iter()
+            .map(|p| {
+                let (header, _) = TransportDataHeader::try_ref_from_prefix(p.as_ref()).unwrap();
+                header.nonce.into()
+            })
+            .collect()
+    }
+
+    /// Batches whose nonces were reserved in turn may be sealed in any order, and each nonce is used once.
+    #[test]
+    fn batches_sealed_out_of_order_use_each_nonce_once() {
+        let mut endpoint = EndpointState::from(NodeKeyPair::random());
+        let (send, mut recv) = one_way(&mut endpoint);
+        let first = send.reserve(numbered(0..3));
+        let second = send.reserve(numbered(3..5));
+        let dropped = send.reserve(numbered(5..6));
+        let mut third = send.reserve(numbered(6..10));
+        let fourth = third.split_off(2);
+
+        // The later ones finish first, and one never runs.
+        let (fourth, third, second) = (fourth.seal(), third.seal(), second.seal());
+        drop(dropped);
+        let first = first.seal();
+        assert_eq!(counters(&first), [0, 1, 2]);
+        assert_eq!(counters(&second), [3, 4]);
+        assert_eq!(counters(&third), [6, 7]);
+        assert_eq!(counters(&fourth), [8, 9]);
+
+        let mut all = fourth;
+        all.extend(third);
+        all.extend(first);
+        all.extend(second);
+        let received = recv.decrypt(all);
+        let mut expected = numbered(8..10);
+        expected.extend(numbered(6..8));
+        expected.extend(numbered(0..5));
+        assert_eq!(received, expected);
+    }
+
+    /// The window is checked again when what was opened is let through: a packet received twice and opened
+    /// twice at once, before either was let through, gets through once.
+    #[test]
+    fn a_replay_opened_at_the_same_time_gets_in_once() {
+        let mut endpoint = EndpointState::from(NodeKeyPair::random());
+        let (send, mut recv) = one_way(&mut endpoint);
+        let mut sealed = numbered(0..2);
+        send.encrypt(&mut sealed);
+
+        let a = recv.prepare(sealed.clone());
+        let b = recv.prepare(sealed);
+        assert_eq!(
+            (a.len(), b.len()),
+            (2, 2),
+            "neither has been let through yet"
+        );
+        let (a, b) = (a.open(), b.open());
+        assert_eq!(recv.commit(b), numbered(0..2));
+        assert!(recv.commit(a).is_empty());
+    }
+
+    /// A packet that is not authentic changes nothing: the counter it claims is still free for the real one.
+    #[test]
+    fn an_unauthentic_packet_changes_nothing() {
+        let mut endpoint = EndpointState::from(NodeKeyPair::random());
+        let (send, mut recv) = one_way(&mut endpoint);
+        let mut sealed = numbered(0..1);
+        send.encrypt(&mut sealed);
+        let mut forged = sealed[0].clone();
+        let last = forged.len() - 1;
+        forged.as_mut()[last] ^= 1;
+
+        let opened = recv.prepare(vec![forged]).open();
+        assert!(recv.commit(opened).is_empty());
+        assert_eq!(recv.decrypt(sealed), numbered(0..1));
+    }
+
+    /// What was opened for a session that ends meanwhile is let through only while the session is still
+    /// there: after one rotation, but not after a second one, nor once it has expired.
+    #[test]
+    fn what_is_opened_for_a_session_that_ends_is_dropped() {
+        let mut endpoint = EndpointState::from(NodeKeyPair::random());
+        let now = Instant::now();
+        let (bidi, _) = one_way(&mut endpoint);
+        let id = bidi.recv_id();
+        // Packets for the session's receiving side, which uses the same key.
+        let packets = |first: u64| {
+            SealJob {
+                cipher: bidi.send_cipher.clone(),
+                receiver_id: id,
+                first,
+                packets: numbered(0..1),
+            }
+            .seal()
+        };
+        let (early, late) = (packets(0), packets(1));
+        let mut session = Session(Some(bidi.into()));
+        let open = |session: &mut Session, sealed: Vec<PacketMut>, at| {
+            session
+                .get_recv(id, at)
+                .map(|recv| recv.prepare(sealed).open())
+        };
+
+        let opened = open(&mut session, early, now).unwrap();
+        let next = one_way(&mut endpoint).0;
+        session.activate(&mut endpoint, PeerId(1), next, now);
+        let recv = session
+            .get_recv(id, now)
+            .expect("the previous session still receives");
+        assert_eq!(recv.commit(opened), numbered(0..1));
+
+        let opened = open(&mut session, late, now).unwrap();
+        let next = one_way(&mut endpoint).0;
+        session.activate(&mut endpoint, PeerId(1), next, now);
+        assert!(
+            session.get_recv(id, now).is_none(),
+            "rotated out: nothing to let it through"
+        );
+        drop(opened);
+    }
+
+    #[test]
+    fn nothing_is_opened_for_an_expired_session() {
+        let mut endpoint = EndpointState::from(NodeKeyPair::random());
+        let now = Instant::now();
+        let (bidi, _) = one_way(&mut endpoint);
+        let id = bidi.recv_id();
+        let sealed = SealJob {
+            cipher: bidi.send_cipher.clone(),
+            receiver_id: id,
+            first: 0,
+            packets: numbered(0..1),
+        }
+        .seal();
+        let mut session = Session(Some(bidi.into()));
+        let recv = session.get_recv(id, now).unwrap();
+        let opened = recv.prepare(sealed).open();
+
+        let later = now + SESSION_LIFETIME + Duration::from_secs(1);
+        assert!(
+            session.get_recv(id, later).is_none(),
+            "expired: nothing to let it through"
+        );
+        drop(opened);
     }
 
     #[test]

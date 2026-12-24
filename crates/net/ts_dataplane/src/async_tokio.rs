@@ -11,7 +11,7 @@
 //! until it has room again, so that one that is stuck does not hold up the others.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     ops::DerefMut,
     sync::{Arc, atomic::AtomicU32},
@@ -23,7 +23,12 @@ use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId}
 use ts_tunnel::NodeKeyPair;
 
 pub use crate::queue::{Rx, Space, Tx};
-use crate::{InboundResult, OutboundResult, queue, queue::Dropped, underlay_router};
+use crate::{
+    InboundLater, InboundResult, OutboundLater, queue,
+    queue::Dropped,
+    underlay_router,
+    work::{self, Work},
+};
 
 /// How many bytes of packets can wait in each queue with traffic. For comparison, 1024 packets can wait in
 /// those of wireguard-go.
@@ -37,6 +42,12 @@ const ROOM: u32 = TRAFFIC_LIMIT / 8;
 
 /// How long an underlay may have no room before it is passed over. It counts across steps.
 const STALLED: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How many bytes of packets may be sealed or opened at a time, in each direction: a dozen chunks, for as
+/// many cores. They reach the queues only once done, so an underlay that is waited for needs room for them as
+/// well as [`ROOM`]. More would make that room harder to find than the queue's whole limit allows, and would
+/// lengthen the queue, which is ping.
+const IN_FLIGHT_LIMIT: usize = ROOM as usize;
 
 /// How often to look whether underlays have room again, while they have none.
 const RECHECK: std::time::Duration = std::time::Duration::from_millis(1);
@@ -140,6 +151,87 @@ struct PollState {
     /// Since when each underlay that is waited for has had no [`ROOM`]: from then on, for [`STALLED`]. And
     /// whether it was said in the log that it is passed over.
     full_since: HashMap<UnderlayTransportId, (tokio::time::Instant, bool)>,
+    /// Data for peers being sealed, in the order that it goes out.
+    sealing: Ordered<Sealing>,
+    /// Batches from peers being opened, in the order that they came.
+    opening: Ordered<Opening>,
+}
+
+/// A chunk of data for a peer, sealed or being sealed.
+struct Sealing {
+    to: (UnderlayTransportId, DynEndpoint),
+    work: Work<Vec<PacketMut>>,
+}
+
+/// A received batch, with its data opened or being opened, in chunks.
+struct Opening {
+    from: (UnderlayTransportId, DynEndpoint),
+    later: InboundLater,
+    works: Vec<(ts_tunnel::PeerId, Work<ts_tunnel::Opened>)>,
+}
+
+/// Work in the order that it must be passed on, with the bytes it weighs.
+struct Ordered<T> {
+    queue: VecDeque<(T, usize)>,
+    bytes: usize,
+}
+
+impl<T> Default for Ordered<T> {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            bytes: 0,
+        }
+    }
+}
+
+impl<T> Ordered<T> {
+    fn push(&mut self, item: T, bytes: usize) {
+        self.bytes += bytes;
+        self.queue.push_back((item, bytes));
+    }
+
+    /// The first, if `done` says that it is done.
+    fn pop_done(&mut self, done: impl Fn(&T) -> bool) -> Option<T> {
+        if !self.queue.front().is_some_and(|(item, _)| done(item)) {
+            return None;
+        }
+        let (item, bytes) = self.queue.pop_front()?;
+        self.bytes -= bytes;
+        Some(item)
+    }
+
+    fn is_full(&self) -> bool {
+        self.bytes >= IN_FLIGHT_LIMIT
+    }
+}
+
+/// Waits until the first chunk being sealed is done; never, if there is none.
+async fn first_sealed(sealing: &mut Ordered<Sealing>) {
+    match sealing.queue.front_mut() {
+        Some((first, _)) => first.work.wait().await,
+        None => core::future::pending().await,
+    }
+}
+
+/// Waits until the first batch being opened is done; never, if there is none.
+async fn first_opened(opening: &mut Ordered<Opening>) {
+    match opening.queue.front_mut() {
+        Some((first, _)) => {
+            for (_, work) in &mut first.works {
+                work.wait().await;
+            }
+        }
+        None => core::future::pending().await,
+    }
+}
+
+/// What a batch weighs in a queue.
+fn weigh(packets: &[PacketMut]) -> usize {
+    packets
+        .iter()
+        .map(|p| p.len() + queue::PACKET_OVERHEAD)
+        .sum()
 }
 
 /// Whether the dataplane waits for an underlay that has no room, or drops what doesn't fit.
@@ -207,6 +299,8 @@ impl DataPlane {
                 from_overlay: overlay_down,
                 from_underlay: underlay_up,
                 full_since: HashMap::new(),
+                sealing: Default::default(),
+                opening: Default::default(),
             }),
         };
 
@@ -296,6 +390,10 @@ impl DataPlane {
     }
 
     /// Run the data plane for a single step.
+    ///
+    /// The state is locked only to decide what to do with a batch, and to let through what was opened, in
+    /// order. Sealing and opening happen without it: here, or for larger batches on other workers, see
+    /// the `work` module. Done chunks are passed on in order, once all before them are done.
     #[tracing::instrument(skip_all, level = "trace")]
     pub async fn step(&self) {
         enum SelectResult {
@@ -303,19 +401,21 @@ impl DataPlane {
             UnderlayUp(FromUnderlay),
             TransportsChanged,
             Event,
+            WorkDone,
         }
 
         // process in two phases:
         //
-        // - SELECT: wait for underlying i/o or timer to make progress: don't lock the
-        //      user-modifiable (core) state. self.transports_changed is used to break out of this
-        //      state if the caller changes the underlying transports
+        // - SELECT: wait for underlying i/o, a timer or work on other threads to make progress: don't
+        //      lock the user-modifiable (core) state. self.transports_changed is used to break out of
+        //      this state if the caller changes the underlying transports
         // - UPDATE: lock the user-modifiable state and actually write out the packets produced
         //      in the SELECT phase (if any)
         //
         // designed this way to ensure that users can add and remove transports at any time without
         // having to wait for the network or a timer to make progress (which may never happen)
 
+        let mut poll_state = self.poll_state.lock().await;
         let select_result = {
             let (next_event, waited_for) = {
                 let state = self.core_state.lock().await;
@@ -328,15 +428,23 @@ impl DataPlane {
                 (state.sync.next_event(), waited_for)
             };
 
-            let mut poll_state = self.poll_state.lock().await;
-
             let PollState {
                 from_overlay: overlay_down,
                 from_underlay: underlay_up,
                 full_since,
+                sealing,
+                opening,
             } = &mut *poll_state;
+            // What is already being sealed or opened counts as waiting, too.
+            let (sealing_full, opening_full) = (sealing.is_full(), opening.is_full());
+            // An underlay that is waited for needs room for what is being sealed, too, which may all be
+            // for it.
+            let room = ROOM.saturating_add(u32::try_from(sealing.bytes).unwrap_or(u32::MAX));
 
             let overlay_down = async {
+                if sealing_full {
+                    return core::future::pending().await;
+                }
                 // It looks now and then, rather than being woken as an underlay takes each batch: that
                 // would run this task on the underlay's thread, by turns with it, instead of beside it.
                 // What it found stays for the next step, as another branch may end this one first.
@@ -344,7 +452,7 @@ impl DataPlane {
                     let now = tokio::time::Instant::now();
                     let mut waiting = false;
                     for (id, tx) in &waited_for {
-                        if tx.has_room(ROOM) {
+                        if tx.has_room(room) {
                             full_since.remove(id);
                             continue;
                         }
@@ -363,6 +471,12 @@ impl DataPlane {
                 }
                 overlay_down.recv().await
             };
+            let underlay_up = async {
+                if opening_full {
+                    return core::future::pending().await;
+                }
+                underlay_up.recv().await
+            };
 
             tokio::select! {
                 overlay_pkts = overlay_down => {
@@ -372,12 +486,16 @@ impl DataPlane {
                     SelectResult::OverlayDown((overlay_id, overlay_pkts))
                 }
 
-                underlay_pkts = underlay_up.recv() => {
+                underlay_pkts = underlay_up => {
                     let (id, ep, underlay_pkts) = underlay_pkts.unwrap();
                     tracing::trace!(underlay_id = ?id, from_ep = ?ep, n_underlay_pkts = underlay_pkts.len());
 
                     SelectResult::UnderlayUp((id, ep, underlay_pkts))
                 }
+
+                _ = first_sealed(sealing) => SelectResult::WorkDone,
+
+                _ = first_opened(opening) => SelectResult::WorkDone,
 
                 _ = self.transports_changed.notified() => {
                     tracing::trace!("transports changed");
@@ -401,53 +519,74 @@ impl DataPlane {
         let active_peer_count = core.sync.active_peers.len();
         let mut possible_gc = false;
 
-        let (to_peers, to_local) = match select_result {
+        let mut to_seal = vec![];
+        let mut to_open = None;
+        match select_result {
             SelectResult::OverlayDown((_overlay_id, overlay_down)) => {
-                let OutboundResult { to_peers, loopback } =
-                    core.sync.process_outbound(overlay_down);
-
-                (Some(to_peers), Some(loopback))
+                let OutboundLater {
+                    to_peers,
+                    loopback,
+                    sealing,
+                } = core.sync.process_outbound_later(overlay_down);
+                write_to_underlay(&core, to_peers).await;
+                write_to_overlay(&core, loopback).await;
+                to_seal = sealing;
             }
             SelectResult::UnderlayUp((underlay_id, ep, pkts)) => {
-                let InboundResult {
-                    to_local,
-                    mut to_peers,
-                    to_source,
-                    disco,
-                    stun,
-                } = core.sync.process_inbound(&ep, pkts);
-
-                if !to_source.is_empty() {
-                    to_peers
-                        .entry((underlay_id, ep.clone()))
-                        .or_default()
-                        .extend(to_source);
-                }
-
-                if !disco.is_empty()
-                    && core
-                        .disco_out
-                        .send_or_drop((underlay_id, ep.clone(), disco))
-                        .is_err()
-                {
-                    tracing::warn!("disco packets dropped: no receiver");
-                }
-
-                if !stun.is_empty() && core.stun_out.send_or_drop((underlay_id, ep, stun)).is_err()
-                {
-                    tracing::warn!("stun packets dropped: no receiver");
-                }
-
-                (Some(to_peers), Some(to_local))
+                let later = core.sync.process_inbound_later(&ep, pkts);
+                to_open = Some(((underlay_id, ep), later));
             }
             SelectResult::Event => {
                 let to_peers = core.sync.process_events();
                 possible_gc = true;
-
-                (Some(to_peers), None)
+                write_to_underlay(&core, to_peers).await;
             }
-            SelectResult::TransportsChanged => (None, None),
-        };
+            SelectResult::TransportsChanged | SelectResult::WorkDone => {}
+        }
+
+        // The crypto, without the lock.
+        if !to_seal.is_empty() || to_open.is_some() {
+            drop(core);
+            for (to, job) in to_seal {
+                for (work, bytes) in work::start(job, weigh) {
+                    let to = to.clone();
+                    poll_state.sealing.push(Sealing { to, work }, bytes);
+                }
+            }
+            if let Some((from, mut later)) = to_open {
+                let mut works = vec![];
+                let mut bytes = 0;
+                for (peer, job) in core::mem::take(&mut later.received.opening) {
+                    for (work, weight) in work::start(job, weigh) {
+                        works.push((peer, work));
+                        bytes += weight;
+                    }
+                }
+                let opening = Opening { from, later, works };
+                poll_state.opening.push(opening, bytes);
+            }
+            core = self.core_state.lock().await;
+        }
+
+        // What is done goes on, in order.
+        while let Some(sealing) = poll_state.sealing.pop_done(|s| s.work.is_done()) {
+            if let Some(packets) = sealing.work.take().await {
+                write_to_underlay(&core, HashMap::from([(sealing.to, packets)])).await;
+            }
+        }
+        while let Some(opening) = poll_state
+            .opening
+            .pop_done(|o| o.works.iter().all(|(_, w)| w.is_done()))
+        {
+            let mut opened = Vec::with_capacity(opening.works.len());
+            for (peer, work) in opening.works {
+                if let Some(work) = work.take().await {
+                    opened.push((peer, work));
+                }
+            }
+            let result = core.sync.finish_inbound(opening.later, opened);
+            deliver_inbound(&core, opening.from, result).await;
+        }
 
         if possible_gc || core.sync.active_peers.len() != active_peer_count {
             // only consider membership in the map for whether the peer should be considered
@@ -470,14 +609,6 @@ impl DataPlane {
                 *cur = Arc::new(new_active_peers);
                 true
             });
-        }
-
-        if let Some(to_peers) = to_peers {
-            write_to_underlay(&core, to_peers).await;
-        }
-
-        if let Some(to_local) = to_local {
-            write_to_overlay(&core, to_local).await;
         }
     }
 
@@ -503,6 +634,44 @@ impl DataPlane {
         let core = self.core_state.lock().await;
         tokio::sync::MutexGuard::map(core, |x| &mut x.sync)
     }
+}
+
+/// Passes on what came of a received batch.
+async fn deliver_inbound(
+    core: &CoreState,
+    (underlay_id, ep): (UnderlayTransportId, DynEndpoint),
+    result: InboundResult,
+) {
+    let InboundResult {
+        to_local,
+        mut to_peers,
+        to_source,
+        disco,
+        stun,
+    } = result;
+
+    if !to_source.is_empty() {
+        to_peers
+            .entry((underlay_id, ep.clone()))
+            .or_default()
+            .extend(to_source);
+    }
+
+    if !disco.is_empty()
+        && core
+            .disco_out
+            .send_or_drop((underlay_id, ep.clone(), disco))
+            .is_err()
+    {
+        tracing::warn!("disco packets dropped: no receiver");
+    }
+
+    if !stun.is_empty() && core.stun_out.send_or_drop((underlay_id, ep, stun)).is_err() {
+        tracing::warn!("stun packets dropped: no receiver");
+    }
+
+    write_to_underlay(core, to_peers).await;
+    write_to_overlay(core, to_local).await;
 }
 
 async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, Vec<PacketMut>>) {

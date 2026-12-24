@@ -19,7 +19,7 @@ use crate::{
     macs::MACReceiver,
     messages::{HandshakeHeader, Message, MessageMut, ResponseMut, SessionId},
     queue::Queue,
-    session::{SESSION_LIFETIME, Session},
+    session::{OpenJob, Opened, SESSION_LIFETIME, SealJob, Session},
     time::{TAI64N, TAI64NClock},
 };
 
@@ -168,10 +168,10 @@ impl Peer {
         self.check_invariants(now);
         let has_data = !packets.is_empty();
 
-        match self.session.send(&mut packets, now) {
-            Ok(_) => {
+        match self.session.reserve(core::mem::take(&mut packets), now) {
+            Ok(job) => {
                 tracing::trace!("enqueueing packets to peer");
-                out.queue_to_peer(self.config.id, packets);
+                out.sealing.push((self.config.id, job));
                 if has_data {
                     self.data_sent(&mut endpoint.scheduler, now);
                     if self.handshake_on_next_send {
@@ -179,12 +179,45 @@ impl Peer {
                     }
                 }
             }
-            Err(_) => {
+            Err(packets) => {
                 self.queue.append(packets);
             }
         }
 
         self.maybe_start_handshake(endpoint, now, out);
+    }
+
+    /// Lets through what was opened for one of this peer's sessions, if the session is still there
+    /// and each counter is still new; then the same follows as for data decrypted at once.
+    fn commit(
+        &mut self,
+        endpoint: &mut EndpointState,
+        opened: Opened,
+        now: Instant,
+        out: &mut RecvResult,
+    ) {
+        let Some(recv) = self.session.get_recv(opened.session(), now) else {
+            tracing::debug!("opened for a session that has gone");
+            return;
+        };
+        let packets = recv.commit(opened);
+        self.received(endpoint, packets, now, out);
+    }
+
+    /// What follows authentic data from a live session.
+    fn received(
+        &mut self,
+        endpoint: &mut EndpointState,
+        packets: Vec<PacketMut>,
+        now: Instant,
+        out: &mut RecvResult,
+    ) {
+        if !packets.is_empty() {
+            self.no_answer = None;
+            self.keepalive_after(&packets, &mut endpoint.scheduler, now);
+            out.queue_to_local(self.config.id, packets);
+            self.maybe_start_handshake(endpoint, now, out);
+        }
     }
 
     #[tracing::instrument(skip_all, level = "trace", fields(?session_id, n_packets = packets.len()))]
@@ -278,12 +311,9 @@ impl Peer {
         out: &mut RecvResult,
     ) {
         if let Some(recv) = self.session.get_recv(session_id, now) {
-            let packets = recv.decrypt(packets);
-            if !packets.is_empty() {
-                self.no_answer = None;
-                self.keepalive_after(&packets, &mut endpoint.scheduler, now);
-                out.queue_to_local(self.config.id, packets);
-                self.maybe_start_handshake(endpoint, now, out);
+            let job = recv.prepare(packets);
+            if !job.is_empty() {
+                out.opening.push((self.config.id, job));
             }
             return;
         }
@@ -803,8 +833,25 @@ impl Endpoint {
         }
     }
 
-    /// Send packets to peers.
+    /// Send packets to peers, sealed at once.
     pub fn send(
+        &mut self,
+        now: Instant,
+        packets: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
+    ) -> SendResult {
+        let mut ret = self.send_later(now, packets);
+        for (peer, job) in core::mem::take(&mut ret.sealing) {
+            // The data goes ahead of the handshake messages that sending it started.
+            let queued = ret.to_peers.entry(peer).or_default();
+            let started = core::mem::replace(queued, job.seal());
+            queued.extend(started);
+        }
+        ret
+    }
+
+    /// Send packets to peers. The data comes back in [`SendResult::sealing`], with its nonces, to be
+    /// sealed by the caller, perhaps on other threads.
+    pub fn send_later(
         &mut self,
         now: Instant,
         packets: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
@@ -827,8 +874,42 @@ impl Endpoint {
         ret
     }
 
-    /// Receive packets from peers, which all came from the given address.
+    /// Receive packets from peers, which all came from the given address, opened at once.
     pub fn recv(
+        &mut self,
+        now: Instant,
+        from: Source,
+        packets: impl IntoIterator<Item = PacketMut>,
+    ) -> RecvResult {
+        let mut ret = self.recv_later(now, from, packets);
+        let opened = core::mem::take(&mut ret.opening)
+            .into_iter()
+            .map(|(peer, job)| (peer, job.open()));
+        self.commit(now, opened, &mut ret);
+        ret
+    }
+
+    /// Lets through what was opened of [`RecvResult::opening`], in the order that it was received:
+    /// what the sessions it was for still take. Only then does anything follow from it.
+    pub fn commit(
+        &mut self,
+        now: Instant,
+        opened: impl IntoIterator<Item = (PeerId, Opened)>,
+        out: &mut RecvResult,
+    ) {
+        for (peer_id, opened) in opened {
+            let Some(peer) = self.peers.get_mut(&peer_id) else {
+                tracing::debug!(?peer_id, "opened for a peer that has gone");
+                continue;
+            };
+            peer.commit(&mut self.state, opened, now, out);
+        }
+    }
+
+    /// Receive packets from peers, which all came from the given address. Data for live sessions
+    /// comes back in [`RecvResult::opening`], to be opened by the caller, perhaps on other threads,
+    /// and then passed to [`Self::commit`].
+    pub fn recv_later(
         &mut self,
         now: Instant,
         from: Source,
@@ -1011,6 +1092,9 @@ trait QueueToPeer {
 pub struct SendResult {
     /// Packets to be sent to remote peers.
     pub to_peers: HashMap<PeerId, Vec<PacketMut>>,
+    /// Data to be sealed and then sent, from [`Endpoint::send_later`]; in the order of its nonces for
+    /// each peer.
+    pub sealing: Vec<(PeerId, SealJob)>,
 }
 
 impl QueueToPeer for SendResult {
@@ -1030,6 +1114,8 @@ pub struct RecvResult {
     ///
     /// Their sender isn't known to be a peer.
     pub to_source: Vec<PacketMut>,
+    /// Data to be opened and then passed to [`Endpoint::commit`], from [`Endpoint::recv_later`].
+    pub opening: Vec<(PeerId, OpenJob)>,
 }
 
 impl RecvResult {

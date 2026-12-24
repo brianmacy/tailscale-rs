@@ -6,6 +6,12 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_dataplane`, `ts_tunnel`): encryption and decryption happen outside the dataplane's lock, and batches
+  of more than 32 packets are cut into parts that Tokio's other workers seal or open at once, one peer's included;
+  the order is kept, and the replay window is set only once a packet is verified, in the order that batches came.
+  On Linux a UDP flood between two nodes went from 5.4 to 7.1 Gbit/s, and TCP is 1–2 % slower; macOS is unchanged
+  (docs/adr/0004-parallel-crypto.md). `ts_tunnel::Endpoint` gains `send_later`, `recv_later` and `commit`, which
+  hand the crypto to the caller as `SealJob` and `OpenJob`; `send` and `recv` work as before.
 - Changed (`ts_runtime`): the direct UDP path sends and receives in tasks of its own, one per direction, instead of
   in the actor that also does its control work (disco, rebinding, port mapping), so a slow control step no longer
   holds up packets. On a Mac, netstack TCP between two nodes went from 0.87 to 0.96 Gbit/s and a UDP flood from 1.51

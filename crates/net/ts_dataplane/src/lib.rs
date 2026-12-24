@@ -24,6 +24,8 @@ mod packet_ident;
 #[cfg(feature = "async_tokio")]
 pub mod queue;
 pub mod underlay_router;
+#[cfg(feature = "async_tokio")]
+mod work;
 
 pub use packet_ident::{PacketIdent, PacketType};
 
@@ -137,9 +139,24 @@ impl DataPlane {
         self.flows.rules_changed();
     }
 
-    /// Processes packets originating from the local device.
-    #[tracing::instrument(skip_all, level = "trace", fields(n_packets = packets.len()))]
+    /// Processes packets originating from the local device, sealed at once.
     pub fn process_outbound(&mut self, packets: Vec<PacketMut>) -> OutboundResult {
+        let OutboundLater {
+            mut to_peers,
+            loopback,
+            sealing,
+        } = self.process_outbound_later(packets);
+        for (to, job) in sealing {
+            to_peers.entry(to).or_default().extend(job.seal());
+        }
+        OutboundResult { to_peers, loopback }
+    }
+
+    /// Processes packets originating from the local device. The data for peers comes back unsealed,
+    /// with where it goes, to be sealed by the caller, perhaps on other threads. For each peer, the
+    /// jobs are in the order of their nonces, and should be sent in that order.
+    #[tracing::instrument(skip_all, level = "trace", fields(n_packets = packets.len()))]
+    pub fn process_outbound_later(&mut self, packets: Vec<PacketMut>) -> OutboundLater {
         let now = Instant::now();
         for packet in &packets {
             if let Some(header) = header::Header::of(packet.as_ref()) {
@@ -164,23 +181,57 @@ impl DataPlane {
 
         let ts_tunnel::SendResult {
             to_peers: encrypted,
-        } = self.wireguard.send(Instant::now(), to_wireguard);
+            sealing,
+        } = self.wireguard.send_later(Instant::now(), to_wireguard);
 
         let to_peers = self
             .ur_out
             .route(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)));
+        // Data goes only where the peer's route is: handshakes alone are sent twice.
+        let sealing = sealing
+            .into_iter()
+            .filter_map(|(peer, job)| {
+                let to = self.ur_out.table.get(&PeerId(peer.0)).cloned();
+                if to.is_none() {
+                    tracing::trace!(?peer, "no route to peer, dropping");
+                }
+                Some((to?, job))
+            })
+            .collect();
 
         self.ensure_events(now);
 
-        OutboundResult { to_peers, loopback }
+        OutboundLater {
+            to_peers,
+            loopback,
+            sealing,
+        }
     }
 
-    /// Processes packets received from elsewhere, which all came from the given address.
+    /// Processes packets received from elsewhere, which all came from the given address, opened at
+    /// once.
     pub fn process_inbound(
         &mut self,
         from: &DynEndpoint,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> InboundResult {
+        let mut later = self.process_inbound_later(from, packets);
+        let opened = core::mem::take(&mut later.received.opening)
+            .into_iter()
+            .map(|(peer, job)| (peer, job.open()));
+        self.finish_inbound(later, opened)
+    }
+
+    /// Processes packets received from elsewhere, which all came from the given address, as far as
+    /// can be done without opening them: data for live sessions comes back in
+    /// [`InboundLater::received`]'s `opening`, to be opened by the caller, perhaps on other threads,
+    /// and passed to [`Self::finish_inbound`]. Batches must be finished in the order that they were
+    /// received.
+    pub fn process_inbound_later(
+        &mut self,
+        from: &DynEndpoint,
+        packets: impl IntoIterator<Item = PacketMut>,
+    ) -> InboundLater {
         let (wireguard, disco, stun) = packets.into_iter().fold(
             (vec![], vec![], vec![]),
             |(mut wg, mut disco, mut stun), pkt| {
@@ -206,11 +257,34 @@ impl DataPlane {
             .or_else(|| from.as_derp().map(Source::Derp))
             .unwrap_or(Source::Other);
 
+        let received = self.wireguard.recv_later(Instant::now(), from, wireguard);
+        InboundLater {
+            received,
+            disco,
+            stun,
+        }
+    }
+
+    /// Lets through what was opened of a batch from [`Self::process_inbound_later`], and does the
+    /// rest: the sessions' checks, the filters, the flows and the routes. Nothing that the packets
+    /// say counts before this.
+    pub fn finish_inbound(
+        &mut self,
+        later: InboundLater,
+        opened: impl IntoIterator<Item = (ts_tunnel::PeerId, ts_tunnel::Opened)>,
+    ) -> InboundResult {
+        let InboundLater {
+            mut received,
+            disco,
+            stun,
+        } = later;
+        self.wireguard.commit(Instant::now(), opened, &mut received);
         let ts_tunnel::RecvResult {
             to_local,
             to_peers,
             to_source,
-        } = self.wireguard.recv(Instant::now(), from, wireguard);
+            opening: _,
+        } = received;
         let now = Instant::now();
 
         let flows = &mut self.flows;
@@ -424,6 +498,30 @@ impl DataPlane {
             ));
         }
     }
+}
+
+/// What [`DataPlane::process_outbound_later`] leaves to the caller.
+pub struct OutboundLater {
+    /// Packets ready to go: handshakes and keepalives.
+    pub to_peers: underlay_router::outbound::Result,
+    /// Packets for this node itself.
+    pub loopback: overlay_router::inbound::Result,
+    /// Data to seal, with where it goes; in the order of its nonces for each peer.
+    pub sealing: Vec<(
+        (ts_transport::UnderlayTransportId, DynEndpoint),
+        ts_tunnel::SealJob,
+    )>,
+}
+
+/// A received batch that [`DataPlane::process_inbound_later`] took as far as it could without
+/// opening it.
+pub struct InboundLater {
+    /// What the tunnel made of it so far; its `opening` is for the caller.
+    pub received: ts_tunnel::RecvResult,
+    /// Disco packets.
+    pub disco: Vec<PacketMut>,
+    /// STUN packets.
+    pub stun: Vec<PacketMut>,
 }
 
 /// The result of processing outbound packets.
