@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (`ts_packet`): `PacketMut::with_room` and `PacketMut::for_tunnel` make a packet with room in front and behind in
+  one buffer, so that a header goes in front without moving it (`grow_front`, `extend_front_from_slice`) and
+  padding and a tag go behind without growing it. What `truncate_front` takes off becomes room, and reads as zeros
+  if it is ever taken back. Packets without room work as before.
 - Changed (`ts_dataplane`, `ts_tunnel`): encryption and decryption happen outside the dataplane's lock, and batches
   of more than 32 packets are cut into parts that Tokio's other workers seal or open at once, one peer's included;
   the order is kept, and the replay window is set only once a packet is verified, in the order that batches came.

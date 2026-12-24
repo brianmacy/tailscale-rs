@@ -167,12 +167,46 @@ impl UpperHex for Packet {
     }
 }
 
+/// How much room [`PacketMut::for_tunnel`] leaves in front of a packet: for a WireGuard header (16 bytes), and
+/// what an embedder may read in front of it, such as a TUN device's virtio header (10 bytes).
+pub const HEAD_ROOM: usize = 64;
+
+/// How much room [`PacketMut::for_tunnel`] leaves behind a packet: for padding to 16 bytes and the
+/// WireGuard tag (16 bytes).
+pub const TAIL_ROOM: usize = 32;
+
 /// A mutable, contiguous, growable sequence of bytes, specialized for networking applications.
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+///
+/// A packet may have room in front, in the same buffer, so that a header can be put in front of it without
+/// moving it: see [`PacketMut::with_room`]. What [`PacketMut::truncate_front`] takes off becomes room too.
+#[derive(Clone)]
 pub struct PacketMut {
+    /// Room in front of the packet: the bytes just before `contents` in the same buffer, while they are
+    /// contiguous. Never part of the packet until [`PacketMut::grow_front`] zeroes and takes them.
+    head: BytesMut,
     /// The backing buffer for this packet; effectively a pointer, length, and capacity of a
     /// contiguous slice of memory. Supports dynamic resizing/reallocation when necessary.
     contents: BytesMut,
+}
+
+impl PartialEq for PacketMut {
+    fn eq(&self, other: &Self) -> bool {
+        self.contents == other.contents
+    }
+}
+
+impl Eq for PacketMut {}
+
+impl PartialOrd for PacketMut {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PacketMut {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.contents.cmp(&other.contents)
+    }
 }
 
 impl PacketMut {
@@ -189,9 +223,52 @@ impl PacketMut {
     /// assert_eq!(pkt.as_ref(), &[0, 0, 0, 0, 42]);
     /// ```
     pub fn new(size: usize) -> Self {
+        BytesMut::zeroed(size).into()
+    }
+
+    /// An empty packet with room for `head` bytes in front and `capacity` bytes, all in one buffer.
+    ///
+    /// # Examples
+    /// ```
+    /// # use ts_packet::PacketMut;
+    /// let mut pkt = PacketMut::with_room(16, 8);
+    /// pkt.extend_from_slice(b"data");
+    /// let at = pkt.as_ref().as_ptr();
+    /// pkt.extend_front_from_slice(b"head");
+    /// assert_eq!(pkt.as_ref(), b"headdata");
+    /// // The packet was not moved: the header went into the room in front of it.
+    /// assert_eq!(unsafe { at.sub(4) }, pkt.as_ref().as_ptr());
+    /// assert_eq!(pkt.headroom(), 12);
+    /// ```
+    pub fn with_room(head: usize, capacity: usize) -> Self {
+        let mut buf = BytesMut::with_capacity(head + capacity);
+        buf.resize(head, 0);
+        let contents = buf.split_off(head);
         Self {
-            contents: BytesMut::zeroed(size),
+            head: buf,
+            contents,
         }
+    }
+
+    /// An empty packet for up to `len` bytes, with [`HEAD_ROOM`] in front and [`TAIL_ROOM`] behind, so that
+    /// WireGuard seals it without moving or growing it.
+    pub fn for_tunnel(len: usize) -> Self {
+        Self::with_room(HEAD_ROOM, len + TAIL_ROOM)
+    }
+
+    /// How many bytes can be put in front of the packet without moving it.
+    pub fn headroom(&self) -> usize {
+        if self.head_touches_contents() {
+            self.head.len()
+        } else {
+            0
+        }
+    }
+
+    /// Whether `head` ends where the packet starts, in the same buffer.
+    fn head_touches_contents(&self) -> bool {
+        !self.head.is_empty()
+            && self.head.as_ptr().wrapping_add(self.head.len()) == self.contents.as_ptr()
     }
 
     /// Constructs a new [PacketMut] with at least the specified capacity. The packet will be able
@@ -208,9 +285,7 @@ impl PacketMut {
     /// assert_eq!(pkt.capacity(), 5);
     /// ```
     pub fn with_capacity(size: usize) -> Self {
-        Self {
-            contents: BytesMut::with_capacity(size),
-        }
+        BytesMut::with_capacity(size).into()
     }
 
     /// Returns the number of contiguous bytes the underlying buffer can hold without reallocating.
@@ -265,9 +340,23 @@ impl PacketMut {
         self.contents.resize(self.contents.len() + len, 0);
     }
 
-    /// Add the given number of zero bytes to the front of this `[PacketMut]`. The underlying
-    /// buffer is resized if it does not have enough capacity.
+    /// Add the given number of zero bytes to the front of this `[PacketMut]`. With enough
+    /// [room in front](Self::headroom), the packet does not move; otherwise it is moved, and the
+    /// underlying buffer is resized if it does not have enough capacity.
     pub fn grow_front(&mut self, len: usize) {
+        if len == 0 {
+            return;
+        }
+        if self.headroom() >= len {
+            let mut front = self.head.split_off(self.head.len() - len);
+            front.fill(0);
+            // Contiguous, so this only moves the start.
+            front.unsplit(core::mem::take(&mut self.contents));
+            self.contents = front;
+            return;
+        }
+        // What room there is, if any, is too small or apart from the packet: let its buffer go.
+        self.head = BytesMut::new();
         let existing_len = self.contents.len();
         self.contents.resize(existing_len + len, 0);
         self.contents.copy_within(..existing_len, len);
@@ -415,7 +504,17 @@ impl PacketMut {
     /// assert_eq!(pkt, PacketMut::from(&[3, 4, 5]));
     /// ```
     pub fn truncate_front(&mut self, count: usize) {
-        self.contents.advance(count);
+        let gone = self.contents.split_to(count);
+        if self.head_touches_contents_of(&gone) {
+            self.head.unsplit(gone);
+        } else {
+            self.head = gone;
+        }
+    }
+
+    /// Whether `head` ends where `next` starts, in the same buffer.
+    fn head_touches_contents_of(&self, next: &BytesMut) -> bool {
+        !self.head.is_empty() && self.head.as_ptr().wrapping_add(self.head.len()) == next.as_ptr()
     }
 
     /// Splits the [`PacketMut`] into two at the given index.
@@ -444,9 +543,7 @@ impl PacketMut {
     /// assert_eq!(pkt2, PacketMut::from(&[3, 4, 5]));
     /// ```
     pub fn split_off(&mut self, at: usize) -> PacketMut {
-        Self {
-            contents: self.contents.split_off(at),
-        }
+        self.contents.split_off(at).into()
     }
 
     /// Splits the [`PacketMut`] into two at the given index.
@@ -475,7 +572,9 @@ impl PacketMut {
     /// assert_eq!(pkt2, PacketMut::from(&[1, 2]));
     /// ```
     pub fn split_to(&mut self, at: usize) -> PacketMut {
+        // The room in front goes with the front.
         Self {
+            head: core::mem::take(&mut self.head),
             contents: self.contents.split_to(at),
         }
     }
@@ -610,7 +709,7 @@ impl Buf for PacketMut {
     }
 
     fn advance(&mut self, cnt: usize) {
-        self.contents.advance(cnt)
+        self.truncate_front(cnt)
     }
 }
 
@@ -654,31 +753,28 @@ impl crypto_box::aead::Buffer for PacketMut {
 
 impl From<&[u8]> for PacketMut {
     fn from(value: &[u8]) -> Self {
-        Self {
-            contents: BytesMut::from(value),
-        }
+        BytesMut::from(value).into()
     }
 }
 
 impl<const N: usize> From<&[u8; N]> for PacketMut {
     fn from(value: &[u8; N]) -> Self {
-        Self {
-            contents: BytesMut::from(value.as_ref()),
-        }
+        BytesMut::from(value.as_ref()).into()
     }
 }
 
 impl From<Vec<u8>> for PacketMut {
     fn from(value: Vec<u8>) -> Self {
-        Self {
-            contents: BytesMut::from(value.as_slice()),
-        }
+        BytesMut::from(value.as_slice()).into()
     }
 }
 
 impl From<BytesMut> for PacketMut {
     fn from(value: BytesMut) -> Self {
-        Self { contents: value }
+        Self {
+            head: BytesMut::new(),
+            contents: value,
+        }
     }
 }
 
@@ -723,6 +819,85 @@ mod tests {
     use ts_util::fmt::{AsHexExt, HexCase};
 
     use super::*;
+
+    /// What WireGuard does to a packet as it seals it: a header in front, padding and a tag behind. With the
+    /// room of [`PacketMut::for_tunnel`], the packet neither moves nor grows its buffer.
+    #[test]
+    fn a_packet_for_the_tunnel_is_sealed_where_it_is() {
+        let mut packet = PacketMut::for_tunnel(1281);
+        packet.extend_from_slice(&[7; 1281]);
+        let (start, end) = (packet.as_ptr(), packet.as_ptr().wrapping_add(1281));
+        let capacity = packet.capacity();
+
+        packet.grow_back(15);
+        packet.extend_from_slice(&[0xee; 16]);
+        packet.extend_front_from_slice(&[0xaa; 16]);
+
+        assert_eq!(packet.as_ptr(), start.wrapping_sub(16));
+        assert_eq!(packet.as_ptr().wrapping_add(16 + 1281), end);
+        assert_eq!(packet.len(), 16 + 1281 + 15 + 16);
+        assert_eq!(packet.capacity(), capacity + 16);
+        assert_eq!(&packet[..16], &[0xaa; 16]);
+        assert_eq!(&packet[16..16 + 1281], &[7; 1281]);
+    }
+
+    /// A header taken off, as on arrival, leaves room for the next one, and what it held is never seen again.
+    #[test]
+    fn what_is_taken_off_the_front_is_room_and_reads_as_zeros() {
+        let mut packet = PacketMut::with_room(0, 64);
+        packet.extend_from_slice(b"secret header");
+        packet.extend_from_slice(b"payload");
+        packet.truncate_front(13);
+        assert_eq!(packet.as_ref(), b"payload");
+        assert_eq!(packet.headroom(), 13);
+
+        let at = packet.as_ptr();
+        packet.grow_front(6);
+        assert_eq!(packet.as_ptr(), at.wrapping_sub(6));
+        assert_eq!(packet.as_ref(), b"\0\0\0\0\0\0payload");
+        assert_eq!(packet.headroom(), 7);
+    }
+
+    /// Without room, or with too little, a header still goes in front: the packet moves, as before.
+    #[test]
+    fn a_packet_without_room_moves() {
+        for mut packet in [PacketMut::from(b"payload"), PacketMut::with_room(4, 7)] {
+            packet.truncate(0);
+            packet.extend_from_slice(b"payload");
+            packet.extend_front_from_slice(b"header:");
+            assert_eq!(packet.as_ref(), b"header:payload");
+        }
+    }
+
+    /// A packet that grows past its buffer moves to another, and its room in front is gone.
+    #[test]
+    fn room_in_front_goes_when_the_packet_moves() {
+        let mut packet = PacketMut::with_room(16, 4);
+        packet.extend_from_slice(b"four");
+        packet.extend_from_slice(b" more than fits");
+        assert_eq!(packet.headroom(), 0);
+        packet.extend_front_from_slice(b"> ");
+        assert_eq!(packet.as_ref(), b"> four more than fits");
+    }
+
+    /// The room in front of a packet goes with its front half when it is split.
+    #[test]
+    fn the_front_keeps_the_room() {
+        let mut back = PacketMut::with_room(16, 8);
+        back.extend_from_slice(b"frontbck");
+        let front = back.split_to(5);
+        assert_eq!((front.as_ref(), front.headroom()), (&b"front"[..], 16));
+        assert_eq!((back.as_ref(), back.headroom()), (&b"bck"[..], 0));
+    }
+
+    /// Room and equality: two packets with the same bytes are equal, whatever room they have.
+    #[test]
+    fn room_is_not_part_of_the_packet() {
+        let mut roomy = PacketMut::for_tunnel(3);
+        roomy.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(roomy, PacketMut::from(&[1, 2, 3]));
+        assert_eq!(roomy.clone(), roomy);
+    }
 
     /// What is left to read is what the packet holds, not the room to write more.
     #[test]
