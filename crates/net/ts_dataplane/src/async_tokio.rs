@@ -22,12 +22,17 @@ use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
 use ts_tunnel::NodeKeyPair;
 
-pub use crate::queue::{Rx, Space, Tx};
 use crate::{
-    InboundLater, InboundResult, OutboundLater, queue,
+    InboundLater, InboundResult, OutboundLater,
+    arrivals::{self, Lane, Taken},
+    queue,
     queue::Dropped,
     underlay_router,
     work::{self, Work},
+};
+pub use crate::{
+    arrivals::Arrivals,
+    queue::{Rx, Space, Tx},
 };
 
 /// How many bytes of packets can wait in each queue with traffic. For comparison, 1024 packets can wait in
@@ -93,7 +98,7 @@ pub struct DataPlane {
 
     // These are the senders handed out in new_*_transport, just held here so we can clone them, we
     // never send to them.
-    underlay_down: Tx<FromUnderlay>,
+    arrivals: Arrivals,
     overlay_up: Tx<FromOverlay>,
 
     next_underlay_transport: AtomicU32,
@@ -115,7 +120,8 @@ pub struct DroppedPackets {
     pub to_underlay: u64,
     /// Packets from peers, decrypted, that the overlays (netstack, packet tunnel) didn't take in time.
     pub to_overlay: u64,
-    /// Packets from peers, still encrypted, that the dataplane didn't take in time.
+    /// Packets from peers, still encrypted, that the dataplane didn't take in time: those beyond a peer's share
+    /// of what may wait to be opened, and others beyond what may wait for the dataplane.
     pub from_underlay: u64,
     /// Disco packets from peers.
     pub disco: u64,
@@ -147,9 +153,22 @@ struct CoreState {
 
     /// The timer event that the outbound task waits for, as it last read it.
     sleeping_until: Option<std::time::Instant>,
+
+    /// The tunnel's sessions version that the receiving tasks' table was last made from.
+    published_sessions: Option<u64>,
 }
 
 impl CoreState {
+    /// Gives the receiving tasks the sessions that may receive, if they began or ended since the last time.
+    /// Cheap if they didn't: called after anything that may change them.
+    fn publish_sessions(&mut self, arrivals: &Arrivals) {
+        let version = self.sync.wireguard.sessions_version();
+        if self.published_sessions != Some(version) {
+            arrivals.shared.publish(self.sync.wireguard.recv_keys());
+            self.published_sessions = Some(version);
+        }
+    }
+
     /// Wakes the outbound task if a timer event is now due sooner than the one it waits for. Called with the
     /// lock held, so that the outbound task cannot pass a timer meanwhile.
     fn wake_if_sooner(&self, events_changed: &tokio::sync::Notify) {
@@ -162,6 +181,9 @@ impl CoreState {
         }
     }
 }
+
+/// The most chunks that the inbound task takes from one lane in a round.
+const CHUNKS_PER_ROUND: usize = 8;
 
 /// What the task that takes packets from overlays holds while it waits.
 struct OutState {
@@ -178,12 +200,10 @@ struct OutState {
 
 /// What the task that takes packets from underlays holds while it waits.
 struct InState {
-    /// Queue for packets entering the data plane ("coming up") from underlay transports.
+    /// What isn't data of a session that the receiving tasks know: handshakes, disco, STUN and the like.
     from_underlay: Rx<FromUnderlay>,
-    /// Data from peers being opened, in the order that it came from each peer.
-    opening: PerPeer<Opening>,
-    /// Woken as chunks on other workers are done.
-    done: work::Done,
+    /// The lanes that have something waiting, in no order.
+    busy: Vec<Arc<Lane>>,
 }
 
 /// A chunk of data for a peer, sealed or being sealed.
@@ -193,12 +213,6 @@ struct Sealing {
     /// isn't sent.
     key: Option<ts_tunnel::NodePublicKey>,
     work: Work<Vec<PacketMut>>,
-}
-
-/// A chunk of data from a peer, opened or being opened.
-struct Opening {
-    from: (UnderlayTransportId, DynEndpoint),
-    work: Work<ts_tunnel::Opened>,
 }
 
 /// Work in flight, in the order that it must be passed on for each peer, and the bytes that it weighs in
@@ -294,12 +308,20 @@ impl DataPlane {
 
         let (disco_tx, disco_rx) = queue::channel("disco", CONTROL_LIMIT);
         let (stun_tx, stun_rx) = queue::channel("stun", CONTROL_LIMIT);
+        let arrivals = Arrivals {
+            shared: arrivals::Shared::new(
+                underlay_down,
+                disco_tx.clone(),
+                stun_tx.clone(),
+                from_underlay_dropped.clone(),
+            ),
+        };
         let (peer_tx, peer_rx) = watch::channel(Default::default());
 
         let sync = crate::DataPlane::new(my_key);
 
         let dp = Self {
-            underlay_down,
+            arrivals,
             overlay_up,
 
             next_overlay_transport: Default::default(),
@@ -317,6 +339,7 @@ impl DataPlane {
                 disco_out: disco_tx,
                 peer_activity_out: peer_tx,
                 sleeping_until: None,
+                published_sessions: None,
                 overlay_transports: Default::default(),
                 underlay_transports: Default::default(),
                 waited_for: Default::default(),
@@ -330,8 +353,7 @@ impl DataPlane {
             }),
             in_state: Mutex::new(InState {
                 from_underlay: underlay_up,
-                opening: Default::default(),
-                done: Default::default(),
+                busy: vec![],
             }),
         };
 
@@ -345,7 +367,7 @@ impl DataPlane {
     pub async fn new_underlay_transport(
         &self,
         backpressure: Backpressure,
-    ) -> (UnderlayTransportId, Rx<ToUnderlay>, Tx<FromUnderlay>) {
+    ) -> (UnderlayTransportId, Rx<ToUnderlay>, Arrivals) {
         let id = self
             .next_underlay_transport
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -363,7 +385,7 @@ impl DataPlane {
 
         self.transports_changed.notify_waiters();
 
-        (id, rx, self.underlay_down.clone())
+        (id, rx, self.arrivals.clone())
     }
 
     /// Allocate a new overlay transport.
@@ -566,12 +588,10 @@ impl DataPlane {
                 .collect();
             drop(core);
             let OutState { sealing, done, .. } = &mut *out_state;
-            for (peer, to, job) in to_seal {
+            let jobs = to_seal.into_iter().map(|(peer, to, job)| ((peer, to), job));
+            for ((peer, to), work, bytes) in work::start(jobs, weigh, done) {
                 let key = keys[&peer];
-                for (work, bytes) in work::start(job, weigh, done) {
-                    let to = to.clone();
-                    sealing.push(peer, Sealing { to, key, work }, bytes);
-                }
+                sealing.push(peer, Sealing { to, key, work }, bytes);
             }
             core = self.core_state.lock().await;
         }
@@ -602,36 +622,26 @@ impl DataPlane {
             write_to_underlay(&core, sealed).await;
         }
 
+        // Sending, and the timers, may have ended sessions.
+        core.publish_sessions(&self.arrivals);
         publish_active_peers(&core, active_peer_count, possible_gc);
     }
 
-    /// One step for packets from underlays: as [`Self::step_out`], with opening for sealing.
+    /// One step for packets from underlays: those that the receiving tasks left in lanes, and the rest from
+    /// the queue. See the `arrivals` module.
     #[tracing::instrument(skip_all, level = "trace")]
     async fn step_in(&self) {
+        let shared = &self.arrivals.shared;
         let mut in_state = self.in_state.lock().await;
-        let InState {
-            from_underlay,
-            opening,
-            done,
-        } = &mut *in_state;
-        let opening_full = opening.is_full();
-        let working = !opening.is_empty();
-
-        let underlay_up = async {
-            if opening_full {
-                return core::future::pending().await;
-            }
-            from_underlay.recv().await
-        };
-
         let received = tokio::select! {
-            packets = underlay_up => {
+            packets = in_state.from_underlay.recv() => {
                 let (id, ep, packets) = packets.expect("the dataplane holds a sender");
                 tracing::trace!(underlay_id = ?id, from_ep = ?ep, n_underlay_pkts = packets.len());
                 Some((id, ep, packets))
             }
-            _ = done.notified(), if working => None,
+            _ = shared.wake.notified() => None,
         };
+        let mut lanes = shared.take_ready();
 
         let mut core = self.core_state.lock().await;
         let active_peer_count = core.sync.active_peers.len();
@@ -641,50 +651,92 @@ impl DataPlane {
             let jobs = core::mem::take(&mut later.received.opening);
             // Handshakes, disco and STUN go on at once; the data, once it is opened.
             let result = core.sync.finish_inbound(later, []);
+            core.publish_sessions(&self.arrivals);
             deliver_inbound(&core, (underlay_id, ep.clone()), result).await;
             core.wake_if_sooner(&self.events_changed);
-
-            // The crypto, without the lock.
-            if !jobs.is_empty() {
-                drop(core);
-                let InState { opening, done, .. } = &mut *in_state;
-                let from = (underlay_id, ep);
-                for (peer, job) in jobs {
-                    for (work, bytes) in work::start(job, weigh, done) {
-                        let from = from.clone();
-                        opening.push(peer, Opening { from, work }, bytes);
-                    }
-                }
-                core = self.core_state.lock().await;
+            // Data for sessions that the receiving tasks didn't know of yet: behind what its peer has waiting.
+            for (peer, job) in jobs {
+                let lane = shared.lane(peer);
+                shared.push(&lane, (underlay_id, ep.clone()), job);
             }
+            lanes.extend(shared.take_ready());
         }
-
-        // What is done goes on, in order for each peer, and together where it came the same way: one batch to
-        // an overlay is one write to the TUN, within which its segments can be joined.
-        let mut opened: Vec<(_, Vec<_>)> = vec![];
-        for (peer, opening) in in_state.opening.pop_done(|o| o.work.is_done()) {
-            let Some(work) = opening.work.take() else {
-                continue;
-            };
-            match opened.iter_mut().find(|(from, _)| *from == opening.from) {
-                Some((_, works)) => works.push((peer, work)),
-                None => opened.push((opening.from, vec![(peer, work)])),
-            }
-        }
-        for (from, works) in opened {
-            let later = InboundLater {
-                received: Default::default(),
-                disco: vec![],
-                stun: vec![],
-            };
-            // The tunnel drops what was opened for a session that has gone meanwhile.
-            let result = core.sync.finish_inbound(later, works);
-            deliver_inbound(&core, from, result).await;
-        }
-
-        // A handshake or data may have set a timer sooner than the one that the outbound task waits for.
-        core.wake_if_sooner(&self.events_changed);
+        in_state.busy.extend(lanes);
+        // Answering a handshake makes its peer active.
         publish_active_peers(&core, active_peer_count, false);
+        drop(core);
+
+        // Opened, here or elsewhere, in each lane's order, and grouped by where it came from: one batch to an
+        // overlay is one write to the TUN, within which its segments can be joined. A few chunks from each lane
+        // in a round, so that one that is refilled as fast as it is opened doesn't keep the others waiting, nor
+        // what was taken from it; what is left waits for the next round, which follows at once.
+        let mut opened: Vec<(arrivals::Origin, Vec<_>)> = vec![];
+        let mut taken: Vec<(Arc<arrivals::Lane>, usize)> = vec![];
+        let mut more = false;
+        in_state.busy.retain(|lane| {
+            for _ in 0..CHUNKS_PER_ROUND {
+                match lane.take(shared) {
+                    Taken::Opened(from, work, bytes) => {
+                        match taken.last_mut() {
+                            Some((last, sum)) if Arc::ptr_eq(last, lane) => *sum += bytes,
+                            _ => taken.push((lane.clone(), bytes)),
+                        }
+                        let Some(work) = work else {
+                            continue;
+                        };
+                        let peer = lane.peer();
+                        match opened.iter_mut().find(|(origin, _)| *origin == from) {
+                            Some((_, works)) => works.push((peer, work)),
+                            None => opened.push((from, vec![(peer, work)])),
+                        }
+                    }
+                    Taken::Wait => return true,
+                    Taken::Empty => return false,
+                }
+            }
+            more = true;
+            true
+        });
+
+        if !opened.is_empty() {
+            let mut core = self.core_state.lock().await;
+            let active_peer_count = core.sync.active_peers.len();
+            for (from, works) in opened {
+                let later = InboundLater {
+                    received: Default::default(),
+                    disco: vec![],
+                    stun: vec![],
+                };
+                // The tunnel drops what was opened for a session that has gone meanwhile, and what the replay
+                // window has seen.
+                let result = core.sync.finish_inbound(later, works);
+                deliver_inbound(&core, from, result).await;
+            }
+
+            // A handshake or data may have set a timer sooner than the one that the outbound task waits for,
+            // or found a session expired.
+            core.wake_if_sooner(&self.events_changed);
+            core.publish_sessions(&self.arrivals);
+            publish_active_peers(&core, active_peer_count, false);
+        }
+        for (lane, bytes) in taken {
+            shared.release(&lane, bytes);
+        }
+        if more {
+            shared.wake.notify_one();
+        }
+    }
+
+    /// How many chunks of crypto all dataplanes in the process ran on other workers so far. For tests.
+    #[doc(hidden)]
+    pub fn chunks_run_elsewhere() -> usize {
+        work::RUN_ELSEWHERE.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many sessions the receiving tasks know of: those that may receive, as last published. For tests.
+    #[doc(hidden)]
+    pub fn sessions_known(&self) -> usize {
+        self.arrivals.shared.sessions_known()
     }
 
     /// The packets dropped so far because a queue was full.
@@ -709,14 +761,17 @@ impl DataPlane {
         Inner {
             core: self.core_state.lock().await,
             events_changed: &self.events_changed,
+            arrivals: &self.arrivals,
         }
     }
 }
 
-/// The synchronous dataplane, locked; dropped, it wakes the outbound task if a change set a sooner timer.
+/// The synchronous dataplane, locked. Dropped, it publishes the sessions to the receiving tasks if peers went
+/// or have new keys, and wakes the outbound task if a change set a sooner timer.
 struct Inner<'a> {
     core: tokio::sync::MutexGuard<'a, CoreState>,
     events_changed: &'a tokio::sync::Notify,
+    arrivals: &'a Arrivals,
 }
 
 impl core::ops::Deref for Inner<'_> {
@@ -735,6 +790,7 @@ impl DerefMut for Inner<'_> {
 
 impl Drop for Inner<'_> {
     fn drop(&mut self) {
+        self.core.publish_sessions(self.arrivals);
         self.core.wake_if_sooner(self.events_changed);
     }
 }

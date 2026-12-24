@@ -19,7 +19,7 @@ use crate::{
     macs::MACReceiver,
     messages::{HandshakeHeader, Message, MessageMut, ResponseMut, SessionId},
     queue::Queue,
-    session::{OpenJob, Opened, SESSION_LIFETIME, SealJob, Session},
+    session::{Changes, OpenJob, Opened, RecvKey, SESSION_LIFETIME, SealJob, Session},
     time::{TAI64N, TAI64NClock},
 };
 
@@ -601,6 +601,8 @@ pub struct EndpointState {
     pub ids: IdMap,
     pub timestamps: TAI64NClock,
     pub scheduler: Scheduler<Event>,
+    /// How often sessions began or ended, or peers went; see [`Endpoint::sessions_version`].
+    pub sessions_changes: Changes,
 }
 
 impl From<NodeKeyPair> for EndpointState {
@@ -614,6 +616,7 @@ impl From<NodeKeyPair> for EndpointState {
             ids: IdMap::default(),
             timestamps: TAI64NClock::default(),
             scheduler: Scheduler::default(),
+            sessions_changes: Changes::default(),
         }
     }
 }
@@ -714,6 +717,7 @@ impl Endpoint {
         let (id, removed) = (cfg.id, self.removed.remove(&cfg.key));
         let last_seen = removed.as_ref().and_then(|removed| removed.last_seen);
         let mut peer = Peer::from(cfg);
+        peer.session = Session::counted(self.state.sessions_changes.clone());
         if let Some(removed) = removed {
             peer.unknown_sessions_until = removed.unknown_sessions_until;
         }
@@ -729,6 +733,7 @@ impl Endpoint {
     fn take_peer(&mut self, id: PeerId) -> Option<PeerConfig> {
         let mut peer = self.peers.remove(&id)?;
         peer.shutdown();
+        self.state.sessions_changes.add();
         peer.queue.clear();
         self.removed_dropped += peer.queue.dropped();
         let key = peer.config.key;
@@ -1077,6 +1082,20 @@ impl Endpoint {
     /// See [`Scheduler::next_dispatch_range`] for additional details.
     pub fn next_event(&self) -> Option<TimeRange> {
         self.state.scheduler.next_dispatch_range()
+    }
+
+    /// A number that changes whenever a session begins or ends or a peer goes, so whenever
+    /// [`Self::recv_keys`] may give something else. Cheap: to tell whether those keys must be taken again.
+    pub fn sessions_version(&self) -> u64 {
+        self.state.sessions_changes.count()
+    }
+
+    /// What opens the data of each session that may receive, with its peer, for opening without the endpoint.
+    /// Sessions that end don't take back what was handed out: [`Self::commit`] drops what was opened for them.
+    pub fn recv_keys(&self) -> impl Iterator<Item = (PeerId, RecvKey)> + '_ {
+        self.peers
+            .iter()
+            .flat_map(|(id, peer)| peer.session.recv_keys().map(move |key| (*id, key)))
     }
 
     /// Return the node key for the selected peer.
@@ -2558,6 +2577,29 @@ mod tests {
         p.recv_at_b(t.at(200));
         p.event_b(t.at(212));
         p.assert_b_to_a([TransportData]);
+    }
+
+    /// The version of the sessions changes as one begins, as it ends with no event but its expiry, and as a peer
+    /// goes, and the keys to receive with change with it.
+    #[test]
+    fn sessions_version_changes_as_sessions_begin_and_end() {
+        let before = EndpointPair::new().b.sessions_version();
+        let (mut p, t) = connected();
+        assert_ne!(p.b.sessions_version(), before);
+        assert_eq!(p.b.recv_keys().count(), 1);
+
+        let begun = p.b.sessions_version();
+        p.event_b(t.at(10));
+        assert_eq!(p.b.sessions_version(), begun, "nothing ended");
+        // Idle until it expires: only the cleanup event ends it.
+        p.event_b(t.at(1 + SESSION_LIFETIME.as_secs() + 60));
+        assert_ne!(p.b.sessions_version(), begun);
+        assert_eq!(p.b.recv_keys().count(), 0);
+
+        let (mut p, _) = connected();
+        let begun = p.b.sessions_version();
+        assert!(p.b.remove_peer(PeerId(1)));
+        assert_ne!(p.b.sessions_version(), begun);
     }
 
     #[test]

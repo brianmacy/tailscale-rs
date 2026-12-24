@@ -1,6 +1,8 @@
 //! Two dataplanes with a session between them, for the tests that need them.
 #![allow(dead_code, reason = "each test file uses some of them")]
 
+pub mod nodes;
+
 use std::{net::IpAddr, sync::Arc};
 
 use ipnet::IpNet;

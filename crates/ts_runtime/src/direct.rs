@@ -49,7 +49,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
-use ts_dataplane::async_tokio::{FromUnderlay, ToUnderlay, Tx};
+use ts_dataplane::async_tokio::{Arrivals, ToUnderlay};
 use ts_netcheck::Report;
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
@@ -214,7 +214,7 @@ fn current(paths: &SharedPaths) -> Arc<Paths> {
 #[derive(Clone)]
 struct Receiving {
     transport_id: UnderlayTransportId,
-    tx: Tx<FromUnderlay>,
+    tx: Arrivals,
     paths: SharedPaths,
     actor: WeakActorRef<DirectActor>,
 }
@@ -917,10 +917,10 @@ async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, sh
 
         for (addr, pkts) in received {
             tracing::trace!(who = %addr, n_pkts = pkts.len(), "udp rx batch (by sender)");
-            // If the dataplane is busy, the system keeps or drops what comes meanwhile. The actor and the
-            // sending task go on meanwhile, disco included.
+            // It never waits: what the dataplane has no room for it drops and counts, so the socket goes on
+            // being read for everyone else.
             let pkts = (to.transport_id, DynEndpoint::udp(addr), pkts);
-            if to.tx.send_within(pkts, SEND_TIMEOUT).await.is_err() {
+            if to.tx.receive(pkts).is_err() {
                 // Started again, the actor gets the new one.
                 tracing::error!("the dataplane is gone, starting again");
                 if let Some(actor) = to.actor.upgrade() {
@@ -929,6 +929,9 @@ async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, sh
                 return;
             }
         }
+        // Handing over never waits, and under a flood the socket is never empty, so this is where the task
+        // lets the others on its thread run.
+        tokio::task::coop::consume_budget().await;
     }
 }
 

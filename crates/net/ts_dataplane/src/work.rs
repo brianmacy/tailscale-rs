@@ -2,12 +2,16 @@
 //!
 //! Crypto is most of the work per packet. One batch of a few dozen packets is not worth sending to another
 //! thread, and on a machine with two cores or fewer there is nobody to send it to: then it is done here, as
-//! before. A larger batch is cut into chunks, one peer's included, as one fast peer is the usual case. All but
-//! the last chunk go to tokio's other workers, and the last is done here meanwhile. The caller keeps each
+//! before. A larger batch is cut into chunks, one peer's included, as one fast peer is the usual case; so are
+//! batches for many peers, each with a little. All but the last chunk go to tokio's other workers, and the last
+//! is done here meanwhile. The caller keeps each
 //! peer's chunks in order and passes each on once it, and every one of that peer's before it, is done; a
 //! worker that finishes one wakes it ([`Done`]).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use tokio::sync::{Notify, oneshot};
 use ts_packet::PacketMut;
@@ -82,7 +86,7 @@ impl Job for ts_tunnel::OpenJob {
 
 /// Whether there are cores to spare for crypto beside the thread that routes the packets, and the one that
 /// sends and receives them.
-fn cores_to_spare() -> bool {
+pub fn cores_to_spare() -> bool {
     static SPARE: OnceLock<bool> = OnceLock::new();
     *SPARE.get_or_init(|| std::thread::available_parallelism().is_ok_and(|n| n.get() > 2))
 }
@@ -124,43 +128,76 @@ impl<T: Send + 'static> Work<T> {
     }
 }
 
-/// Starts `job`: cut in chunks of [`CHUNK`] packets if it is larger and there are cores to spare, all but the
-/// last on other workers and the last here. The chunks come back in order, each with the bytes it weighs;
+/// Starts the jobs, each for its own key: cut in chunks of [`CHUNK`] packets if there are cores to spare, and
+/// all but the last chunk of all on other workers, the last here. So a batch for many peers, each with a little,
+/// is spread as one large one is. The chunks come back in order, each with its key and the bytes it weighs;
 /// `done` is woken as each one on another worker is done.
-pub fn start<J: Job>(
-    mut job: J,
+pub fn start<K, J: Job>(
+    jobs: impl IntoIterator<Item = (K, J)>,
     weigh: impl Fn(&[PacketMut]) -> usize,
     done: &Done,
-) -> Vec<(Work<Out<J>>, usize)> {
-    if job.len() <= CHUNK || !cores_to_spare() {
-        let bytes = weigh(job.packets());
-        return vec![(Work::Done(Some(job.run())), bytes)];
+) -> Vec<(K, Work<Out<J>>, usize)>
+where
+    K: Clone,
+{
+    let spare = cores_to_spare();
+    let mut chunked: Vec<(K, J, usize)> = vec![];
+    for (key, job) in jobs {
+        if spare {
+            chunked.extend(
+                chunks(job, &weigh)
+                    .into_iter()
+                    .map(|(chunk, bytes)| (key.clone(), chunk, bytes)),
+            );
+        } else {
+            let bytes = weigh(job.packets());
+            chunked.push((key, job, bytes));
+        }
     }
+    let last = chunked.len().saturating_sub(1);
+    chunked
+        .into_iter()
+        .enumerate()
+        .map(|(i, (key, chunk, bytes))| {
+            let work = if spare && i < last {
+                run_elsewhere(chunk, done)
+            } else {
+                Work::Done(Some(chunk.run()))
+            };
+            (key, work, bytes)
+        })
+        .collect()
+}
+
+/// `job` cut in chunks of [`CHUNK`] packets, in order, each with the bytes it weighs.
+pub fn chunks<J: Job>(mut job: J, weigh: impl Fn(&[PacketMut]) -> usize) -> Vec<(J, usize)> {
     let mut chunks = vec![];
     while job.len() > CHUNK {
         let rest = job.split_off(CHUNK);
-        chunks.push(job);
+        let bytes = weigh(job.packets());
+        chunks.push((job, bytes));
         job = rest;
     }
-    let mut works: Vec<_> = chunks
-        .into_iter()
-        .map(|chunk| {
-            let bytes = weigh(chunk.packets());
-            let (tx, rx) = oneshot::channel();
-            let wake = WakeOnDrop(done.clone());
-            tokio::spawn(async move {
-                // Dropped in reverse: the sender first, also when the chunk panics, so that what is woken
-                // finds it done.
-                let _wake = wake;
-                let tx = tx;
-                if tx.send(chunk.run()).is_err() {
-                    tracing::trace!("the dataplane is gone, its chunk is dropped");
-                }
-            });
-            (Work::Running(rx), bytes)
-        })
-        .collect();
     let bytes = weigh(job.packets());
-    works.push((Work::Done(Some(job.run())), bytes));
-    works
+    chunks.push((job, bytes));
+    chunks
+}
+
+/// How many chunks were run on other workers, by all dataplanes of the process.
+pub static RUN_ELSEWHERE: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs a chunk on another worker, which wakes `done` when it is done.
+pub fn run_elsewhere<J: Job>(chunk: J, done: &Done) -> Work<Out<J>> {
+    RUN_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = oneshot::channel();
+    let wake = WakeOnDrop(done.clone());
+    tokio::spawn(async move {
+        // Dropped in reverse: the sender first, also when the chunk panics, so that what is woken finds it done.
+        let _wake = wake;
+        let tx = tx;
+        if tx.send(chunk.run()).is_err() {
+            tracing::trace!("the dataplane is gone, its chunk is dropped");
+        }
+    });
+    Work::Running(rx)
 }

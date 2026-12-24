@@ -16,6 +16,7 @@ use ts_time::{Handle, Scheduler, TimeRange};
 use ts_transport::{DynEndpoint, PeerId};
 use ts_tunnel::{Endpoint, NodeKeyPair, Source};
 
+mod arrivals;
 pub mod async_tokio;
 mod flows;
 mod group;

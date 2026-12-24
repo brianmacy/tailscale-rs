@@ -251,6 +251,37 @@ These fail when a batch costs more; their limits are the CI limits.
   the inbound task or `inner()`, compares with that and wakes it if sooner. Test:
   `a_sooner_timer_wakes_the_outbound_task`.
 
+### Receiving without the lock
+
+- The receive task sorts each batch by session from a table that the dataplane publishes when sessions begin
+  or end, reserves the place in that peer's lane and hands the chunks to the workers. It takes no shared lock,
+  runs no filters or routes, and waits for nobody; the dataplane's lock is taken only to commit what was
+  opened and to handle what isn't data. A stale table is harmless: commit checks the session and its cipher.
+  The tunnel keeps a version of its sessions, so the table is made again only when that changed, also when a
+  session just expired, and not on every use of `inner()`.
+- Each peer's lane holds up to 4 MiB, one large read (up to 2 MiB from one sender on Linux) and what comes
+  while that is opened, and all lanes together up to 16 MiB. Of a batch, what fits goes in, in order, and only
+  the rest is dropped and counted in `from_underlay`; the other peers go on. So a slow peer or a full TUN fills
+  only its own share, and a short delay of the inbound task is a wait, not loss. What the inbound task took
+  from a lane counts in it until it is passed on.
+- Disco and STUN go to their own queues, and handshakes and data for sessions not yet in the table to the
+  dataplane's; each drops what doesn't fit, so a stranger's flood crowds out none of the others.
+- The inbound task opens a chunk itself only if no other waits for it; when several do, in one lane or several,
+  they go to other workers. Sealing likewise: a batch with a little for each of many peers is spread as a large
+  one is, with only its last chunk sealed on the outbound task.
+- It takes at most 8 chunks from a lane in a round, passes on what it opened, and goes on with the next round
+  at once: a lane refilled as fast as it is opened keeps neither the other lanes nor its own packets waiting.
+- Handing over never waits, so the socket's reader takes some of its task's budget for each batch, and under a
+  flood lets the other tasks on its thread run.
+- Receive slabs are reused once their packets are gone; past four, a datagram is copied into its own buffer,
+  so nothing is made or zeroed between reads in steady state (`udp::tests`).
+- Tests: `lanes.rs` (one peer held up while the socket goes on being read and another's packets arrive; a large
+  read taken as far as it fits; a refilled lane; the keys of expired sessions), `spread.rs` (8 peers with 16
+  packets each, opened and sealed on several workers), the tunnel's
+  `sessions_version_changes_as_sessions_begin_and_end`, and `flood_test`. The expiry is tested through
+  `inner()`, as the async dataplane's clock can't be moved on.
+- Checked once, not measured: TCP and UDP through two nodes on this machine drop nothing `from_underlay`.
+
 ## Measurements
 
 Two nodes in one process (`throughput_test`, release, four Tokio workers between them), Gbit/s received,

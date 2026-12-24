@@ -18,6 +18,6 @@ pub use crate::{
     config::{POST_QUANTUM_ONLY, PeerConfig, PeerId, Psk},
     endpoint::{Endpoint, Event, EventResult, RecvResult, SendResult},
     load::Source,
-    messages::is_handshake_retry,
-    session::{OpenJob, Opened, SealJob},
+    messages::{data_receiver, is_handshake_retry},
+    session::{OpenJob, Opened, RecvKey, SealJob},
 };

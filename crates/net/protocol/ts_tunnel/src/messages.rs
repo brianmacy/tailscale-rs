@@ -287,6 +287,13 @@ pub enum Message<'packet> {
     CookieReply(&'packet CookieReply),
 }
 
+/// The receiver id of a packet if it is transport data, the message that carries the data of a session. It
+/// reads only the header, so it is cheap: whether the rest is authentic is for the session's key to say.
+pub fn data_receiver(packet: &[u8]) -> Option<u32> {
+    let (header, _) = TransportDataHeader::try_ref_from_prefix(packet).ok()?;
+    (header.msg_type == MessageType::TransportData).then(|| header.receiver_id.into())
+}
+
 impl<'packet> TryFrom<&'packet [u8]> for Message<'packet> {
     type Error = ();
 

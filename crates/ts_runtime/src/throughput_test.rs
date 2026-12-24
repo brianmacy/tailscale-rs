@@ -59,6 +59,8 @@ struct Flood {
     dropped: u64,
     /// What the receiver's dataplane dropped for its packet tunnel.
     dropped_on_arrival: u64,
+    /// What the receiver's dataplane dropped as it came from its underlays.
+    dropped_from_underlay: u64,
 }
 
 /// Hands packets from one node's packet tunnel to another's as fast as the tunnel takes them, for `time`,
@@ -99,7 +101,7 @@ async fn flood(time: Duration) -> Flood {
         assert!(Instant::now() < deadline, "no direct path: {paths:?}");
     }
     let before = a.runtime.ask(DroppedPackets).await.unwrap().0.to_underlay;
-    let before_arrival = b.runtime.ask(DroppedPackets).await.unwrap().0.to_overlay;
+    let before_arrival = b.runtime.ask(DroppedPackets).await.unwrap().0;
 
     let sender = tokio::spawn(async move {
         let start = Instant::now();
@@ -125,8 +127,9 @@ async fn flood(time: Duration) -> Flood {
     }
     let sent = sender.await.unwrap();
     let dropped = a.runtime.ask(DroppedPackets).await.unwrap().0.to_underlay - before;
-    let dropped_on_arrival =
-        b.runtime.ask(DroppedPackets).await.unwrap().0.to_overlay - before_arrival;
+    let arrival = b.runtime.ask(DroppedPackets).await.unwrap().0;
+    let dropped_on_arrival = arrival.to_overlay - before_arrival.to_overlay;
+    let dropped_from_underlay = arrival.from_underlay - before_arrival.from_underlay;
 
     Runtime::stop(&a.runtime).await;
     Runtime::stop(&b.runtime).await;
@@ -136,6 +139,7 @@ async fn flood(time: Duration) -> Flood {
         bytes,
         dropped,
         dropped_on_arrival,
+        dropped_from_underlay,
     }
 }
 
@@ -165,12 +169,14 @@ fn report(
         bytes,
         dropped,
         dropped_on_arrival,
+        dropped_from_underlay,
     }: Flood,
 ) {
     let secs = MEASURE.as_secs_f64();
     println!(
         "throughput: {:.2} Gbit/s received, {:.0} kpkt/s; sent {sent}, received {received} ({:.1}% lost); \
-         dropped by the sender {dropped}, by the receiver {dropped_on_arrival}",
+         dropped by the sender {dropped}, by the receiver {dropped_on_arrival} to overlay and \
+         {dropped_from_underlay} from underlay",
         bytes as f64 * 8.0 / secs / 1e9,
         received as f64 / secs / 1e3,
         100.0 * (sent.saturating_sub(received)) as f64 / sent as f64,
@@ -258,10 +264,12 @@ async fn tcp_throughput() {
         b.runtime.ask(DroppedPackets).await.unwrap().0,
     );
     println!(
-        "tcp throughput: {:.2} Gbit/s; dropped by the sender: {} to underlay, by the receiver: {} to overlay",
+        "tcp throughput: {:.2} Gbit/s; dropped by the sender: {} to underlay, by the receiver: {} to overlay \
+         and {} from underlay",
         bytes as f64 * 8.0 / took.as_secs_f64() / 1e9,
         dropped(before.0.to_underlay, a_after.to_underlay),
         dropped(before.1.to_overlay, b_after.to_overlay),
+        dropped(before.1.from_underlay, b_after.from_underlay),
     );
 
     Runtime::stop(&a.runtime).await;

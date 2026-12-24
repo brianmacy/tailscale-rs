@@ -1,6 +1,9 @@
 use core::fmt::{Debug, Formatter};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -120,6 +123,39 @@ pub struct Opened {
     cipher: Arc<LessSafeKey>,
     session: SessionId,
     packets: Vec<(u64, PacketMut)>,
+}
+
+/// What opens the data of one receiving session on any thread, without the endpoint: its receiver id and its
+/// key. It holds none of the session's state, which may end meanwhile, and doesn't check the replay window:
+/// what is opened with it gets through only by [`crate::Endpoint::commit`], which checks both.
+#[derive(Clone)]
+pub struct RecvKey {
+    cipher: Arc<LessSafeKey>,
+    session: SessionId,
+}
+
+impl RecvKey {
+    /// The receiver id that the session's data carries.
+    pub fn receiver_id(&self) -> u32 {
+        self.session.into()
+    }
+
+    /// The packets to open, all of which carry this receiver id.
+    pub fn open_job(&self, packets: Vec<PacketMut>) -> OpenJob {
+        OpenJob {
+            cipher: self.cipher.clone(),
+            session: self.session,
+            packets,
+        }
+    }
+}
+
+impl core::fmt::Debug for RecvKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RecvKey")
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
 }
 
 impl OpenJob {
@@ -399,6 +435,14 @@ impl ReceiveSession {
         }
     }
 
+    /// What opens this session's data on any thread.
+    pub fn key(&self) -> RecvKey {
+        RecvKey {
+            cipher: self.cipher.clone(),
+            session: self.id(),
+        }
+    }
+
     /// Lets through what was opened for this session and whose counter is still new, in order, and
     /// marks each counter as seen. A replay that was opened twice, in two batches at once, gets
     /// through once.
@@ -652,11 +696,35 @@ impl ActiveSession {
     }
 }
 
-/// A communication session to a peer.
+/// A communication session to a peer, and the count of changes to the endpoint's sessions, which it adds to
+/// as it begins or ends.
 #[derive(Default)]
-pub struct Session(Option<ActiveSession>);
+pub struct Session(Option<ActiveSession>, Changes);
+
+/// How often an endpoint's sessions began or ended, shared by its peers' sessions; see
+/// [`crate::Endpoint::sessions_version`].
+#[derive(Clone, Default)]
+pub struct Changes(Arc<AtomicU64>);
+
+impl Changes {
+    /// Notes a change.
+    pub fn add(&self) {
+        // Only ever changed under the endpoint's `&mut`; the atomic only lets the peers share it.
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many changes there were.
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 impl Session {
+    /// No session yet, counting its changes in `changes`.
+    pub fn counted(changes: Changes) -> Self {
+        Self(None, changes)
+    }
+
     pub fn is_active(&self, now: Instant) -> bool {
         match &self.0 {
             Some(session) => !session.expired(now),
@@ -685,6 +753,7 @@ impl Session {
             }
             None => self.0 = Some(next.into()),
         }
+        self.1.add();
 
         let cleanup = TimeRange::new(
             now + SESSION_LIFETIME,
@@ -697,7 +766,9 @@ impl Session {
 
     /// Discard all state for this session.
     pub fn deactivate(&mut self) {
-        *self = Self::default();
+        if self.0.take().is_some() {
+            self.1.add();
+        }
     }
 
     /// Encrypt a keepalive packet for the peer.
@@ -736,6 +807,15 @@ impl Session {
         }
     }
 
+    /// What opens the data of the sessions that may receive: the current one and the one before it, expired
+    /// or not.
+    pub fn recv_keys(&self) -> impl Iterator<Item = RecvKey> + '_ {
+        self.0.iter().flat_map(|session| {
+            core::iter::once(session.cur.recv.key())
+                .chain(session.prev.as_ref().map(|prev| prev.key()))
+        })
+    }
+
     /// Get the ReceiveSession for the given receiving ID, if any.
     pub fn get_recv(&mut self, id: SessionId, now: Instant) -> Option<&mut ReceiveSession> {
         self.cleanup_expired(now);
@@ -766,13 +846,14 @@ impl Session {
         };
 
         if session.expired(now) {
-            *self = Self::default();
+            self.deactivate();
             return;
         }
         if let Some(prev) = session.prev.as_ref()
             && prev.expired(now)
         {
             session.prev = None;
+            self.1.add();
         }
     }
 }
@@ -1095,7 +1176,7 @@ mod tests {
             .seal()
         };
         let (early, late) = (packets(0), packets(1));
-        let mut session = Session(Some(bidi.into()));
+        let mut session = Session(Some(bidi.into()), Changes::default());
         let open = |session: &mut Session, sealed: Vec<PacketMut>, at| {
             session
                 .get_recv(id, at)
@@ -1133,7 +1214,7 @@ mod tests {
             packets: numbered(0..1),
         }
         .seal();
-        let mut session = Session(Some(bidi.into()));
+        let mut session = Session(Some(bidi.into()), Changes::default());
         let recv = session.get_recv(id, now).unwrap();
         let opened = recv.prepare(sealed).open();
 

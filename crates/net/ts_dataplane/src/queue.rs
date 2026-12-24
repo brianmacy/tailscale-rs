@@ -178,6 +178,11 @@ impl<T: Batch> Tx<T> {
         }
     }
 
+    /// Whether the receiver is gone.
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     /// Whether `bytes` of packets would fit now.
     pub fn has_room(&self, bytes: u32) -> bool {
         self.space.available_permits() >= bytes.min(self.limit) as usize

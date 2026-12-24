@@ -13,7 +13,7 @@ use kameo::{
 };
 use serde_json::{Value, json};
 use tokio::{net::UdpSocket, task::JoinHandle};
-use ts_dataplane::async_tokio::{FromUnderlay, Tx};
+use ts_dataplane::async_tokio::Arrivals;
 use ts_derp::RegionId;
 use ts_keys::{NodePublicKey, NodeState};
 use ts_netstack_smoltcp::CreateSocket;
@@ -47,7 +47,7 @@ pub struct Relay(
     Arc<std::sync::atomic::AtomicBool>,
 );
 
-type ToNode = (UnderlayTransportId, Tx<FromUnderlay>);
+type ToNode = (UnderlayTransportId, Arrivals);
 
 impl Relay {
     const REGION: u32 = 1;

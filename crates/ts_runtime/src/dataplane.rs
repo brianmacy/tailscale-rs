@@ -12,8 +12,8 @@ use kameo::{
     message::{Context, Message, StreamMessage},
 };
 use ts_dataplane::async_tokio::{
-    ActivePeers, Backpressure, DiscoBatch, FromOverlay, FromUnderlay, Rx, Space, StunBatch,
-    ToOverlay, ToUnderlay, Tx,
+    ActivePeers, Arrivals, Backpressure, DiscoBatch, FromOverlay, Rx, Space, StunBatch, ToOverlay,
+    ToUnderlay, Tx,
 };
 use ts_disco_protocol::{Packet, Ping, Plaintext, Pong};
 use ts_keys::{DiscoPublicKey, NodePublicKey};
@@ -66,7 +66,7 @@ impl DataplaneActor {
     pub async fn new_underlay_transport(
         &self,
         backpressure: Backpressure,
-    ) -> (UnderlayTransportId, Rx<ToUnderlay>, Tx<FromUnderlay>) {
+    ) -> (UnderlayTransportId, Rx<ToUnderlay>, Arrivals) {
         self.dataplane.new_underlay_transport(backpressure).await
     }
 

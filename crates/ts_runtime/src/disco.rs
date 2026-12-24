@@ -244,7 +244,7 @@ mod tests {
 
     use kameo::actor::Spawn;
     use tokio::sync::mpsc;
-    use ts_dataplane::async_tokio::{FromUnderlay, Tx};
+    use ts_dataplane::async_tokio::Arrivals;
     use ts_disco_protocol::Packet;
     use ts_keys::NodeState;
     use ts_packet::PacketMut;
@@ -274,7 +274,7 @@ mod tests {
     struct Us {
         env: Env,
         id: UnderlayTransportId,
-        tx: Tx<FromUnderlay>,
+        tx: Arrivals,
         answers: mpsc::UnboundedReceiver<SendDisco>,
         peers: [NodeState; 2],
     }
@@ -331,7 +331,7 @@ mod tests {
                 )
                 .unwrap();
             self.tx
-                .send_or_drop((self.id, from.clone(), vec![PacketMut::from(&buf[..])]))
+                .receive((self.id, from.clone(), vec![PacketMut::from(&buf[..])]))
                 .unwrap();
         }
 

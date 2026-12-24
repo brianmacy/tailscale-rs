@@ -16,7 +16,7 @@ use tokio::{
     time::Instant,
 };
 use ts_control::DerpRegion;
-use ts_dataplane::async_tokio::{FromUnderlay, Tx};
+use ts_dataplane::async_tokio::Arrivals;
 use ts_derp::RegionId;
 use ts_keys::NodeKeyPair;
 use ts_packet::PacketMut;
@@ -251,7 +251,7 @@ struct Runner {
     region: DerpRegion,
     transport_id: UnderlayTransportId,
     home_derp_rx: watch::Receiver<bool>,
-    to_dataplane: Tx<FromUnderlay>,
+    to_dataplane: Arrivals,
     queue: Arc<Mutex<SendQueue>>,
     keys: NodeKeyPair,
     /// When the server has last sent something on the last connection.
@@ -467,7 +467,10 @@ mod tests {
         task::JoinHandle,
         time::timeout,
     };
-    use ts_dataplane::{async_tokio::ToUnderlay, queue};
+    use ts_dataplane::{
+        async_tokio::{Backpressure, DataPlane, ToUnderlay, Tx},
+        queue,
+    };
     use ts_derp::frame::{Ping, Pong};
 
     use super::*;
@@ -492,7 +495,7 @@ mod tests {
             network.set(&Arc::new(test_util::network(addrs)));
             let keys = NodeKeyPair::random();
             let (client, server) = test_derp::connect(&keys).await;
-            let (mut runner, to_server) = runner(keys, network.clone());
+            let (mut runner, to_server) = runner(keys, network.clone()).await;
             let mut changes = network.changes();
             let ends =
                 tokio::spawn(async move { runner.run_transport(client, &mut changes).await });
@@ -517,8 +520,10 @@ mod tests {
     }
 
     /// On a node whose home region this is, and what takes packets for its server.
-    fn runner(keys: NodeKeyPair, network: NetworkWatch) -> (Runner, Tx<ToUnderlay>) {
-        let (to_dataplane, _) = queue::channel("test", 1 << 20);
+    /// Its dataplane is gone, as nothing here looks at what it would take.
+    async fn runner(keys: NodeKeyPair, network: NetworkWatch) -> (Runner, Tx<ToUnderlay>) {
+        let (dataplane, ..) = DataPlane::new(keys.clone());
+        let (_, _, to_dataplane) = dataplane.new_underlay_transport(Backpressure::Drop).await;
         let (to_server, from_dataplane) = queue::channel("test", 4 << 20);
         let info = ts_derp::RegionInfo {
             name: "Test".into(),
@@ -609,7 +614,7 @@ mod tests {
         let (client, mut server) = test_derp::handshake(&keys, node, server).await;
 
         let network = NetworkWatch::default();
-        let (mut runner, queue) = runner(keys, network.clone());
+        let (mut runner, queue) = runner(keys, network.clone()).await;
         let ends =
             tokio::spawn(async move { runner.run_transport(client, &mut network.changes()).await });
 
