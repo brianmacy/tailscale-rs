@@ -11,6 +11,9 @@ const ALPHA_CUBIC: f64 = 3.0 * (1.0 - BETA_CUBIC) / (1.0 + BETA_CUBIC);
 
 const DEFAULT_MSS: usize = 1024;
 
+/// How many segments are sent before the first acknowledgement (RFC 6928).
+const INITIAL_SEGMENTS: usize = 10;
+
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Cubic {
@@ -232,6 +235,10 @@ impl Controller for Cubic {
 
     fn set_mss(&mut self, mss: usize) {
         self.mss = mss;
+        // This is called in the handshake, before any data is sent.
+        self.cwnd = INITIAL_SEGMENTS * mss;
+        self.w_est = self.cwnd as f64;
+        self.cwnd_prior = self.cwnd;
         self.recompute_k();
     }
 

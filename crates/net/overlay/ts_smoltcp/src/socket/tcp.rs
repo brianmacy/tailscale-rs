@@ -9872,4 +9872,6 @@ mod test {
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
     }
+
+    mod changes;
 }

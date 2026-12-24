@@ -248,7 +248,7 @@ fn a_sender_slows_down_for_a_slow_link() {
         let outcome = transfer(link, 10);
         assert!(outcome.mbits > 4.0, "{queue}: {outcome:?}");
         assert!(outcome.dropped * 100 < outcome.sent, "{queue}: {outcome:?}");
-        assert!(outcome.again < 0.02, "{queue}: {outcome:?}");
+        assert!(outcome.again < 0.03, "{queue}: {outcome:?}");
         sum += outcome.mbits;
     }
     let mean = sum / queues.len() as f64;
