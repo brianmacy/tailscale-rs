@@ -73,7 +73,7 @@ underlay. A first version let 3.5 MiB be in flight. Once a stuck underlay had be
 come back only with an empty queue, which never happened while packets kept coming, and
 `a_flood_waits_rather_than_being_dropped` lost up to 29 % of its packets in one run of five.
 
-## The budget, after this step
+## The budget, after step one
 
 Per batch of n packets, on the direct path. Read from the code; Go's from wireguard-go (`device/send.go`,
 `device/receive.go`, `conn/bind_std.go`).
@@ -84,7 +84,7 @@ Per batch of n packets, on the direct path. Read from the code; Go's from wiregu
 |---|---|---|---|---|---|---|---|
 | Packet tunnel to the dataplane (`queue::Tx::send`) | embedder | 1 per packet, into a `PacketMut` | 1 per packet, 1 `Vec` | 0 | 0 | 1 | from overlay (4 MiB) |
 | Flows, filter, routes, nonces (`process_outbound_later`) | dataplane | 0 | flow table on a new flow | 0 | state, nonces | 0 | |
-| Seal (`work::start`) | dataplane, and n/32 − 1 workers | 0, in place | 1 task per chunk past the first | 0 | 0 | 1 per chunk past the first | in flight (512 KiB) |
+| Seal (`work::start`) | dataplane, and n/32 − 1 workers | 0 to seal, in place; but the header was put in front by moving the packet, and the tag's `extend_from_slice` could regrow the buffer: 1 copy per packet (until step two) | 1 task per chunk past the first | 0 | 0 | 1 per chunk past the first | in flight (512 KiB) |
 | Pass on in order (`write_to_underlay`) | dataplane | 0 | 1 `Vec` | 0 | state | 1 | to underlay (4 MiB) |
 | Send (`direct::send`, `udp::Batch`) | send task | 1 per packet, joined for GSO | 1 buffer per batch | Linux 1 per 64 KiB (GSO); macOS 1 per 32 (`sendmsg_x`) | 0 | | socket |
 | Go | TUN reader, encryption workers, sender per peer | 0 | 0, pooled | Linux GSO; macOS 1 per packet | 1 per element | 1 per element | 1024 elements |
@@ -103,6 +103,102 @@ Per batch of n packets, on the direct path. Read from the code; Go's from wiregu
 Where ours is higher: one copy each way and an allocation per packet (step three), the per-packet kernel
 calls on macOS that have no private batching (step four), and wake-ups per batch across four tasks rather
 than across workers (steps two and four).
+
+## Step two: no copy and no allocation per packet
+
+Status: done on `review-1221-b`, December 2026, in six commits: room in front of a packet (`ts_packet`),
+owned batches through the packet tunnel, the tunnel's grouping, GSO trains sent as iovecs, received
+packets as slices of slabs, packets to send cut from slabs, the dataplane's grouping, and the netstack's
+pipe carrying packets. No benchmark ran for this step: the counts below are what it is held to.
+
+- A packet is made with room in front for WireGuard's header (`HEAD_ROOM`, 64) and behind for the
+  padding and tag (`TAIL_ROOM`, 32), so it is sealed and opened where it is.
+- Packets are cut from slabs (`ts_packet::Slabs`): 256 KiB for packets to send, 2 MiB (one `recvmmsg`
+  with GRO) for those received. A slab is used again once none of its packets is left; four are kept, and
+  more are made, and counted, while all are in use. A packet's capacity ends where it does, and its room in
+  front is zeroed before it becomes part of it, so a packet never shows what an earlier one, perhaps
+  another peer's, left in the slab.
+- Received datagrams are not copied out of the buffer they came in. The one move left is deliberate: a
+  datagram that came alone, in less than 16 KiB of its 64 KiB slot, is moved next to the one before, so
+  that a few small packets don't keep a 2 MiB slab each.
+- Ownership crosses every boundary inside the fork: `PacketSender::send_packets`,
+  `PacketReceiver::recv_packets`, the netstack's pipe, the dataplane's queues. The APIs that take `&[u8]`
+  (`PacketSender::send`, `batch`) copy once, into a slab.
+
+### Sending, now (read from code; counts marked M are measured by the tests below)
+
+Bulk UDP through an exit node on Linux; per packet unless marked `/b` (per batch of up to 64).
+
+| Stage (file) | Task | Copies | Allocations | Crossings | Other work per packet | Locks | Wake-ups | Queue (limit) |
+|---|---|---|---|---|---|---|---|---|
+| Embedder, `PacketSender::buffer` and `send_packets` (`src/packet_tunnel.rs`) | embedder | 0 (1 through `send`) | 0 warm (slab), 1/b `Vec` | 1 handoff | | 0 | 1/b | from overlay (4 MiB) |
+| Netstack instead, `TxToken::consume` (`ts_netstack_smoltcp/src/pipe.rs`) | netstack | 0 | 0 warm (slab) | 1 handoff to the uplink task, 1 to the dataplane | | 0 | 1 per packet into the pipe | pipe (1024 packets), then from overlay |
+| Flows, filter, routes, nonces (`process_outbound_later`) | dataplane | 0 | M 9 to 10 /b with sealing | | flow update, header parse; route once per destination | state | | |
+| Pad and seal (`pad_packets`, `work::start`) | dataplane, and workers | 0, in place, in the tail room | 1 task per chunk of 32 past the first | | ChaCha20-Poly1305 | 0 | 1 per chunk past the first | in flight (512 KiB) |
+| To the underlay (`write_to_underlay`) | dataplane | 0 | | 1 handoff | | state | 1/b | to underlay (4 MiB) |
+| Send (`udp::Batch::send`) | send task | 0, iovecs | M 0 | 1 `sendmsg` per GSO train of up to 64; `sendmmsg` for the rest. macOS: 1 `sendmsg_x` per 32 with `apple-private-batching`, else 1 per packet | | 0 | | socket send buffer |
+
+Totals: 0 copies (1 through the APIs that borrow), 0 allocations per packet, about 10 per batch; 1 kernel
+call per 64 packets; 2 task handoffs (3 through the netstack). Queues in series: 4 MiB + 512 KiB + 4 MiB
++ the socket's, about 8.5 MiB, which is 68 ms at 1 Gbit/s. Shared by both directions: the dataplane's
+task and its state.
+
+### Receiving, now
+
+| Stage (file) | Task | Copies | Allocations | Crossings | Other work per packet | Locks | Wake-ups | Queue (limit) |
+|---|---|---|---|---|---|---|---|---|
+| Receive (`udp::linux::try_recv`) | receive task | 0; a lone datagram under 16 KiB is moved within the slab | M 0 warm | 1 `recvmmsg` per 32 datagrams, each up to 64 KiB with GRO. macOS: 1 per datagram | | 0 | 1/b | socket receive buffer |
+| Group by sender (`direct::receive_batch`) | receive task | 0 | 1 to 2 /b | 1 handoff | | 0 | 1/b | from underlay (4 MiB) |
+| Sort, replay window (`process_inbound_later`) | dataplane | 0 | M 10 to 11 /b with opening | | packet type | state | | |
+| Open (`work::start`) | dataplane, and workers | 0, in place | 1 task per chunk past the first | | ChaCha20-Poly1305 | 0 | 1 per chunk past the first | in flight (512 KiB) |
+| Commit, filters, flows, routes (`finish_inbound`) | dataplane | 0 | in the above | | source filter, rules, flow lookup and update; route once per destination | state | | |
+| To the packet tunnel or netstack (`write_to_overlay`, `recv_packets`, `send_packet_async`) | dataplane, then embedder or the netstack's downlink | 0 | 0 | 1 handoff, 2 to the netstack | | 0 | 1/b; the netstack 1 per packet | to overlay (4 MiB); pipe |
+
+Totals: 0 copies but the deliberate move, 0 allocations per packet, about 13 per batch; 1 kernel call per
+32 datagrams; 2 handoffs (3 to the netstack). Queues in series: about 8.5 MiB and the socket's.
+
+Go (wireguard-go `device/`, `conn/bind_std.go`), for both directions: 0 copies, 0 allocations (pools),
+the same kernel calls on Linux and 1 per packet on macOS, a queue of 1024 elements per stage, and a lock
+and wake-up per element. Ours is now level on copies, allocations and kernel calls; wake-ups were not compared.
+What is higher: the queues (about 8.5 MiB in series where 1.25 MB is 10 Gbit/s × 1 ms), and the one task
+that both directions share.
+
+### The design, for step three
+
+| | Now | Design |
+|---|---|---|
+| Copies per packet | 0 | 0 |
+| Allocations | 0 per packet; about 10 /b each way | 0 per packet; fewer per batch, at most the counts below |
+| Tasks | one dataplane task for both directions | one per direction, crypto on workers as now |
+| Locks | the whole state, per batch, each direction | each direction its own state; peers and tables swapped in whole (#36) |
+| Waiting for an underlay | `send_within` and a recheck every 1 ms | woken when there is room |
+| Queues in series | about 8.5 MiB each way | sized in bytes for a stated rate × round trip, settled by measuring ping under load |
+| Full queue | backpressure, or a counted drop | the same; receive stops reading the socket rather than drop |
+| Per-packet work | flow LRU touched per packet; a span per batch | the LRU once per flow per batch; no span per batch on the hot path |
+| Kernel drops | not counted | `SO_RXQ_OVFL` on Linux, its macOS equivalent where there is one |
+
+### Held by tests
+
+These fail when a batch costs more; their limits are the CI limits.
+
+| Test | Holds |
+|---|---|
+| `ts_tunnel/tests/budget.rs` | sealing 2 and opening 6 allocations a batch, for 16 to 250 packets; sealed and opened in place |
+| `ts_dataplane/tests/budget.rs` | 10 allocations a batch out, 11 in, for 16 to 1000 packets; no packet moves between two dataplanes |
+| `udp::tests::sent_and_received` | 0 allocations to send, GSO and not |
+| `udp::tests::received_packets_are_slices_of_one_slab` | 0 allocations to receive once a slab is there; packets side by side in it |
+| `udp::tests::a_slab_is_used_again_and_shows_nothing_of_before`, `ts_packet` `slabs` tests | slabs used again; no packet shows another's bytes |
+| `ts_netstack_smoltcp` `pipe` tests, `packet_tunnel` tests | the netstack's and an embedder's packets pass without a copy |
+
+### Not shown by the tables
+
+- The dataplane's lock is also taken by its timers (handshakes, keepalives), peer changes and the GC of
+  idle peers. How long a change of peers holds it at a realistic size is not measured.
+- Per-packet work doesn't grow with idle peers: the maps are hashed by peer and the routes are tables.
+- Idle, the sockets and queues wait for readiness; only an underlay that is waited for is rechecked
+  every 1 ms.
+- Read once: whether a socket can do GSO (turned off for good on its first refusal, and counted), and the
+  socket buffers' sizes.
 
 ## Measurements
 
