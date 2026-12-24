@@ -284,6 +284,10 @@ test-util = ["ts_runtime/test-util"]
 # crates that ask for it still build.
 post-quantum-only = []
 
+[[test]]
+name = "dropped_packets"
+required-features = ["test-util"]
+
 [[example]]
 name = "axum"
 required-features = ["axum"]

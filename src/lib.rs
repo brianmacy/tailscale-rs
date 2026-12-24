@@ -662,6 +662,24 @@ impl Device {
             .map_err(Into::into)
     }
 
+    /// The packets that this device dropped since it was created, by why.
+    pub async fn dropped_packets(&self) -> Result<DroppedPackets, Error> {
+        let (dropped,) = self
+            .runtime()?
+            .ask(ts_runtime::DroppedPackets)
+            .await
+            .map_err(ts_runtime::Error::from)?;
+
+        Ok(DroppedPackets {
+            to_underlay: dropped.to_underlay,
+            to_overlay: dropped.to_overlay,
+            from_underlay: dropped.from_underlay,
+            disco: dropped.disco,
+            stun: dropped.stun,
+            without_session: dropped.without_session,
+        })
+    }
+
     /// Attempt to gracefully shut down this device's runtime.
     ///
     /// If this device is unique, the device will be shut down. If there are other references
@@ -745,6 +763,33 @@ async fn stop_runtime(
             ShutdownStatus::Success
         }
     }
+}
+
+/// The packets that a device dropped since it was created, as [`Device::dropped_packets`] tells them. Versions to
+/// come may count more.
+///
+/// Packets that the packet filter or WireGuard refuses are not losses, and those that no peer has a route for are not
+/// counted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DroppedPackets {
+    /// Packets for peers, encrypted, that waited too long to be sent, over UDP or DERP. Without what the system drops
+    /// after it took them, and what is lost on the way.
+    pub to_underlay: u64,
+    /// Packets from peers, decrypted, that the netstack or the [`PacketTunnel`] didn't take in time. Without what the
+    /// netstack drops itself, such as datagrams for a UDP socket that is read too slowly.
+    pub to_overlay: u64,
+    /// Packets from peers, still encrypted, that arrived faster than they could be decrypted. Without what the system
+    /// drops because its socket buffer is full, before the device sees it.
+    pub from_underlay: u64,
+    /// Messages of peers for finding a direct path, which arrived faster than they could be answered. They are
+    /// repeated.
+    pub disco: u64,
+    /// Answers of STUN servers, with which the device learns its public address. They are asked again.
+    pub stun: u64,
+    /// Packets for peers that had no WireGuard session yet: beyond the few that wait for its handshake, and those when
+    /// the handshake failed.
+    pub without_session: u64,
 }
 
 /// The effect of trying to shut down.

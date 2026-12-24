@@ -46,6 +46,7 @@ Put changes for the upcoming release here!
   in the actor that also does its control work (disco, rebinding, port mapping), so a slow control step no longer
   holds up packets. On a Mac, netstack TCP between two nodes went from 0.87 to 0.96 Gbit/s and a UDP flood from 1.51
   to 1.59; Linux is unchanged.
+- Added (`tailscale`): `Device::dropped_packets` tells how many packets a device has dropped, and why.
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): dropping the future of a netstack read, accept or connect, as `select!`
   does, no longer loses data or a connection that was already on its way to it. The next read or accept gets it, and
   a socket that nobody took is closed. Reading from a `TcpStream` with a smaller buffer than an earlier, unfinished
