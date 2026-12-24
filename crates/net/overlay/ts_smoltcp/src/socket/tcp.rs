@@ -150,9 +150,9 @@ const RTTE_MIN_MARGIN: u32 = 5;
 /// K, according to RFC 6298
 const RTTE_K: u32 = 4;
 
-// RFC 6298 (2.4): Whenever RTO is computed, if it is less than 1 second, then the
-// RTO SHOULD be rounded up to 1 second.
-const RTTE_MIN_RTO: u32 = 1000;
+// RFC 6298 (2.4) says 1 second, but Linux and gVisor use 200 ms, which is still longer than a
+// remote delays an ACK.
+const RTTE_MIN_RTO: u32 = 200;
 
 // RFC 6298 (2.5) A maximum value MAY be placed on RTO provided it is at least 60
 // seconds
@@ -197,6 +197,12 @@ impl RttEstimator {
     #[cfg(feature = "socket-tcp-cubic")]
     fn smoothed_rtt(&self) -> u32 {
         if self.have_measurement { self.srtt } else { 0 }
+    }
+
+    /// The round trip as last known, or a guess. It is never zero.
+    fn last_rtt(&self) -> Duration {
+        let millis = if self.have_measurement { self.srtt } else { 100 };
+        Duration::from_millis(millis.max(1) as u64)
     }
 
     fn sample(&mut self, new_rtt: u32) {
@@ -460,6 +466,34 @@ pub enum CongestionControl {
     Cubic,
 }
 
+/// How many segments the remote must have received after a missing one before that counts as lost, and not as late.
+const LOST_AFTER: usize = 3;
+
+/// The segments that the remote lacks are sent again, as its selective ACKs tell which they are (RFC 6675).
+#[derive(Debug)]
+struct Recovery {
+    /// The end of what was sent when it began. It is over once all of that is ACKed.
+    end: TcpSeqNumber,
+    /// What is missing before this has been sent again.
+    next: TcpSeqNumber,
+    /// When the segment that was missing first was sent again, until the remote has it.
+    began: Option<Instant>,
+    /// The retransmission timer began it, so all that the remote doesn't report is lost.
+    timeout: bool,
+    /// The first missing segment is to be sent (again) whatever the congestion window.
+    first_due: bool,
+    /// The end of what was sent when the first missing segment was last sent again. If the remote gets segments from
+    /// after this, but still not the first one, that is lost once more.
+    first_resent_at: TcpSeqNumber,
+    /// How much was under way when it began, and how much the remote has received and we have sent since.
+    flight: usize,
+    delivered: usize,
+    sent: usize,
+    /// How much may be sent until the next ACK. This spreads what is sent over the round trip (RFC 6937): without it,
+    /// the ACK that fills a gap would let a whole window go at once.
+    allowance: usize,
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -523,6 +557,15 @@ pub struct Socket<'a> {
     local_rx_dup_acks: u8,
     /// If a fast retransmit needs to occur
     pending_fast_retransmit: bool,
+    /// What the remote has received out of order, as offsets from `local_seq_no`.
+    remote_sacked: Assembler,
+    /// Set while segments that were lost are sent again, if the remote supports selective ACK.
+    recovery: Option<Recovery>,
+    /// Whether segments have arrived later than ones sent after them. If so, a missing one gets some time before it
+    /// counts as lost.
+    reorders: bool,
+    /// The segment that is missing first, and when it counts as lost.
+    late: Option<(TcpSeqNumber, Instant)>,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -614,6 +657,10 @@ impl<'a> Socket<'a> {
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
+            remote_sacked: Assembler::new(),
+            recovery: None,
+            reorders: false,
+            late: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -911,6 +958,10 @@ impl<'a> Socket<'a> {
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
+        self.remote_sacked.clear();
+        self.recovery = None;
+        self.reorders = false;
+        self.late = None;
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
@@ -1399,10 +1450,259 @@ impl<'a> Socket<'a> {
     }
 
     fn cwnd_remaining(&self) -> usize {
+        if let Some(recovery) = &self.recovery
+            && !recovery.timeout
+        {
+            return recovery.allowance;
+        }
         self.congestion_controller
             .inner()
             .window()
-            .saturating_sub(self.flight_size())
+            .saturating_sub(self.pipe())
+    }
+
+    /// How much of the data in the transmit buffer hasn't been sent yet.
+    fn unsent_len(&self) -> usize {
+        self.tx_buffer.len().saturating_sub(self.flight_size())
+    }
+
+    /// How much data may be sent for the first time, by the congestion window and that of the remote.
+    ///
+    /// If they leave less than a segment, and there's more to send, it waits until an ACK leaves more. Otherwise each
+    /// ACK would let a tiny segment go (RFC 1122 section 4.2.3.4).
+    fn new_data_limit(&self, effective_mss: usize) -> usize {
+        let window = self.remote_win_len.saturating_sub(self.flight_size());
+        let limit = window.min(self.cwnd_remaining());
+        if limit < self.unsent_len().min(effective_mss) && self.flight_size() > 0 {
+            0
+        } else {
+            limit
+        }
+    }
+
+    /// Whether lost segments are recovered by the remote's selective ACKs.
+    fn is_selective(&self) -> bool {
+        self.remote_has_sack && !matches!(self.state, State::SynSent | State::SynReceived)
+    }
+
+    /// How far a sequence number is after `local_seq_no`.
+    fn offset_of(&self, seq: TcpSeqNumber) -> usize {
+        if seq > self.local_seq_no {
+            seq - self.local_seq_no
+        } else {
+            0
+        }
+    }
+
+    /// How much of the data in the transmit buffer has been sent.
+    fn sent_len(&self) -> usize {
+        self.flight_size().min(self.tx_buffer.len())
+    }
+
+    /// The gaps in what the remote has received of the data sent to it, each with its start and end, and up to where it
+    /// is lost and not just late.
+    fn missing(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        let timed_out_to = match &self.recovery {
+            Some(recovery) if recovery.timeout => self.offset_of(recovery.end),
+            _ => 0,
+        };
+        let sent = self.sent_len();
+        let mut received_after: usize = self.sacked_after(0);
+        let mut start = 0;
+        self.remote_sacked
+            .iter_data()
+            .chain(core::iter::once((sent, sent)))
+            .filter_map(move |(end, next)| {
+                let lost_to = if received_after >= LOST_AFTER * self.remote_mss {
+                    end
+                } else {
+                    timed_out_to.clamp(start, end.max(start))
+                };
+                let gap = (start, end, lost_to);
+                received_after -= next - end;
+                start = next;
+                (gap.0 < gap.1).then_some(gap)
+            })
+    }
+
+    /// How much data after `offset` the remote has received out of order.
+    fn sacked_after(&self, offset: usize) -> usize {
+        self.remote_sacked
+            .iter_data()
+            .map(|(start, end)| end.saturating_sub(start.max(offset)))
+            .sum()
+    }
+
+    /// How much of the congestion window is used. What is sent while the remote reports data after a gap comes on top.
+    fn window_used(&self) -> usize {
+        self.flight_size()
+            .min(self.congestion_controller.inner().window())
+    }
+
+    /// How much is on its way to the remote (RFC 6675).
+    fn pipe(&self) -> usize {
+        if !self.is_selective() {
+            return self.flight_size();
+        }
+        let resent_to = self.recovery.as_ref().map_or(0, |r| self.offset_of(r.next));
+        self.missing()
+            .map(|(start, end, lost_to)| {
+                (end - lost_to) + lost_to.min(resent_to).saturating_sub(start)
+            })
+            .sum()
+    }
+
+    /// The offset and length of the data to send again next, if there is any, and the congestion window allows it.
+    fn data_to_resend(&self) -> Option<(usize, usize)> {
+        let recovery = self.recovery.as_ref()?;
+        let resent_to = if recovery.first_due {
+            0
+        } else {
+            self.offset_of(recovery.next)
+        };
+        let (offset, len) = self.missing().find_map(|(start, _, lost_to)| {
+            let start = start.max(resent_to);
+            (start < lost_to).then(|| (start, lost_to - start))
+        })?;
+        let allowed = recovery.first_due || self.cwnd_remaining() >= len.min(self.remote_mss);
+        allowed.then_some((offset, len))
+    }
+
+    /// Whether the segment that is missing first is lost. If segments arrive out of order here, that takes a quarter of
+    /// a round trip, as with RACK (RFC 8985).
+    fn is_first_lost(&mut self, now: Instant) -> bool {
+        let first = self.local_seq_no;
+        let is_lost = |(start, _, lost_to): (usize, usize, usize)| start < lost_to;
+        if self.recovery.is_some() || !self.missing().next().is_some_and(is_lost) {
+            self.late = None;
+            return false;
+        }
+        if !self.reorders {
+            return true;
+        }
+        let lost_at = match self.late {
+            Some((seq, lost_at)) if seq == first => lost_at,
+            _ => now + self.rtte.last_rtt() / 4,
+        };
+        self.late = Some((first, lost_at));
+        lost_at <= now
+    }
+
+    /// Begins to send again what the remote lacks, unless it may only be late.
+    fn recover_if_lost(&mut self, now: Instant) {
+        if self.is_first_lost(now) {
+            net_debug!("segments are lost, sending them again");
+            self.late = None;
+            let in_flight = self.window_used();
+            self.congestion_controller
+                .inner_mut()
+                .on_loss(now, in_flight);
+            self.recover(false);
+        }
+    }
+
+    /// Begins to send again what the remote lacks.
+    fn recover(&mut self, timeout: bool) {
+        self.recovery = Some(Recovery {
+            end: self.local_seq_no + self.sent_len(),
+            next: self.local_seq_no,
+            began: None,
+            timeout,
+            first_due: true,
+            first_resent_at: self.remote_last_seq,
+            flight: self.window_used().max(1),
+            delivered: 0,
+            sent: 0,
+            allowance: 0,
+        });
+        // The time until an ACK says little about the round trip now.
+        self.rtte.on_retransmit();
+    }
+
+    /// Learns from an ACK what the remote has received.
+    fn on_selective_ack(
+        &mut self,
+        now: Instant,
+        ack_number: TcpSeqNumber,
+        ack_len: usize,
+        ranges: &[Option<(u32, u32)>],
+    ) {
+        self.rtte.on_ack(now, ack_number);
+        let is_new = ack_number > self.local_seq_no;
+        self.local_seq_no = ack_number;
+        self.remote_last_seq = self.remote_last_seq.max(ack_number);
+
+        let sacked_before = self.sacked_after(0);
+        self.remote_sacked.advance(ack_len);
+        let sent_end = ack_number + self.sent_len();
+        for (start, end) in ranges.iter().flatten() {
+            let (start, end) = (TcpSeqNumber(*start as i32), TcpSeqNumber(*end as i32));
+            if ack_number <= start && start < end && end <= sent_end {
+                // If there are too many gaps to remember, this one is just sent again.
+                let _ = self.remote_sacked.add(start - ack_number, end - start);
+            }
+        }
+
+        // What is ACKed now may have been received long before.
+        let delivered = (ack_len + self.sacked_after(0)).saturating_sub(sacked_before);
+
+        // An ACK for the segment that was sent again takes a round trip. If it's here much sooner, the segment was only
+        // late, and there's no reason to send slower.
+        if is_new
+            && let Some(recovery) = &mut self.recovery
+            && !recovery.timeout
+            && let Some(began) = recovery.began.take()
+            && now - began < self.rtte.last_rtt() / 2
+        {
+            net_debug!("segments arrive out of order");
+            self.reorders = true;
+            self.recovery = None;
+            self.congestion_controller.inner_mut().on_needless_recovery();
+        }
+
+        let remote_last_seq = self.remote_last_seq;
+        match &mut self.recovery {
+            Some(recovery) if ack_number >= recovery.end => self.recovery = None,
+            // Another segment is the first missing one now. It may have been sent again only just before.
+            Some(recovery) if is_new => recovery.first_resent_at = remote_last_seq,
+            _ => {}
+        }
+
+        // The window doesn't grow while it recovers from a loss, but it does after a timeout, which it begins with one
+        // segment.
+        if self.recovery.as_ref().is_none_or(|r| r.timeout) {
+            let in_flight = self.flight_size();
+            self.congestion_controller.inner_mut().on_ack(
+                now,
+                delivered,
+                in_flight,
+                &self.rtte,
+            );
+        }
+
+        match &self.recovery {
+            None => self.recover_if_lost(now),
+            Some(recovery) => {
+                let resent = recovery.next > self.local_seq_no;
+                let received_after = self.sacked_after(self.offset_of(recovery.first_resent_at));
+                if resent && received_after >= LOST_AFTER * self.remote_mss {
+                    self.recovery.as_mut().unwrap().first_due = true;
+                }
+            }
+        }
+
+        let pipe = self.pipe();
+        let window = self.congestion_controller.inner().window();
+        if let Some(recovery) = &mut self.recovery {
+            recovery.delivered += delivered;
+            recovery.allowance = if pipe > window {
+                let share = recovery.delivered as u64 * window as u64 / recovery.flight as u64;
+                (share as usize).saturating_sub(recovery.sent)
+            } else {
+                let unanswered = recovery.delivered.saturating_sub(recovery.sent);
+                (unanswered.max(delivered) + self.remote_mss).min(window - pipe)
+            };
+        }
     }
 
     /// Return the amount of octets queued in the receive buffer. This value can be larger than
@@ -1501,32 +1801,28 @@ impl<'a> Socket<'a> {
             // length fields in the option) MUST specify the contiguous block of data containing
             // the segment which triggered this ACK, unless that segment advanced the
             // Acknowledgment Number field in the header.
-            reply_repr.sack_ranges[0] = None;
-
             let ack = reply_repr.ack_number.unwrap_or(TcpSeqNumber(0));
-
-            if let Some(last_seg_seq) = self.local_rx_last_seq {
-                reply_repr.sack_ranges[0] = self
-                    .assembler
+            let ranges = || {
+                self.assembler
                     .iter_data()
                     .map(|(left, right)| (ack + left, ack + right))
-                    .find(|&(left, right)| left <= last_seg_seq && right >= last_seg_seq)
-                    .map(|(left, right)| (left.0 as u32, right.0 as u32));
-            }
+            };
 
-            if reply_repr.sack_ranges[0].is_none() {
-                // The matching segment was removed from the assembler, meaning the acknowledgement
-                // number has advanced, or there was no previous sACK.
-                //
-                // While the RFC says we SHOULD keep a list of reported sACK ranges, and iterate
-                // through those, that is currently infeasible. Instead, we offer the range with
-                // the lowest sequence number (if one exists) to hint at what segments would
-                // most quickly advance the acknowledgement number.
-                reply_repr.sack_ranges[0] = self
-                    .assembler
-                    .iter_data()
-                    .map(|(left, right)| (ack + left, ack + right))
-                    .next()
+            // If the matching segment was removed from the assembler, meaning the acknowledgement
+            // number has advanced, or there was no previous sACK, we begin with the range with
+            // the lowest sequence number (if one exists) to hint at what segments would
+            // most quickly advance the acknowledgement number.
+            let first = self
+                .local_rx_last_seq
+                .and_then(|last| ranges().position(|(left, right)| left <= last && last <= right))
+                .unwrap_or(0);
+
+            // While the RFC says we SHOULD repeat the ranges that were reported last, we don't
+            // keep a list of them. Segments mostly arrive in order, so they are the ones before.
+            let count = ranges().count();
+            for (i, range) in reply_repr.sack_ranges.iter_mut().enumerate().take(count) {
+                *range = ranges()
+                    .nth((first + count - i) % count)
                     .map(|(left, right)| (left.0 as u32, right.0 as u32));
             }
         }
@@ -2093,6 +2389,9 @@ impl<'a> Socket<'a> {
             // refractor the following block within that implementation
 
             match self.local_rx_last_ack {
+                _ if self.is_selective() => {
+                    self.on_selective_ack(cx.now(), ack_number, ack_len, &repr.sack_ranges);
+                }
                 // Duplicate ACK if payload empty and ACK doesn't move send window ->
                 // Increment duplicate ACK count, notify congestion controller and
                 // set for retransmit if we just received the third duplicate ACK
@@ -2301,6 +2600,9 @@ impl<'a> Socket<'a> {
         if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
             return true;
         }
+        if self.data_to_resend().is_some() {
+            return true;
+        }
 
         let ip_header_len = match self.tuple.unwrap().local.addr {
             #[cfg(feature = "proto-ipv4")]
@@ -2327,19 +2629,8 @@ impl<'a> Socket<'a> {
             return true;
         }
 
-        // max sequence number we can send.
-        let max_send_seq =
-            self.local_seq_no + core::cmp::min(self.remote_win_len, self.tx_buffer.len());
-
         // Max amount of octets we can send.
-        let capped_send_seq = if max_send_seq >= self.remote_last_seq {
-            max_send_seq - self.remote_last_seq
-        } else {
-            0
-        };
-
-        // compare max bytes allowed by cwnd with max bytes allowed by remote
-        let max_send = capped_send_seq.min(self.cwnd_remaining());
+        let max_send = self.unsent_len().min(self.new_data_limit(effective_mss));
 
         // Can we send at least 1 octet?
         let mut can_send = max_send != 0;
@@ -2477,15 +2768,24 @@ impl<'a> Socket<'a> {
                 net_debug!("retransmitting after rto");
 
                 // Inform the congestion controller that we're retransmitting and should enter the slow start state
-                let in_flight = self.flight_size();
+                let in_flight = self.window_used();
                 self.congestion_controller
                     .inner_mut()
                     .on_rto(cx.now(), in_flight);
 
-                // Rewind "last sequence number sent", as if we never
-                // had sent them. This will cause all data in the queue
-                // to be sent again.
-                self.remote_last_seq = self.local_seq_no;
+                if self.is_selective() && self.sent_len() > 0 {
+                    // The remote must keep what it reported, but if it says it has what it waits
+                    // for, it doesn't (RFC 2018 section 8).
+                    if self.remote_sacked.peek_front() > 0 {
+                        self.remote_sacked.clear();
+                    }
+                    self.recover(true);
+                } else {
+                    // Rewind "last sequence number sent", as if we never
+                    // had sent them. This will cause all data in the queue
+                    // to be sent again.
+                    self.remote_last_seq = self.local_seq_no;
+                }
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
@@ -2510,6 +2810,10 @@ impl<'a> Socket<'a> {
 
             // Inform RTTE, so that it can avoid bogus measurements.
             self.rtte.on_retransmit();
+        }
+
+        if self.late.is_some() {
+            self.recover_if_lost(cx.now());
         }
 
         #[cfg(feature = "socket-tcp-pause-synack")]
@@ -2575,6 +2879,7 @@ impl<'a> Socket<'a> {
         };
 
         let mut is_zero_window_probe = false;
+        let mut resent = None;
 
         #[cfg_attr(
             not(feature = "segmentation-offload"),
@@ -2639,6 +2944,12 @@ impl<'a> Socket<'a> {
                     self.pending_fast_retransmit = false;
 
                     0
+                } else if let Some((offset, len)) = self.data_to_resend() {
+                    repr.seq_number = self.local_seq_no + offset;
+                    repr.payload = self.tx_buffer.get_allocated(offset, len.min(effective_mss));
+                    resent = Some((offset, repr.seq_number + repr.payload.len()));
+
+                    offset
                 } else {
                     // Right edge of window, ie the max sequence number we're allowed to send.
                     let win_right_edge = self.local_seq_no + self.remote_win_len;
@@ -2702,7 +3013,9 @@ impl<'a> Socket<'a> {
                         // the remote got lost.
                         win_limit.min(device_limit)
                     } else {
-                        win_limit.min(device_limit).min(self.cwnd_remaining())
+                        win_limit
+                            .min(device_limit)
+                            .min(self.new_data_limit(effective_mss))
                     };
 
                     let offset = self.flight_size();
@@ -2830,12 +3143,29 @@ impl<'a> Socket<'a> {
         if repr.segment_len() > 0 {
             self.rtte
                 .on_send(cx.now(), repr.seq_number + repr.segment_len());
+            if let Some(recovery) = &mut self.recovery {
+                if let Some((offset, end)) = resent {
+                    recovery.next = recovery.next.max(end);
+                    if recovery.first_due && recovery.sent == 0 {
+                        recovery.began = Some(cx.now());
+                    }
+                    if offset == 0 || recovery.first_due {
+                        recovery.first_due = false;
+                        recovery.first_resent_at = self.remote_last_seq;
+                    }
+                }
+                recovery.sent += repr.payload.len();
+                recovery.allowance = recovery.allowance.saturating_sub(repr.payload.len());
+                self.rtte.on_retransmit();
+            }
             self.congestion_controller
                 .inner_mut()
                 .post_transmit(cx.now(), repr.segment_len());
         }
 
-        if repr.segment_len() > 0 && !self.timer.is_retransmit() {
+        // Also when the first segment is sent again, which has a full RTO to arrive.
+        let resent_first = matches!(resent, Some((0, _)));
+        if repr.segment_len() > 0 && (!self.timer.is_retransmit() || resent_first) {
             // RFC 6298 (5.1) Every time a packet containing data is sent (including a
             // retransmission), if the timer is not running, start it running
             // so that it will expire after RTO seconds.
@@ -2892,9 +3222,19 @@ impl<'a> Socket<'a> {
                 (_, _) => PollAt::Ingress,
             };
 
+            let late_poll_at = match self.late {
+                Some((_, lost_at)) => PollAt::Time(lost_at),
+                None => PollAt::Ingress,
+            };
+
             // We wait for the earliest of our timers to fire.
-            *[self.timer.poll_at(), timeout_poll_at, delayed_ack_poll_at]
-                .iter()
+            *[
+                self.timer.poll_at(),
+                timeout_poll_at,
+                delayed_ack_poll_at,
+                late_poll_at,
+            ]
+            .iter()
                 .min()
                 .unwrap_or(&PollAt::Ingress)
         }

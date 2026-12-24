@@ -4,12 +4,15 @@ use super::*;
 
 const MSS: usize = 100;
 
-/// An established socket that has `len` octets to send, to a remote with a large window.
+/// An established socket that has `len` octets to send, to a remote with selective ACK and a large window.
 fn sending(len: usize) -> TestSocket {
     let mut s = socket_established_with_buffer_sizes(len, 64);
+    s.remote_has_sack = true;
     s.remote_mss = MSS;
     s.remote_win_len = 60_000;
     s.set_nagle_enabled(false);
+    // A round trip of 100 ms.
+    s.rtte.sample(100);
     s.send_slice(&vec![0; len]).unwrap();
     s
 }
@@ -42,6 +45,23 @@ fn sent_whole(s: &mut TestSocket, time: i64) -> Vec<usize> {
     sent(s, time).into_iter().map(whole).collect()
 }
 
+/// Has the remote tell that it has all segments before `next`, and those in `ranges`.
+fn ack(s: &mut TestSocket, time: i64, next: usize, ranges: &[(usize, usize)]) {
+    let seq = |segment: usize| LOCAL_SEQ + 1 + segment * MSS;
+    let mut sack_ranges = [None; 3];
+    for (range, (start, end)) in sack_ranges.iter_mut().zip(ranges) {
+        *range = Some((seq(*start).0 as u32, seq(*end).0 as u32));
+    }
+    let repr = TcpRepr {
+        seq_number: REMOTE_SEQ + 1,
+        ack_number: Some(seq(next)),
+        window_len: 60_000,
+        sack_ranges,
+        ..SEND_TEMPL
+    };
+    assert_eq!(send(s, Instant::from_millis(time), &repr), None);
+}
+
 /// Ten segments may go before the first ACK (RFC 6928).
 #[test]
 fn a_connection_begins_with_ten_segments() {
@@ -55,4 +75,156 @@ fn a_connection_begins_with_ten_segments() {
     s.set_congestion_control(CongestionControl::Cubic);
     s.congestion_controller.inner_mut().set_mss(MSS);
     assert_eq!(sent_whole(&mut s, 0), (0..10).collect::<Vec<_>>());
+}
+
+/// Only what the remote lacks is sent again, all of it within a round trip.
+#[test]
+fn all_that_is_missing_is_sent_again_at_once() {
+    let mut s = sending(20 * MSS);
+    s.set_congestion_control(CongestionControl::None);
+    assert_eq!(sent_whole(&mut s, 0), (0..20).collect::<Vec<_>>());
+
+    ack(&mut s, 100, 2, &[(3, 5)]);
+    assert_eq!(sent(&mut s, 100), [], "two segments after it: it may be late");
+    ack(&mut s, 100, 2, &[(9, 20), (6, 8), (3, 5)]);
+    assert_eq!(sent_whole(&mut s, 101), [2, 5, 8]);
+    ack(&mut s, 200, 5, &[(9, 20), (6, 8)]);
+    assert_eq!(sent(&mut s, 200), []);
+    ack(&mut s, 201, 20, &[]);
+    assert!(s.recovery.is_none());
+}
+
+/// A segment that is lost once more is sent a third time, without waiting for the timer.
+#[test]
+fn a_segment_lost_twice_is_sent_again() {
+    let mut s = sending(30 * MSS);
+    s.remote_win_len = 10 * MSS;
+    s.set_congestion_control(CongestionControl::None);
+    assert_eq!(sent_whole(&mut s, 0), (0..10).collect::<Vec<_>>());
+    ack(&mut s, 100, 0, &[(1, 10)]);
+    // With it goes as much as has arrived, not the whole window.
+    assert_eq!(sent_whole(&mut s, 100), [0, 10, 11, 12, 13, 14, 15, 16, 17, 18]);
+    ack(&mut s, 199, 0, &[(1, 12)]);
+    assert!(!sent_whole(&mut s, 199).contains(&0));
+    ack(&mut s, 200, 0, &[(1, 13)]);
+    assert_eq!(sent_whole(&mut s, 200)[0], 0);
+}
+
+/// After a timeout, what the remote has reported isn't sent again. It begins with one segment.
+#[test]
+fn a_timeout_spares_what_arrived() {
+    let mut s = sending(8 * MSS);
+    s.set_congestion_control(CongestionControl::Cubic);
+    s.congestion_controller.inner_mut().set_mss(MSS);
+    assert_eq!(sent_whole(&mut s, 0), (0..8).collect::<Vec<_>>());
+    ack(&mut s, 100, 0, &[(4, 6)]);
+    assert_eq!(sent(&mut s, 100), []);
+
+    assert_eq!(sent_whole(&mut s, 500), [0]);
+    ack(&mut s, 600, 1, &[(4, 6)]);
+    assert_eq!(sent_whole(&mut s, 600), [1, 2]);
+    ack(&mut s, 700, 3, &[(4, 6)]);
+    assert_eq!(sent_whole(&mut s, 700), [3, 6, 7]);
+    ack(&mut s, 800, 8, &[]);
+    assert!(s.tx_buffer.is_empty() && s.recovery.is_none());
+}
+
+/// A remote may drop what it had reported (RFC 2018). It gets that again then.
+#[test]
+fn what_the_remote_dropped_is_sent_again() {
+    let mut s = sending(8 * MSS);
+    s.set_congestion_control(CongestionControl::None);
+    assert_eq!(sent_whole(&mut s, 0), (0..8).collect::<Vec<_>>());
+    ack(&mut s, 100, 0, &[(2, 8)]);
+    assert_eq!(sent_whole(&mut s, 100), [0, 1]);
+    ack(&mut s, 200, 2, &[]);
+    assert_eq!(sent(&mut s, 200), []);
+    assert_eq!(sent_whole(&mut s, 2000), (2..8).collect::<Vec<_>>());
+}
+
+/// Once segments were only late, a missing one gets a quarter of a round trip before it's sent again. The congestion
+/// window is as if nothing had happened.
+#[test]
+fn late_segments_do_not_count_as_lost() {
+    let mut s = sending(40 * MSS);
+    s.set_congestion_control(CongestionControl::Cubic);
+    s.congestion_controller.inner_mut().set_mss(MSS);
+    let window = |s: &TestSocket| s.congestion_controller.inner().window();
+    assert_eq!(sent_whole(&mut s, 0), (0..10).collect::<Vec<_>>());
+
+    ack(&mut s, 100, 0, &[(1, 4)]);
+    assert_eq!(sent_whole(&mut s, 100)[0], 0);
+    assert!(window(&s) < 11 * MSS);
+    ack(&mut s, 103, 4, &[]);
+    assert!(window(&s) >= 13 * MSS, "{}", window(&s));
+    sent(&mut s, 103);
+
+    ack(&mut s, 110, 4, &[(5, 8)]);
+    assert!(!sent_whole(&mut s, 110).contains(&4));
+    ack(&mut s, 113, 8, &[]);
+    assert!(s.recovery.is_none() && s.late.is_none());
+    sent(&mut s, 113);
+
+    // But one that doesn't come is sent again, also if nothing else arrives.
+    ack(&mut s, 120, 8, &[(9, 12)]);
+    assert!(!sent_whole(&mut s, 120).contains(&8));
+    let Some((_, lost_at)) = s.late else {
+        panic!("it waits")
+    };
+    assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Time(lost_at));
+    assert!(lost_at <= Instant::from_millis(150));
+    assert_eq!(sent_whole(&mut s, lost_at.total_millis())[0], 8);
+}
+
+/// When the congestion window leaves room for part of a segment only, that waits.
+#[test]
+fn no_small_segments_within_a_larger_send() {
+    let mut s = sending(10 * MSS + 30);
+    s.remote_win_len = 5 * MSS + 50;
+    assert_eq!(sent_whole(&mut s, 0), [0, 1, 2, 3, 4]);
+    ack(&mut s, 100, 5, &[]);
+    assert_eq!(sent(&mut s, 100), [(5, 1.0), (6, 1.0), (7, 1.0), (8, 1.0), (9, 1.0), (10, 0.3)]);
+}
+
+/// An ACK tells of up to three ranges, beginning with the newest.
+#[test]
+fn acks_tell_of_several_ranges() {
+    let mut s = socket_established();
+    s.remote_has_sack = true;
+    let at = |offset: usize| REMOTE_SEQ + 1 + offset;
+    let mut ranges = [None; 3];
+    for offset in [10, 20, 30, 40] {
+        let reply = send(
+            &mut s,
+            Instant::ZERO,
+            &TcpRepr {
+                seq_number: at(offset),
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: b"12345",
+                ..SEND_TEMPL
+            },
+        );
+        ranges = reply.expect("a gap is ACKed at once").sack_ranges;
+    }
+    let range = |offset| Some((at(offset).0 as u32, at(offset + 5).0 as u32));
+    assert_eq!(ranges, [range(40), range(30), range(20)]);
+}
+
+/// What is left after an advance is counted from there, whether it ends in a hole, in data or after all of it.
+#[test]
+fn an_assembler_advances() {
+    for (size, left) in [
+        (0, &[(10, 20), (30, 35)][..]),
+        (4, &[(6, 16), (26, 31)]),
+        (13, &[(0, 7), (17, 22)]),
+        (20, &[(10, 15)]),
+        (32, &[(0, 3)]),
+        (50, &[]),
+    ] {
+        let mut assembler = Assembler::new();
+        assembler.add(10, 10).unwrap();
+        assembler.add(30, 5).unwrap();
+        assembler.advance(size);
+        assert_eq!(assembler.iter_data().collect::<Vec<_>>(), left, "{size}");
+    }
 }

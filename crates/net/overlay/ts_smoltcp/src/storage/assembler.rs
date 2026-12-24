@@ -313,6 +313,21 @@ impl Assembler {
         Ok(self.remove_front())
     }
 
+    /// Drop the first `size` octets, holes included.
+    pub fn advance(&mut self, mut size: usize) {
+        while self.front().has_data() {
+            let front = &mut self.contigs[0];
+            if size < front.total_size() {
+                let hole = size.min(front.hole_size);
+                front.hole_size -= hole;
+                front.data_size -= size - hole;
+                return;
+            }
+            size -= front.total_size();
+            self.remove_contig_at(0);
+        }
+    }
+
     /// Iterate over all of the contiguous data ranges.
     ///
     /// Returns `(offset, size)` tuples for each contiguous data range, where
@@ -324,7 +339,9 @@ impl Assembler {
     /// Would return the ranges: ``(0, 100), (300, 400)``
     pub fn iter_data(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         let mut offset = 0;
-        self.contigs.iter().filter_map(move |contig| {
+        // The unused ones are at the end. TCP does this for each packet, mostly with none in use.
+        let used = self.contigs.iter().take_while(|contig| contig.has_data());
+        used.filter_map(move |contig| {
             offset += contig.hole_size;
             let left = offset;
             offset += contig.data_size;
