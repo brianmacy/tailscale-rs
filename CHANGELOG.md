@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_packet`): with the new `std` feature, `PacketMut::for_tunnel` and `copy_for_tunnel` cut packets from
+  slabs that each thread keeps, and cost no allocation in steady state (`with_room` costs two). A cloned
+  `PacketMut` keeps its room in front and behind.
 - Changed (`ts_netstack_smoltcp`): the netstack's pipe carries `ts_packet::PacketMut` rather than `Bytes`. Packets
   that the netstack sends are written into slabs with room for WireGuard, and packets for it are passed in as they
   are (`WakingPipeSender::send_packet`, `send_packet_async`), so neither is copied or allocated on its way.

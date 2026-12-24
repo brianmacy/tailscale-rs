@@ -223,7 +223,7 @@ ts_control.workspace = true
 ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
 ts_keys.workspace = true
 ts_dataplane.workspace = true
-ts_packet.workspace = true
+ts_packet = { workspace = true, features = ["std"] }
 ts_transport.workspace = true
 
 axum = { version = "0.8", optional = true }

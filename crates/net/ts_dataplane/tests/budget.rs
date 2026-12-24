@@ -173,6 +173,21 @@ fn connected() -> (DataPlane, DataPlane, DynEndpoint) {
     (a, b, from_a)
 }
 
+/// `sealed` as UDP receive hands it on: side by side in a slab, each a slice of it.
+fn as_received(slabs: &mut Slabs, sealed: Vec<PacketMut>) -> Vec<PacketMut> {
+    let total = sealed.iter().map(|p| p.len()).sum();
+    let slab = slabs.room(total);
+    let mut at = 0;
+    for packet in &sealed {
+        slab[at..at + packet.len()].copy_from_slice(packet);
+        at += packet.len();
+    }
+    sealed
+        .iter()
+        .map(|packet| PacketMut::from(slab.split_to(packet.len())))
+        .collect()
+}
+
 /// Sends a batch of `n` from A to B, checks that it arrives whole and that no packet moved on the way, and
 /// says how many allocations each side made.
 fn through(a: &mut DataPlane, b: &mut DataPlane, from_a: &DynEndpoint, n: u16) -> (usize, usize) {
@@ -183,15 +198,18 @@ fn through(a: &mut DataPlane, b: &mut DataPlane, from_a: &DynEndpoint, n: u16) -
     let (sent, sending) = allocations(|| a.process_outbound(packets).to_peers);
     let sent: Vec<_> = sent.into_values().flatten().collect();
     assert_eq!(sent.len(), n as usize);
+    let mut received = Slabs::new(32 * 65535, 4);
     for (packet, at) in sent.iter().zip(&made) {
         assert_eq!(packet.as_ptr() as usize, at - 16, "moved on the way out");
     }
 
+    let sent = as_received(&mut received, sent);
+    let arrived: Vec<_> = sent.iter().map(|p| p.as_ptr() as usize).collect();
     let (received, receiving) = allocations(|| b.process_inbound(from_a, sent).to_local);
     let received: Vec<_> = received.into_values().flatten().collect();
     assert_eq!(received.len(), n as usize);
-    for (i, (packet, at)) in received.iter().zip(&made).enumerate() {
-        assert_eq!(packet.as_ptr() as usize, *at, "moved on the way in");
+    for (i, (packet, at)) in received.iter().zip(&arrived).enumerate() {
+        assert_eq!(packet.as_ptr() as usize, at + 16, "moved on the way in");
         assert_eq!(&packet[28..30], (i as u16).to_be_bytes());
     }
     (sending, receiving)

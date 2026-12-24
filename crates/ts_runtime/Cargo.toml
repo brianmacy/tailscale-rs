@@ -28,7 +28,7 @@ ts_kv_store_kameo.workspace = true
 ts_netcheck.workspace = true
 ts_netmon.workspace = true
 ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
-ts_packet.workspace = true
+ts_packet = { workspace = true, features = ["std"] }
 ts_packetfilter = { workspace = true, features = ["checking-filter"] }
 ts_packetfilter_state.workspace = true
 ts_portmapper.workspace = true

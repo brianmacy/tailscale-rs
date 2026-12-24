@@ -2,6 +2,8 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 use alloc::{borrow::ToOwned, string::String, vec::Vec};
 use core::{
@@ -183,7 +185,6 @@ pub const TAIL_ROOM: usize = 32;
 ///
 /// A packet may have room in front, in the same buffer, so that a header can be put in front of it without
 /// moving it: see [`PacketMut::with_room`]. What [`PacketMut::truncate_front`] takes off becomes room too.
-#[derive(Clone)]
 pub struct PacketMut {
     /// Room in front of the packet: the bytes just before `contents` in the same buffer, while they are
     /// contiguous. Never part of the packet until [`PacketMut::grow_front`] zeroes and takes them.
@@ -191,6 +192,21 @@ pub struct PacketMut {
     /// The backing buffer for this packet; effectively a pointer, length, and capacity of a
     /// contiguous slice of memory. Supports dynamic resizing/reallocation when necessary.
     contents: BytesMut,
+}
+
+impl Clone for PacketMut {
+    /// A copy with the same room in front and behind, cut as [`Self::for_tunnel`] cuts packets.
+    fn clone(&self) -> Self {
+        let mut packet = Self::cut(self.headroom(), self.contents.capacity());
+        packet.extend_from_slice(&self.contents);
+        packet
+    }
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    /// Where this thread cuts packets for the tunnel from: one for each thread, so that none waits for a lock.
+    static SLABS: core::cell::RefCell<Slabs> = core::cell::RefCell::new(Slabs::default());
 }
 
 impl PartialEq for PacketMut {
@@ -244,6 +260,9 @@ impl PacketMut {
     /// assert_eq!(unsafe { at.sub(4) }, pkt.as_ref().as_ptr());
     /// assert_eq!(pkt.headroom(), 12);
     /// ```
+    ///
+    /// It costs two allocations: the buffer, and its count of owners when it is split.
+    /// [`Self::for_tunnel`] costs none.
     pub fn with_room(head: usize, capacity: usize) -> Self {
         let mut buf = BytesMut::with_capacity(head + capacity);
         buf.resize(head, 0);
@@ -256,8 +275,24 @@ impl PacketMut {
 
     /// An empty packet for up to `len` bytes, with [`HEAD_ROOM`] in front and [`TAIL_ROOM`] behind, so that
     /// WireGuard seals it without moving or growing it.
+    ///
+    /// With the `std` feature, it is cut from slabs that this thread keeps ([`Slabs`]), and costs no
+    /// allocation once the packets cut before are gone; it shows nothing of what was there before.
     pub fn for_tunnel(len: usize) -> Self {
-        Self::with_room(HEAD_ROOM, len + TAIL_ROOM)
+        Self::cut(HEAD_ROOM, len + TAIL_ROOM)
+    }
+
+    /// An empty packet with room for `head` bytes in front and `capacity` bytes: from this thread's slabs
+    /// with `std`, otherwise from [`Self::with_room`].
+    fn cut(head: usize, capacity: usize) -> Self {
+        #[cfg(feature = "std")]
+        {
+            SLABS.with_borrow_mut(|slabs| slabs.packet(head, capacity))
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            Self::with_room(head, capacity)
+        }
     }
 
     /// A copy of `bytes`, in a packet made with [`Self::for_tunnel`]: for bytes that come from a buffer

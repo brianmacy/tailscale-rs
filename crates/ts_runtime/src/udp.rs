@@ -824,6 +824,42 @@ mod tests {
         }
     }
 
+    /// Without `recvmmsg`, each datagram is received by itself, into the slab at once, beside the one before,
+    /// at no allocation once the slab is there.
+    #[cfg(not(target_os = "linux"))]
+    #[tokio::test]
+    async fn each_datagram_is_received_into_the_slab() {
+        let localhost = IpAddr::from([127, 0, 0, 1]);
+        let receiver = bind(localhost, 0).unwrap();
+        let into = Batch::new(&receiver);
+        let mut slabs = into.buffer();
+        let packets: Vec<Vec<u8>> = (0..16u8).map(|i| vec![i; 1200]).collect();
+        let mut received = Vec::with_capacity(64);
+        let mut allocations = 0;
+        // The first round makes the slab.
+        for _ in 0..2 {
+            received.clear();
+            send_each(
+                &receiver,
+                &packets.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let before = crate::counting_alloc::allocations();
+            while received.len() < packets.len() {
+                into.try_recv(&receiver, &mut slabs, 32, &mut received)
+                    .unwrap();
+            }
+            allocations = crate::counting_alloc::allocations() - before;
+        }
+        assert_eq!(allocations, 0, "allocations to receive");
+        for (i, pair) in received.windows(2).enumerate() {
+            assert_eq!(pair[0].1.as_ref(), packets[i].as_slice());
+            assert_eq!(pair[1].1.as_ptr(), pair[0].1.as_ptr().wrapping_add(1200));
+        }
+        assert_eq!(slabs.made(), 1);
+    }
+
     /// Small datagrams that came alone are moved next to each other rather than each keeping 64 KiB, and
     /// those that come joined by GRO are not moved at all: each packet is where it was received, beside the
     /// one before. Receiving costs no allocation once a slab is there.

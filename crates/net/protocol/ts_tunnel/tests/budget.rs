@@ -111,8 +111,29 @@ fn batch(n: usize) -> Vec<PacketMut> {
         .collect()
 }
 
+/// `sealed` as UDP receive hands it on: side by side in a slab, each a slice of it.
+fn as_received(slabs: &mut ts_packet::Slabs, sealed: Vec<PacketMut>) -> Vec<PacketMut> {
+    let total = sealed.iter().map(|p| p.len()).sum();
+    let slab = slabs.room(total);
+    let mut at = 0;
+    for packet in &sealed {
+        slab[at..at + packet.len()].copy_from_slice(packet);
+        at += packet.len();
+    }
+    sealed
+        .iter()
+        .map(|packet| PacketMut::from(slab.split_to(packet.len())))
+        .collect()
+}
+
 /// Seals and opens a batch of `n` packets, checks that none moved, and says how many allocations each took.
-fn seal_and_open(a: &mut Endpoint, b: &mut Endpoint, n: usize) -> (usize, usize) {
+/// They are opened as UDP receive hands them on.
+fn seal_and_open(
+    a: &mut Endpoint,
+    b: &mut Endpoint,
+    slabs: &mut ts_packet::Slabs,
+    n: usize,
+) -> (usize, usize) {
     let packets = batch(n);
     let sent: Vec<_> = packets.iter().map(|p| p.as_ptr() as usize).collect();
     let now = Instant::now();
@@ -124,6 +145,7 @@ fn seal_and_open(a: &mut Endpoint, b: &mut Endpoint, n: usize) -> (usize, usize)
         assert_eq!(packet.as_ptr() as usize, at - 16, "moved to be sealed");
         assert_eq!(packet.len(), 16 + 1280 + 16);
     }
+    let sealed = as_received(slabs, sealed);
     let arrived: Vec<_> = sealed.iter().map(|p| p.as_ptr() as usize).collect();
 
     let (opened, opening) = allocations(|| b.recv(now, addr(1), sealed).to_local);
@@ -140,9 +162,10 @@ fn seal_and_open(a: &mut Endpoint, b: &mut Endpoint, n: usize) -> (usize, usize)
 #[test]
 fn a_batch_is_sealed_and_opened_in_place() {
     let (mut a, mut b) = connected();
+    let mut slabs = ts_packet::Slabs::new(32 * 65535, 4);
     let counts: Vec<_> = [16, 64, 250]
         .into_iter()
-        .map(|n| seal_and_open(&mut a, &mut b, n))
+        .map(|n| seal_and_open(&mut a, &mut b, &mut slabs, n))
         .collect();
     eprintln!("allocations (seal, open) for 16, 64 and 250 packets: {counts:?}");
     assert!(

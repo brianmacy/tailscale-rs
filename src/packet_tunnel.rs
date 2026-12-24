@@ -1,17 +1,10 @@
 //! Raw IP packets to and from the tailnet, for a TUN device or a platform's packet tunnel.
 
-use std::cell::RefCell;
-
 use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
-use ts_packet::{HEAD_ROOM, PacketMut, Slabs, TAIL_ROOM};
+use ts_packet::PacketMut;
 use ts_transport::OverlayTransportId;
 
 use crate::{Error, InternalErrorKind};
-
-thread_local! {
-    /// Where [`PacketSender::buffer`] cuts packets from: one for each thread, so that nobody waits for a lock.
-    static SLABS_HERE: RefCell<Slabs> = RefCell::new(Slabs::default());
-}
 
 /// Both directions of a packet tunnel; see [`Device::packet_tunnel`](crate::Device::packet_tunnel).
 pub struct PacketTunnel {
@@ -56,7 +49,7 @@ impl PacketSender {
     /// It is cut from a slab that this thread keeps, and costs no allocation once the packets cut before
     /// are gone. It shows nothing of what was in the slab before.
     pub fn buffer(&self, len: usize) -> PacketMut {
-        SLABS_HERE.with_borrow_mut(|slabs| slabs.packet(HEAD_ROOM, len + TAIL_ROOM))
+        PacketMut::for_tunnel(len)
     }
 
     /// Sends a batch of packets without copying them, and waits while the tailnet's side is full.
@@ -137,6 +130,7 @@ impl PacketReceiver {
 #[cfg(test)]
 mod tests {
     use ts_dataplane::queue;
+    use ts_packet::{HEAD_ROOM, TAIL_ROOM};
 
     use super::*;
 

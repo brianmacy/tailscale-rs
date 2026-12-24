@@ -19,5 +19,9 @@ yoke.workspace = true
 
 ts_util.workspace = true
 
+[features]
+# Packets for the tunnel are cut from slabs that each thread keeps, so that they cost no allocation.
+std = []
+
 [lints]
 workspace = true
