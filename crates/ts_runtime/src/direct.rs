@@ -46,6 +46,7 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, MissedTickBehavior},
 };
+use tokio_util::sync::CancellationToken;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
 use ts_dataplane::async_tokio::{FromUnderlay, ToUnderlay, Tx};
@@ -174,8 +175,8 @@ type Receiver = JoinHandle<()>;
 /// whenever it changes, so that they never wait for the actor.
 #[derive(Default)]
 struct Paths {
-    v4: Option<(Arc<UdpSocket>, Arc<udp::Batch>)>,
-    v6: Option<(Arc<UdpSocket>, Arc<udp::Batch>)>,
+    v4: Option<Path>,
+    v6: Option<Path>,
     /// Addresses with a socket of their own, or that need one: the actor sends to them.
     repaired: HashSet<SocketAddr>,
     /// Addresses from which the actor wants to hear: those that leave disco unanswered, or are on trial.
@@ -183,13 +184,23 @@ struct Paths {
 }
 
 impl Paths {
-    fn shared(&self, ipv4: bool) -> Option<&(Arc<UdpSocket>, Arc<udp::Batch>)> {
+    fn shared(&self, ipv4: bool) -> Option<&Path> {
         if ipv4 {
             self.v4.as_ref()
         } else {
             self.v6.as_ref()
         }
     }
+}
+
+/// A shared socket, as the tasks that send and receive have it.
+#[derive(Clone)]
+struct Path {
+    sock: Arc<UdpSocket>,
+    batch: Arc<udp::Batch>,
+    /// Cancelled when the actor replaces the socket: whoever sends from it then lets go of it at once, so that
+    /// its port is free for the new one.
+    replaced: CancellationToken,
 }
 
 type SharedPaths = Arc<std::sync::RwLock<Arc<Paths>>>;
@@ -212,6 +223,8 @@ struct Socket {
     sock: Arc<UdpSocket>,
     batch: Arc<udp::Batch>,
     receiver: Receiver,
+    /// Cancelled when it is replaced.
+    replaced: CancellationToken,
 }
 
 /// A socket with what it needs to receive several datagrams at once.
@@ -230,6 +243,7 @@ impl Socket {
             sock,
             batch,
             receiver,
+            replaced: CancellationToken::new(),
         })
     }
 
@@ -252,6 +266,7 @@ impl Socket {
             sock,
             batch,
             receiver,
+            replaced: CancellationToken::new(),
         })
     }
 
@@ -288,6 +303,8 @@ impl Socket {
         // The old one has to be closed first. In case that no new one can be had, there is one to keep.
         let spare = udp::bind(ip, 0)?;
         self.stop().await;
+        self.replaced.cancel();
+        self.replaced = CancellationToken::new();
         self.sock = Arc::new(spare);
 
         match Self::open(ip, &ports).await {
@@ -344,7 +361,11 @@ impl DirectActor {
     /// The same, but without the IPv4 or the IPv6 socket, which then nobody else has: closing it frees its
     /// port.
     fn publish_paths_without(&self, ipv4: Option<bool>) {
-        let shared = |socket: &Socket| (socket.sock.clone(), socket.batch.clone());
+        let shared = |socket: &Socket| Path {
+            sock: socket.sock.clone(),
+            batch: socket.batch.clone(),
+            replaced: socket.replaced.clone(),
+        };
         let paths = Paths {
             v4: (ipv4 != Some(true)).then(|| shared(&self.sock4)),
             v6: self
@@ -627,8 +648,12 @@ impl DirectActor {
         self.close_repairs(|addr, _| addr.is_ipv4() == ipv4).await;
         // The new one is blocked for nobody.
         self.silent.retain(|addr, _| addr.is_ipv4() != ipv4);
-        // Only this actor may have the old one, so that its port is free when it is closed.
+        // Only this actor may have the old one, so that its port is free when it is closed: a send from it that
+        // is under way stops.
         self.publish_paths_without(Some(ipv4));
+        if let Some(socket) = self.socket(ipv4) {
+            socket.replaced.cancel();
+        }
         let ip: IpAddr = if ipv4 {
             Ipv4Addr::UNSPECIFIED.into()
         } else {
@@ -758,7 +783,13 @@ impl kameo::Actor for DirectActor {
         _: WeakActorRef<Self>,
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
+        // It has the sockets until it is gone, and the next actor needs their ports.
         self.sender.abort();
+        if let Err(error) = (&mut self.sender).await
+            && !error.is_cancelled()
+        {
+            tracing::error!(%error, "sending on the udp sockets");
+        }
         self.close_repairs(|_, _| true).await;
         self.sock4.stop().await;
         if let Some(sock6) = &mut self.sock6 {
@@ -920,8 +951,18 @@ async fn send(
             tracing::warn!(?ep, "invalid endpoint info for udp direct");
             continue;
         };
-        let paths = current(&shared);
-        let Some((sock, _batch)) = paths.shared(addr.is_ipv4()) else {
+        // Only the socket that it sends from, and only until it is replaced.
+        let (path, repaired) = {
+            let paths = current(&shared);
+            let repaired = paths.repaired.contains(&addr);
+            (paths.shared(addr.is_ipv4()).cloned(), repaired)
+        };
+        let Some(Path {
+            sock,
+            batch: _batch,
+            replaced,
+        }) = path
+        else {
             tracing::debug!("trying to send ipv6 traffic without ipv6 connectivity");
             continue;
         };
@@ -930,14 +971,19 @@ async fn send(
         // A socket that the system never lets us write to again, as on an interface that is gone, mustn't
         // hold up sending: the dataplane already passes it over after a moment.
         let deadline = tokio::time::Instant::now() + SEND_TIMEOUT;
-        let mut by_actor = paths.repaired.contains(&addr).then_some(0);
-        if by_actor.is_none() {
+        let mut by_actor = repaired.then_some(0);
+        // How many went, or were given up on.
+        let mut done = 0;
+        let sending = async {
+            if by_actor.is_some() {
+                return;
+            }
             let rest = &pkts[..];
             #[cfg(any(
                 target_os = "linux",
                 all(target_os = "macos", feature = "apple-private-batching")
             ))]
-            let rest = match tokio::time::timeout_at(deadline, _batch.send(sock, rest, addr)).await
+            let rest = match tokio::time::timeout_at(deadline, _batch.send(&sock, rest, addr)).await
             {
                 Ok(Ok(())) => &[],
                 Ok(Err((sent, error))) => {
@@ -947,11 +993,12 @@ async fn send(
                 Err(_) => {
                     tracing::warn!(%addr, packets = rest.len(), "udp socket takes nothing, dropping packets");
                     unsent.add(rest.len());
-                    continue;
+                    done = pkts.len();
+                    return;
                 }
             };
-            let first = pkts.len() - rest.len();
-            for (i, pkt) in rest.iter().enumerate() {
+            done = pkts.len() - rest.len();
+            for pkt in rest {
                 match tokio::time::timeout_at(deadline, sock.send_to(pkt, addr)).await {
                     Ok(Ok(_)) => {}
                     Ok(Err(error))
@@ -960,21 +1007,32 @@ async fn send(
                             ErrorKind::BrokenPipe | ErrorKind::NotConnected
                         ) =>
                     {
-                        by_actor = Some(first + i);
-                        break;
+                        by_actor = Some(done);
+                        return;
                     }
                     Ok(Err(error)) => tracing::error!(%error, "sending packet"),
                     Err(_) => {
-                        tracing::warn!(%addr, packets = rest.len() - i, "udp socket takes nothing, dropping packets");
-                        unsent.add(rest.len() - i);
-                        break;
+                        tracing::warn!(%addr, packets = pkts.len() - done, "udp socket takes nothing, dropping packets");
+                        unsent.add(pkts.len() - done);
+                        done = pkts.len();
+                        return;
                     }
                 }
+                done += 1;
             }
+        };
+        tokio::select! {
+            biased;
+            () = replaced.cancelled() => {
+                // The actor opens it again on the same port, which this mustn't keep.
+                tracing::debug!(%addr, packets = pkts.len() - done, "udp socket replaced, dropping packets");
+                unsent.add(pkts.len() - done);
+            }
+            () = sending => {}
         }
-
         // The actor may replace the socket, which it can't free while this has it.
-        drop(paths);
+        drop((sock, _batch));
+
         if let Some(from) = by_actor {
             let pkts = pkts.split_off(from);
             let Some(actor) = actor.upgrade() else {
@@ -1651,6 +1709,52 @@ mod tests {
 
         setup.direct.ask(Break { defunct: true }).await.unwrap();
         assert_eq!(setup.send().await, Some(port));
+    }
+
+    /// The IPv4 socket as the tasks that send have it.
+    struct SharedV4;
+
+    impl Message<SharedV4> for DirectActor {
+        type Reply = Option<Path>;
+
+        async fn handle(&mut self, _: SharedV4, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+            current(&self.receiving.paths).v4.clone()
+        }
+    }
+
+    /// A send that is under way when its socket is replaced lets go of it, as the sending task does, so the new
+    /// socket gets the port. A send to a peer on this machine can't be made to block, so this holds the socket
+    /// as one that blocks would.
+    #[tokio::test]
+    async fn a_send_under_way_lets_go_of_a_replaced_socket() {
+        let setup = Setup::new().await;
+        let port = setup.send().await.unwrap();
+        let stuck = setup.direct.ask(SharedV4).await.unwrap().unwrap();
+        let replaced = stuck.replaced.clone();
+        let sending = tokio::spawn(async move {
+            stuck.replaced.cancelled().await;
+            drop(stuck);
+        });
+
+        setup.direct.ask(Break { defunct: true }).await.unwrap();
+        assert_eq!(setup.send().await, Some(port));
+        assert!(replaced.is_cancelled());
+        sending.await.unwrap();
+        let now = setup.direct.ask(SharedV4).await.unwrap().unwrap();
+        assert!(
+            !now.replaced.is_cancelled(),
+            "the new socket's is cancelled"
+        );
+    }
+
+    /// The tasks that send and receive are gone when the actor is, and the port is free at once.
+    #[tokio::test]
+    async fn a_stopped_actor_leaves_its_port_free() {
+        let setup = Setup::new().await;
+        let port = setup.send().await.unwrap();
+        setup.direct.stop_gracefully().await.unwrap();
+        setup.direct.wait_for_shutdown().await;
+        std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
     }
 
     /// A socket on a port that no other test gets by chance, because systems choose higher ones.
