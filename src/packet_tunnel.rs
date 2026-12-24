@@ -1,10 +1,23 @@
 //! Raw IP packets to and from the tailnet, for a TUN device or a platform's packet tunnel.
 
+use std::cell::RefCell;
+
 use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
-use ts_packet::PacketMut;
+use ts_packet::{HEAD_ROOM, PacketMut, Slabs, TAIL_ROOM};
 use ts_transport::OverlayTransportId;
 
 use crate::{Error, InternalErrorKind};
+
+/// How large the slabs are that [`PacketSender::buffer`] cuts packets from: about 200 of 1280 bytes.
+const SLAB: usize = 256 << 10;
+
+/// How many slabs each thread keeps for when their packets are gone.
+const SLABS: usize = 4;
+
+thread_local! {
+    /// Where [`PacketSender::buffer`] cuts packets from: one for each thread, so that nobody waits for a lock.
+    static SLABS_HERE: RefCell<Slabs> = RefCell::new(Slabs::new(SLAB, SLABS));
+}
 
 /// Both directions of a packet tunnel; see [`Device::packet_tunnel`](crate::Device::packet_tunnel).
 pub struct PacketTunnel {
@@ -45,8 +58,11 @@ impl PacketSender {
     /// [`PacketMut::extend_from_slice`], or read into it as a [`bytes::BufMut`]. Bytes taken off its
     /// front with [`PacketMut::truncate_front`], such as a TUN device's virtio header, become room
     /// too.
+    ///
+    /// It is cut from a slab that this thread keeps, and costs no allocation once the packets cut before
+    /// are gone. It shows nothing of what was in the slab before.
     pub fn buffer(&self, len: usize) -> PacketMut {
-        PacketMut::for_tunnel(len)
+        SLABS_HERE.with_borrow_mut(|slabs| slabs.packet(HEAD_ROOM, len + TAIL_ROOM))
     }
 
     /// Sends a batch of packets without copying them, and waits while the tailnet's side is full.
@@ -90,7 +106,12 @@ impl PacketSender {
     ) -> (OverlayTransportId, Vec<PacketMut>) {
         let packets = packets
             .into_iter()
-            .map(|packet| PacketMut::copy_for_tunnel(packet.as_ref()))
+            .map(|packet| {
+                let packet = packet.as_ref();
+                let mut buf = self.buffer(packet.len());
+                buf.extend_from_slice(packet);
+                buf
+            })
             .collect();
         (self.id, packets)
     }
@@ -148,6 +169,20 @@ mod tests {
         assert_eq!(packet.as_ptr(), at);
         assert!(packet.headroom() >= 16);
         assert!(packet.capacity() >= packet.len() + 32);
+    }
+
+    /// Buffers are cut one after another from one slab, and the slab is used again once they are gone.
+    #[test]
+    fn buffers_come_from_a_slab_that_is_used_again() {
+        let (tunnel, _from_tunnel, _to_tunnel) = tunnel();
+        // Starts a slab of its own, on this test's thread.
+        let first = tunnel.sender.buffer(SLAB - HEAD_ROOM - TAIL_ROOM);
+        let at = first.as_ptr();
+        drop(first);
+
+        let (a, b) = (tunnel.sender.buffer(1280), tunnel.sender.buffer(1280));
+        assert_eq!(a.as_ptr(), at, "the same slab, used again");
+        assert_eq!(b.as_ptr(), at.wrapping_add(1280 + TAIL_ROOM + HEAD_ROOM));
     }
 
     /// The bytes of a packet sent the old way are copied once, into a packet with the same room.

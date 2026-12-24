@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`tailscale`, `ts_runtime`): `PacketSender::buffer` and the netstack cut packets from 256 KiB slabs that are
+  used again once their packets are sent, instead of allocating each (`ts_packet::Slabs`, which the direct UDP path's
+  receive slabs now use too). A packet cut where another was shows none of its bytes.
 - Changed (`ts_runtime`): the direct UDP path receives into 2 MiB slabs that its packets are slices of, instead of
   copying each datagram out of one buffer into a new one; a slab is used again once its packets are gone, and each
   socket keeps 4. A datagram that came alone in little of its 64 KiB is moved next to the one before, so that a few

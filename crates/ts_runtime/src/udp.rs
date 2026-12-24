@@ -10,7 +10,6 @@ use std::{
     time::Duration,
 };
 
-use bytes::BytesMut;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
     net::UdpSocket,
@@ -252,7 +251,7 @@ impl Batch {
 
     /// Buffers for [`Self::try_recv`], for one socket.
     pub fn buffer(&self) -> Slabs {
-        Slabs::default()
+        Slabs::new(SLAB, SLABS)
     }
 
     /// Takes what has arrived, as much as one system call gets, but no more than `most` datagrams (at least
@@ -270,7 +269,7 @@ impl Batch {
             return linux::try_recv(state, sock, slabs, most, into);
         }
         let _ = most;
-        let slab = slabs.room(1);
+        let slab = room(slabs, DATAGRAM);
         let (n, from) = sock.try_recv_from(&mut slab[..DATAGRAM])?;
         into.push((from, slab.split_to(n).into()));
         Ok(n)
@@ -362,66 +361,18 @@ const SPARSE: usize = DATAGRAM / 4;
 /// Slabs made because none was free, in all sockets. Not reset.
 pub static SLABS_MADE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Where one socket receives: slabs that received packets are slices of, so that none is copied. A slab is used
-/// again once none of its packets is left; what a packet does not hold is never part of it, so a packet shows
-/// nothing that another peer sent before.
-pub struct Slabs {
-    /// What is left of the slab being filled: initialized, and as long as its capacity.
-    current: Option<BytesMut>,
-    /// Slabs whose packets may still be about, oldest first, each an empty piece of its slab.
-    spent: Vec<BytesMut>,
-    /// How many slabs it made.
-    made: usize,
-}
+/// Where one socket receives: slabs that received packets are slices of, so that none is copied.
+pub type Slabs = ts_packet::Slabs;
 
-impl Default for Slabs {
-    fn default() -> Self {
-        Self {
-            current: None,
-            // It never holds more, so it never grows.
-            spent: Vec::with_capacity(SLABS + 1),
-            made: 0,
-        }
-    }
-}
-
-impl Slabs {
-    /// Room for `n` datagrams of [`DATAGRAM`] bytes at the start of the current slab, or of another one.
-    fn room(&mut self, n: usize) -> &mut BytesMut {
-        if self
-            .current
-            .as_ref()
-            .is_none_or(|slab| slab.len() < n * DATAGRAM)
-        {
-            // It may be free already, if its packets were quick.
-            self.spent.extend(self.current.take());
-            self.current = Some(self.reclaim());
-        }
-        self.current.as_mut().expect("just made")
-    }
-
-    /// A slab that no packet uses any more, or a new one.
-    fn reclaim(&mut self) -> BytesMut {
-        for i in 0..self.spent.len() {
-            let mut slab = core::mem::take(&mut self.spent[i]);
-            slab.clear();
-            if slab.try_reclaim(SLAB) {
-                self.spent.swap_remove(i);
-                // SAFETY: the whole buffer was initialized when it was made, and nothing since has made any of
-                // it uninitialized, so its first `SLAB` bytes are initialized.
-                unsafe { slab.set_len(SLAB) };
-                return slab;
-            }
-            self.spent[i] = slab;
-        }
-        if self.spent.len() >= SLABS {
-            // Its packets keep it until they are gone.
-            self.spent.remove(0);
-        }
-        SLABS_MADE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        self.made += 1;
-        BytesMut::zeroed(SLAB)
-    }
+/// `n` bytes of room in `slabs`, counting in [`SLABS_MADE`] a slab that it makes for them.
+fn room(slabs: &mut Slabs, n: usize) -> &mut bytes::BytesMut {
+    let before = slabs.made();
+    slabs.room(n);
+    SLABS_MADE.fetch_add(
+        (slabs.made() - before) as u64,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    slabs.room(n)
 }
 
 /// How many times a network card refused datagrams joined for it to split (GSO), after which each socket sends
@@ -716,7 +667,7 @@ mod linux {
         into: &mut Vec<(SocketAddr, PacketMut)>,
     ) -> io::Result<usize> {
         let most = most.clamp(1, BATCH_SIZE);
-        let slab = slabs.room(most);
+        let slab = super::room(slabs, most * DATAGRAM);
         let mut meta = [RecvMeta::default(); BATCH_SIZE];
         let n = {
             let mut chunks = slab[..most * DATAGRAM].chunks_mut(DATAGRAM);
@@ -858,14 +809,14 @@ mod tests {
             assert_eq!(first[0].1.as_ref(), &secret);
             let at = first[0].1.as_ptr();
             drop(first);
-            // Fills the rest of the slab, so that the next datagram needs another.
-            slabs.current.as_mut().unwrap().clear();
+            // More than is left of the slab: the next datagram goes into one that is free again.
+            slabs.room(SLAB);
 
             send_each(&sock, &[b"short"]).await;
             let mut second = receive(&batch, &sock, &mut slabs, 1).await;
             let (_, packet) = &mut second[0];
             assert_eq!(packet.as_ptr(), at, "the same slab, used again");
-            assert_eq!(slabs.made, 1);
+            assert_eq!(slabs.made(), 1);
             assert_eq!(packet.as_ref(), b"short");
             assert_eq!(packet.capacity(), 5, "nothing more of the slab is in it");
             packet.resize(1200);
@@ -913,7 +864,7 @@ mod tests {
                     i + 1
                 );
             }
-            assert_eq!(slabs.made, 1);
+            assert_eq!(slabs.made(), 1);
         }
     }
 

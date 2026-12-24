@@ -10,7 +10,7 @@ use netstack::{
 };
 use tokio::sync::Mutex;
 use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
-use ts_packet::PacketMut;
+use ts_packet::{HEAD_ROOM, PacketMut, Slabs, TAIL_ROOM};
 use ts_transport::OverlayTransportId;
 
 use crate::{Error, env::Env, task::Task};
@@ -56,8 +56,10 @@ impl kameo::Actor for NetstackActor {
         .await;
 
         Task::spawn_link(&slf, async move {
+            // Its packets are cut from these, and are gone once sent.
+            let mut slabs = Slabs::new(SLAB, SLABS);
             while let Some(buf) = netstack_down_rx.recv_async().await {
-                let batch = take_batch(&buf, &mut netstack_down_rx);
+                let batch = take_batch(&buf, &mut netstack_down_rx, &mut slabs);
                 // The netstack waits for the dataplane rather than have its packets dropped, which TCP
                 // takes for congestion. Not for long, though: the netstack has other work.
                 if netstack_up
@@ -98,15 +100,33 @@ impl kameo::Actor for NetstackActor {
 
 /// `first`, and whatever else the netstack has ready, up to [`MAX_BATCH`] in all: the dataplane and the
 /// sockets handle the packets of a batch together.
-fn take_batch(first: &[u8], rx: &mut netstack::WakingPipeReceiver) -> Vec<PacketMut> {
-    let mut batch = vec![PacketMut::copy_for_tunnel(first)];
+///
+/// Each is copied out of the netstack's buffer, once, into a packet cut from `slabs` with room for WireGuard.
+fn take_batch(
+    first: &[u8],
+    rx: &mut netstack::WakingPipeReceiver,
+    slabs: &mut Slabs,
+) -> Vec<PacketMut> {
+    let mut copy = |bytes: &[u8]| {
+        let mut packet = slabs.packet(HEAD_ROOM, bytes.len() + TAIL_ROOM);
+        packet.extend_from_slice(bytes);
+        packet
+    };
+    let mut batch = Vec::with_capacity(MAX_BATCH);
+    batch.push(copy(first));
     while batch.len() < MAX_BATCH
         && let Some(buf) = rx.recv_ready()
     {
-        batch.push(PacketMut::copy_for_tunnel(&buf[..]));
+        batch.push(copy(&buf[..]));
     }
     batch
 }
+
+/// How large the slabs are that the netstack's packets are cut from: about 200 of 1280 bytes.
+const SLAB: usize = 256 << 10;
+
+/// How many of them are kept for when their packets are gone.
+const SLABS: usize = 4;
 
 /// Get a netstack command channel.
 #[derive(Debug, Copy, Clone)]
@@ -165,12 +185,20 @@ mod tests {
         let theirs = &mut theirs.rx;
         let mut sizes = vec![];
         let mut order = vec![];
+        let mut slabs = Slabs::new(SLAB, SLABS);
         while let Some(first) = theirs.recv_ready() {
-            let batch = take_batch(&first, theirs);
+            let batch = take_batch(&first, theirs, &mut slabs);
             sizes.push(batch.len());
             order.extend(batch.iter().map(|p| p.as_ref()[0]));
+            // Each with room for WireGuard, in one slab.
+            assert!(
+                batch
+                    .iter()
+                    .all(|p| p.headroom() >= 16 && p.capacity() >= 40 + 32)
+            );
         }
         assert_eq!(sizes, [64, 36]);
         assert_eq!(order, (0..100).collect::<Vec<_>>());
+        assert_eq!(slabs.made(), 1);
     }
 }

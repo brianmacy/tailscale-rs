@@ -12,6 +12,10 @@ use core::{
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut, buf::UninitSlice};
+
+mod slabs;
+
+pub use slabs::Slabs;
 use ts_util::fmt::{AsHexExt, HexCase, hex_fmt};
 
 /// An immutable, contiguous sequence of bytes, specialized for networking applications.
