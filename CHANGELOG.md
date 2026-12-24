@@ -75,6 +75,11 @@ Put changes for the upcoming release here!
   for it is counted there too. Handshakes, disco and STUN go on meanwhile, and so does sending. A packet tunnel's
   queue holds 1 MiB rather than 4 MiB, and a peer's lane 512 KiB for the direct path rather than 4 MiB, as what
   waits there is ping. The netstack and DERP drop as before. See ADR 0005.
+- Changed (`tailscale`, `ts_netstack_smoltcp`): TCP connections of the netstack slow down when packets are lost (CUBIC,
+  RFC 9438), as those of Go's netstack do. Before, a sender kept a full window under way whatever got lost: over a
+  link of 10 Mbit/s with a queue of one round trip, 27 to 56 % of its packets were dropped and at most 0.02 Mbit/s
+  arrived. Now under 1 % are dropped, and 4 to 8 Mbit/s arrive. A connection starts more slowly, and one that loses packets
+  at random, not because a queue is full, can be half as fast as before.
 - Changed (`ts_packet`, `ts_runtime`): `Slabs` has at most as many slabs as it keeps, and gives a packet a buffer of
   its own while every slab is in use (`Slabs::missed`). The direct UDP path then copies each datagram it receives
   (`udp::RECEIVED_COPIED`), so packets that a slow reader holds keep at most 8 MiB of slabs per socket, and a receive
