@@ -1,8 +1,7 @@
 //! Outbound overlay routing, for originating from the local device.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
-use itertools::Itertools;
 use ts_bart::{RoutingTable, Table};
 use ts_packet::PacketMut;
 use ts_transport::{OverlayTransportId, PeerId};
@@ -46,10 +45,7 @@ impl Router {
     /// Packets that don't match any routes are dropped.
     pub fn route(&self, packets: impl IntoIterator<Item = PacketMut>) -> Result {
         let mut ret = Result::default();
-        let by_dest = packets
-            .into_iter()
-            .filter_map(|packet| Some((packet.get_dst_addr()?, packet)))
-            .into_group_map();
+        let by_dest = crate::group::group_by(packets, PacketMut::get_dst_addr);
 
         for (addr, packets) in by_dest {
             let _span =
@@ -58,7 +54,13 @@ impl Router {
             match self.table.lookup(addr) {
                 Some(RouteAction::Wireguard(peer)) => {
                     tracing::trace!(%peer, "wireguard");
-                    ret.to_wireguard.entry(*peer).or_default().extend(packets);
+                    // Moved whole when it is the peer's first: no copy of the vector.
+                    match ret.to_wireguard.entry(*peer) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(packets);
+                        }
+                        Entry::Occupied(mut entry) => entry.get_mut().extend(packets),
+                    }
                 }
                 Some(RouteAction::Loopback(id)) => {
                     tracing::trace!(overlay_id = ?id, "loopback");

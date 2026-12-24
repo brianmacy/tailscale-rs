@@ -18,6 +18,7 @@ use ts_tunnel::{Endpoint, NodeKeyPair, Source};
 
 pub mod async_tokio;
 mod flows;
+mod group;
 mod header;
 pub mod overlay_router;
 mod packet_ident;
@@ -232,24 +233,21 @@ impl DataPlane {
         from: &DynEndpoint,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> InboundLater {
-        let (wireguard, disco, stun) = packets.into_iter().fold(
-            (vec![], vec![], vec![]),
-            |(mut wg, mut disco, mut stun), pkt| {
-                let ident = PacketIdent::identify(pkt.as_ref());
-
-                match ident.ty {
-                    PacketType::Disco => {
-                        disco.push(pkt);
-                    }
-                    PacketType::StunBinding => {
-                        stun.push(pkt);
-                    }
-                    PacketType::Wireguard | PacketType::Unknown => wg.push(pkt),
-                }
-
-                (wg, disco, stun)
-            },
-        );
+        // Nearly all are WireGuard's: they stay where they are, in the vector they came in, and only the
+        // others are taken out.
+        let mut wireguard: Vec<PacketMut> = packets.into_iter().collect();
+        let (mut disco, mut stun) = (vec![], vec![]);
+        for pkt in wireguard.extract_if(.., |pkt| {
+            !matches!(
+                PacketIdent::identify(pkt.as_ref()).ty,
+                PacketType::Wireguard | PacketType::Unknown
+            )
+        }) {
+            match PacketIdent::identify(pkt.as_ref()).ty {
+                PacketType::Disco => disco.push(pkt),
+                _ => stun.push(pkt),
+            }
+        }
 
         let from = from
             .as_udp()
@@ -398,7 +396,16 @@ impl DataPlane {
                 self.active_peers.insert(*id, now);
             });
 
-        let to_local = self.or_in.route(to_local.flatten());
+        // Usually one peer's: its vector is routed as it is, rather than a new one grown from it.
+        let mut to_local: Vec<Vec<PacketMut>> = to_local.collect();
+        let to_local = if to_local.len() == 1 {
+            to_local.pop().unwrap_or_default()
+        } else {
+            let mut all = Vec::with_capacity(to_local.iter().map(Vec::len).sum());
+            all.extend(to_local.into_iter().flatten());
+            all
+        };
+        let to_local = self.or_in.route(to_local);
         let to_peers = self.ur_out.route(to_peers);
 
         self.ensure_events(now);

@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 
-use itertools::Itertools;
 use ts_bart::{RoutingTable, Table};
 use ts_packet::PacketMut;
 use ts_transport::OverlayTransportId;
@@ -31,27 +30,22 @@ impl Router {
     ///
     /// Packets that don't match any routes are dropped.
     pub fn route(&self, packets: impl IntoIterator<Item = PacketMut>) -> Result {
-        packets
-            .into_iter()
-            .filter_map(|packet| {
-                let addr = packet.get_dst_addr()?;
-                let _span =
-                    tracing::trace_span!("route_inbound", len = packet.len(), %addr).entered();
+        crate::group::group_by(packets, |packet| {
+            let addr = packet.get_dst_addr()?;
+            let _span = tracing::trace_span!("route_inbound", len = packet.len(), %addr).entered();
 
-                match self.table.lookup(addr) {
-                    Some(&RouteAction::ToOverlay(key)) => Some((key, packet)),
-                    Some(RouteAction::Drop) => {
-                        tracing::trace!("explicit drop");
-                        None
-                    }
-                    None => {
-                        tracing::trace!("no route");
-
-                        None
-                    }
+            match self.table.lookup(addr) {
+                Some(&RouteAction::ToOverlay(key)) => Some(key),
+                Some(RouteAction::Drop) => {
+                    tracing::trace!("explicit drop");
+                    None
                 }
-            })
-            .into_group_map()
+                None => {
+                    tracing::trace!("no route");
+                    None
+                }
+            }
+        })
     }
 
     /// Replaces the router's current routes with the provided ones.
