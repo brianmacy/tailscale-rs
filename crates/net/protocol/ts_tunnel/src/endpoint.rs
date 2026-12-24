@@ -917,14 +917,22 @@ impl Endpoint {
     ) -> RecvResult {
         let mut ret = RecvResult::default();
 
-        let mut packets = packets.into_iter().into_group_map_by(|packet| {
+        let session_of = |packet: &PacketMut| {
             u32::from(
                 Message::try_from(packet.as_ref())
                     .ok()
                     .and_then(|message| message.receiver_id())
                     .unwrap_or_default(),
             )
-        });
+        };
+        // A batch is usually all for one session: then it stays as it is, without a vector per session.
+        let packets: Vec<PacketMut> = packets.into_iter().collect();
+        let mut packets = match packets.first().map(session_of) {
+            Some(id) if packets.iter().all(|packet| session_of(packet) == id) => {
+                HashMap::from([(id, packets)])
+            }
+            _ => packets.into_iter().into_group_map_by(session_of),
+        };
 
         let handshakes = packets.remove(&0).unwrap_or_default();
         if !handshakes.is_empty() {
@@ -1120,10 +1128,11 @@ pub struct RecvResult {
 
 impl RecvResult {
     fn queue_to_local(&mut self, peer: PeerId, packets: impl IntoIterator<Item = PacketMut>) {
-        self.to_local
-            .entry(peer)
-            .or_default()
-            .extend(packets.into_iter().filter(|p| !p.is_empty()));
+        let packets = packets.into_iter();
+        let queued = self.to_local.entry(peer).or_default();
+        // Room for all, as a filter's lower bound of none would grow it a packet at a time.
+        queued.reserve(packets.size_hint().0);
+        queued.extend(packets.filter(|p| !p.is_empty()));
     }
 }
 

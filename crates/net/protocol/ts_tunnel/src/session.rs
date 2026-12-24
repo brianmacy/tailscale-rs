@@ -130,30 +130,29 @@ impl OpenJob {
             session,
             packets,
         } = self;
-        let packets = packets
-            .into_iter()
-            .filter_map(|mut pkt| {
-                let (header, _) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()).ok()?;
-                let counter = header.nonce.into();
-                let nonce = Nonce::from(header.nonce);
-                pkt.truncate_front(size_of::<TransportDataHeader>());
-                match cipher.open_in_place(nonce.into(), Aad::empty(), pkt.as_mut()) {
-                    Ok(plaintext) => {
-                        let len = plaintext.len();
-                        pkt.truncate(len);
-                        Some((counter, pkt))
-                    }
-                    Err(e) => {
-                        tracing::debug!(err = %e, "decryption failed");
-                        None
-                    }
+        // Sized for all of them, as a filter's lower bound of none would grow it a packet at a time.
+        let mut opened = Vec::with_capacity(packets.len());
+        opened.extend(packets.into_iter().filter_map(|mut pkt| {
+            let (header, _) = TransportDataHeader::try_ref_from_prefix(pkt.as_ref()).ok()?;
+            let counter = header.nonce.into();
+            let nonce = Nonce::from(header.nonce);
+            pkt.truncate_front(size_of::<TransportDataHeader>());
+            match cipher.open_in_place(nonce.into(), Aad::empty(), pkt.as_mut()) {
+                Ok(plaintext) => {
+                    let len = plaintext.len();
+                    pkt.truncate(len);
+                    Some((counter, pkt))
                 }
-            })
-            .collect();
+                Err(e) => {
+                    tracing::debug!(err = %e, "decryption failed");
+                    None
+                }
+            }
+        }));
         Opened {
             cipher,
             session,
-            packets,
+            packets: opened,
         }
     }
 
@@ -412,18 +411,16 @@ impl ReceiveSession {
             );
             return vec![];
         }
-        opened
-            .packets
-            .into_iter()
-            .filter_map(|(counter, pkt)| {
-                if !self.window.check(counter) {
-                    tracing::trace!("reject replayed packet");
-                    return None;
-                }
-                self.window.set(counter);
-                Some(pkt)
-            })
-            .collect()
+        let mut fresh = Vec::with_capacity(opened.packets.len());
+        fresh.extend(opened.packets.into_iter().filter_map(|(counter, pkt)| {
+            if !self.window.check(counter) {
+                tracing::trace!("reject replayed packet");
+                return None;
+            }
+            self.window.set(counter);
+            Some(pkt)
+        }));
+        fresh
     }
 
     /// Decrypt a wireguard transport data message in place.
