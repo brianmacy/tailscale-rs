@@ -4,7 +4,7 @@
 //! is cheap: it looks up each batch's session in a table that the dataplane publishes when sessions begin,
 //! puts its data in that peer's lane, in order, and gives it to the crypto workers. It waits for nobody: not
 //! for the dataplane's lock, the other direction, or another peer. A lane takes up to [`LANE_LIMIT`], and all
-//! lanes together up to [`LANES_LIMIT`]; of a batch, what fits goes in, and the rest of it is dropped and
+//! lanes together up to [`LANES_LIMIT`], beyond the [`LANE_BASE`] that each lane always has; of a batch, what fits goes in, and the rest of it is dropped and
 //! counted. The other peers' packets go on. Disco and STUN go to their own
 //! queues. The rest, such as handshakes and data for sessions that the table doesn't have yet, goes to the
 //! dataplane's queue. Each queue drops what doesn't fit, so a flood of one kind crowds out none of the others.
@@ -41,8 +41,13 @@ use crate::{
 /// fast as the cores open it.
 pub(crate) const LANE_LIMIT: usize = 4 << 20;
 
-/// The most bytes that may wait in all lanes together, so that many peers can't take all memory.
+/// The most bytes that may wait in all lanes together, so that many peers can't take all memory. Each lane
+/// may always have [`LANE_BASE`], whatever the others have: a few peers that are slow, or that send too
+/// much on purpose, fill what the lanes share, but don't take all the room of the others.
 pub(crate) const LANES_LIMIT: usize = 16 << 20;
+
+/// What a lane may always have, see [`LANES_LIMIT`].
+pub(crate) const LANE_BASE: usize = 128 << 10;
 
 /// Where a batch came from.
 pub(crate) type Origin = (UnderlayTransportId, DynEndpoint);
@@ -201,6 +206,11 @@ impl Shared {
         self.bytes.fetch_sub(bytes, Ordering::Relaxed);
     }
 
+    /// The bytes in all lanes, those taken and not passed on yet included. For tests.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
+
     /// How many sessions the table has.
     pub(crate) fn sessions_known(&self) -> usize {
         self.sessions().len()
@@ -266,8 +276,9 @@ impl Shared {
         let mut queue = lane.queue();
         // What fits, in order; the rest of the batch is dropped. Two receiving tasks may both see the same room
         // in all lanes, and take a batch more than the limit together; no more.
+        let shared_room = LANES_LIMIT.saturating_sub(self.bytes.load(Ordering::Relaxed));
         let room = (LANE_LIMIT.saturating_sub(queue.bytes))
-            .min(LANES_LIMIT.saturating_sub(self.bytes.load(Ordering::Relaxed)));
+            .min(shared_room.max(LANE_BASE.saturating_sub(queue.bytes)));
         let (fit, bytes) = fitting(job.packets(), room);
         if fit < job.len() {
             let dropped = job.split_off(fit);
@@ -310,6 +321,39 @@ impl Shared {
             Queued::Known
         } else {
             Queued::Listed(lane.clone())
+        }
+    }
+}
+
+/// What the inbound task took from lanes in a round, which still counts in them until it is passed on. Dropped,
+/// it frees that room: also when the round is cut off, as when the task is stopped, so that no lane shrinks
+/// for good.
+pub(crate) struct InHand<'a> {
+    shared: &'a Shared,
+    lanes: Vec<(Arc<Lane>, usize)>,
+}
+
+impl<'a> InHand<'a> {
+    pub(crate) fn new(shared: &'a Shared) -> Self {
+        Self {
+            shared,
+            lanes: vec![],
+        }
+    }
+
+    /// Notes `bytes` taken from `lane`.
+    pub(crate) fn add(&mut self, lane: &Arc<Lane>, bytes: usize) {
+        match self.lanes.last_mut() {
+            Some((last, sum)) if Arc::ptr_eq(last, lane) => *sum += bytes,
+            _ => self.lanes.push((lane.clone(), bytes)),
+        }
+    }
+}
+
+impl Drop for InHand<'_> {
+    fn drop(&mut self) {
+        for (lane, bytes) in self.lanes.drain(..) {
+            self.shared.release(&lane, bytes);
         }
     }
 }
@@ -418,4 +462,33 @@ fn weigh(packets: &[PacketMut]) -> usize {
         .iter()
         .map(|p| p.len() + crate::queue::PACKET_OVERHEAD)
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue;
+
+    /// What the inbound task took and didn't pass on is freed when its round is cut off, as when its task is
+    /// stopped, and doesn't shrink the lane for good.
+    #[test]
+    fn what_was_taken_is_freed_also_when_a_round_is_cut_off() {
+        let (control, _control) = queue::channel("control", 1 << 20);
+        let (disco, _disco) = queue::channel("disco", 1 << 20);
+        let (stun, _stun) = queue::channel("stun", 1 << 20);
+        let shared = Shared::new(control, disco, stun, Dropped::new("lanes"));
+        let lane = Lane::new(PeerId(1));
+        // As if a chunk of 1000 bytes had been in the lane, and was taken.
+        lane.queue().bytes += 1000;
+        shared.bytes.fetch_add(1000, Ordering::Relaxed);
+
+        let round = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut in_hand = InHand::new(&shared);
+            in_hand.add(&lane, 1000);
+            panic!("the round is cut off");
+        }));
+        assert!(round.is_err());
+        assert_eq!(lane.queue().bytes, 0);
+        assert_eq!(shared.bytes(), 0);
+    }
 }

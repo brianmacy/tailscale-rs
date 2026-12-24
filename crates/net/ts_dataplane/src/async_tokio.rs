@@ -696,16 +696,13 @@ impl DataPlane {
         // in a round, so that one that is refilled as fast as it is opened doesn't keep the others waiting, nor
         // what was taken from it; what is left waits for the next round, which follows at once.
         let mut opened: Vec<(arrivals::Origin, Vec<_>)> = vec![];
-        let mut taken: Vec<(Arc<arrivals::Lane>, usize)> = vec![];
+        let mut in_hand = arrivals::InHand::new(shared);
         let mut more = false;
         in_state.busy.retain(|lane| {
             for _ in 0..CHUNKS_PER_ROUND {
                 match lane.take(shared) {
                     Taken::Opened(from, work, bytes) => {
-                        match taken.last_mut() {
-                            Some((last, sum)) if Arc::ptr_eq(last, lane) => *sum += bytes,
-                            _ => taken.push((lane.clone(), bytes)),
-                        }
+                        in_hand.add(lane, bytes);
                         let Some(work) = work else {
                             continue;
                         };
@@ -744,9 +741,8 @@ impl DataPlane {
             core.publish_sessions(&self.arrivals);
             publish_active_peers(&core, active_peer_count, false);
         }
-        for (lane, bytes) in taken {
-            shared.release(&lane, bytes);
-        }
+        // Passed on: its room is free. Also if this is cut off before.
+        drop(in_hand);
         if more {
             shared.wake.notify_one();
         }
@@ -756,6 +752,13 @@ impl DataPlane {
     #[doc(hidden)]
     pub fn chunks_run_elsewhere() -> usize {
         work::RUN_ELSEWHERE.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many bytes wait in the receiving tasks' lanes, or were taken from them and not passed on yet. For
+    /// tests.
+    #[doc(hidden)]
+    pub fn bytes_in_lanes(&self) -> usize {
+        self.arrivals.shared.bytes()
     }
 
     /// How many sessions the receiving tasks know of: those that may receive, as last published. For tests.

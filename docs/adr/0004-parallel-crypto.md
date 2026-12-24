@@ -262,8 +262,10 @@ These fail when a batch costs more; their limits are the CI limits.
 - Each peer's lane holds up to 4 MiB, one large read (up to 2 MiB from one sender on Linux) and what comes
   while that is opened, and all lanes together up to 16 MiB. Of a batch, what fits goes in, in order, and only
   the rest is dropped and counted in `from_underlay`; the other peers go on. So a slow peer or a full TUN fills
-  only its own share, and a short delay of the inbound task is a wait, not loss. What the inbound task took
-  from a lane counts in it until it is passed on.
+  only its own share, and a short delay of the inbound task is a wait, not loss. Each lane may always have
+  128 KiB, whatever the others have, so that a few peers that are slow or send too much on purpose can't take
+  the room of all the others. What the inbound task took from a lane counts in it until it is passed on, and
+  is freed also if the round is cut off, as when the task is stopped.
 - Disco and STUN go to their own queues, and handshakes and data for sessions not yet in the table to the
   dataplane's; each drops what doesn't fit, so a stranger's flood crowds out none of the others.
 - The inbound task opens a chunk itself only if no other waits for it; when several do, in one lane or several,
@@ -276,7 +278,8 @@ These fail when a batch costs more; their limits are the CI limits.
 - Receive slabs are reused once their packets are gone; past four, a datagram is copied into its own buffer,
   so nothing is made or zeroed between reads in steady state (`udp::tests`).
 - Tests: `lanes.rs` (one peer held up while the socket goes on being read and another's packets arrive; a large
-  read taken as far as it fits; a refilled lane; the keys of expired sessions), `spread.rs` (8 peers with 16
+  read taken as far as it fits; a refilled lane; the keys of expired sessions; four flooding peers and a fifth
+  that still gets its packets through), `arrivals::tests` (taken bytes freed when a round is cut off), `spread.rs` (8 peers with 16
   packets each, opened and sealed on several workers), the tunnel's
   `sessions_version_changes_as_sessions_begin_and_end`, and `flood_test`. The expiry is tested through
   `inner()`, as the async dataplane's clock can't be moved on.

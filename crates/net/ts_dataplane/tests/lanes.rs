@@ -184,3 +184,53 @@ async fn the_keys_of_expired_sessions_go() {
     }
     assert_eq!(a.dp.sessions_known(), 0);
 }
+
+/// Four peers that send far more than A takes fill all the room that the lanes share. A fifth still has the base
+/// that each lane always has: its few packets are not dropped. Once A takes them all, the lanes are empty again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_few_peers_can_not_take_all_the_room() {
+    let Star {
+        mut a,
+        peers,
+        handed,
+        a_running,
+        ..
+    } = star(5).await;
+    stop(a_running).await;
+
+    // About 6 MB each, more than a lane holds: together more than all lanes do.
+    const FLOOD: usize = 80 * 64;
+    let before: Vec<usize> = handed.iter().map(|h| h.load(Ordering::Relaxed)).collect();
+    for i in 0..FLOOD / 64 {
+        for peer in &peers[..4] {
+            let first = (i * 64) as u16;
+            peer.up
+                .send(batch(peer, &a, b'x', first, 64))
+                .await
+                .unwrap();
+        }
+    }
+    for i in 0..4 {
+        all_read(handed[i].clone(), before[i] + FLOOD)
+            .await
+            .expect("all that they sent is read");
+    }
+    let dropped = a.dp.dropped().await.from_underlay;
+    assert!(dropped > 0, "the lanes are full");
+
+    let fifth = &peers[4];
+    fifth.up.send(batch(fifth, &a, b'f', 0, 40)).await.unwrap();
+    all_read(handed[4].clone(), before[4] + 40)
+        .await
+        .expect("the fifth's packets are read");
+    assert_eq!(
+        a.dp.dropped().await.from_underlay,
+        dropped,
+        "the fifth's packets fit in its lane's base"
+    );
+
+    tokio::spawn(a.dp.clone().run());
+    let got = arrived(&mut a.down, Duration::from_millis(500)).await;
+    assert_eq!(count(&got, b'f'), 40);
+    assert_eq!(a.dp.bytes_in_lanes(), 0, "all that was taken is freed");
+}
