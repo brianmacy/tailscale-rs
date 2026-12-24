@@ -40,7 +40,31 @@ impl PacketTunnel {
 }
 
 impl PacketSender {
-    /// Sends a batch of packets, and waits while the tailnet's side is full, as a TUN device's reader
+    /// An empty packet for up to `len` bytes, with room in front for the WireGuard header and behind
+    /// for padding and the tag, so that it is sealed where it is. Fill it with
+    /// [`PacketMut::extend_from_slice`], or read into it as a [`bytes::BufMut`]. Bytes taken off its
+    /// front with [`PacketMut::truncate_front`], such as a TUN device's virtio header, become room
+    /// too.
+    pub fn buffer(&self, len: usize) -> PacketMut {
+        PacketMut::for_tunnel(len)
+    }
+
+    /// Sends a batch of packets without copying them, and waits while the tailnet's side is full.
+    /// Packets from [`Self::buffer`] are sealed in place; others may be moved once to make room.
+    /// Fails only when the device has shut down.
+    pub async fn send_packets(&self, packets: Vec<PacketMut>) -> Result<(), Error> {
+        self.tx.send((self.id, packets)).await.map_err(|_| closed())
+    }
+
+    /// As [`Self::send_packets`], but drops the batch if the tailnet's side is full, as the network
+    /// would. Fails only when the device has shut down.
+    pub fn send_packets_or_drop(&self, packets: Vec<PacketMut>) -> Result<(), Error> {
+        self.tx
+            .send_or_drop((self.id, packets))
+            .map_err(|_| closed())
+    }
+
+    /// Sends a batch of packets, copying each once, and waits while the tailnet's side is full, as a TUN device's reader
     /// does. Fails only when the device has shut down.
     pub async fn send<P: AsRef<[u8]>>(
         &self,
@@ -66,11 +90,7 @@ impl PacketSender {
     ) -> (OverlayTransportId, Vec<PacketMut>) {
         let packets = packets
             .into_iter()
-            .map(|packet| {
-                let mut buf = PacketMut::with_capacity(packet.as_ref().len());
-                buf.extend_from_slice(packet.as_ref());
-                buf
-            })
+            .map(|packet| PacketMut::copy_for_tunnel(packet.as_ref()))
             .collect();
         (self.id, packets)
     }
@@ -81,8 +101,13 @@ fn closed() -> Error {
 }
 
 impl PacketReceiver {
-    /// Waits for the next batch of packets. `None` once the device has shut down, or another
-    /// packet tunnel has replaced this one.
+    /// Waits for the next batch of packets, and hands them over as they are, without a copy. `None`
+    /// once the device has shut down, or another packet tunnel has replaced this one.
+    pub async fn recv_packets(&mut self) -> Option<Vec<PacketMut>> {
+        self.rx.recv().await
+    }
+
+    /// As [`Self::recv_packets`], with each packet copied into a `Vec`.
     pub async fn recv(&mut self) -> Option<Vec<Vec<u8>>> {
         let batch = self.rx.recv().await?;
         Some(
@@ -91,5 +116,65 @@ impl PacketReceiver {
                 .map(|packet| packet.as_ref().to_vec())
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ts_dataplane::queue;
+
+    use super::*;
+
+    fn tunnel() -> (PacketTunnel, Rx<FromOverlay>, Tx<ToOverlay>) {
+        let (up, from_tunnel) = queue::channel("from tunnel", 1 << 20);
+        let (to_tunnel, down) = queue::channel("to tunnel", 1 << 20);
+        let tunnel = PacketTunnel::new((OverlayTransportId::from(7), up, down));
+        (tunnel, from_tunnel, to_tunnel)
+    }
+
+    /// A packet from `buffer` reaches the dataplane as it is, with room for the tunnel's header and tag: no
+    /// copy, and none to come when it is sealed.
+    #[tokio::test]
+    async fn an_owned_packet_is_sent_as_it_is() {
+        let (tunnel, mut from_tunnel, _to_tunnel) = tunnel();
+        let mut packet = tunnel.sender.buffer(1280);
+        packet.extend_from_slice(&[0x45; 1280]);
+        let at = packet.as_ptr();
+
+        tunnel.sender.send_packets(vec![packet]).await.unwrap();
+        let (id, mut batch) = from_tunnel.recv().await.unwrap();
+        assert_eq!(id, OverlayTransportId::from(7));
+        let packet = batch.pop().unwrap();
+        assert_eq!(packet.as_ptr(), at);
+        assert!(packet.headroom() >= 16);
+        assert!(packet.capacity() >= packet.len() + 32);
+    }
+
+    /// The bytes of a packet sent the old way are copied once, into a packet with the same room.
+    #[tokio::test]
+    async fn a_borrowed_packet_is_copied_into_room() {
+        let (tunnel, mut from_tunnel, _to_tunnel) = tunnel();
+        tunnel.sender.send([[0x45u8; 100]]).await.unwrap();
+        let (_, batch) = from_tunnel.recv().await.unwrap();
+        assert_eq!(batch[0].as_ref(), &[0x45; 100]);
+        assert!(batch[0].headroom() >= 16);
+        assert!(batch[0].capacity() >= 100 + 32);
+    }
+
+    /// A received packet is handed over as it is.
+    #[tokio::test]
+    async fn a_packet_is_received_as_it_is() {
+        let (mut tunnel, _from_tunnel, to_tunnel) = tunnel();
+        let packet = PacketMut::from(&[0x45; 60]);
+        let at = packet.as_ptr();
+        to_tunnel.send(vec![packet]).await.unwrap();
+        let batch = tunnel.receiver.recv_packets().await.unwrap();
+        assert_eq!(batch[0].as_ptr(), at);
+
+        to_tunnel
+            .send(vec![PacketMut::from(&[1, 2])])
+            .await
+            .unwrap();
+        assert_eq!(tunnel.receiver.recv().await.unwrap(), vec![vec![1, 2]]);
     }
 }

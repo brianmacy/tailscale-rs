@@ -149,6 +149,8 @@ pub use ts_control::{NodeLastSeen, NodeStatus};
 #[doc(inline)]
 pub use ts_control::{RoutePrefs, StableNodeId};
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
+/// A packet that can be sealed in place; see [`PacketSender::buffer`].
+pub use ts_packet::PacketMut;
 /// Whether the classical WireGuard handshake was left out, as it is unless the `classical-fallback`
 /// feature is on: then only peers with hybrid post-quantum handshakes can connect. An embedder that must
 /// never use the classical handshake can check it at compile time: `const { assert!(tailscale::POST_QUANTUM_ONLY) }`.

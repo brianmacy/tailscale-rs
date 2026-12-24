@@ -99,11 +99,11 @@ impl kameo::Actor for NetstackActor {
 /// `first`, and whatever else the netstack has ready, up to [`MAX_BATCH`] in all: the dataplane and the
 /// sockets handle the packets of a batch together.
 fn take_batch(first: &[u8], rx: &mut netstack::WakingPipeReceiver) -> Vec<PacketMut> {
-    let mut batch = vec![PacketMut::from(first)];
+    let mut batch = vec![PacketMut::copy_for_tunnel(first)];
     while batch.len() < MAX_BATCH
         && let Some(buf) = rx.recv_ready()
     {
-        batch.push(PacketMut::from(&buf[..]));
+        batch.push(PacketMut::copy_for_tunnel(&buf[..]));
     }
     batch
 }

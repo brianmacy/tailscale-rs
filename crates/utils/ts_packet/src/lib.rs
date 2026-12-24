@@ -256,6 +256,14 @@ impl PacketMut {
         Self::with_room(HEAD_ROOM, len + TAIL_ROOM)
     }
 
+    /// A copy of `bytes`, in a packet made with [`Self::for_tunnel`]: for bytes that come from a buffer
+    /// that is not ours.
+    pub fn copy_for_tunnel(bytes: &[u8]) -> Self {
+        let mut packet = Self::for_tunnel(bytes.len());
+        packet.extend_from_slice(bytes);
+        packet
+    }
+
     /// How many bytes can be put in front of the packet without moving it.
     pub fn headroom(&self) -> usize {
         if self.head_touches_contents() {

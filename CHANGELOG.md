@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (Rust API): `PacketSender::buffer`, `send_packets` and `send_packets_or_drop`, and
+  `PacketReceiver::recv_packets`, pass batches of `tailscale::PacketMut` without copying them. A buffer has room in front
+  and behind, so it is sealed where it is; a TUN device can read into it (`bytes::BufMut`) and take its own header
+  off the front. `send` and `recv` still take and give byte slices and `Vec`s, and copy once.
 - Added (`ts_packet`): `PacketMut::with_room` and `PacketMut::for_tunnel` make a packet with room in front and behind in
   one buffer, so that a header goes in front without moving it (`grow_front`, `extend_front_from_slice`) and
   padding and a tag go behind without growing it. What `truncate_front` takes off becomes room, and reads as zeros
