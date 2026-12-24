@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_runtime`): the direct UDP path receives into 2 MiB slabs that its packets are slices of, instead of
+  copying each datagram out of one buffer into a new one; a slab is used again once its packets are gone, and each
+  socket keeps 4. A datagram that came alone in little of its 64 KiB is moved next to the one before, so that a few
+  small packets don't keep a slab each. A packet shows only its own bytes.
 - Changed (`ts_runtime`, Linux): the direct UDP path sends datagrams joined for GSO straight from the packets
   (`sendmsg` over one `iovec` each) instead of copying them into one buffer first, and those it can't join up to 64
   per call (`sendmmsg`) instead of one per call. A network card that refuses GSO turns it off for that socket,

@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::BytesMut;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
     net::UdpSocket,
@@ -249,31 +250,29 @@ impl Batch {
     #[cfg(all(test, target_os = "linux"))]
     pub const PER_CALL: usize = quinn_udp::BATCH_SIZE;
 
-    /// A buffer for [`Self::try_recv`].
-    pub fn buffer(&self) -> Vec<u8> {
-        #[cfg(target_os = "linux")]
-        if self.state.is_some() {
-            return vec![0; quinn_udp::BATCH_SIZE * DATAGRAM];
-        }
-        vec![0; DATAGRAM]
+    /// Buffers for [`Self::try_recv`], for one socket.
+    pub fn buffer(&self) -> Slabs {
+        Slabs::default()
     }
 
     /// Takes what has arrived, as much as one system call gets, but no more than `most` datagrams (at least
-    /// one). Says how many bytes. If nothing has arrived, it fails with [`io::ErrorKind::WouldBlock`].
+    /// one), as packets that are slices of `slabs`. Says how many bytes. If nothing has arrived, it fails with
+    /// [`io::ErrorKind::WouldBlock`].
     pub fn try_recv(
         &self,
         sock: &UdpSocket,
-        buf: &mut [u8],
+        slabs: &mut Slabs,
         most: usize,
         into: &mut Vec<(SocketAddr, PacketMut)>,
     ) -> io::Result<usize> {
         #[cfg(target_os = "linux")]
         if let Some(state) = &self.state {
-            return linux::try_recv(state, sock, buf, most, into);
+            return linux::try_recv(state, sock, slabs, most, into);
         }
         let _ = most;
-        let (n, from) = sock.try_recv_from(buf)?;
-        into.push((from, PacketMut::from(&buf[..n])));
+        let slab = slabs.room(1);
+        let (n, from) = sock.try_recv_from(&mut slab[..DATAGRAM])?;
+        into.push((from, slab.split_to(n).into()));
         Ok(n)
     }
 
@@ -345,6 +344,83 @@ impl Batch {
         to: SocketAddr,
     ) -> Result<(), (usize, io::Error)> {
         apple::send(sock, packets, to).await
+    }
+}
+
+/// How large a slab is: room for one call of `recvmmsg` with GRO, 32 times 64 KiB.
+const SLAB: usize = 32 * DATAGRAM;
+
+/// How many slabs a socket keeps for when their packets are gone. More are made, and counted, while packets
+/// from all of them are still about, and let go of once they are gone.
+const SLABS: usize = 4;
+
+/// Below this many bytes, a datagram received alone in its 64 KiB is moved next to the one before it, so that a
+/// slab is not kept for a few small packets. GRO's trains are larger, and stay where they are.
+#[cfg(target_os = "linux")]
+const SPARSE: usize = DATAGRAM / 4;
+
+/// Slabs made because none was free, in all sockets. Not reset.
+pub static SLABS_MADE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Where one socket receives: slabs that received packets are slices of, so that none is copied. A slab is used
+/// again once none of its packets is left; what a packet does not hold is never part of it, so a packet shows
+/// nothing that another peer sent before.
+pub struct Slabs {
+    /// What is left of the slab being filled: initialized, and as long as its capacity.
+    current: Option<BytesMut>,
+    /// Slabs whose packets may still be about, oldest first, each an empty piece of its slab.
+    spent: Vec<BytesMut>,
+    /// How many slabs it made.
+    made: usize,
+}
+
+impl Default for Slabs {
+    fn default() -> Self {
+        Self {
+            current: None,
+            // It never holds more, so it never grows.
+            spent: Vec::with_capacity(SLABS + 1),
+            made: 0,
+        }
+    }
+}
+
+impl Slabs {
+    /// Room for `n` datagrams of [`DATAGRAM`] bytes at the start of the current slab, or of another one.
+    fn room(&mut self, n: usize) -> &mut BytesMut {
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|slab| slab.len() < n * DATAGRAM)
+        {
+            // It may be free already, if its packets were quick.
+            self.spent.extend(self.current.take());
+            self.current = Some(self.reclaim());
+        }
+        self.current.as_mut().expect("just made")
+    }
+
+    /// A slab that no packet uses any more, or a new one.
+    fn reclaim(&mut self) -> BytesMut {
+        for i in 0..self.spent.len() {
+            let mut slab = core::mem::take(&mut self.spent[i]);
+            slab.clear();
+            if slab.try_reclaim(SLAB) {
+                self.spent.swap_remove(i);
+                // SAFETY: the whole buffer was initialized when it was made, and nothing since has made any of
+                // it uninitialized, so its first `SLAB` bytes are initialized.
+                unsafe { slab.set_len(SLAB) };
+                return slab;
+            }
+            self.spent[i] = slab;
+        }
+        if self.spent.len() >= SLABS {
+            // Its packets keep it until they are gone.
+            self.spent.remove(0);
+        }
+        SLABS_MADE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        self.made += 1;
+        BytesMut::zeroed(SLAB)
     }
 }
 
@@ -473,7 +549,7 @@ mod linux {
     use tokio::{io::Interest, net::UdpSocket};
     use ts_packet::PacketMut;
 
-    use super::DATAGRAM;
+    use super::{DATAGRAM, SPARSE, Slabs};
 
     /// The state for `sock`. Making it also turns on options that we don't want, which are set back.
     pub fn state(sock: &UdpSocket) -> io::Result<UdpSocketState> {
@@ -629,27 +705,52 @@ mod linux {
         iovs
     }
 
+    /// Receives up to `most` datagrams into the current slab of `slabs`, each into 64 KiB as GRO may join
+    /// several, and hands each datagram on as a slice of the slab: none is copied, but one that came alone in
+    /// little of its 64 KiB is moved next to the one before ([`SPARSE`]).
     pub fn try_recv(
         state: &UdpSocketState,
         sock: &UdpSocket,
-        buf: &mut [u8],
+        slabs: &mut Slabs,
         most: usize,
         into: &mut Vec<(SocketAddr, PacketMut)>,
     ) -> io::Result<usize> {
-        let mut bufs = buf
-            .chunks_mut(DATAGRAM)
-            .take(most.clamp(1, BATCH_SIZE))
-            .map(IoSliceMut::new)
-            .collect::<Vec<_>>();
+        let most = most.clamp(1, BATCH_SIZE);
+        let slab = slabs.room(most);
         let mut meta = [RecvMeta::default(); BATCH_SIZE];
-        let n = sock.try_io(Interest::READABLE, || {
-            state.recv(sock.into(), &mut bufs, &mut meta)
-        })?;
-        let mut bytes = 0;
-        for (meta, buf) in meta[..n].iter().zip(&bufs) {
-            for datagram in buf[..meta.len].chunks(meta.stride.max(1)) {
-                into.push((meta.addr, PacketMut::from(datagram)));
+        let n = {
+            let mut chunks = slab[..most * DATAGRAM].chunks_mut(DATAGRAM);
+            let mut bufs: [IoSliceMut<'_>; BATCH_SIZE] =
+                core::array::from_fn(|_| IoSliceMut::new(chunks.next().unwrap_or_default()));
+            sock.try_io(Interest::READABLE, || {
+                state.recv(sock.into(), &mut bufs[..most], &mut meta)
+            })?
+        };
+        // Where each message's datagrams start in the slab, once those that came alone in little of their
+        // 64 KiB are moved up.
+        let mut starts = [0; BATCH_SIZE];
+        let mut end = 0;
+        for (i, meta) in meta[..n].iter().enumerate() {
+            let at = i * DATAGRAM;
+            starts[i] = if meta.len < SPARSE && at > end {
+                slab.copy_within(at..at + meta.len, end);
+                end
+            } else {
+                at
+            };
+            end = starts[i] + meta.len;
+        }
+        // Cut off in order: the packets, and what lies between them, which no packet holds.
+        let (mut cut, mut bytes) = (0, 0);
+        for (meta, &start) in meta[..n].iter().zip(&starts) {
+            drop(slab.split_to(start - cut));
+            let mut left = meta.len;
+            while left > 0 {
+                let len = left.min(meta.stride.max(1));
+                into.push((meta.addr, slab.split_to(len).into()));
+                left -= len;
             }
+            cut = start + meta.len;
             bytes += meta.len;
         }
         Ok(bytes)
@@ -708,6 +809,113 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sends `packets` from a new socket to `receiver`, one datagram each.
+    async fn send_each(receiver: &UdpSocket, packets: &[&[u8]]) {
+        let sender = bind(IpAddr::from([127, 0, 0, 1]), 0).unwrap();
+        for packet in packets {
+            sender
+                .send_to(packet, receiver.local_addr().unwrap())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Receives at least `n` datagrams into `slabs`.
+    async fn receive(
+        batch: &Batch,
+        sock: &UdpSocket,
+        slabs: &mut Slabs,
+        n: usize,
+    ) -> Vec<(SocketAddr, PacketMut)> {
+        let mut into = Vec::with_capacity(n.max(BATCH_SIZE_FOR_TESTS));
+        while into.len() < n {
+            sock.readable().await.unwrap();
+            match batch.try_recv(sock, slabs, n - into.len(), &mut into) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                result => {
+                    result.unwrap();
+                }
+            }
+        }
+        into
+    }
+
+    /// Enough room in `into` for one call of `recvmmsg` with GRO.
+    const BATCH_SIZE_FOR_TESTS: usize = 32 * 64;
+
+    /// A slab whose packets are gone is used again, and a packet received into it shows only its own bytes,
+    /// not what an earlier one, perhaps another peer's, left there.
+    #[tokio::test]
+    async fn a_slab_is_used_again_and_shows_nothing_of_before() {
+        for batch in [Batch::new, |_: &UdpSocket| Batch::single()] {
+            let sock = bind(IpAddr::from([127, 0, 0, 1]), 0).unwrap();
+            let batch = batch(&sock);
+            let mut slabs = batch.buffer();
+            let secret = [0xaa; 1200];
+            send_each(&sock, &[&secret]).await;
+            let first = receive(&batch, &sock, &mut slabs, 1).await;
+            assert_eq!(first[0].1.as_ref(), &secret);
+            let at = first[0].1.as_ptr();
+            drop(first);
+            // Fills the rest of the slab, so that the next datagram needs another.
+            slabs.current.as_mut().unwrap().clear();
+
+            send_each(&sock, &[b"short"]).await;
+            let mut second = receive(&batch, &sock, &mut slabs, 1).await;
+            let (_, packet) = &mut second[0];
+            assert_eq!(packet.as_ptr(), at, "the same slab, used again");
+            assert_eq!(slabs.made, 1);
+            assert_eq!(packet.as_ref(), b"short");
+            assert_eq!(packet.capacity(), 5, "nothing more of the slab is in it");
+            packet.resize(1200);
+            assert_eq!(&packet[5..], &[0; 1195]);
+        }
+    }
+
+    /// Small datagrams that came alone are moved next to each other rather than each keeping 64 KiB, and
+    /// those that come joined by GRO are not moved at all: each packet is where it was received, beside the
+    /// one before. Receiving costs no allocation once a slab is there.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn received_packets_are_slices_of_one_slab() {
+        for offloads in [Batch::new, Batch::without_offloads] {
+            let localhost = IpAddr::from([127, 0, 0, 1]);
+            let (sender, receiver) = (bind(localhost, 0).unwrap(), bind(localhost, 0).unwrap());
+            let (out, into) = (offloads(&sender), offloads(&receiver));
+            let mut slabs = into.buffer();
+            let packets = (0..32u16)
+                .map(|i| i.to_be_bytes().repeat(600))
+                .collect::<Vec<_>>();
+            let mut received = Vec::with_capacity(BATCH_SIZE_FOR_TESTS);
+            // The first batch makes the slab, the second uses it again: that one is counted.
+            let mut allocations = 0;
+            for _ in 0..2 {
+                received.clear();
+                out.send(&sender, &packets, receiver.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                receiver.readable().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let before = crate::counting_alloc::allocations();
+                into.try_recv(&receiver, &mut slabs, 32, &mut received)
+                    .unwrap();
+                allocations = crate::counting_alloc::allocations() - before;
+            }
+            assert_eq!(allocations, 0, "allocations to receive");
+            assert_eq!(received.len(), 32);
+            for (i, pair) in received.windows(2).enumerate() {
+                assert_eq!(pair[0].1.as_ref(), packets[i].as_slice());
+                assert_eq!(
+                    pair[1].1.as_ptr(),
+                    pair[0].1.as_ptr().wrapping_add(1200),
+                    "packet {} is not beside the one before",
+                    i + 1
+                );
+            }
+            assert_eq!(slabs.made, 1);
+        }
+    }
 
     /// Batching leaves fragmentation to the system, as it was.
     #[cfg(target_os = "linux")]

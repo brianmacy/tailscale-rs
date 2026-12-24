@@ -786,7 +786,7 @@ impl DirectActor {
 async fn receive_batch(
     sock: &UdpSocket,
     batch: &udp::Batch,
-    buf: &mut [u8],
+    buf: &mut udp::Slabs,
     left: &mut Vec<(SocketAddr, PacketMut)>,
 ) -> io::Result<ByPeerAddr> {
     let mut received = core::mem::take(left);
@@ -828,14 +828,23 @@ async fn receive_batch(
 
     tracing::trace!(n_pkts = received.len(), left = left.len(), "udp rx batch");
 
+    // Usually all from one address: then one vector of the right size, not one grown a packet at a time.
+    if let Some(&(first, _)) = received.first()
+        && received.iter().all(|(from, _)| *from == first)
+    {
+        return Ok(HashMap::from([(
+            first,
+            received.into_iter().map(|(_, packet)| packet).collect(),
+        )]));
+    }
     Ok(received.into_iter().into_group_map())
 }
 
 /// Receives from a socket and passes what comes on to the dataplane, until the socket is replaced. A socket of
 /// one address's own stops at the first error, as the shared one serves the address then.
 async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, shared: bool) {
-    // Reused for incoming packets. Each datagram has room for the largest there is, as anything smaller may
-    // drop data with a large MTU or a large fragmented packet.
+    // Packets are received into it, and are slices of it. Each datagram has room for the largest there is, as
+    // anything smaller may drop data with a large MTU or a large fragmented packet.
     let mut buf = batch.buffer();
     let mut left = vec![];
     loop {
