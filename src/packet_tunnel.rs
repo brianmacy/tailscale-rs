@@ -14,6 +14,17 @@ pub struct PacketTunnel {
     pub receiver: PacketReceiver,
 }
 
+/// A packet tunnel with several receivers, for as many readers, such as a TUN device's queues; see
+/// [`Device::packet_tunnel_queues`](crate::Device::packet_tunnel_queues).
+pub struct PacketTunnelQueues {
+    /// Sends packets from this device into the tailnet. It can be cloned, for each queue's reader.
+    pub sender: PacketSender,
+    /// Receive packets from the tailnet for this device: each packet comes to one of them, the same for
+    /// all packets of a flow (its addresses, protocol and ports), so that a flow keeps its order. Which one
+    /// is decided with a key of this process's own, so that a sender can't aim its flows at one of them.
+    pub receivers: Vec<PacketReceiver>,
+}
+
 /// Sends IPv4 and IPv6 packets from this device into the tailnet.
 ///
 /// Each packet is routed by its destination address, as the netstack's packets are, and
@@ -26,6 +37,12 @@ pub struct PacketSender {
 
 /// Receives IPv4 and IPv6 packets from the tailnet for this device's own addresses. They have
 /// passed WireGuard, the peer's source address check and the packet filter.
+///
+/// While it has no room, the packets for it wait, back to the socket they came from, rather than
+/// being dropped: so read it as fast as the device can take them, and the tailnet slows down to
+/// that. One that isn't read for 50 ms is passed over, and what is for it is dropped and counted in
+/// [`DroppedPackets::to_overlay`](crate::DroppedPackets::to_overlay), until it is read again. Meanwhile, and
+/// whatever it does, handshakes, disco and sending go on.
 pub struct PacketReceiver {
     rx: Rx<ToOverlay>,
 }
@@ -35,6 +52,15 @@ impl PacketTunnel {
         Self {
             sender: PacketSender { id, tx },
             receiver: PacketReceiver { rx },
+        }
+    }
+}
+
+impl PacketTunnelQueues {
+    pub(crate) fn new((id, tx, rxs): ts_runtime::PacketTunnelQueues) -> Self {
+        Self {
+            sender: PacketSender { id, tx },
+            receivers: rxs.into_iter().map(|rx| PacketReceiver { rx }).collect(),
         }
     }
 }

@@ -19,6 +19,7 @@ use ts_tunnel::{Endpoint, NodeKeyPair, Source};
 mod arrivals;
 pub mod async_tokio;
 mod departures;
+mod flow_queue;
 mod flows;
 mod group;
 mod header;

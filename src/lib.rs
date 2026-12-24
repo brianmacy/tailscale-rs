@@ -138,7 +138,7 @@ use std::{
 pub use config::Config;
 #[doc(inline)]
 pub use error::{Error, InternalErrorKind};
-pub use packet_tunnel::{PacketReceiver, PacketSender, PacketTunnel};
+pub use packet_tunnel::{PacketReceiver, PacketSender, PacketTunnel, PacketTunnelQueues};
 pub use ts_control::{
     DnsConfig, DnsRecord, DnsResolver, DnsResolverAddr, SshAction, SshPolicy, SshPrincipal, SshRule,
 };
@@ -443,6 +443,22 @@ impl Device {
             .map_err(ts_runtime::Error::from)?;
 
         Ok(PacketTunnel::new(channels))
+    }
+
+    /// As [`Self::packet_tunnel`], with `queues` receivers, one for each reader, such as each queue of a
+    /// TUN device with several. Each packet comes to one of them by its flow, so that a flow keeps its
+    /// order; see [`PacketTunnelQueues::receivers`].
+    pub async fn packet_tunnel_queues(
+        &self,
+        queues: core::num::NonZeroUsize,
+    ) -> Result<PacketTunnelQueues, Error> {
+        let channels = self
+            .runtime()?
+            .ask(ts_runtime::NewPacketTunnelQueues(queues))
+            .await
+            .map_err(ts_runtime::Error::from)?;
+
+        Ok(PacketTunnelQueues::new(channels))
     }
 
     /// The tailnet's DNS configuration: MagicDNS, split DNS and resolvers. `None` until control

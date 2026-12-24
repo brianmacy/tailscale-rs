@@ -917,10 +917,12 @@ async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, sh
 
         for (addr, pkts) in received {
             tracing::trace!(who = %addr, n_pkts = pkts.len(), "udp rx batch (by sender)");
-            // It never waits: what the dataplane has no room for it drops and counts, so the socket goes on
-            // being read for everyone else.
+            // While the peer's lane is full, as when the cores that open packets or a packet tunnel are behind,
+            // it waits, as long as room is freed now and then: so the system's socket buffer holds what comes
+            // meanwhile, rather than what was read being dropped. Only a dataplane that frees none for 50 ms
+            // gets the rest dropped and counted. Sending is another task's, and doesn't wait for this.
             let pkts = (to.transport_id, DynEndpoint::udp(addr), pkts);
-            if to.tx.receive(pkts).is_err() {
+            if to.tx.receive_waiting(pkts).await.is_err() {
                 // Started again, the actor gets the new one.
                 tracing::error!("the dataplane is gone, starting again");
                 if let Some(actor) = to.actor.upgrade() {

@@ -391,8 +391,17 @@ impl kameo::message::Message<SetRoutePrefs> for Runtime {
 /// Create an overlay transport for raw IP packets, and send the packets for this node's own
 /// addresses to it from now on instead of to the netstack. Meant for an embedder with a TUN
 /// device or a platform packet tunnel. A second request replaces the first.
+///
+/// Packets for it wait while it has no room, back to the sockets they came from, rather than being
+/// dropped, as long as it takes some, and for up to 50 ms while it takes none; see
+/// [`ts_dataplane::async_tokio::DataPlane::new_overlay_queues`].
 #[derive(Debug, Copy, Clone)]
 pub struct NewPacketTunnel;
+
+/// As [`NewPacketTunnel`], with this many queues to receive from, for as many readers, such as
+/// a TUN device's queues. Each packet goes to one of them by its flow.
+#[derive(Debug, Copy, Clone)]
+pub struct NewPacketTunnelQueues(pub core::num::NonZeroUsize);
 
 /// The reply to [`NewPacketTunnel`]: the transport's id, where to send packets from the
 /// embedder, and where packets for it arrive.
@@ -400,6 +409,14 @@ pub type PacketTunnelChannels = (
     ts_transport::OverlayTransportId,
     ts_dataplane::async_tokio::Tx<ts_dataplane::async_tokio::FromOverlay>,
     ts_dataplane::async_tokio::Rx<ts_dataplane::async_tokio::ToOverlay>,
+);
+
+/// The reply to [`NewPacketTunnelQueues`]: as [`PacketTunnelChannels`], with a receiver for each
+/// queue.
+pub type PacketTunnelQueues = (
+    ts_transport::OverlayTransportId,
+    ts_dataplane::async_tokio::Tx<ts_dataplane::async_tokio::FromOverlay>,
+    Vec<ts_dataplane::async_tokio::Rx<ts_dataplane::async_tokio::ToOverlay>>,
 );
 
 impl kameo::message::Message<NewPacketTunnel> for Runtime {
@@ -410,10 +427,33 @@ impl kameo::message::Message<NewPacketTunnel> for Runtime {
         _msg: NewPacketTunnel,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        let (id, up, down) = self
-            .env
-            .ask::<DataplaneActor, _>(None, dataplane::NewOverlayTransport, true)
-            .await?;
+        let (id, up, mut down) = self.new_packet_tunnel(core::num::NonZeroUsize::MIN).await?;
+        Ok((id, up, down.pop().expect("one queue")))
+    }
+}
+
+impl kameo::message::Message<NewPacketTunnelQueues> for Runtime {
+    type Reply = Result<PacketTunnelQueues, Error>;
+
+    async fn handle(
+        &mut self,
+        NewPacketTunnelQueues(queues): NewPacketTunnelQueues,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.new_packet_tunnel(queues).await
+    }
+}
+
+impl Runtime {
+    async fn new_packet_tunnel(
+        &mut self,
+        queues: core::num::NonZeroUsize,
+    ) -> Result<PacketTunnelQueues, Error> {
+        let new = dataplane::NewOverlayQueues {
+            queues,
+            backpressure: ts_dataplane::async_tokio::Backpressure::Wait,
+        };
+        let (id, up, down) = self.env.ask::<DataplaneActor, _>(None, new, true).await?;
         self.env
             .ask::<route_updater::RouteUpdater, _>(None, route_updater::SetSelfOverlay(id), true)
             .await?;

@@ -56,6 +56,19 @@ impl DataplaneActor {
         self.dataplane.new_overlay_transport().await
     }
 
+    /// An overlay transport with `queues` queues to receive from, see
+    /// [`ts_dataplane::async_tokio::DataPlane::new_overlay_queues`].
+    #[message]
+    pub async fn new_overlay_queues(
+        &self,
+        queues: core::num::NonZeroUsize,
+        backpressure: Backpressure,
+    ) -> (OverlayTransportId, Tx<FromOverlay>, Vec<Rx<ToOverlay>>) {
+        self.dataplane
+            .new_overlay_queues(queues, backpressure)
+            .await
+    }
+
     /// Forget an overlay transport, which ends its receiver.
     #[message]
     pub async fn remove_overlay_transport(&self, id: OverlayTransportId) {

@@ -49,6 +49,19 @@ pub(crate) const LANES_LIMIT: usize = 16 << 20;
 /// What a lane may always have, see [`LANES_LIMIT`].
 pub(crate) const LANE_BASE: usize = 128 << 10;
 
+/// What a lane may have before a receiving task that [waits][Arrivals::receive_waiting] waits for room in it.
+/// Enough for a chunk on each of a dozen cores, and that what an overlay takes is refilled at once; what comes
+/// meanwhile waits in the system's socket, as in Go. Less than [`LANE_LIMIT`], for those that drop: what
+/// waits here is ping.
+pub(crate) const WAITING_LANE: usize = 512 << 10;
+
+/// The longest that a receiving task waits for room in a lane while none is freed: then the inbound task is
+/// stuck, and what doesn't fit is dropped. As long as room is freed, it waits, as the socket's reader does in
+/// Go: handshakes and disco behind the batch in the socket wait as long. A round of the inbound task frees its
+/// room only once it is passed on, which takes far less on a loaded machine; and an overlay that takes nothing
+/// is passed over after the same time, `STALLED`, and the lanes drain then.
+pub(crate) const HELD_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Where a batch came from.
 pub(crate) type Origin = (UnderlayTransportId, DynEndpoint);
 
@@ -72,6 +85,10 @@ pub(crate) struct Shared {
     bytes: AtomicUsize,
     /// How many chunks wait for the inbound task to open them.
     waiting: AtomicUsize,
+    /// Wakes the receiving tasks that wait for room in a lane.
+    room: tokio::sync::Notify,
+    /// How many receiving tasks wait for room in a lane.
+    room_waiters: AtomicUsize,
 }
 
 /// A session that may receive, and its peer's lane.
@@ -120,6 +137,8 @@ pub(crate) enum Taken {
     Wait,
     /// The lane is empty; the next that comes lists it again.
     Empty,
+    /// The first chunk weighs more than the room given; it stays on the inbound task's list.
+    NoRoom,
 }
 
 impl Lane {
@@ -140,8 +159,9 @@ impl Lane {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes the first chunk, opening it here if it waits for that; or says why there is none.
-    pub(crate) fn take(&self, shared: &Shared) -> Taken {
+    /// Takes the first chunk if it weighs no more than `room`, opening it here if it waits for that; or says why
+    /// there is none.
+    pub(crate) fn take(&self, shared: &Shared, room: usize) -> Taken {
         let (chunk, bytes) = {
             let mut queue = self.queue();
             let ready = match queue.chunks.front_mut() {
@@ -149,6 +169,7 @@ impl Lane {
                     queue.listed = false;
                     return Taken::Empty;
                 }
+                Some((_, bytes)) if *bytes > room => return Taken::NoRoom,
                 Some((chunk, _)) => match &mut chunk.work {
                     ChunkWork::Waiting(_) => true,
                     ChunkWork::Started(work) => work.is_done(),
@@ -197,13 +218,22 @@ impl Shared {
             dropped,
             bytes: Default::default(),
             waiting: Default::default(),
+            room: Default::default(),
+            room_waiters: Default::default(),
         })
+    }
+
+    fn wake_waiters(&self) {
+        if self.room_waiters.load(Ordering::SeqCst) > 0 {
+            self.room.notify_waiters();
+        }
     }
 
     /// Frees the room in `lane` of what the inbound task took and passed on.
     pub(crate) fn release(&self, lane: &Lane, bytes: usize) {
         lane.queue().bytes -= bytes;
         self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        self.wake_waiters();
     }
 
     /// The bytes in all lanes, those taken and not passed on yet included. For tests.
@@ -259,7 +289,21 @@ impl Shared {
     /// Puts a peer's data in its lane, unless that is full, and starts opening it where there are cores to
     /// spare. The inbound task is woken either way: by the lane, or by the work done.
     pub(crate) fn push(&self, lane: &Arc<Lane>, from: Origin, job: OpenJob) {
-        match self.queue(lane, from, job) {
+        let rest = self.push_or_keep(lane, from, job, false);
+        debug_assert!(rest.is_none(), "only kept for those who wait");
+    }
+
+    /// As [`Self::push`], but if `wait`, what doesn't fit in [`WAITING_LANE`] is handed back instead of
+    /// dropped.
+    fn push_or_keep(
+        &self,
+        lane: &Arc<Lane>,
+        from: Origin,
+        job: OpenJob,
+        wait: bool,
+    ) -> Option<OpenJob> {
+        let (queued, rest) = self.queue(lane, from, job, wait);
+        match queued {
             Queued::Listed(lane) => {
                 self.ready
                     .lock()
@@ -270,22 +314,37 @@ impl Shared {
             Queued::Known => self.wake.notify_one(),
             Queued::Dropped => {}
         }
+        rest
     }
 
-    fn queue(&self, lane: &Arc<Lane>, from: Origin, mut job: OpenJob) -> Queued {
+    fn queue(
+        &self,
+        lane: &Arc<Lane>,
+        from: Origin,
+        mut job: OpenJob,
+        wait: bool,
+    ) -> (Queued, Option<OpenJob>) {
         let mut queue = lane.queue();
-        // What fits, in order; the rest of the batch is dropped. Two receiving tasks may both see the same room
-        // in all lanes, and take a batch more than the limit together; no more.
+        // What fits, in order; the rest of the batch is dropped, or handed back to one who waits. Two receiving
+        // tasks may both see the same room in all lanes, and take a batch more than the limit together; no more.
         let shared_room = LANES_LIMIT.saturating_sub(self.bytes.load(Ordering::Relaxed));
-        let room = (LANE_LIMIT.saturating_sub(queue.bytes))
+        let mut room = (LANE_LIMIT.saturating_sub(queue.bytes))
             .min(shared_room.max(LANE_BASE.saturating_sub(queue.bytes)));
+        if wait {
+            room = room.min(WAITING_LANE.saturating_sub(queue.bytes));
+        }
         let (fit, bytes) = fitting(job.packets(), room);
+        let mut rest = None;
         if fit < job.len() {
-            let dropped = job.split_off(fit);
-            tracing::trace!(peer = ?lane.peer, n_packets = dropped.len(), "lane full, dropping");
-            self.dropped.add(dropped.len());
+            let left = job.split_off(fit);
+            if wait {
+                rest = Some(left);
+            } else {
+                tracing::trace!(peer = ?lane.peer, n_packets = left.len(), "lane full, dropping");
+                self.dropped.add(left.len());
+            }
             if fit == 0 {
-                return Queued::Dropped;
+                return (Queued::Dropped, rest);
             }
         }
         queue.bytes += bytes;
@@ -317,11 +376,12 @@ impl Shared {
         queue
             .chunks
             .push_back((Chunk { from, work: last }, last_bytes));
-        if core::mem::replace(&mut queue.listed, true) {
+        let queued = if core::mem::replace(&mut queue.listed, true) {
             Queued::Known
         } else {
             Queued::Listed(lane.clone())
-        }
+        };
+        (queued, rest)
     }
 }
 
@@ -367,7 +427,58 @@ pub struct Arrivals {
 impl Arrivals {
     /// Hands over a batch of packets received from an address. It never waits: what there is no room for is
     /// dropped and [counted][crate::async_tokio::DataPlane::dropped]. Fails only once the dataplane is gone.
-    pub fn receive(&self, (id, ep, packets): FromUnderlay) -> Result<(), Closed> {
+    pub fn receive(&self, batch: FromUnderlay) -> Result<(), Closed> {
+        let (from, data) = self.sort(batch)?;
+        for (lane, job) in data {
+            self.shared.push(&lane, from.clone(), job);
+        }
+        Ok(())
+    }
+
+    /// As [`Self::receive`], but data for which its lane has no room waits for it, as long as room is freed
+    /// at least every 50 ms; only what doesn't fit after a wait that long is dropped. A lane has room for
+    /// 512 KiB then. The handshakes, disco and STUN of the batch go on first. So when the cores that open
+    /// packets, or an overlay that is waited for (see
+    /// [`DataPlane::new_overlay_queues`][crate::async_tokio::DataPlane::new_overlay_queues]), are behind, the
+    /// socket's reader waits, and the system's buffer takes what comes meanwhile, rather than packets that
+    /// were read being dropped. One peer that sends more than the cores open holds up the others behind it in
+    /// the socket, as in Go.
+    pub async fn receive_waiting(&self, batch: FromUnderlay) -> Result<(), Closed> {
+        let (from, data) = self.sort(batch)?;
+        let shared = &self.shared;
+        for (lane, job) in data {
+            let mut job = job;
+            let mut deadline = tokio::time::Instant::now() + HELD_WAIT;
+            loop {
+                let before = job.len();
+                // Listening before looking, so that room freed in between isn't missed.
+                let room = shared.room.notified();
+                let mut room = core::pin::pin!(room);
+                room.as_mut().enable();
+                let _waiter = Waiter::new(&shared.room_waiters);
+                let Some(rest) = shared.push_or_keep(&lane, from.clone(), job, true) else {
+                    break;
+                };
+                // Slow, not stuck: as long as some fit each time, it goes on waiting.
+                if rest.len() < before {
+                    deadline = tokio::time::Instant::now() + HELD_WAIT;
+                }
+                if tokio::time::Instant::now() >= deadline
+                    || tokio::time::timeout_at(deadline, room).await.is_err()
+                {
+                    tracing::trace!(n_packets = rest.len(), "lane still full, dropping");
+                    shared.dropped.add(rest.len());
+                    break;
+                }
+                job = rest;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends a batch's handshakes, disco and STUN on to their queues, and hands back its data for sessions in
+    /// the table, by lane, with where it came from.
+    fn sort(&self, (id, ep, packets): FromUnderlay) -> Result<Sorted, Closed> {
         if self.shared.control.is_closed() {
             return Err(Closed);
         }
@@ -381,9 +492,8 @@ impl Arrivals {
                 .iter()
                 .all(|packet| receiver(packet) == first_id)
         {
-            self.shared
-                .push(&first.lane, (id, ep), first.key.open_job(packets));
-            return Ok(());
+            let job = first.key.open_job(packets);
+            return Ok(((id, ep), vec![(first.lane.clone(), job)]));
         }
 
         let (mut control, mut disco, mut stun) = (vec![], vec![], vec![]);
@@ -401,13 +511,6 @@ impl Arrivals {
                 PacketType::StunBinding => stun.push(packet),
                 _ => control.push(packet),
             }
-        }
-        for (session, packets) in data.into_values() {
-            self.shared.push(
-                &session.lane,
-                (id, ep.clone()),
-                session.key.open_job(packets),
-            );
         }
         // Nobody may be listening for these: then they are dropped, as by the dataplane.
         if !disco.is_empty()
@@ -429,9 +532,15 @@ impl Arrivals {
             tracing::warn!("stun packets dropped: no receiver");
         }
         if !control.is_empty() {
-            self.shared.control.send_or_drop((id, ep, control))?;
+            self.shared
+                .control
+                .send_or_drop((id, ep.clone(), control))?;
         }
-        Ok(())
+        let data = data
+            .into_values()
+            .map(|(session, packets)| (session.lane, session.key.open_job(packets)))
+            .collect();
+        Ok(((id, ep), data))
     }
 
     /// As [`Self::receive`], for those who send to a queue. It doesn't wait for room, but uses up some of the
@@ -440,6 +549,26 @@ impl Arrivals {
         let result = self.receive(batch);
         tokio::task::coop::consume_budget().await;
         result
+    }
+}
+
+/// A batch's data for sessions in the table, by lane, and where it came from.
+type Sorted = (Origin, Vec<(Arc<Lane>, OpenJob)>);
+
+/// Counts a receiving task that waits for room in a lane, for as long as it lives.
+struct Waiter<'a>(&'a AtomicUsize);
+
+impl<'a> Waiter<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        // SeqCst with the count's reader, so that one who frees room either sees this one or is seen by it.
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

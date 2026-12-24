@@ -6,6 +6,20 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (Rust API): `Device::packet_tunnel_queues` gives a packet tunnel with several receivers, one for each reader,
+  such as each queue of a TUN device (`PacketTunnelQueues`; `ts_runtime::NewPacketTunnelQueues`,
+  `ts_dataplane::async_tokio::DataPlane::new_overlay_queues`). Each packet comes to one of them by its flow (its
+  addresses, protocol and ports), so that a flow keeps its order; the choice is keyed with a random value of the
+  process's own, so that a sender can't aim its flows at one receiver. `packet_tunnel` still gives one.
+- Changed (`tailscale`, `ts_runtime`, `ts_dataplane`): packets for a packet tunnel that has no room wait for it, back to
+  the direct UDP sockets they came from, instead of being dropped: the inbound task takes from the peers' lanes only
+  what the tunnel's receivers have room for, and a socket's reader waits while its peer's lane is full, as long as
+  room is freed at least every 50 ms (`Arrivals::receive_waiting`). So the system's socket buffer holds what comes
+  meanwhile, as in Go. A receiver that takes nothing for 50 ms is passed over, and what is for it is dropped and
+  counted in `DroppedPackets::to_overlay`, until it takes again; one that is dropped holds up nothing, and what is
+  for it is counted there too. Handshakes, disco and STUN go on meanwhile, and so does sending. A packet tunnel's
+  queue holds 1 MiB rather than 4 MiB, and a peer's lane 512 KiB for the direct path rather than 4 MiB, as what
+  waits there is ping. The netstack and DERP drop as before. See ADR 0005.
 - Changed (`ts_packet`, `ts_runtime`): `Slabs` has at most as many slabs as it keeps, and gives a packet a buffer of
   its own while every slab is in use (`Slabs::missed`). The direct UDP path then copies each datagram it receives
   (`udp::RECEIVED_COPIED`), so packets that a slow reader holds keep at most 8 MiB of slabs per socket, and a receive

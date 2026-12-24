@@ -107,6 +107,12 @@ impl Dropped {
         self.packets.load(Ordering::Relaxed)
     }
 
+    /// Counts `packets` more, without a word in the log: for those dropped because nobody receives them, which
+    /// says nothing about the queue.
+    pub fn count(&self, packets: usize) {
+        self.packets.fetch_add(packets as u64, Ordering::Relaxed);
+    }
+
     /// Counts `packets` more, and says so in the log now and then.
     pub fn add(&self, packets: usize) {
         let packets = packets as u64;
@@ -186,6 +192,11 @@ impl<T: Batch> Tx<T> {
     /// Whether the receiver is gone.
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
+    }
+
+    /// How many bytes of packets would fit now.
+    pub fn room(&self) -> usize {
+        self.space.available_permits()
     }
 
     /// Whether `bytes` of packets would fit now.

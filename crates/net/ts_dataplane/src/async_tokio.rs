@@ -63,6 +63,15 @@ const IN_FLIGHT_LIMIT: usize = ROOM as usize;
 /// How often to look whether underlays have room again, while they have none.
 const RECHECK: std::time::Duration = std::time::Duration::from_millis(1);
 
+/// How many bytes of packets can wait in each queue of an overlay that is waited for, see
+/// [`DataPlane::new_overlay_queues`]. What waits there is ping, so only enough that its reader always finds a
+/// batch while the inbound task makes the next.
+const WAITED_OVERLAY_LIMIT: u32 = 1 << 20;
+
+/// What a queue of an overlay that is waited for needs free before the inbound task takes more from its lanes.
+/// The packets taken are then no more than the room that all of them have: so none is dropped for lack of it.
+const OVERLAY_ROOM: u32 = WAITED_OVERLAY_LIMIT / 4;
+
 // NOTE(npry): this used to have unique types for each queue, but the names got confusing due to
 // having to think about the cartesian product of PacketType x QueueDirection x Network
 // (this is a "sender handle for receive packets on the overlay", vs. "receive handle for sender
@@ -147,7 +156,7 @@ struct CoreState {
     sync: crate::DataPlane,
 
     /// Queues to write packets to overlay transports.
-    overlay_transports: HashMap<OverlayTransportId, Tx<ToOverlay>>,
+    overlay_transports: HashMap<OverlayTransportId, Overlay>,
     /// Queues to write packets to underlay transports.
     underlay_transports: HashMap<UnderlayTransportId, Tx<ToUnderlay>>,
     /// The underlays that are waited for, see [`Backpressure::Wait`].
@@ -250,6 +259,44 @@ struct InState {
     from_underlay: Rx<FromUnderlay>,
     /// The lanes that have something waiting, in no order.
     busy: Vec<Arc<Lane>>,
+    /// The queues of overlays that are waited for which had no room when last looked at, by overlay and
+    /// number.
+    full_since: HashMap<(OverlayTransportId, usize), Stalled>,
+    /// Whether the last step found a queue of an overlay that is waited for without room: then it takes nothing
+    /// from the lanes, and looks again after [`RECHECK`].
+    held: bool,
+}
+
+/// An overlay's queues, of which each packet goes to one by its flow.
+struct Overlay {
+    queues: Vec<Tx<ToOverlay>>,
+    /// Whether the inbound task waits for room in them, see [`DataPlane::new_overlay_queues`].
+    waited_for: bool,
+}
+
+impl Overlay {
+    /// Sends each packet to its flow's queue, or drops it if that has no room or is gone. Counted either way.
+    fn send_or_drop(&self, packets: Vec<PacketMut>, dropped: &Dropped) {
+        if let [queue] = &self.queues[..] {
+            let n = packets.len();
+            if queue.send_or_drop(packets).is_err() {
+                tracing::trace!("an overlay's queue is gone, packets dropped");
+                dropped.count(n);
+            }
+            return;
+        }
+        let mut each: Vec<Vec<PacketMut>> = (0..self.queues.len()).map(|_| vec![]).collect();
+        for packet in packets {
+            each[crate::flow_queue::queue_of(packet.as_ref(), self.queues.len())].push(packet);
+        }
+        for (queue, packets) in self.queues.iter().zip(each) {
+            let n = packets.len();
+            if n > 0 && queue.send_or_drop(packets).is_err() {
+                tracing::trace!("an overlay's queue is gone, packets dropped");
+                dropped.count(n);
+            }
+        }
+    }
 }
 
 /// A chunk of data for a peer, sealed or being sealed.
@@ -406,6 +453,8 @@ impl DataPlane {
             in_state: Mutex::new(InState {
                 from_underlay: underlay_up,
                 busy: vec![],
+                full_since: Default::default(),
+                held: false,
             }),
         };
 
@@ -448,21 +497,53 @@ impl DataPlane {
     pub async fn new_overlay_transport(
         &self,
     ) -> (OverlayTransportId, Tx<FromOverlay>, Rx<ToOverlay>) {
+        let one = core::num::NonZeroUsize::MIN;
+        let (id, tx, mut rx) = self.new_overlay_queues(one, Backpressure::Drop).await;
+        (id, tx, rx.pop().expect("one queue"))
+    }
+
+    /// As [`Self::new_overlay_transport`], with `queues` queues to receive from, for as many readers. Each
+    /// packet goes to one of them by its flow (its addresses, protocol and ports), so that a flow keeps its
+    /// order; the choice is keyed with a value of this process's own.
+    ///
+    /// With [`Backpressure::Wait`], packets that are for them wait while a queue has no room, back to the
+    /// underlays they came from, instead of being dropped, as long as it takes packets, and for up to
+    /// `STALLED` (50 ms) while it takes none. One that takes nothing for longer is passed over, and what is
+    /// for it dropped and counted, until it takes again; one that is dropped gets nothing more, and what is for
+    /// it is counted as dropped. Handshakes, disco and STUN go on meanwhile, and so does sending. For a reader
+    /// that is only ever behind for lack of CPU, such as a TUN device's.
+    pub async fn new_overlay_queues(
+        &self,
+        queues: core::num::NonZeroUsize,
+        backpressure: Backpressure,
+    ) -> (OverlayTransportId, Tx<FromOverlay>, Vec<Rx<ToOverlay>>) {
         let id = self
             .next_overlay_transport
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .into();
 
-        let (tx, rx) = queue::counted_channel(self.to_overlay_dropped.clone(), TRAFFIC_LIMIT);
+        let waited_for = backpressure == Backpressure::Wait;
+        let limit = if waited_for {
+            WAITED_OVERLAY_LIMIT
+        } else {
+            TRAFFIC_LIMIT
+        };
+        let (txs, rxs) = (0..queues.get())
+            .map(|_| queue::counted_channel(self.to_overlay_dropped.clone(), limit))
+            .unzip();
 
         {
             let mut rest = self.core_state.lock().await;
-            rest.overlay_transports.insert(id, tx);
+            let overlay = Overlay {
+                queues: txs,
+                waited_for,
+            };
+            rest.overlay_transports.insert(id, overlay);
         }
 
         self.transports_changed.notify_waiters();
 
-        (id, self.overlay_up.clone(), rx)
+        (id, self.overlay_up.clone(), rxs)
     }
 
     /// Forget an overlay transport: its receiver ends, and packets routed to it are dropped.
@@ -684,7 +765,7 @@ impl DataPlane {
                     sealing,
                 } = core.sync.route_outbound_later(fast.slow);
                 write_to_underlay(&core.underlay_transports, to_peers).await;
-                write_to_overlay(&core, loopback).await;
+                write_to_overlay(&core, loopback, &self.to_overlay_dropped).await;
                 self.departures.sent_slow.fetch_add(sealing.len(), Relaxed);
                 to_seal.extend(sealing.into_iter().map(|job| {
                     let key = core.sync.wireguard.peer_key(job.0);
@@ -745,13 +826,16 @@ impl DataPlane {
     async fn step_in(&self) {
         let shared = &self.arrivals.shared;
         let mut in_state = self.in_state.lock().await;
+        // While an overlay that is waited for has no room, the lanes wait, and the rest goes on.
+        let held = in_state.held;
         let received = tokio::select! {
             packets = in_state.from_underlay.recv() => {
                 let (id, ep, packets) = packets.expect("the dataplane holds a sender");
                 tracing::trace!(underlay_id = ?id, from_ep = ?ep, n_underlay_pkts = packets.len());
                 Some((id, ep, packets))
             }
-            _ = shared.wake.notified() => None,
+            _ = shared.wake.notified(), if !held => None,
+            _ = tokio::time::sleep(RECHECK), if held => None,
         };
         let mut lanes = shared.take_ready();
 
@@ -764,7 +848,13 @@ impl DataPlane {
             // Handshakes, disco and STUN go on at once; the data, once it is opened.
             let result = core.sync.finish_inbound(later, []);
             core.publish(&self.arrivals, &self.departures);
-            deliver_inbound(&core, (underlay_id, ep.clone()), result).await;
+            deliver_inbound(
+                &core,
+                (underlay_id, ep.clone()),
+                result,
+                &self.to_overlay_dropped,
+            )
+            .await;
             core.wake_if_sooner(&self.events_changed);
             // Data for sessions that the receiving tasks didn't know of yet: behind what its peer has waiting.
             for (peer, job) in jobs {
@@ -776,7 +866,10 @@ impl DataPlane {
         in_state.busy.extend(lanes);
         // Answering a handshake makes its peer active.
         publish_active_peers(&core, active_peer_count, false);
+        let room = overlay_room(&core.overlay_transports, &mut in_state.full_since);
         drop(core);
+        in_state.held = room.is_none();
+        let room = room.unwrap_or(0);
 
         // Opened, here or elsewhere, in each lane's order, and grouped by where it came from: one batch to an
         // overlay is one write to the TUN, within which its segments can be joined. A few chunks from each lane
@@ -785,11 +878,25 @@ impl DataPlane {
         let mut opened: Vec<(arrivals::Origin, Vec<_>)> = vec![];
         let mut in_hand = arrivals::InHand::new(shared);
         let mut more = false;
+        // No more than the overlays that are waited for have room for: nothing taken is dropped for lack of it.
+        // What a lane counts is a little more than what it opens to.
+        let mut taken = 0;
+        let held = in_state.held;
         in_state.busy.retain(|lane| {
+            if held {
+                return true;
+            }
             for _ in 0..CHUNKS_PER_ROUND {
-                match lane.take(shared) {
+                // The first of all always, so that a chunk larger than the room can't hold up the lanes for good.
+                let left = if taken == 0 {
+                    usize::MAX
+                } else {
+                    room.saturating_sub(taken)
+                };
+                match lane.take(shared, left) {
                     Taken::Opened(from, work, bytes) => {
                         in_hand.add(lane, bytes);
+                        taken += bytes;
                         let Some(work) = work else {
                             continue;
                         };
@@ -801,6 +908,10 @@ impl DataPlane {
                     }
                     Taken::Wait => return true,
                     Taken::Empty => return false,
+                    Taken::NoRoom => {
+                        more = true;
+                        return true;
+                    }
                 }
             }
             more = true;
@@ -819,7 +930,7 @@ impl DataPlane {
                 // The tunnel drops what was opened for a session that has gone meanwhile, and what the replay
                 // window has seen.
                 let result = core.sync.finish_inbound(later, works);
-                deliver_inbound(&core, from, result).await;
+                deliver_inbound(&core, from, result, &self.to_overlay_dropped).await;
             }
 
             // A handshake or data may have set a timer sooner than the one that the outbound task waits for,
@@ -977,6 +1088,7 @@ async fn deliver_inbound(
     core: &CoreState,
     (underlay_id, ep): (UnderlayTransportId, DynEndpoint),
     result: InboundResult,
+    dropped: &Dropped,
 ) {
     let InboundResult {
         to_local,
@@ -1007,16 +1119,71 @@ async fn deliver_inbound(
     }
 
     write_to_underlay(&core.underlay_transports, to_peers).await;
-    write_to_overlay(core, to_local).await;
+    write_to_overlay(core, to_local, dropped).await;
 }
 
-async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, Vec<PacketMut>>) {
-    for (id, packets) in packets {
-        if let Some(queue) = slf.overlay_transports.get(&id) {
-            tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
-            if queue.send_or_drop(packets).is_err() {
-                tracing::debug!(overlay_id = ?id, "overlay transport is gone, packets dropped");
+/// How many bytes the inbound task may take from its lanes now: as many as the fullest queue of the overlays
+/// that are waited for has room for, or `None` if one of them has less than [`OVERLAY_ROOM`] and takes packets,
+/// or took some within [`STALLED`]. One that takes none for longer is passed over until it takes again, as
+/// the outbound task does with underlays; one that is gone, too.
+fn overlay_room(
+    overlays: &HashMap<OverlayTransportId, Overlay>,
+    full_since: &mut HashMap<(OverlayTransportId, usize), Stalled>,
+) -> Option<usize> {
+    if !full_since.is_empty() {
+        full_since.retain(|(id, _), _| overlays.contains_key(id));
+    }
+    let now = tokio::time::Instant::now();
+    let mut room = usize::MAX;
+    let mut waiting = false;
+    for (id, overlay) in overlays.iter().filter(|(_, overlay)| overlay.waited_for) {
+        for (i, queue) in overlay.queues.iter().enumerate() {
+            if queue.is_closed() {
+                full_since.remove(&(*id, i));
+                continue;
             }
+            if queue.has_room(OVERLAY_ROOM) {
+                full_since.remove(&(*id, i));
+                room = room.min(queue.room());
+                continue;
+            }
+            let taken = queue.taken();
+            let stalled = full_since.entry((*id, i)).or_insert(Stalled {
+                since: now,
+                taken,
+                logged: false,
+            });
+            // Slow, not stuck: it is waited for again from now on.
+            if stalled.taken != taken {
+                if stalled.logged {
+                    tracing::debug!(overlay_id = ?id, queue = i, "overlay's queue takes packets again");
+                }
+                *stalled = Stalled {
+                    since: now,
+                    taken,
+                    logged: false,
+                };
+            }
+            if now < stalled.since + STALLED {
+                waiting = true;
+            } else if !stalled.logged {
+                stalled.logged = true;
+                tracing::debug!(overlay_id = ?id, queue = i, "overlay's queue takes no packets, passing it over");
+            }
+        }
+    }
+    (!waiting).then_some(room)
+}
+
+async fn write_to_overlay(
+    slf: &CoreState,
+    packets: HashMap<OverlayTransportId, Vec<PacketMut>>,
+    dropped: &Dropped,
+) {
+    for (id, packets) in packets {
+        if let Some(overlay) = slf.overlay_transports.get(&id) {
+            tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
+            overlay.send_or_drop(packets, dropped);
         }
     }
 }
