@@ -3,9 +3,10 @@
 use core::net::SocketAddr;
 
 use bytes::Bytes;
+use futures_util::FutureExt;
 use netcore::{HasChannel, Netstack, Pipe, PipeDev, Response, udp};
 use smoltcp::{phy::Medium, time::Instant, wire};
-use ts_netstack_smoltcp::netcore;
+use ts_netstack_smoltcp::{netcore, netsock::CreateSocket};
 
 // Rough schematic:
 //
@@ -272,4 +273,60 @@ fn parse_ip_repr(overlay_ip_pkt: &[u8]) -> Option<wire::IpRepr> {
     };
 
     Some(repr)
+}
+
+/// A caller that gives up on binding or receiving, as `select!` does, leaves no socket behind and loses no packet. The
+/// next one gets all of it, even if its buffer is larger.
+#[test]
+fn giving_up_loses_nothing() {
+    let config = netcore::Config {
+        loopback: true,
+        ..Default::default()
+    };
+    let mut stack = Netstack::new(config, Instant::ZERO);
+    let channel = stack.command_channel();
+    let ep = SocketAddr::from(([127, 0, 0, 1], 1000));
+
+    let mut bind = Box::pin(channel.udp_bind(ep));
+    assert!((&mut bind).now_or_never().is_none());
+    stack.process_cmds();
+    assert_eq!(stack.socket_count(), 1);
+    drop(bind);
+    stack.process_cmds();
+    assert_eq!(stack.socket_count(), 0);
+
+    let mut bind = Box::pin(channel.udp_bind(ep));
+    assert!((&mut bind).now_or_never().is_none());
+    stack.process_cmds();
+    let socket = bind.now_or_never().expect("it answers").unwrap();
+    let packets = [&b"first packet"[..], b"second"];
+    let (net, phy) = Pipe::unbounded();
+    let mut dev = PipeDev {
+        pipe: net,
+        medium: Medium::Ip,
+        mtu: 1500,
+    };
+    for packet in packets {
+        let mut send = Box::pin(socket.send_to(ep, packet));
+        assert!((&mut send).now_or_never().is_none());
+        stack.process_cmds();
+        stack.poll_device_io(Instant::ZERO, &mut dev);
+        phy.tx.send(phy.rx.recv().unwrap()).unwrap();
+        stack.poll_device_io(Instant::ZERO, &mut dev);
+    }
+
+    let mut buf = [0; 5];
+    let mut recv = Box::pin(socket.recv_from(&mut buf));
+    assert!((&mut recv).now_or_never().is_none());
+    stack.process_cmds();
+    drop(recv);
+
+    for packet in packets {
+        let mut buf = [0; 100];
+        let mut recv = Box::pin(socket.recv_from(&mut buf));
+        assert!((&mut recv).now_or_never().is_none());
+        stack.process_cmds();
+        let (from, len) = recv.now_or_never().expect("there is one").unwrap();
+        assert_eq!((from, &buf[..len]), (ep, packet));
+    }
 }

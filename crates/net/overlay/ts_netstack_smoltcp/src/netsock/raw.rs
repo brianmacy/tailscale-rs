@@ -1,7 +1,4 @@
-use core::{
-    fmt::{Debug, Formatter},
-    num::NonZeroUsize,
-};
+use core::fmt::{Debug, Formatter};
 
 use bytes::Bytes;
 use smoltcp::{
@@ -70,18 +67,21 @@ impl RawSocket {
 
     /// Receive a raw packet into `buf` from the network.
     pub fn recv_blocking(&self, buf: &mut [u8]) -> Result<usize, netcore::Error> {
-        let len = NonZeroUsize::new(buf.len()).ok_or(netcore::Error::zero_buffer())?;
-        let resp = self.request_blocking(raw::Command::Recv { max_len: Some(len) })?;
+        if buf.is_empty() {
+            return Err(netcore::Error::zero_buffer());
+        }
+        let resp = self.request_blocking(raw::Command::Recv { max_len: None })?;
 
         self._recv(buf, resp)
     }
 
     /// Receive a raw packet into `buf` from the network.
     pub async fn recv(&self, buf: &mut [u8]) -> Result<usize, netcore::Error> {
-        let len = NonZeroUsize::new(buf.len()).ok_or(netcore::Error::zero_buffer())?;
-        let resp = self
-            .request(raw::Command::Recv { max_len: Some(len) })
-            .await?;
+        if buf.is_empty() {
+            return Err(netcore::Error::zero_buffer());
+        }
+        // Without a limit: if this is given up, the next one gets the packet, and may have a larger buffer.
+        let resp = self.request(raw::Command::Recv { max_len: None }).await?;
 
         self._recv(buf, resp)
     }
@@ -102,6 +102,9 @@ impl RawSocket {
         let ret_buf = self._recv_bytes(resp)?;
 
         let len = buf.len().min(ret_buf.len());
+        if len < ret_buf.len() {
+            tracing::warn!(pkt_len = ret_buf.len(), len, "packet was truncated");
+        }
         buf[..len].copy_from_slice(&ret_buf[..len]);
 
         Ok(len)

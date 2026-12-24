@@ -20,6 +20,22 @@ pub enum Command {
         /// `iface-max-addr-count-*` (feature flag).
         new_ips: Vec<IpAddr>,
     },
+
+    /// Count the sockets.
+    CountSockets,
+}
+
+/// Responses to stack control [`Command`]s.
+#[derive(Debug)]
+pub enum Response {
+    /// How many sockets there are. See [`Netstack::socket_count`](crate::netcore::Netstack::socket_count).
+    Sockets(usize),
+}
+
+impl From<Response> for command::Response {
+    fn from(response: Response) -> Self {
+        Self::StackControl(response)
+    }
 }
 
 impl From<Command> for command::Command {

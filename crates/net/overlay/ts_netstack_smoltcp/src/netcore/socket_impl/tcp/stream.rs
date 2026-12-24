@@ -1,6 +1,6 @@
 use core::sync::atomic::Ordering;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use smoltcp::{
     iface::SocketHandle,
     socket::tcp,
@@ -38,6 +38,12 @@ pub(crate) struct ClosingSocket {
     handle: SocketHandle,
     /// How much data the remote had yet to acknowledge when that last changed, and when that was.
     unsent: Option<(usize, Instant)>,
+}
+
+impl ClosingSocket {
+    pub(crate) fn handle(&self) -> SocketHandle {
+        self.handle
+    }
 }
 
 impl From<SocketHandle> for ClosingSocket {
@@ -120,6 +126,37 @@ impl Netstack {
                 }
             }
 
+            TcpStreamCommand::Write { mut buf } => {
+                let handle = handle.unwrap();
+                let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
+
+                let sent = if buf.is_empty() && sock.may_send() {
+                    Ok(0)
+                } else {
+                    sock.send_slice(&buf)
+                };
+                match sent {
+                    Ok(n) => {
+                        buf.advance(n);
+                        let room = sock.send_capacity() - sock.send_queue();
+                        if buf.is_empty() && room > 0 {
+                            TcpStreamResponse::Writable { room }.into()
+                        } else {
+                            Response::WouldBlock {
+                                handle: Some(handle),
+                                command: TcpStreamCommand::Write { buf }.into(),
+                            }
+                        }
+                    }
+                    Err(tcp::SendError::InvalidState) if sock.state() == tcp::State::Closed => {
+                        Response::Error(Error::ConnectionReset)
+                    }
+                    Err(tcp::SendError::InvalidState) => {
+                        Response::Error(Error::invalid_socket_state())
+                    }
+                }
+            }
+
             TcpStreamCommand::Recv { max_len } => {
                 let handle = handle.unwrap();
                 let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
@@ -162,6 +199,7 @@ impl Netstack {
                 } else {
                     sock.close();
                 }
+                self.unread.remove(&handle);
                 self.pending_tcp_closes.push(handle.into());
                 Response::Ok
             }

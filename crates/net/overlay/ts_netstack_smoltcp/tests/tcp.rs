@@ -420,3 +420,335 @@ fn abandoned_connections_do_not_keep_a_new_one_out() {
     let stream = accept.now_or_never().expect("it waits").unwrap();
     assert_eq!(stream.remote_addr(), client_ep);
 }
+
+/// Polls both ends until all that is under way has arrived.
+fn exchange(client: &mut Polled, server: &mut Polled) {
+    for _ in 0..4 {
+        client.poll(0);
+        server.poll(0);
+    }
+}
+
+/// A connection with a stream at both ends.
+fn accepted() -> (Polled, Polled, TcpStream, TcpStream, TcpListener) {
+    let (client, mut server, stream, listener) = connected();
+    let mut accept = Box::pin(listener.accept());
+    assert!((&mut accept).now_or_never().is_none());
+    server.poll(0);
+    let peer = accept.now_or_never().expect("it waits").unwrap();
+    (client, server, stream, peer, listener)
+}
+
+/// Sends `data` from the client, and lets it arrive.
+fn deliver(client: &mut Polled, server: &mut Polled, stream: &TcpStream, data: &[u8]) {
+    let mut send = Box::pin(stream.send(data));
+    assert!((&mut send).now_or_never().is_none());
+    exchange(client, server);
+    assert_eq!(send.now_or_never().expect("it is sent"), Ok(data.len()));
+}
+
+/// What `stream` receives next.
+fn receive(end: &mut Polled, stream: &TcpStream) -> Vec<u8> {
+    let mut recv = Box::pin(stream.recv_bytes());
+    assert!((&mut recv).now_or_never().is_none());
+    end.poll(0);
+    recv.now_or_never()
+        .expect("there is something")
+        .unwrap()
+        .into()
+}
+
+/// A caller that gives up on receiving, as `select!` does, loses nothing, even if the data was on its way to it.
+#[test]
+fn receiving_given_up_loses_nothing() {
+    let (mut client, mut server, stream, peer, _listener) = accepted();
+    deliver(&mut client, &mut server, &stream, b"one two");
+
+    let mut buf = [0; 3];
+    let mut recv = Box::pin(peer.recv(&mut buf));
+    assert!((&mut recv).now_or_never().is_none());
+    server.poll(0);
+    drop(recv);
+    deliver(&mut client, &mut server, &stream, b" three");
+
+    // The next one takes a part of it, and is given up too.
+    let mut buf = [0; 2];
+    let mut recv = Box::pin(peer.recv(&mut buf));
+    assert!((&mut recv).now_or_never().is_none());
+    server.poll(0);
+    drop(recv);
+
+    let mut received = Vec::new();
+    while received.len() < 13 {
+        received.extend(receive(&mut server, &peer));
+    }
+    assert_eq!(received, b"one two three");
+}
+
+/// A caller that gives up on accepting leaves the connection to the next one.
+#[test]
+fn accepting_given_up_loses_no_connection() {
+    let (_client, mut server, stream, listener) = connected();
+    let mut accept = Box::pin(listener.accept());
+    assert!((&mut accept).now_or_never().is_none());
+    server.poll(0);
+    drop(accept);
+
+    let mut accept = Box::pin(listener.accept());
+    assert!((&mut accept).now_or_never().is_none());
+    server.poll(0);
+    let peer = accept.now_or_never().expect("it still waits").unwrap();
+    assert_eq!(peer.remote_addr(), stream.local_addr());
+}
+
+/// A caller that gives up on connecting just when it is connected doesn't leave the connection open.
+#[test]
+fn a_connection_that_nobody_took_ends() {
+    let (mut client, mut server, _stream, listener) = connected();
+    let channel = client.stack.command_channel();
+    let ep = "100.64.0.2:32769".parse().unwrap();
+    let mut connect = Box::pin(channel.tcp_connect(ep, listener.local_addr()));
+    assert!((&mut connect).now_or_never().is_none());
+    exchange(&mut client, &mut server);
+    drop(connect);
+    exchange(&mut client, &mut server);
+
+    // Only the first one is left to accept.
+    let mut accepts = [Box::pin(listener.accept()), Box::pin(listener.accept())];
+    let [first, second] = accepts.each_mut().map(|accept| {
+        assert!(accept.now_or_never().is_none());
+        server.poll(0);
+        accept.now_or_never()
+    });
+    assert!(first.is_some());
+    assert!(second.is_none(), "it is still open");
+}
+
+/// A stream dropped while the netstack has more commands than it takes is closed all the same.
+#[test]
+fn a_stream_dropped_while_commands_wait_is_closed() {
+    let (mut client, mut server, stream, peer, _listener) = accepted();
+    let channel = client.stack.command_channel();
+    let mut waiting: Vec<_> = (1..100)
+        .map(|port| Box::pin(channel.udp_bind(([100, 64, 0, 2], port).into())))
+        .collect();
+    for bind in &mut waiting {
+        assert!(bind.now_or_never().is_none());
+    }
+
+    drop(stream);
+    exchange(&mut client, &mut server);
+    assert_eq!(receive(&mut server, &peer), b"", "it is still open");
+}
+
+/// Neither end keeps anything of connections that have ended, however their streams went.
+#[test]
+fn no_socket_is_left_behind() {
+    let (mut client, mut server, stream, listener) = connected();
+    let accept = |server: &mut Polled| {
+        let mut accept = Box::pin(listener.accept());
+        assert!((&mut accept).now_or_never().is_none());
+        server.poll(0);
+        accept.now_or_never().expect("it waits").unwrap()
+    };
+    let peer = accept(&mut server);
+    let before = [client.stack.socket_count(), server.stack.socket_count()];
+    assert_eq!(before, [1, 2], "a connection, and the listener");
+
+    let channel = client.stack.command_channel();
+    let mut streams = Vec::new();
+    for port in 1..=100 {
+        let ep = ([100, 64, 0, 2], port).into();
+        let mut connect = Box::pin(channel.tcp_connect(ep, listener.local_addr()));
+        assert!((&mut connect).now_or_never().is_none());
+        exchange(&mut client, &mut server);
+        let stream = connect.now_or_never().expect("it is connected").unwrap();
+        streams.push((stream, accept(&mut server)));
+    }
+    assert_eq!(client.stack.socket_count(), 101);
+    assert_eq!(server.stack.socket_count(), 102);
+
+    for (index, (stream, peer)) in streams.into_iter().enumerate() {
+        match index % 4 {
+            0 => drop((stream, peer)),
+            1 => drop((stream.abort(), peer)),
+            2 => drop((stream.close(), peer)),
+            _ => {
+                let mut recv = Box::pin(peer.recv_bytes());
+                assert!((&mut recv).now_or_never().is_none());
+                drop(stream);
+            }
+        }
+    }
+    for second in 0..120 {
+        client.poll(second);
+        server.poll(second);
+    }
+
+    let count = |end: &mut Polled| {
+        let channel = end.stack.command_channel();
+        let mut count = Box::pin(channel.socket_count());
+        assert!((&mut count).now_or_never().is_none());
+        end.poll(120);
+        count.now_or_never().expect("it answers").unwrap()
+    };
+    assert_eq!([count(&mut client), count(&mut server)], before);
+    drop((stream, peer));
+}
+
+/// Reading and writing through tokio's traits.
+#[cfg(feature = "tokio")]
+mod io {
+    use core::{
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+    use std::io::Result;
+
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    use super::*;
+
+    fn poll_read(stream: &mut TcpStream, len: usize) -> Poll<Result<Vec<u8>>> {
+        let mut buf = vec![0; len];
+        let mut buf = ReadBuf::new(&mut buf);
+        let mut cx = Context::from_waker(Waker::noop());
+        let result = AsyncRead::poll_read(Pin::new(stream), &mut cx, &mut buf);
+        result.map_ok(|()| buf.filled().to_vec())
+    }
+
+    fn poll_write(stream: &mut TcpStream, data: &[u8]) -> Poll<Result<usize>> {
+        let mut cx = Context::from_waker(Waker::noop());
+        AsyncWrite::poll_write(Pin::new(stream), &mut cx, data)
+    }
+
+    /// Writes all of `data` in the client.
+    fn write(client: &mut Polled, server: &mut Polled, stream: &mut TcpStream, mut data: &[u8]) {
+        for _ in 0..100 {
+            if data.is_empty() {
+                return;
+            }
+            if let Poll::Ready(result) = poll_write(stream, data) {
+                data = &data[result.unwrap()..];
+            }
+            exchange(client, server);
+        }
+        panic!("{} are left", data.len());
+    }
+
+    /// A read may go on with a smaller buffer than it began with, and with [`TcpStream::recv`].
+    #[test]
+    fn a_read_goes_on_with_a_smaller_buffer() {
+        let (mut client, mut server, stream, mut peer, _listener) = accepted();
+        assert!(poll_read(&mut peer, 100).is_pending());
+        deliver(&mut client, &mut server, &stream, b"one two three");
+
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            if let Poll::Ready(data) = poll_read(&mut peer, 3) {
+                received.extend(data.unwrap());
+            }
+            server.poll(0);
+        }
+        assert!(!received.is_empty());
+        assert!(b"one two three".starts_with(&received));
+
+        // There is a read on its way again.
+        while received.len() < 13 {
+            received.extend(receive(&mut server, &peer));
+        }
+        assert_eq!(received, b"one two three");
+    }
+
+    /// Without room in the buffer, nothing is read, and it doesn't wait either.
+    #[test]
+    fn reading_into_nothing_returns() {
+        let (_client, _server, _stream, mut peer, _listener) = accepted();
+        assert!(matches!(poll_read(&mut peer, 0), Poll::Ready(Ok(data)) if data.is_empty()));
+        assert!(matches!(poll_write(&mut peer, b""), Poll::Ready(Ok(0))));
+        assert_eq!(peer.recv(&mut []).now_or_never(), Some(Ok(0)));
+        assert_eq!(peer.send(&[]).now_or_never(), Some(Ok(0)));
+    }
+
+    /// When a write is given up and another one made, the peer gets what was reported as written, and nothing else.
+    #[test]
+    fn a_write_given_up_is_not_taken_for_the_next() {
+        let (mut client, mut server, mut stream, peer, _listener) = accepted();
+        let mut written = Vec::new();
+        for data in [&b"given up"[..], b"two", b"and more", b"!"] {
+            for _ in 0..3 {
+                if let Poll::Ready(n) = poll_write(&mut stream, data) {
+                    written.extend_from_slice(&data[..n.unwrap()]);
+                    break;
+                }
+                exchange(&mut client, &mut server);
+                if data == b"given up" {
+                    break;
+                }
+            }
+        }
+        exchange(&mut client, &mut server);
+        assert!(written.ends_with(b"twoand more!"));
+
+        let mut received = Vec::new();
+        while received.len() < written.len() {
+            received.extend(receive(&mut server, &peer));
+        }
+        assert_eq!(received, written);
+    }
+
+    /// What was written before the stream was dropped still arrives, then the end.
+    #[test]
+    fn written_data_outlives_the_stream() {
+        let (mut client, mut server, mut stream, peer, _listener) = accepted();
+        write(&mut client, &mut server, &mut stream, b"one");
+        assert!(matches!(
+            poll_write(&mut stream, b" two"),
+            Poll::Ready(Ok(4))
+        ));
+        drop(stream);
+        exchange(&mut client, &mut server);
+        assert_eq!(receive(&mut server, &peer), b"one two");
+        assert_eq!(receive(&mut server, &peer), b"");
+    }
+
+    /// Writing with the traits and with [`TcpStream::send`] in turn keeps the order, also when the buffer is full.
+    #[test]
+    fn all_ways_to_send_keep_the_order() {
+        let (mut client, mut server, mut stream, peer, _listener) = accepted();
+        let (mut written, mut received) = (Vec::new(), Vec::new());
+        for round in 0..200_u32 {
+            let data: Vec<u8> = (0..500)
+                .flat_map(|i| (round * 500 + i).to_be_bytes())
+                .collect();
+            if let Poll::Ready(n) = poll_write(&mut stream, &data) {
+                written.extend_from_slice(&data[..n.unwrap()]);
+            }
+            let mut send = Box::pin(stream.send(&data));
+            assert!((&mut send).now_or_never().is_none());
+            client.poll(0);
+            if let Some(n) = send.now_or_never() {
+                written.extend_from_slice(&data[..n.unwrap()]);
+            }
+            // The buffer is full for a while, then there is room again.
+            if round % 20 == 19 {
+                exchange(&mut client, &mut server);
+                received.extend(receive(&mut server, &peer));
+            }
+        }
+        for _ in 0..200 {
+            exchange(&mut client, &mut server);
+            if received.len() == written.len() {
+                break;
+            }
+            received.extend(receive(&mut server, &peer));
+        }
+        assert!(written.len() > 5 * 16 * 1024, "{}", written.len());
+        assert!(
+            received == written,
+            "{} of {}",
+            received.len(),
+            written.len()
+        );
+    }
+}

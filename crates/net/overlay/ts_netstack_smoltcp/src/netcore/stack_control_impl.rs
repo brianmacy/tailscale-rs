@@ -36,9 +36,25 @@ pub trait NetstackControl: HasChannel {
         let new_ips = ips.into_iter().collect();
 
         async move {
-            netcore::request(channel, None, stack_control::Command::SetIps { new_ips })
+            netcore::request(&channel, None, stack_control::Command::SetIps { new_ips })
                 .await?
                 .to_ok()
+        }
+    }
+
+    /// Count the netstack's sockets. See [`Netstack::socket_count`].
+    fn socket_count_blocking(&self) -> Result<usize, Error> {
+        let response = self.request_blocking(None, stack_control::Command::CountSockets)?;
+        let stack_control::Response::Sockets(count) = response.try_into()?;
+        Ok(count)
+    }
+
+    /// Count the netstack's sockets. See [`Netstack::socket_count`].
+    fn socket_count(&self) -> impl Future<Output = Result<usize, Error>> + Send {
+        let response = self.request(None, stack_control::Command::CountSockets);
+        async move {
+            let stack_control::Response::Sockets(count) = response.await?.try_into()?;
+            Ok(count)
         }
     }
 }
@@ -60,6 +76,9 @@ impl Netstack {
                 }
 
                 Response::Ok
+            }
+            stack_control::Command::CountSockets => {
+                stack_control::Response::Sockets(Netstack::socket_count(self)).into()
             }
         }
     }

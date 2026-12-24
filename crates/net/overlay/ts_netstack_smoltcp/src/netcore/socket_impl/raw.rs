@@ -92,7 +92,7 @@ impl Netstack {
                 }
             }
             RawSocketCommand::Close => {
-                self.socket_set.remove(unwrap_handle!(handle));
+                self.remove_socket(unwrap_handle!(handle));
                 Response::Ok
             }
         }

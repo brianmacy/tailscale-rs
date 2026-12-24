@@ -306,6 +306,15 @@ impl Netstack {
         }
     }
 
+    /// Makes a connection the next to be accepted again, as nobody took it.
+    pub(crate) fn unaccept(&mut self, listener: Option<ListenerHandle>, handle: SocketHandle) {
+        match listener.and_then(|listener| self.tcp_listeners.get_mut(&listener)) {
+            Some(listener) => listener.accept_queue.push_front(handle),
+            // The listener is closed, so those that waited in it are reset.
+            None => self.abort_tcp(handle),
+        }
+    }
+
     /// Attempt to accept a TCP connection for all TCP listeners.
     #[tracing::instrument(skip_all)]
     pub(crate) fn pump_tcp_accept(&mut self) {

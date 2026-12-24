@@ -8,13 +8,19 @@ use smoltcp::iface::SocketHandle;
 mod channel;
 mod error;
 pub mod raw;
+mod reply;
 mod request;
 pub mod stack_control;
 pub mod tcp;
 pub mod udp;
 
+pub(crate) use channel::CommandQueue;
 pub use channel::{Channel, HasChannel};
 pub use error::{Error, InternalErrorKind};
+pub use reply::Reply;
+pub(crate) use reply::{Answer, Position, Returns};
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+pub(crate) use request::request_now;
 pub use request::{ChannelClosedError, request, request_blocking, request_nonblocking};
 
 /// Request to a netstack bearing a command to execute.
@@ -28,7 +34,7 @@ pub struct Request {
     /// The command to run.
     pub command: Command,
     /// Oneshot response channel.
-    pub resp: Sender<Response>,
+    pub resp: Sender<Reply>,
     /// Whether to complete the request if the response channel drops.
     ///
     /// Most requests will want to set this flag to `false`; this will produce desirable
@@ -37,6 +43,8 @@ pub struct Request {
     /// Socket `Drop` handlers in [`netsock`][crate::netsock] will generally set it to
     /// `true` so they can issue close requests without waiting for the response.
     pub complete_if_channel_dropped: bool,
+    /// Whether it counts toward the number of commands that may be in the queue.
+    pub(crate) has_permit: bool,
 }
 
 /// Command that a netstack should execute.
@@ -53,6 +61,9 @@ pub enum Command {
     Udp(udp::Command),
     /// Commands for raw sockets.
     Raw(raw::Command),
+
+    /// Does nothing but have the netstack look at what came back to it.
+    Wake,
 }
 
 /// Response to a command.
@@ -75,6 +86,8 @@ pub enum Response {
         command: Command,
     },
 
+    /// Responses to commands for the network stack itself.
+    StackControl(stack_control::Response),
     /// Responses for UDP sockets.
     Udp(udp::Response),
     /// Responses for TCP listeners.
@@ -101,6 +114,7 @@ macro_rules! impl_try_from {
     };
 }
 
+impl_try_from!(stack_control::Response, StackControl);
 impl_try_from!(udp::Response, Udp);
 impl_try_from!(raw::Response, Raw);
 impl_try_from!(tcp::stream::Response, TcpStream);

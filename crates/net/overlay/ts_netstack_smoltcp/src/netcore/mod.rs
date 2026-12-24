@@ -21,13 +21,17 @@ mod config;
 mod pipe;
 mod socket_impl;
 mod stack_control_impl;
+mod unread;
 mod util;
 mod wake_device;
 
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+pub(crate) use command::request_now;
+use command::{Answer, CommandQueue, Position, Returns};
 #[doc(inline)]
 pub use command::{
-    Channel, ChannelClosedError, Command, Error, HasChannel, InternalErrorKind, Request, Response,
-    raw, request, request_blocking, request_nonblocking, stack_control, tcp, udp,
+    Channel, ChannelClosedError, Command, Error, HasChannel, InternalErrorKind, Reply, Request,
+    Response, raw, request, request_blocking, request_nonblocking, stack_control, tcp, udp,
 };
 pub use config::{Config, TcpOptions};
 pub use pipe::{Pipe, PipeDev};
@@ -53,9 +57,19 @@ pub struct Netstack {
     iface: smoltcp::iface::Interface,
     socket_set: smoltcp::iface::SocketSet<'static>,
 
-    command_rx: flume::Receiver<Request>,
+    commands: CommandQueue,
+    channel: Channel,
     // Need to hold the sender to avoid closing the channel.
-    command_tx: flume::Sender<Request>,
+    _command_tx: flume::Sender<Request>,
+
+    /// Where the answers go that nobody took, and where they arrive.
+    returns: Returns,
+    returned: flume::Receiver<Answer>,
+
+    /// Received data that came back, by where it was, for the next ones who want to receive.
+    unread: BTreeMap<smoltcp::iface::SocketHandle, BTreeMap<Position, Response>>,
+    /// How many commands may have taken data out of a socket.
+    reads: u64,
 
     /// Commands pending in a wouldblock state: to be processed again in the future for
     /// completion.
@@ -124,16 +138,19 @@ impl Netstack {
             });
         }
 
-        let (tx, rx) = match ns_config.command_channel_capacity {
-            Some(cap) => flume::bounded(cap),
-            None => flume::unbounded(),
-        };
+        let (commands, channel, command_tx) = CommandQueue::new(ns_config.command_channel_capacity);
+        let (returns, returned) = Returns::new(command_tx.downgrade());
 
         Netstack {
             iface,
             socket_set: smoltcp::iface::SocketSet::new(vec![]),
-            command_tx: tx,
-            command_rx: rx,
+            commands,
+            channel,
+            _command_tx: command_tx,
+            returns,
+            returned,
+            unread: Default::default(),
+            reads: 0,
             config: ns_config,
             blocked_commands: Default::default(),
             pending_tcp_closes: Default::default(),
@@ -142,6 +159,14 @@ impl Netstack {
             tcp_listeners: Default::default(),
             next_tcp_listener_id: 0,
         }
+    }
+
+    /// Report how many sockets there are, of any kind.
+    ///
+    /// A listener has one that waits for the next connection. Connections count from when they begin until they have
+    /// ended, which can take a while after they were closed, even if nobody holds them anymore.
+    pub fn socket_count(&self) -> usize {
+        self.socket_set.iter().count()
     }
 
     /// Report the next time the netstack should be polled.
@@ -166,7 +191,7 @@ impl Netstack {
     /// Process all commands available in the command queue.
     #[tracing::instrument(skip_all)]
     pub fn process_cmds(&mut self) {
-        while let Ok(cmd) = self.command_rx.try_recv() {
+        while let Some(cmd) = self.commands.try_recv() {
             self.process_one_cmd(cmd);
         }
     }
@@ -178,9 +203,9 @@ impl Netstack {
         timeout: Option<core::time::Duration>,
     ) -> Result<Request, flume::RecvTimeoutError> {
         if let Some(timeout) = timeout {
-            self.command_rx.recv_timeout(timeout)
+            self.commands.recv_timeout(timeout)
         } else {
-            self.command_rx
+            self.commands
                 .recv()
                 .map_err(|flume::RecvError::Disconnected| flume::RecvTimeoutError::Disconnected)
         }
@@ -189,9 +214,9 @@ impl Netstack {
     /// Asynchronously wait for a single command over the channel.
     #[tracing::instrument(skip_all)]
     pub fn wait_for_cmd(&self) -> impl Future<Output = Option<Request>> + use<> {
-        let rx = self.command_rx.clone();
+        let commands = self.commands.clone();
 
-        async move { rx.recv_async().await.ok() }
+        async move { commands.recv_async().await }
     }
 
     /// Set the IP addresses for this interface.
@@ -237,8 +262,11 @@ impl Netstack {
             handle,
             resp,
             complete_if_channel_dropped,
+            has_permit: _,
         }: Request,
     ) {
+        self.take_returned();
+
         if resp.is_disconnected() && !complete_if_channel_dropped {
             tracing::trace!("caller channel dropped, bail");
 
@@ -252,33 +280,62 @@ impl Netstack {
             return;
         }
 
-        let cmd_resp = match command {
+        let listener = match &command {
+            Command::TcpListen(tcp::listen::Command::Accept { handle }) => Some(*handle),
+            _ => None,
+        };
+        let unread = handle.and_then(|handle| self.read_again(handle, &command));
+        let (position, cmd_resp) = unread.unwrap_or_else(|| {
+            self.reads += 1;
+            ((self.reads, 0), self.dispatch(command, handle))
+        });
+        tracing::trace!(?cmd_resp, "command processed");
+
+        match cmd_resp {
+            Response::WouldBlock { command, handle } => {
+                // A write that has sent its data only waits for its caller.
+                let has_sent = matches!(
+                    &command,
+                    Command::TcpStream(tcp::stream::Command::Write { buf }) if buf.is_empty()
+                );
+                self.blocked_commands.push_back(Request {
+                    command,
+                    handle,
+                    resp,
+                    complete_if_channel_dropped: complete_if_channel_dropped && !has_sent,
+                    has_permit: false,
+                });
+            }
+            response => {
+                if let Response::Error(e) = &response {
+                    tracing::debug!(error = %e, "command error");
+                }
+
+                let answer = Answer {
+                    response,
+                    handle,
+                    listener,
+                    position,
+                };
+                if resp.send(Reply::new(answer, self.returns.clone())).is_err() {
+                    tracing::debug!("response channel closed");
+                }
+            }
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        command: Command,
+        handle: Option<smoltcp::iface::SocketHandle>,
+    ) -> Response {
+        match command {
             Command::StackControl(cmd) => self.process_stack_control(cmd),
             Command::Udp(udp) => self.process_udp(udp, handle),
             Command::TcpStream(tcp) => self.process_tcp_stream(tcp, handle),
             Command::TcpListen(listen) => self.process_tcp_listen(listen, handle),
             Command::Raw(raw) => self.process_raw(raw, handle),
-        };
-        tracing::trace!(?cmd_resp, "command processed");
-
-        match cmd_resp {
-            Response::WouldBlock { command, handle } => {
-                self.blocked_commands.push_back(Request {
-                    command,
-                    handle,
-                    resp,
-                    complete_if_channel_dropped,
-                });
-            }
-            otherwise => {
-                if let Response::Error(e) = &otherwise {
-                    tracing::debug!(error = %e, "command error");
-                }
-
-                if let Err(resp) = resp.send(otherwise) {
-                    tracing::debug!(resp = ?resp.0, "response channel closed");
-                }
-            }
+            Command::Wake => Response::Ok,
         }
     }
 
@@ -509,6 +566,8 @@ impl Netstack {
     /// Calls [`Netstack::pump_blocked_commands`] and [`Netstack::pump_tcp_accept`].
     #[tracing::instrument(skip_all, level = "trace")]
     fn pump_waiters(&mut self) {
+        self.take_returned();
+
         // Pump accept first, then commands: blocked commands will have tried to run once, so they
         // will have created any listeners already (i.e. they can't affect the TCP accept loop).
         // Accepts however can unblock waiting commands.
@@ -526,7 +585,10 @@ impl Netstack {
         // elements, we see everything that is currently in the deque exactly once, no matter
         // how many of them end up still blocked and pushed onto the back.
         for _ in 0..self.blocked_commands.len() {
-            let cmd = self.blocked_commands.pop_front().unwrap();
+            // A socket that came back may have taken its commands along.
+            let Some(cmd) = self.blocked_commands.pop_front() else {
+                break;
+            };
             self.process_one_cmd(cmd);
         }
     }

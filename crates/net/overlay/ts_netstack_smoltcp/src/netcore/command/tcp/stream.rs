@@ -60,6 +60,15 @@ pub enum Command {
         buf: Bytes,
     },
 
+    /// Send bytes over the connection for which [`Response::Writable`] said that there is room, and wait until there
+    /// is room for more.
+    ///
+    /// Without bytes, this only waits. As nothing is sent that the caller doesn't know of, it can give up waiting.
+    Write {
+        /// Bytes to send over the connection.
+        buf: Bytes,
+    },
+
     /// Close or abort this connection, then drop it.
     ///
     /// Responds immediately; the close/abort process is handled in the background. The stream must
@@ -97,6 +106,10 @@ impl Debug for Command {
                 .finish(),
             Self::Recv { max_len } => f.debug_struct("Recv").field("max_len", max_len).finish(),
             Self::Send { buf } => f.debug_struct("Send").field("buf_len", &buf.len()).finish(),
+            Self::Write { buf } => f
+                .debug_struct("Write")
+                .field("buf_len", &buf.len())
+                .finish(),
             Self::Drop { abort, dropped } => f
                 .debug_struct("Drop")
                 .field("abort", abort)
@@ -129,6 +142,12 @@ pub enum Response {
         n: usize,
     },
 
+    /// Everything was sent, and there is room for more.
+    Writable {
+        /// How many bytes can be sent now. At least 1.
+        room: usize,
+    },
+
     /// Received the contained bytes from the remote.
     Recv {
         /// Bytes received from the remote.
@@ -153,6 +172,7 @@ impl Debug for Response {
                 f.debug_struct("Connected").field("handle", handle).finish()
             }
             Self::Sent { n } => f.debug_struct("Sent").field("n", n).finish(),
+            Self::Writable { room } => f.debug_struct("Writable").field("room", room).finish(),
             Self::Recv { buf } => f.debug_struct("Recv").field("buf_len", &buf.len()).finish(),
             Self::Finished => f.write_str("Finished"),
         }

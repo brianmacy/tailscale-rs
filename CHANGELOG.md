@@ -46,6 +46,13 @@ Put changes for the upcoming release here!
   in the actor that also does its control work (disco, rebinding, port mapping), so a slow control step no longer
   holds up packets. On a Mac, netstack TCP between two nodes went from 0.87 to 0.96 Gbit/s and a UDP flood from 1.51
   to 1.59; Linux is unchanged.
+- Fixed (`tailscale`, `ts_netstack_smoltcp`): dropping the future of a netstack read, accept or connect, as `select!`
+  does, no longer loses data or a connection that was already on its way to it. The next read or accept gets it, and
+  a socket that nobody took is closed. Reading from a `TcpStream` with a smaller buffer than an earlier, unfinished
+  read had no longer panics. A write that was given up is no longer reported as the next one's: what
+  `AsyncWrite::poll_write` reports has been taken over, and arrives also if the stream is dropped then.
+- Fixed (`ts_netstack_smoltcp`): dropping a socket always closes it. Before, it stayed open for good if the netstack's
+  command queue was full just then. `NetstackControl::socket_count` tells how many sockets a netstack has.
 - Changed (`tailscale`, `ts_netstack_smoltcp`): connecting to a TCP address that doesn't answer fails with
   `Error::Timeout` after 30 s instead of never. An idle connection whose peer has gone without a word ends too, 15
   minutes after its last packet: until then the peer is asked every 2 minutes whether it is there. Before, the

@@ -2,6 +2,7 @@ use core::borrow::Borrow;
 
 use smoltcp::iface::SocketHandle;
 
+use super::reply::Reply;
 use crate::{
     netcore,
     netcore::{ChannelClosedError, Command, Error, Netstack, Response, command::Request},
@@ -13,7 +14,87 @@ use crate::{
 // ever fails to upgrade, it means that the netstack we're talking to has been dropped, which is
 // pretty error-shaped (the commands you submit over the channel will never complete). Maintaining
 // this as a weak channel forces callers to handle the upgrade-failure case.
-pub type Channel = flume::WeakSender<Request>;
+#[derive(Clone)]
+pub struct Channel {
+    /// Unbounded, so that a socket can always be closed.
+    commands: flume::WeakSender<Request>,
+    /// Bounds the number of all other commands in the queue: each needs a permit, which is there until the netstack
+    /// takes the command out.
+    pub(super) permits: Option<flume::Sender<()>>,
+}
+
+impl Channel {
+    /// Puts a request in the queue. The response arrives at the returned end.
+    pub(super) fn submit(
+        &self,
+        handle: Option<SocketHandle>,
+        command: Command,
+        complete_if_channel_dropped: bool,
+        has_permit: bool,
+    ) -> Result<flume::Receiver<Reply>, ChannelClosedError> {
+        let (resp, answer) = flume::bounded(1);
+        let commands = self.commands.upgrade().ok_or(ChannelClosedError)?;
+        let request = Request {
+            handle,
+            command,
+            resp,
+            complete_if_channel_dropped,
+            has_permit,
+        };
+        commands.send(request).map_err(|_| ChannelClosedError)?;
+        Ok(answer)
+    }
+}
+
+/// The netstack's end of a [`Channel`].
+#[derive(Clone)]
+pub(crate) struct CommandQueue {
+    commands: flume::Receiver<Request>,
+    permits: Option<flume::Receiver<()>>,
+}
+
+impl CommandQueue {
+    /// Creates a queue for up to `capacity` commands, and its other end. The channel is closed once the returned
+    /// sender is dropped.
+    pub fn new(capacity: Option<usize>) -> (Self, Channel, flume::Sender<Request>) {
+        let (tx, commands) = flume::unbounded();
+        let (permits_tx, permits) = capacity.map(|limit| flume::bounded(limit.max(1))).unzip();
+        let channel = Channel {
+            commands: tx.downgrade(),
+            permits: permits_tx,
+        };
+        (Self { commands, permits }, channel, tx)
+    }
+
+    /// Gives the permit of a command that was taken out to another one.
+    fn release(&self, request: Request) -> Request {
+        if let Some(permits) = &self.permits
+            && request.has_permit
+        {
+            permits.try_recv().expect("each such command has a permit");
+        }
+        request
+    }
+
+    pub fn try_recv(&self) -> Option<Request> {
+        Some(self.release(self.commands.try_recv().ok()?))
+    }
+
+    pub async fn recv_async(&self) -> Option<Request> {
+        Some(self.release(self.commands.recv_async().await.ok()?))
+    }
+
+    pub fn recv(&self) -> Result<Request, flume::RecvError> {
+        Ok(self.release(self.commands.recv()?))
+    }
+
+    pub fn recv_timeout(
+        &self,
+        timeout: core::time::Duration,
+    ) -> Result<Request, flume::RecvTimeoutError> {
+        Ok(self.release(self.commands.recv_timeout(timeout)?))
+    }
+}
 
 /// Helper methods for types that can provide a [`Channel`].
 pub trait HasChannel {
@@ -46,10 +127,7 @@ pub trait HasChannel {
         handle: Option<SocketHandle>,
         command: impl Into<Command>,
     ) -> impl Future<Output = Result<Response, Error>> + Send {
-        let ch = self.command_channel();
-        let command = command.into();
-
-        async move { netcore::request(&ch, handle, command).await }
+        netcore::request(self.borrow_channel().borrow(), handle, command)
     }
 
     /// Send a nonblocking request, discarding any response.
@@ -73,7 +151,7 @@ pub trait HasChannel {
 
 impl HasChannel for Netstack {
     fn borrow_channel(&self) -> impl Borrow<Channel> + Send {
-        self.command_tx.downgrade()
+        &self.channel
     }
 }
 

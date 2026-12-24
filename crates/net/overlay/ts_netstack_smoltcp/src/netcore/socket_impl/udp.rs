@@ -122,7 +122,7 @@ impl netcore::Netstack {
                 // NOTE(npry): smoltcp supports socket reuse via `socket.close()`, which puts the
                 // socket in a valid state to re-bound. We don't support that for API simplicity,
                 // but we could in principle if there was a motivating reason.
-                self.socket_set.remove(unwrap_handle!(handle));
+                self.remove_socket(unwrap_handle!(handle));
 
                 Response::Ok
             }

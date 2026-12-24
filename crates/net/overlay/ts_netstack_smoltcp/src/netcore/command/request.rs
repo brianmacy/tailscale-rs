@@ -1,22 +1,14 @@
 //! Helpers to simplify sending requests.
 
-use core::borrow::Borrow;
-
 use smoltcp::iface::SocketHandle;
 
 use crate::{
     netcore,
     netcore::{
         Error,
-        command::{Command, Request, Response},
+        command::{Channel, Command, Response},
     },
 };
-
-/// Helper trait to abstract over [`flume::Sender`] and [`flume::WeakSender`].
-pub trait UpgradableChannel {
-    /// Attempt to upgrade this value to [`flume::Sender`].
-    fn upgrade(&self) -> Result<impl Borrow<flume::Sender<Request>>, ChannelClosedError>;
-}
 
 /// An error signifying that the remote end of the channel has closed.
 #[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
@@ -36,136 +28,86 @@ impl From<ChannelClosedError> for std::io::Error {
     }
 }
 
-impl UpgradableChannel for flume::Sender<Request> {
-    fn upgrade(&self) -> Result<impl Borrow<flume::Sender<Request>>, ChannelClosedError> {
-        Ok(self)
-    }
-}
-
-impl UpgradableChannel for flume::WeakSender<Request> {
-    fn upgrade(&self) -> Result<impl Borrow<flume::Sender<Request>>, ChannelClosedError> {
-        flume::WeakSender::<Request>::upgrade(self).ok_or(ChannelClosedError)
-    }
-}
-
-impl<T> UpgradableChannel for &T
-where
-    T: UpgradableChannel + ?Sized,
-{
-    fn upgrade(&self) -> Result<impl Borrow<flume::Sender<Request>>, ChannelClosedError> {
-        T::upgrade(self)
-    }
-}
-
 /// Synchronously make a request over the given command channel.
 ///
 /// Blocks on command submission and on receipt of a [`Response`].
 pub fn request_blocking(
-    command_tx: impl UpgradableChannel,
+    channel: &Channel,
     handle: Option<SocketHandle>,
     command: impl Into<Command>,
 ) -> Result<Response, ChannelClosedError> {
     // wrapper to minimize monomorphization impact
     fn _request_blocking(
-        command_tx: &flume::Sender<Request>,
+        channel: &Channel,
         handle: Option<SocketHandle>,
         command: Command,
     ) -> Result<Response, ChannelClosedError> {
-        let (resp_tx, resp_rx) = flume::bounded(1);
-
-        command_tx
-            .send(Request {
-                handle,
-                command,
-                resp: resp_tx,
-                complete_if_channel_dropped: false,
-            })
-            .map_err(|_| ChannelClosedError)?;
-
-        resp_rx.recv().map_err(|_| ChannelClosedError)
+        let has_permit = match &channel.permits {
+            Some(permits) => permits.send(()).is_ok(),
+            None => false,
+        };
+        let answer = channel.submit(handle, command, false, has_permit)?;
+        let reply = answer.recv().map_err(|_| ChannelClosedError)?;
+        Ok(reply.take())
     }
 
-    let ch = command_tx.upgrade()?;
-    let ch = ch.borrow();
-
-    _request_blocking(ch, handle, command.into())
+    _request_blocking(channel, handle, command.into())
 }
 
 /// Make a request over the given command channel.
 ///
-/// Blocks on command submission and the receipt of a [`Response`].
-pub fn request(
-    command_tx: impl UpgradableChannel,
+/// Waits for command submission and the receipt of a [`Response`]. If the future is dropped before it is ready, the
+/// response isn't lost: received data stays for the next request, and a socket that was opened is closed.
+pub fn request<C: Into<Command>>(
+    channel: &Channel,
     handle: Option<SocketHandle>,
-    command: impl Into<Command>,
-) -> impl Future<Output = Result<Response, Error>> + Send {
+    command: C,
+) -> impl Future<Output = Result<Response, Error>> + Send + use<C> {
     // wrapper to minimize monomorphization impact
     async fn _request(
-        command_tx: &flume::Sender<Request>,
+        channel: Channel,
         handle: Option<SocketHandle>,
         command: Command,
     ) -> Result<Response, Error> {
-        let (resp_tx, resp_rx) = flume::bounded(1);
-
-        command_tx
-            .send_async(Request {
-                handle,
-                command,
-                resp: resp_tx,
-                complete_if_channel_dropped: false,
-            })
-            .await?;
-
-        resp_rx.recv_async().await.map_err(Error::from)
+        let has_permit = match &channel.permits {
+            Some(permits) => permits.send_async(()).await.is_ok(),
+            None => false,
+        };
+        let answer = channel.submit(handle, command, false, has_permit)?;
+        Ok(answer.recv_async().await?.take())
     }
 
-    // impl Future and the returned async block below are required to do this bit of work upgrading
-    // the channel and converting the command outside the async context for lifetime reasons
-    let ch = command_tx.upgrade().map(|x| x.borrow().clone());
-    let command = command.into();
-
-    async move {
-        let ch = ch?;
-        _request(&ch, handle, command).await
-    }
+    _request(channel.clone(), handle, command.into())
 }
 
 /// Send a request without blocking on the response.
 ///
 /// Unlike [`request`] and [`request_blocking`], this will always be driven to completion
 /// by the netstack polling logic even though the sender end of the request channel is
-/// dropped.
+/// dropped. It also doesn't wait for a place in the command queue, however many commands are in it.
 ///
 /// Returns an error only if the request can't be sent.
 ///
 /// Mainly intended for use in [`Drop`] implementations, as they can't be `async`
 /// and it would be frequently be surprising if they blocked the calling thread.
 pub fn request_nonblocking(
-    command_tx: impl UpgradableChannel,
+    channel: &Channel,
     handle: Option<SocketHandle>,
     command: impl Into<Command>,
 ) -> Result<(), ChannelClosedError> {
-    // wrapper to minimize monomorphization impact
-    fn _request_nonblocking(
-        command_tx: &flume::Sender<Request>,
-        handle: Option<SocketHandle>,
-        command: Command,
-    ) -> Result<(), ChannelClosedError> {
-        let (resp_tx, _resp_rx) = flume::bounded(1);
+    channel.submit(handle, command.into(), true, false)?;
+    Ok(())
+}
 
-        match command_tx.try_send(Request {
-            handle,
-            command,
-            resp: resp_tx,
-            complete_if_channel_dropped: true,
-        }) {
-            Ok(_) | Err(flume::TrySendError::Full(_)) => Ok(()),
-            Err(flume::TrySendError::Disconnected(_)) => Err(ChannelClosedError),
-        }
-    }
-
-    let ch = command_tx.upgrade()?;
-    let ch = ch.borrow();
-
-    _request_nonblocking(ch, handle, command.into())
+/// Send a request as [`request_nonblocking`] does, and return a future of the response.
+///
+/// The caller has to limit how many of these are on their way.
+#[cfg(any(feature = "tokio", feature = "futures-io"))]
+pub(crate) fn request_now<C: Into<Command>>(
+    channel: &Channel,
+    handle: Option<SocketHandle>,
+    command: C,
+) -> impl Future<Output = Result<Response, Error>> + Send + use<C> {
+    let answer = channel.submit(handle, command.into(), true, false);
+    async move { Ok(answer?.recv_async().await?.take()) }
 }

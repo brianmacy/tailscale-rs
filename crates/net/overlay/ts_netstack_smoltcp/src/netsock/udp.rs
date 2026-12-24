@@ -1,7 +1,6 @@
 use core::{
     fmt::{Debug, Formatter},
     net::SocketAddr,
-    num::NonZeroUsize,
 };
 
 use bytes::Bytes;
@@ -59,9 +58,11 @@ impl UdpSocket {
         &self,
         buf: &mut [u8],
     ) -> Result<(SocketAddr, usize), netcore::Error> {
-        let len = NonZeroUsize::new(buf.len()).ok_or(netcore::Error::zero_buffer())?;
+        if buf.is_empty() {
+            return Err(netcore::Error::zero_buffer());
+        }
 
-        let resp = self.request_blocking(udp::Command::Recv { max_len: Some(len) })?;
+        let resp = self.request_blocking(udp::Command::Recv { max_len: None })?;
 
         self._udp_recv(resp, buf)
     }
@@ -74,11 +75,12 @@ impl UdpSocket {
 
     /// Receive a packet into the given buffer.
     pub async fn recv_from(&self, buf: &mut [u8]) -> Result<(SocketAddr, usize), netcore::Error> {
-        let len = NonZeroUsize::new(buf.len()).ok_or(netcore::Error::zero_buffer())?;
+        if buf.is_empty() {
+            return Err(netcore::Error::zero_buffer());
+        }
 
-        let resp = self
-            .request(udp::Command::Recv { max_len: Some(len) })
-            .await?;
+        // Without a limit: if this is given up, the next one gets the packet, and may have a larger buffer.
+        let resp = self.request(udp::Command::Recv { max_len: None }).await?;
 
         self._udp_recv(resp, buf)
     }
@@ -97,8 +99,10 @@ impl UdpSocket {
     ) -> Result<(SocketAddr, usize), netcore::Error> {
         let (remote, ret) = self._udp_recv_bytes(resp)?;
 
-        debug_assert!(ret.len() <= buf.len());
         let n_copied = ret.len().min(buf.len());
+        if n_copied < ret.len() {
+            tracing::warn!(len = ret.len(), n_copied, "udp recv truncated");
+        }
 
         buf[..n_copied].copy_from_slice(&ret[..n_copied]);
 
