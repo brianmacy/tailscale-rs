@@ -83,9 +83,13 @@ pub type ActivePeers = Arc<HashSet<PeerId>>;
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
     core_state: Mutex<CoreState>,
-    poll_state: Mutex<PollState>,
+    out_state: Mutex<OutState>,
+    in_state: Mutex<InState>,
 
     transports_changed: tokio::sync::Notify,
+    /// Woken when a received batch may have brought the next timer event nearer, for the outbound task
+    /// that waits for it.
+    events_changed: tokio::sync::Notify,
 
     // These are the senders handed out in new_*_transport, just held here so we can clone them, we
     // never send to them.
@@ -142,17 +146,23 @@ struct CoreState {
     peer_activity_out: watch::Sender<ActivePeers>,
 }
 
-/// State that must be held during async polling.
-struct PollState {
+/// What the task that takes packets from overlays holds while it waits.
+struct OutState {
     /// Queue for packets entering the data plane ("coming down") from overlay transports.
     from_overlay: Rx<FromOverlay>,
-    /// Queue for packets entering the data plane ("coming up") from underlay transports.
-    from_underlay: Rx<FromUnderlay>,
     /// Since when each underlay that is waited for has had no [`ROOM`]: from then on, for [`STALLED`]. And
     /// whether it was said in the log that it is passed over.
     full_since: HashMap<UnderlayTransportId, (tokio::time::Instant, bool)>,
     /// Data for peers being sealed, in the order that it goes out for each peer.
     sealing: PerPeer<Sealing>,
+    /// Woken as chunks on other workers are done.
+    done: work::Done,
+}
+
+/// What the task that takes packets from underlays holds while it waits.
+struct InState {
+    /// Queue for packets entering the data plane ("coming up") from underlay transports.
+    from_underlay: Rx<FromUnderlay>,
     /// Data from peers being opened, in the order that it came from each peer.
     opening: PerPeer<Opening>,
     /// Woken as chunks on other workers are done.
@@ -282,6 +292,7 @@ impl DataPlane {
             from_underlay_dropped,
 
             transports_changed: tokio::sync::Notify::new(),
+            events_changed: tokio::sync::Notify::new(),
 
             core_state: Mutex::new(CoreState {
                 sync,
@@ -293,11 +304,14 @@ impl DataPlane {
                 waited_for: Default::default(),
             }),
 
-            poll_state: Mutex::new(PollState {
+            out_state: Mutex::new(OutState {
                 from_overlay: overlay_down,
-                from_underlay: underlay_up,
                 full_since: HashMap::new(),
                 sealing: Default::default(),
+                done: Default::default(),
+            }),
+            in_state: Mutex::new(InState {
+                from_underlay: underlay_up,
                 opening: Default::default(),
                 done: Default::default(),
             }),
@@ -382,184 +396,156 @@ impl DataPlane {
     }
 
     /// Run the data plane forever, moving packets from the input queues to output queues.
-    pub async fn run(&self) -> Infallible {
-        loop {
-            self.step().await;
+    ///
+    /// Each direction has a task of its own, so that neither waits for the other: packets from overlays
+    /// here, and those from underlays on a task that this one starts, and stops when it is dropped.
+    pub async fn run(self: Arc<Self>) -> Infallible {
+        let mut inbound = tokio::spawn({
+            let dp = self.clone();
+            async move { dp.run_inbound().await }
+        });
+        let _stop = AbortOnDrop(inbound.abort_handle());
+        tokio::select! {
+            result = &mut inbound => match result {
+                Ok(never) => match never {},
+                Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                Err(error) => panic!("the inbound dataplane task stopped: {error}"),
+            },
+            never = self.run_outbound() => match never {},
         }
     }
 
-    /// Run the data plane for a single step.
+    async fn run_outbound(&self) -> Infallible {
+        loop {
+            self.step_out().await;
+        }
+    }
+
+    async fn run_inbound(&self) -> Infallible {
+        loop {
+            self.step_in().await;
+        }
+    }
+
+    /// One step for packets from overlays, and for timer events.
     ///
-    /// The state is locked only to decide what to do with a batch, and to let through what was opened, in
-    /// order. Sealing and opening happen without it: here, or for larger batches on other workers, see
-    /// the `work` module. Done chunks are passed on in order, once all before them are done.
+    /// It waits without the lock on the state that callers change, so that they can add and remove
+    /// transports at any time; `transports_changed` ends the wait when the underlays that are waited for
+    /// change. The state is locked only to decide what to do with a batch, and to pass on what was sealed.
+    /// Sealing happens without it: here, or for larger batches on other workers, see the `work` module.
     #[tracing::instrument(skip_all, level = "trace")]
-    pub async fn step(&self) {
-        enum SelectResult {
-            OverlayDown(FromOverlay),
-            UnderlayUp(FromUnderlay),
-            TransportsChanged,
+    async fn step_out(&self) {
+        enum Woken {
+            Packets(Vec<PacketMut>),
             Event,
-            WorkDone,
+            Other,
         }
 
-        // process in two phases:
-        //
-        // - SELECT: wait for underlying i/o, a timer or work on other threads to make progress: don't
-        //      lock the user-modifiable (core) state. self.transports_changed is used to break out of
-        //      this state if the caller changes the underlying transports
-        // - UPDATE: lock the user-modifiable state and actually write out the packets produced
-        //      in the SELECT phase (if any)
-        //
-        // designed this way to ensure that users can add and remove transports at any time without
-        // having to wait for the network or a timer to make progress (which may never happen)
+        let mut out_state = self.out_state.lock().await;
+        let (next_event, waited_for) = {
+            let state = self.core_state.lock().await;
+            let waited_for = state
+                .underlay_transports
+                .iter()
+                .filter(|(id, _)| state.waited_for.contains(id))
+                .map(|(id, tx)| (*id, tx.clone()))
+                .collect::<Vec<_>>();
+            (state.sync.next_event(), waited_for)
+        };
 
-        let mut poll_state = self.poll_state.lock().await;
-        let select_result = {
-            let (next_event, waited_for) = {
-                let state = self.core_state.lock().await;
-                let waited_for = state
-                    .underlay_transports
-                    .iter()
-                    .filter(|(id, _)| state.waited_for.contains(id))
-                    .map(|(id, tx)| (*id, tx.clone()))
-                    .collect::<Vec<_>>();
-                (state.sync.next_event(), waited_for)
-            };
+        let OutState {
+            from_overlay,
+            full_since,
+            sealing,
+            done,
+        } = &mut *out_state;
+        // What is already being sealed counts as waiting, too.
+        let sealing_full = sealing.is_full();
+        let working = !sealing.is_empty();
+        // An underlay that is waited for needs room for what is being sealed, too, which may all be for it.
+        let room = ROOM.saturating_add(u32::try_from(sealing.bytes).unwrap_or(u32::MAX));
 
-            let PollState {
-                from_overlay: overlay_down,
-                from_underlay: underlay_up,
-                full_since,
-                sealing,
-                opening,
-                done,
-            } = &mut *poll_state;
-            let working = !sealing.is_empty() || !opening.is_empty();
-            // What is already being sealed or opened counts as waiting, too.
-            let (sealing_full, opening_full) = (sealing.is_full(), opening.is_full());
-            // An underlay that is waited for needs room for what is being sealed, too, which may all be
-            // for it.
-            let room = ROOM.saturating_add(u32::try_from(sealing.bytes).unwrap_or(u32::MAX));
-
-            let overlay_down = async {
-                if sealing_full {
-                    return core::future::pending().await;
-                }
-                // It looks now and then, rather than being woken as an underlay takes each batch: that
-                // would run this task on the underlay's thread, by turns with it, instead of beside it.
-                // What it found stays for the next step, as another branch may end this one first.
-                loop {
-                    let now = tokio::time::Instant::now();
-                    let mut waiting = false;
-                    for (id, tx) in &waited_for {
-                        if tx.has_room(room) {
-                            full_since.remove(id);
-                            continue;
-                        }
-                        let (since, logged) = full_since.entry(*id).or_insert((now, false));
-                        if now < *since + STALLED {
-                            waiting = true;
-                        } else if !*logged {
-                            *logged = true;
-                            tracing::debug!(underlay_id = ?id, "underlay takes no packets, passing it over");
-                        }
+        let overlay_down = async {
+            if sealing_full {
+                return core::future::pending().await;
+            }
+            // It looks now and then, rather than being woken as an underlay takes each batch: that would run
+            // this task on the underlay's thread, by turns with it, instead of beside it. What it found stays
+            // for the next step, as another branch may end this one first.
+            loop {
+                let now = tokio::time::Instant::now();
+                let mut waiting = false;
+                for (id, tx) in &waited_for {
+                    if tx.has_room(room) {
+                        full_since.remove(id);
+                        continue;
                     }
-                    if !waiting {
-                        break;
+                    let (since, logged) = full_since.entry(*id).or_insert((now, false));
+                    if now < *since + STALLED {
+                        waiting = true;
+                    } else if !*logged {
+                        *logged = true;
+                        tracing::debug!(underlay_id = ?id, "underlay takes no packets, passing it over");
                     }
-                    tokio::time::sleep(RECHECK).await;
                 }
-                overlay_down.recv().await
-            };
-            let underlay_up = async {
-                if opening_full {
-                    return core::future::pending().await;
+                if !waiting {
+                    break;
                 }
-                underlay_up.recv().await
-            };
+                tokio::time::sleep(RECHECK).await;
+            }
+            from_overlay.recv().await
+        };
 
-            tokio::select! {
-                overlay_pkts = overlay_down => {
-                    let (overlay_id, overlay_pkts) = overlay_pkts.unwrap();
-                    tracing::trace!(n_overlay_pkts = overlay_pkts.len());
-
-                    SelectResult::OverlayDown((overlay_id, overlay_pkts))
-                }
-
-                underlay_pkts = underlay_up => {
-                    let (id, ep, underlay_pkts) = underlay_pkts.unwrap();
-                    tracing::trace!(underlay_id = ?id, from_ep = ?ep, n_underlay_pkts = underlay_pkts.len());
-
-                    SelectResult::UnderlayUp((id, ep, underlay_pkts))
-                }
-
-                _ = done.notified(), if working => SelectResult::WorkDone,
-
-                _ = self.transports_changed.notified() => {
-                    tracing::trace!("transports changed");
-
-                    SelectResult::TransportsChanged
-                }
-
-                _ = option_sleep_until(next_event.map(Into::into)) => {
-                    tracing::trace!("event");
-
-                    SelectResult::Event
-                }
+        let woken = tokio::select! {
+            packets = overlay_down => {
+                let (_overlay_id, packets) = packets.expect("the dataplane holds a sender");
+                tracing::trace!(n_overlay_pkts = packets.len());
+                Woken::Packets(packets)
+            }
+            _ = done.notified(), if working => Woken::Other,
+            _ = self.transports_changed.notified() => {
+                tracing::trace!("transports changed");
+                Woken::Other
+            }
+            _ = self.events_changed.notified() => Woken::Other,
+            _ = option_sleep_until(next_event.map(Into::into)) => {
+                tracing::trace!("event");
+                Woken::Event
             }
         };
 
         let mut core = self.core_state.lock().await;
-
-        // To avoid cloning the active peer map repeatedly to compare it against the last state,
-        // compare the length before and after processing packets. It can only grow unless a GC ran
-        // (in process_events), so in all other cases no length change means no change at all.
         let active_peer_count = core.sync.active_peers.len();
         let mut possible_gc = false;
 
         let mut to_seal = vec![];
-        let mut to_open: Option<(_, Vec<(ts_tunnel::PeerId, ts_tunnel::OpenJob)>)> = None;
-        match select_result {
-            SelectResult::OverlayDown((_overlay_id, overlay_down)) => {
+        match woken {
+            Woken::Packets(packets) => {
                 let OutboundLater {
                     to_peers,
                     loopback,
                     sealing,
-                } = core.sync.process_outbound_later(overlay_down);
+                } = core.sync.process_outbound_later(packets);
                 write_to_underlay(&core, to_peers).await;
                 write_to_overlay(&core, loopback).await;
                 to_seal = sealing;
             }
-            SelectResult::UnderlayUp((underlay_id, ep, pkts)) => {
-                let mut later = core.sync.process_inbound_later(&ep, pkts);
-                let opening = core::mem::take(&mut later.received.opening);
-                // Handshakes, disco and STUN go on at once; the data, once it is opened.
-                let result = core.sync.finish_inbound(later, []);
-                deliver_inbound(&core, (underlay_id, ep.clone()), result).await;
-                to_open = Some(((underlay_id, ep), opening));
-            }
-            SelectResult::Event => {
+            Woken::Event => {
                 let to_peers = core.sync.process_events();
                 possible_gc = true;
                 write_to_underlay(&core, to_peers).await;
             }
-            SelectResult::TransportsChanged | SelectResult::WorkDone => {}
+            Woken::Other => {}
         }
 
         // The crypto, without the lock.
-        if !to_seal.is_empty() || to_open.is_some() {
+        if !to_seal.is_empty() {
             let keys: HashMap<_, _> = to_seal
                 .iter()
                 .map(|(peer, ..)| (*peer, core.sync.wireguard.peer_key(*peer)))
                 .collect();
             drop(core);
-            let PollState {
-                sealing,
-                opening,
-                done,
-                ..
-            } = &mut *poll_state;
+            let OutState { sealing, done, .. } = &mut *out_state;
             for (peer, to, job) in to_seal {
                 let key = keys[&peer];
                 for (work, bytes) in work::start(job, weigh, done) {
@@ -567,19 +553,11 @@ impl DataPlane {
                     sealing.push(peer, Sealing { to, key, work }, bytes);
                 }
             }
-            if let Some((from, jobs)) = to_open {
-                for (peer, job) in jobs {
-                    for (work, bytes) in work::start(job, weigh, done) {
-                        let from = from.clone();
-                        opening.push(peer, Opening { from, work }, bytes);
-                    }
-                }
-            }
             core = self.core_state.lock().await;
         }
 
         // What is done goes on, in order for each peer.
-        for (peer, sealing) in poll_state.sealing.pop_done(|s| s.work.is_done()) {
+        for (peer, sealing) in out_state.sealing.pop_done(|s| s.work.is_done()) {
             let Some(packets) = sealing.work.take() else {
                 continue;
             };
@@ -593,7 +571,66 @@ impl DataPlane {
             }
             write_to_underlay(&core, HashMap::from([(sealing.to, packets)])).await;
         }
-        for (peer, opening) in poll_state.opening.pop_done(|o| o.work.is_done()) {
+
+        publish_active_peers(&core, active_peer_count, possible_gc);
+    }
+
+    /// One step for packets from underlays: as [`Self::step_out`], with opening for sealing.
+    #[tracing::instrument(skip_all, level = "trace")]
+    async fn step_in(&self) {
+        let mut in_state = self.in_state.lock().await;
+        let InState {
+            from_underlay,
+            opening,
+            done,
+        } = &mut *in_state;
+        let opening_full = opening.is_full();
+        let working = !opening.is_empty();
+
+        let underlay_up = async {
+            if opening_full {
+                return core::future::pending().await;
+            }
+            from_underlay.recv().await
+        };
+
+        let received = tokio::select! {
+            packets = underlay_up => {
+                let (id, ep, packets) = packets.expect("the dataplane holds a sender");
+                tracing::trace!(underlay_id = ?id, from_ep = ?ep, n_underlay_pkts = packets.len());
+                Some((id, ep, packets))
+            }
+            _ = done.notified(), if working => None,
+        };
+
+        let mut core = self.core_state.lock().await;
+        let active_peer_count = core.sync.active_peers.len();
+        let next_event = core.sync.next_event();
+
+        if let Some((underlay_id, ep, packets)) = received {
+            let mut later = core.sync.process_inbound_later(&ep, packets);
+            let jobs = core::mem::take(&mut later.received.opening);
+            // Handshakes, disco and STUN go on at once; the data, once it is opened.
+            let result = core.sync.finish_inbound(later, []);
+            deliver_inbound(&core, (underlay_id, ep.clone()), result).await;
+
+            // The crypto, without the lock.
+            if !jobs.is_empty() {
+                drop(core);
+                let InState { opening, done, .. } = &mut *in_state;
+                let from = (underlay_id, ep);
+                for (peer, job) in jobs {
+                    for (work, bytes) in work::start(job, weigh, done) {
+                        let from = from.clone();
+                        opening.push(peer, Opening { from, work }, bytes);
+                    }
+                }
+                core = self.core_state.lock().await;
+            }
+        }
+
+        // What is done goes on, in order for each peer.
+        for (peer, opening) in in_state.opening.pop_done(|o| o.work.is_done()) {
             let Some(opened) = opening.work.take() else {
                 continue;
             };
@@ -607,28 +644,15 @@ impl DataPlane {
             deliver_inbound(&core, opening.from, result).await;
         }
 
-        if possible_gc || core.sync.active_peers.len() != active_peer_count {
-            // only consider membership in the map for whether the peer should be considered
-            // active, time-based expiration is only enforced by gc.
-            let new_active_peers = core
-                .sync
-                .active_peers
-                .keys()
-                .copied()
-                .collect::<HashSet<_>>();
-
-            core.peer_activity_out.send_if_modified(|cur| {
-                if &new_active_peers == cur.as_ref() {
-                    tracing::trace!("no active peers change");
-                    return false;
-                }
-
-                tracing::trace!("active peers updated");
-
-                *cur = Arc::new(new_active_peers);
-                true
-            });
+        // A handshake or data may have set a timer sooner than the one that the outbound task waits for.
+        let sooner = match (core.sync.next_event(), next_event) {
+            (Some(now), Some(before)) => now < before,
+            (now, before) => now.is_some() && before.is_none(),
+        };
+        if sooner {
+            self.events_changed.notify_one();
         }
+        publish_active_peers(&core, active_peer_count, false);
     }
 
     /// The packets dropped so far because a queue was full.
@@ -653,6 +677,46 @@ impl DataPlane {
         let core = self.core_state.lock().await;
         tokio::sync::MutexGuard::map(core, |x| &mut x.sync)
     }
+}
+
+/// Stops a task when it is dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Tells who watches the peers with recent traffic, if they changed.
+///
+/// To avoid cloning the active peer map repeatedly to compare it against the last state, it compares the
+/// length before and after processing packets. It can only grow unless a GC ran (in process_events), so in
+/// all other cases no length change means no change at all.
+fn publish_active_peers(core: &CoreState, count_before: usize, possible_gc: bool) {
+    if !possible_gc && core.sync.active_peers.len() == count_before {
+        return;
+    }
+    // only consider membership in the map for whether the peer should be considered active, time-based
+    // expiration is only enforced by gc.
+    let new_active_peers = core
+        .sync
+        .active_peers
+        .keys()
+        .copied()
+        .collect::<HashSet<_>>();
+
+    core.peer_activity_out.send_if_modified(|cur| {
+        if &new_active_peers == cur.as_ref() {
+            tracing::trace!("no active peers change");
+            return false;
+        }
+
+        tracing::trace!("active peers updated");
+
+        *cur = Arc::new(new_active_peers);
+        true
+    });
 }
 
 /// Passes on what came of a received batch.
@@ -789,7 +853,7 @@ mod tests {
     async fn until_taken(dp: &DataPlane, up: &Tx<FromOverlay>) -> Duration {
         let start = tokio::time::Instant::now();
         while !up.has_room(TRAFFIC_LIMIT) {
-            dp.step().await;
+            dp.step_out().await;
         }
         start.elapsed()
     }
@@ -808,6 +872,30 @@ mod tests {
             let took = until_taken(&dp, &up).await;
             assert!(took >= waits && took < waits + 2 * RECHECK, "{took:?}");
         }
+    }
+
+    /// Packets from underlays go on while those from overlays are held up, as by a large batch being sealed
+    /// on a machine with no cores to spare: each direction has a task of its own.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn packets_from_underlays_do_not_wait_for_those_from_overlays() {
+        let (dp, _disco, mut stun, _peers) = DataPlane::new(NodeKeyPair::random());
+        let dp = Arc::new(dp);
+        let (underlay, _rx, from_net) = dp.new_underlay_transport(Backpressure::Wait).await;
+
+        let busy = dp.out_state.lock().await;
+        let run = tokio::spawn(dp.clone().run());
+        let mut answer = [0u8; 20];
+        answer[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+        let answer = PacketMut::from(&answer[..]);
+        from_net.send((underlay, ep(), vec![answer])).await.unwrap();
+
+        let (_, _, got) = tokio::time::timeout(Duration::from_secs(5), stun.recv())
+            .await
+            .expect("the STUN answer goes on while packets from overlays wait")
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        drop(busy);
+        run.abort();
     }
 
     /// Packets that keep arriving from the network must not restart the wait for a stuck underlay.

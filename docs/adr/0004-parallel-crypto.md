@@ -234,6 +234,17 @@ These fail when a batch costs more; their limits are the CI limits.
 - Tests: `per_peer_tests::one_peer_waits_alone`, `in_flight.rs`, and as before
   `a_large_batch_arrives_whole_and_in_order` and the tunnel's nonce and replay tests.
 
+### A task for each direction
+
+- `run` takes packets from overlays and runs the timers on its own task, and those from underlays on a second
+  task, which it starts and stops with itself; a panic in either ends both. Each holds only its own state while
+  it waits, so a large batch being sealed in line, as on two cores, no longer holds up what is received, nor
+  the other way round. They share the lock on the routes and sessions, held only to decide and to pass on.
+- The outbound task waits for the next timer. A received batch that sets a sooner one wakes it; most don't, so
+  receiving costs it no wake-up.
+- Test: `packets_from_underlays_do_not_wait_for_those_from_overlays`. It holds the outbound state and shows
+  that received packets go on; that the two run on different threads is read from the code, not tested.
+
 ## Measurements
 
 Two nodes in one process (`throughput_test`, release, four Tokio workers between them), Gbit/s received,
