@@ -94,7 +94,7 @@ impl Returns {
                 command: Command::Wake,
                 resp: flume::bounded(1).0,
                 complete_if_channel_dropped: true,
-                has_permit: false,
+                permit: None,
             };
             commands.send(wake).ok();
         }

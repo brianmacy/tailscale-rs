@@ -6,7 +6,7 @@ use crate::{
     netcore,
     netcore::{
         Error,
-        command::{Channel, Command, Response},
+        command::{Channel, Command, Response, permits::Permits},
     },
 };
 
@@ -42,11 +42,8 @@ pub fn request_blocking(
         handle: Option<SocketHandle>,
         command: Command,
     ) -> Result<Response, ChannelClosedError> {
-        let has_permit = match &channel.permits {
-            Some(permits) => permits.send(()).is_ok(),
-            None => false,
-        };
-        let answer = channel.submit(handle, command, false, has_permit)?;
+        let permit = channel.permits.as_ref().map(Permits::acquire_blocking);
+        let answer = channel.submit(handle, command, false, permit)?;
         let reply = answer.recv().map_err(|_| ChannelClosedError)?;
         Ok(reply.take())
     }
@@ -69,11 +66,11 @@ pub fn request<C: Into<Command>>(
         handle: Option<SocketHandle>,
         command: Command,
     ) -> Result<Response, Error> {
-        let has_permit = match &channel.permits {
-            Some(permits) => permits.send_async(()).await.is_ok(),
-            None => false,
+        let permit = match &channel.permits {
+            Some(permits) => Some(permits.acquire().await),
+            None => None,
         };
-        let answer = channel.submit(handle, command, false, has_permit)?;
+        let answer = channel.submit(handle, command, false, permit)?;
         Ok(answer.recv_async().await?.take())
     }
 
@@ -95,7 +92,7 @@ pub fn request_nonblocking(
     handle: Option<SocketHandle>,
     command: impl Into<Command>,
 ) -> Result<(), ChannelClosedError> {
-    channel.submit(handle, command.into(), true, false)?;
+    channel.submit(handle, command.into(), true, None)?;
     Ok(())
 }
 
@@ -108,6 +105,6 @@ pub(crate) fn request_now<C: Into<Command>>(
     handle: Option<SocketHandle>,
     command: C,
 ) -> impl Future<Output = Result<Response, Error>> + Send + use<C> {
-    let answer = channel.submit(handle, command.into(), true, false);
+    let answer = channel.submit(handle, command.into(), true, None);
     async move { Ok(answer?.recv_async().await?.take()) }
 }

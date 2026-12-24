@@ -262,7 +262,7 @@ impl Netstack {
             handle,
             resp,
             complete_if_channel_dropped,
-            has_permit: _,
+            permit: _,
         }: Request,
     ) {
         self.take_returned();
@@ -303,7 +303,7 @@ impl Netstack {
                     handle,
                     resp,
                     complete_if_channel_dropped: complete_if_channel_dropped && !has_sent,
-                    has_permit: false,
+                    permit: None,
                 });
             }
             response => {

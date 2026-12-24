@@ -7,6 +7,7 @@ use smoltcp::iface::SocketHandle;
 
 mod channel;
 mod error;
+mod permits;
 pub mod raw;
 mod reply;
 mod request;
@@ -43,8 +44,8 @@ pub struct Request {
     /// Socket `Drop` handlers in [`netsock`][crate::netsock] will generally set it to
     /// `true` so they can issue close requests without waiting for the response.
     pub complete_if_channel_dropped: bool,
-    /// Whether it counts toward the number of commands that may be in the queue.
-    pub(crate) has_permit: bool,
+    /// Counts toward the number of commands that may be in the queue, until the netstack takes this one out.
+    pub(crate) permit: Option<permits::Permit>,
 }
 
 /// Command that a netstack should execute.
