@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_runtime`): the direct UDP path sends and receives in tasks of its own, one per direction, instead of
+  in the actor that also does its control work (disco, rebinding, port mapping), so a slow control step no longer
+  holds up packets. On a Mac, netstack TCP between two nodes went from 0.87 to 0.96 Gbit/s and a UDP flood from 1.51
+  to 1.59; Linux is unchanged.
 - Changed (`tailscale`, `ts_netstack_smoltcp`): connecting to a TCP address that doesn't answer fails with
   `Error::Timeout` after 30 s instead of never. An idle connection whose peer has gone without a word ends too, 15
   minutes after its last packet: until then the peer is asked every 2 minutes whether it is there. Before, the

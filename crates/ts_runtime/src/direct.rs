@@ -24,9 +24,8 @@
 //! be used when absolutely necessary, i.e. disco).
 
 use std::{
-    borrow::Borrow,
-    collections::HashMap,
-    future, io,
+    collections::{HashMap, HashSet},
+    io,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -34,13 +33,12 @@ use std::{
 };
 
 use bytes::BytesMut;
-use futures::Stream;
-use futures_util::{StreamExt, stream::BoxStream};
+use futures_util::StreamExt;
 use itertools::Itertools;
 use kameo::{
     actor::{ActorRef, WeakActorRef},
-    error::{ActorStopReason, SendError},
-    message::{Context, Message, StreamMessage},
+    error::ActorStopReason,
+    message::{Context, Message},
 };
 use kameo_actors::scheduler::SetInterval;
 use tokio::{
@@ -50,7 +48,7 @@ use tokio::{
 };
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
-use ts_dataplane::async_tokio::{FromUnderlay, Space, ToUnderlay, Tx};
+use ts_dataplane::async_tokio::{FromUnderlay, ToUnderlay, Tx};
 use ts_netcheck::Report;
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
@@ -115,7 +113,6 @@ const MAX_TRIALS: usize = 4;
 const MAX_SILENT: usize = 64;
 
 pub struct DirectActor {
-    transport_id: UnderlayTransportId,
     /// The dataplane's count of packets for underlays that were dropped, for those that this one took and
     /// couldn't send in time.
     unsent: Arc<ts_dataplane::queue::Dropped>,
@@ -135,7 +132,10 @@ pub struct DirectActor {
     is_defunct: fn(&UdpSocket) -> bool,
     network: Network,
 
-    tx: Tx<FromUnderlay>,
+    /// What the tasks that receive need, the copy of our state included.
+    receiving: Receiving,
+    /// The task that sends what the dataplane has for us.
+    sender: JoinHandle<()>,
 
     /// Our addresses as others see them, and those before that may still be good.
     outside: Vec<Endpoint>,
@@ -167,9 +167,46 @@ impl BusMessage for NewEndpoints {
     const WAITING: Waiting = Waiting::Merge;
 }
 
-/// The task that passes received packets on to the actor.
-type Receiver =
-    JoinHandle<Result<BoxStream<'static, UdpRx>, SendError<StreamMessage<UdpRx, (), ()>>>>;
+/// The task that passes a socket's packets on to the dataplane.
+type Receiver = JoinHandle<()>;
+
+/// What the tasks that send and receive need to know of the actor's state: a copy that the actor replaces
+/// whenever it changes, so that they never wait for the actor.
+#[derive(Default)]
+struct Paths {
+    v4: Option<(Arc<UdpSocket>, Arc<udp::Batch>)>,
+    v6: Option<(Arc<UdpSocket>, Arc<udp::Batch>)>,
+    /// Addresses with a socket of their own, or that need one: the actor sends to them.
+    repaired: HashSet<SocketAddr>,
+    /// Addresses from which the actor wants to hear: those that leave disco unanswered, or are on trial.
+    listen: HashSet<SocketAddr>,
+}
+
+impl Paths {
+    fn shared(&self, ipv4: bool) -> Option<&(Arc<UdpSocket>, Arc<udp::Batch>)> {
+        if ipv4 {
+            self.v4.as_ref()
+        } else {
+            self.v6.as_ref()
+        }
+    }
+}
+
+type SharedPaths = Arc<std::sync::RwLock<Arc<Paths>>>;
+
+fn current(paths: &SharedPaths) -> Arc<Paths> {
+    // Nobody panics while holding it: it is only read and replaced.
+    paths.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// What a receiving task needs.
+#[derive(Clone)]
+struct Receiving {
+    transport_id: UnderlayTransportId,
+    tx: Tx<FromUnderlay>,
+    paths: SharedPaths,
+    actor: WeakActorRef<DirectActor>,
+}
 
 struct Socket {
     sock: Arc<UdpSocket>,
@@ -185,10 +222,10 @@ fn batched(sock: UdpSocket) -> (Arc<UdpSocket>, Arc<udp::Batch>) {
 
 impl Socket {
     /// Binds to the first of the ports that is free, otherwise to one that the system chooses.
-    async fn bind(ip: IpAddr, ports: &[u16], actor: &ActorRef<DirectActor>) -> io::Result<Self> {
+    async fn bind(ip: IpAddr, ports: &[u16], receiving: &Receiving) -> io::Result<Self> {
         let (sock, batch) = batched(Self::open(ip, ports).await?);
         tracing::debug!(local_addr = ?sock.local_addr(), "direct udp socket bound");
-        let receiver = Self::receive(&sock, batch.clone(), actor);
+        let receiver = Self::receive(&sock, batch.clone(), receiving, true);
         Ok(Self {
             sock,
             batch,
@@ -207,12 +244,10 @@ impl Socket {
     }
 
     /// Opens a socket for a single address on the port of this one.
-    fn connect(&self, addr: SocketAddr, actor: &ActorRef<DirectActor>) -> io::Result<Self> {
+    fn connect(&self, addr: SocketAddr, receiving: &Receiving) -> io::Result<Self> {
         let (sock, batch) = batched(udp::connect_from(&self.sock, addr)?);
         // If it fails, we go back to the shared socket. That has to outlive errors, this one doesn't.
-        let received =
-            udp_rx(sock.clone(), batch.clone()).take_while(|rx| future::ready(rx.0.is_ok()));
-        let receiver = actor.attach_stream(received.boxed(), (), ());
+        let receiver = Self::receive(&sock, batch.clone(), receiving, false);
         Ok(Self {
             sock,
             batch,
@@ -223,9 +258,10 @@ impl Socket {
     fn receive(
         sock: &Arc<UdpSocket>,
         batch: Arc<udp::Batch>,
-        actor: &ActorRef<DirectActor>,
+        receiving: &Receiving,
+        shared: bool,
     ) -> Receiver {
-        actor.attach_stream(udp_rx(sock.clone(), batch).boxed(), (), ())
+        tokio::spawn(receive(sock.clone(), batch, receiving.clone(), shared))
     }
 
     /// Stops receiving. The system closes the socket once nobody has it any more.
@@ -243,7 +279,7 @@ impl Socket {
         &mut self,
         ip: IpAddr,
         preferred: u16,
-        actor: &ActorRef<DirectActor>,
+        receiving: &Receiving,
     ) -> io::Result<()> {
         let current = self.sock.local_addr().map_or(0, |addr| addr.port());
         let mut ports = vec![preferred, current];
@@ -259,7 +295,7 @@ impl Socket {
             Err(error) => tracing::error!(%ip, %error, "opening a udp socket"),
         }
         self.batch = Arc::new(udp::Batch::new(&self.sock));
-        self.receiver = Self::receive(&self.sock, self.batch.clone(), actor);
+        self.receiver = Self::receive(&self.sock, self.batch.clone(), receiving, true);
         Ok(())
     }
 }
@@ -299,10 +335,43 @@ struct Silent {
 /// Packets by the address they came from.
 type ByPeerAddr = HashMap<SocketAddr, Vec<PacketMut>>;
 
-struct UdpRx(io::Result<ByPeerAddr>);
-struct UdpTx((ToUnderlay, Space));
-
 impl DirectActor {
+    /// Gives the tasks that send and receive a new copy of what they need to know.
+    fn publish_paths(&self) {
+        self.publish_paths_without(None);
+    }
+
+    /// The same, but without the IPv4 or the IPv6 socket, which then nobody else has: closing it frees its
+    /// port.
+    fn publish_paths_without(&self, ipv4: Option<bool>) {
+        let shared = |socket: &Socket| (socket.sock.clone(), socket.batch.clone());
+        let paths = Paths {
+            v4: (ipv4 != Some(true)).then(|| shared(&self.sock4)),
+            v6: self
+                .sock6
+                .as_ref()
+                .map(shared)
+                .filter(|_| ipv4 != Some(false)),
+            repaired: self.repairs.keys().copied().collect(),
+            listen: self
+                .silent
+                .keys()
+                .copied()
+                .chain(
+                    self.repairs
+                        .iter()
+                        .filter(|(_, r)| r.trial)
+                        .map(|(&a, _)| a),
+                )
+                .collect(),
+        };
+        *self
+            .receiving
+            .paths
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::new(paths);
+    }
+
     /// Tells the others our addresses, if they are other ones than before.
     async fn publish_endpoints(&mut self) -> Result<(), crate::Error> {
         let outside = self.mapped.iter().chain(&self.outside);
@@ -336,12 +405,7 @@ impl DirectActor {
     }
 
     /// Sends a packet, if necessary from a new socket.
-    async fn send(
-        &mut self,
-        buf: &[u8],
-        addr: SocketAddr,
-        actor: &ActorRef<Self>,
-    ) -> io::Result<()> {
+    async fn send(&mut self, buf: &[u8], addr: SocketAddr) -> io::Result<()> {
         let error = match self.try_send(buf, addr).await {
             Ok(()) => return Ok(()),
             Err(error) => error,
@@ -370,35 +434,13 @@ impl DirectActor {
 
         if dead {
             tracing::info!(%addr, %error, "opening a new udp socket");
-            self.rebind(addr.is_ipv4(), actor).await?;
+            self.rebind(addr.is_ipv4()).await?;
         } else {
             tracing::info!(%addr, %error, "opening a udp socket for a blocked address");
-            self.repair(addr, actor).await?;
+            self.repair(addr).await?;
         }
         // At once, so that the system takes what the peer sends for an answer.
         self.try_send(buf, addr).await
-    }
-
-    /// Sends packets several at a time, unless the address has a socket of its own. Returns what is left to
-    /// send one by one: what follows a failure, which [`Self::send`] may mend.
-    #[cfg(any(
-        target_os = "linux",
-        all(target_os = "macos", feature = "apple-private-batching")
-    ))]
-    async fn send_batch<'a, P: AsRef<[u8]>>(&self, pkts: &'a [P], addr: SocketAddr) -> &'a [P] {
-        if self.repairs.contains_key(&addr) {
-            return pkts;
-        }
-        let Some(socket) = self.socket(addr.is_ipv4()) else {
-            return pkts;
-        };
-        match socket.batch.send(&socket.sock, pkts, addr).await {
-            Ok(()) => &[],
-            Err((sent, error)) => {
-                tracing::debug!(%error, sent, "sending a batch of packets");
-                &pkts[sent..]
-            }
-        }
     }
 
     /// Sends a packet from the address's own socket if it has one, otherwise from the shared one.
@@ -425,17 +467,12 @@ impl DirectActor {
     ///
     /// It has the same port, so that the peer's firewall still knows it. Opening the shared one again would
     /// also help, but then the same would happen to every other peer that sends before we do.
-    async fn repair(&mut self, addr: SocketAddr, actor: &ActorRef<Self>) -> io::Result<()> {
-        self.open_repair(addr, false, actor).await
+    async fn repair(&mut self, addr: SocketAddr) -> io::Result<()> {
+        self.open_repair(addr, false).await
     }
 
     /// Opens a socket for a single address, on trial or because the system blocks it for sure.
-    async fn open_repair(
-        &mut self,
-        addr: SocketAddr,
-        trial: bool,
-        actor: &ActorRef<Self>,
-    ) -> io::Result<()> {
+    async fn open_repair(&mut self, addr: SocketAddr, trial: bool) -> io::Result<()> {
         // Two sockets on the same port can't be connected to the same address.
         self.close_repair(addr).await;
         // Those on trial go first, then the one that was unused for longest.
@@ -449,7 +486,7 @@ impl DirectActor {
         }
 
         let socket = match self.socket(addr.is_ipv4()) {
-            Some(shared) => shared.connect(addr, actor),
+            Some(shared) => shared.connect(addr, &self.receiving),
             None => Err(ErrorKind::AddrNotAvailable.into()),
         };
         let now = Instant::now();
@@ -466,6 +503,7 @@ impl DirectActor {
                 used: now,
             },
         );
+        self.publish_paths();
         result
     }
 
@@ -479,7 +517,7 @@ impl DirectActor {
     /// after [`TRIAL_TIMEOUT`], and the address has to wait ever longer for the next one. At most
     /// [`MAX_TRIALS`] are open at a time, and none takes the place of a socket that an address needs for
     /// sure.
-    async fn try_silent(&mut self, addr: SocketAddr, actor: &ActorRef<Self>) {
+    async fn try_silent(&mut self, addr: SocketAddr) {
         // Other systems don't block single addresses.
         if !cfg!(target_os = "macos") || self.repairs.contains_key(&addr) {
             return;
@@ -502,7 +540,7 @@ impl DirectActor {
         silent.trials += 1;
         silent.next_trial = now + TRIAL_TIMEOUT + pause;
         tracing::debug!(%addr, trial = silent.trials, "opening a udp socket for an address that does not answer");
-        if let Err(error) = self.open_repair(addr, true, actor).await {
+        if let Err(error) = self.open_repair(addr, true).await {
             tracing::debug!(%addr, %error, "no udp socket for an address that does not answer");
         }
     }
@@ -519,6 +557,7 @@ impl DirectActor {
         {
             self.silent.remove(&oldest);
         }
+        let new = !self.silent.contains_key(&addr);
         let silent = self.silent.entry(addr).or_insert(Silent {
             since: now,
             last: now,
@@ -526,6 +565,9 @@ impl DirectActor {
             next_trial: now,
         });
         silent.last = now;
+        if new {
+            self.publish_paths();
+        }
     }
 
     /// Notes that something has come from an address: it is not blocked, or no longer.
@@ -546,6 +588,7 @@ impl DirectActor {
         {
             socket.stop().await;
         }
+        self.publish_paths();
     }
 
     async fn close_repairs(&mut self, which: impl Fn(SocketAddr, &Repair) -> bool) {
@@ -561,7 +604,7 @@ impl DirectActor {
     }
 
     /// Opens the sockets again that the system has closed, but not all the time.
-    async fn rebind_dead(&mut self, actor: &ActorRef<Self>) {
+    async fn rebind_dead(&mut self) {
         for ipv4 in [true, false] {
             let dead = self.sock(ipv4).is_some_and(self.is_defunct);
             let last = self.rebound[usize::from(ipv4)];
@@ -569,7 +612,7 @@ impl DirectActor {
                 continue;
             }
             tracing::info!(ipv4, "opening a new udp socket");
-            if let Err(error) = self.rebind(ipv4, actor).await {
+            if let Err(error) = self.rebind(ipv4).await {
                 tracing::error!(%error, "opening a new udp socket");
             }
         }
@@ -578,25 +621,39 @@ impl DirectActor {
     /// Opens a socket again, as the Go client does.
     ///
     /// It keeps its port, so that peers and their firewalls still know it.
-    async fn rebind(&mut self, ipv4: bool, actor: &ActorRef<Self>) -> io::Result<()> {
+    async fn rebind(&mut self, ipv4: bool) -> io::Result<()> {
         self.rebound[usize::from(ipv4)] = Some(Instant::now());
         // They have the port that the new one needs.
         self.close_repairs(|addr, _| addr.is_ipv4() == ipv4).await;
         // The new one is blocked for nobody.
         self.silent.retain(|addr, _| addr.is_ipv4() != ipv4);
-        let (sock, ip, addrs): (_, IpAddr, _) = if ipv4 {
-            let ip = Ipv4Addr::UNSPECIFIED.into();
-            (Some(&mut self.sock4), ip, &mut self.addrs_v4)
+        // Only this actor may have the old one, so that its port is free when it is closed.
+        self.publish_paths_without(Some(ipv4));
+        let ip: IpAddr = if ipv4 {
+            Ipv4Addr::UNSPECIFIED.into()
         } else {
-            let ip = Ipv6Addr::UNSPECIFIED.into();
-            (self.sock6.as_mut(), ip, &mut self.addrs_v6)
+            Ipv6Addr::UNSPECIFIED.into()
+        };
+        let sock = if ipv4 {
+            Some(&mut self.sock4)
+        } else {
+            self.sock6.as_mut()
         };
         let Some(sock) = sock else {
             return Err(ErrorKind::AddrNotAvailable.into());
         };
-        sock.reopen(ip, self.port, actor).await?;
+        let reopened = sock.reopen(ip, self.port, &self.receiving).await;
+        let port = sock.sock.local_addr().map(|addr| addr.port());
+        // The tasks that send and receive use the new one at once.
+        self.publish_paths();
+        reopened?;
+        let port = port?;
+        let addrs = if ipv4 {
+            &mut self.addrs_v4
+        } else {
+            &mut self.addrs_v6
+        };
 
-        let port = sock.sock.local_addr()?.port();
         if ipv4 && let Err(error) = self.env.publish(LocalPort(port)).await {
             tracing::error!(%error, "publishing the port of a new socket");
         }
@@ -632,17 +689,21 @@ impl kameo::Actor for DirectActor {
             .await?;
 
         let unsent = rx.dropped();
-        let sock4 = Socket::bind(Ipv4Addr::UNSPECIFIED.into(), &[port], &slf)
+        let receiving = Receiving {
+            transport_id: id,
+            tx,
+            paths: Default::default(),
+            actor: slf.downgrade(),
+        };
+        let sock4 = Socket::bind(Ipv4Addr::UNSPECIFIED.into(), &[port], &receiving)
             .await
             .unwrap();
-        let sock6 = Socket::bind(Ipv6Addr::UNSPECIFIED.into(), &[port], &slf)
+        let sock6 = Socket::bind(Ipv6Addr::UNSPECIFIED.into(), &[port], &receiving)
             .await
             .ok();
         if sock6.is_none() {
             tracing::debug!("could not bind ipv6 direct");
         }
-
-        slf.attach_stream(dataplane::stream(rx).map(UdpTx).boxed(), (), ());
 
         env.subscribe::<Arc<Report>>(&slf).await?;
         env.subscribe::<Arc<netmon::State>>(&slf).await?;
@@ -660,8 +721,13 @@ impl kameo::Actor for DirectActor {
 
         env.register(None, &slf).await?;
 
-        Ok(Self {
-            transport_id: id,
+        let sender = tokio::spawn(send(
+            rx,
+            receiving.paths.clone(),
+            slf.downgrade(),
+            unsent.clone(),
+        ));
+        let slf = Self {
             unsent,
             port,
             sock4,
@@ -679,8 +745,11 @@ impl kameo::Actor for DirectActor {
             addrs_v4: vec![],
             addrs_v6: vec![],
             reachable: Default::default(),
-            tx,
-        })
+            receiving,
+            sender,
+        };
+        slf.publish_paths();
+        Ok(slf)
     }
 
     /// Closes the sockets, so that the actor gets the same port when it is started again.
@@ -689,6 +758,7 @@ impl kameo::Actor for DirectActor {
         _: WeakActorRef<Self>,
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
+        self.sender.abort();
         self.close_repairs(|_, _| true).await;
         self.sock4.stop().await;
         if let Some(sock6) = &mut self.sock6 {
@@ -708,25 +778,6 @@ impl DirectActor {
 
         sock.send_to(&buf, ep).await.map(|_| ())
     }
-}
-
-fn udp_rx(sock: impl Borrow<UdpSocket>, batch: Arc<udp::Batch>) -> impl Stream<Item = UdpRx> {
-    // Reused for incoming packets. Each datagram has room for the largest there is, as anything smaller may
-    // drop data with a large MTU or a large fragmented packet.
-    let buf = batch.buffer();
-
-    futures_util::stream::unfold(
-        (sock, batch, buf, vec![], false),
-        async |(sock, batch, mut buf, mut left, failed)| {
-            // It goes on after an error, as when the network was gone for a moment, but not at once.
-            if failed {
-                tokio::time::sleep(RECEIVE_AGAIN).await;
-            }
-            let received = receive_batch(sock.borrow(), &batch, &mut buf, &mut left).await;
-            let failed = received.is_err();
-            Some((UdpRx(received), (sock, batch, buf, left, failed)))
-        },
-    )
 }
 
 /// Waits until there are packets, and takes as many as there are, within limits: [`MAX_BATCH`] datagrams
@@ -780,13 +831,240 @@ async fn receive_batch(
     Ok(received.into_iter().into_group_map())
 }
 
+/// Receives from a socket and passes what comes on to the dataplane, until the socket is replaced. A socket of
+/// one address's own stops at the first error, as the shared one serves the address then.
+async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, shared: bool) {
+    // Reused for incoming packets. Each datagram has room for the largest there is, as anything smaller may
+    // drop data with a large MTU or a large fragmented packet.
+    let mut buf = batch.buffer();
+    let mut left = vec![];
+    loop {
+        let received = match receive_batch(&sock, &batch, &mut buf, &mut left).await {
+            Ok(received) => received,
+            Err(_) if !shared => return,
+            Err(error) => {
+                let Some(actor) = to.actor.upgrade() else {
+                    return;
+                };
+                if actor.tell(ReceiveFailed(error)).await.is_err() {
+                    return;
+                }
+                // It goes on after an error, as when the network was gone for a moment, but not at once.
+                tokio::time::sleep(RECEIVE_AGAIN).await;
+                continue;
+            }
+        };
+
+        let heard: Vec<_> = {
+            // Not kept while waiting: it holds the sockets, which the actor may be replacing.
+            let paths = current(&to.paths);
+            received
+                .keys()
+                .filter(|addr| paths.listen.contains(addr))
+                .copied()
+                .collect()
+        };
+        // Only for answers to disco, so rarely. The actor must hear of each: one missed opens a socket for
+        // an address that answered.
+        if !heard.is_empty() {
+            let Some(actor) = to.actor.upgrade() else {
+                return;
+            };
+            if actor.tell(HeardFrom(heard)).await.is_err() {
+                return;
+            }
+        }
+
+        for (addr, pkts) in received {
+            tracing::trace!(who = %addr, n_pkts = pkts.len(), "udp rx batch (by sender)");
+            // If the dataplane is busy, the system keeps or drops what comes meanwhile. The actor and the
+            // sending task go on meanwhile, disco included.
+            let pkts = (to.transport_id, DynEndpoint::udp(addr), pkts);
+            if to.tx.send_within(pkts, SEND_TIMEOUT).await.is_err() {
+                // Started again, the actor gets the new one.
+                tracing::error!("the dataplane is gone, starting again");
+                if let Some(actor) = to.actor.upgrade() {
+                    let _ = actor.stop_gracefully().await;
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Sends what the dataplane has for this transport, from the shared sockets. What goes to an address with a
+/// socket of its own, and what the system refuses in a way that a new socket may mend, goes through the
+/// actor.
+async fn send(
+    rx: ts_dataplane::async_tokio::Rx<ToUnderlay>,
+    shared: SharedPaths,
+    actor: WeakActorRef<DirectActor>,
+    unsent: Arc<ts_dataplane::queue::Dropped>,
+) {
+    let mut batches = core::pin::pin!(dataplane::stream(rx));
+    // The batch counts in the dataplane's queue until it has gone.
+    while let Some(((ep, mut pkts), _space)) = batches.next().await {
+        if pkts.is_empty() {
+            continue;
+        }
+        let Some(addr) = ep.as_udp() else {
+            tracing::warn!(?ep, "invalid endpoint info for udp direct");
+            continue;
+        };
+        let paths = current(&shared);
+        let Some((sock, _batch)) = paths.shared(addr.is_ipv4()) else {
+            tracing::debug!("trying to send ipv6 traffic without ipv6 connectivity");
+            continue;
+        };
+        tracing::trace!(%addr, n_pkts = pkts.len(), "udp tx batch");
+
+        // A socket that the system never lets us write to again, as on an interface that is gone, mustn't
+        // hold up sending: the dataplane already passes it over after a moment.
+        let deadline = tokio::time::Instant::now() + SEND_TIMEOUT;
+        let mut by_actor = paths.repaired.contains(&addr).then_some(0);
+        if by_actor.is_none() {
+            let rest = &pkts[..];
+            #[cfg(any(
+                target_os = "linux",
+                all(target_os = "macos", feature = "apple-private-batching")
+            ))]
+            let rest = match tokio::time::timeout_at(deadline, _batch.send(sock, rest, addr)).await
+            {
+                Ok(Ok(())) => &[],
+                Ok(Err((sent, error))) => {
+                    tracing::debug!(%error, sent, "sending a batch of packets");
+                    &rest[sent..]
+                }
+                Err(_) => {
+                    tracing::warn!(%addr, packets = rest.len(), "udp socket takes nothing, dropping packets");
+                    unsent.add(rest.len());
+                    continue;
+                }
+            };
+            let first = pkts.len() - rest.len();
+            for (i, pkt) in rest.iter().enumerate() {
+                match tokio::time::timeout_at(deadline, sock.send_to(pkt, addr)).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error))
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::BrokenPipe | ErrorKind::NotConnected
+                        ) =>
+                    {
+                        by_actor = Some(first + i);
+                        break;
+                    }
+                    Ok(Err(error)) => tracing::error!(%error, "sending packet"),
+                    Err(_) => {
+                        tracing::warn!(%addr, packets = rest.len() - i, "udp socket takes nothing, dropping packets");
+                        unsent.add(rest.len() - i);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // The actor may replace the socket, which it can't free while this has it.
+        drop(paths);
+        if let Some(from) = by_actor {
+            let pkts = pkts.split_off(from);
+            let Some(actor) = actor.upgrade() else {
+                return;
+            };
+            if actor
+                .ask(SendSlowly {
+                    addr,
+                    pkts,
+                    deadline,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+    tracing::warn!("udp tx stream shut down, closing");
+    if let Some(actor) = actor.upgrade() {
+        let _ = actor.stop_gracefully().await;
+    }
+}
+
+/// Packets that the actor sends one at a time, as they may need a new socket.
+struct SendSlowly {
+    addr: SocketAddr,
+    pkts: Vec<PacketMut>,
+    deadline: tokio::time::Instant,
+}
+
+impl Message<SendSlowly> for DirectActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SendSlowly, _: &mut Context<Self, Self::Reply>) {
+        let SendSlowly {
+            addr,
+            pkts,
+            deadline,
+        } = msg;
+        for (i, pkt) in pkts.iter().enumerate() {
+            let Ok(sent) = tokio::time::timeout_at(deadline, self.send(pkt, addr)).await else {
+                tracing::warn!(%addr, packets = pkts.len() - i, "udp socket takes nothing, dropping packets");
+                self.unsent.add(pkts.len() - i);
+                return;
+            };
+            if let Err(e) = sent {
+                tracing::error!(error = %e, "sending packet");
+            }
+        }
+    }
+}
+
+/// Addresses from which something came, of those that [`Paths::listen`] names.
+struct HeardFrom(Vec<SocketAddr>);
+
+impl Message<HeardFrom> for DirectActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: HeardFrom, _: &mut Context<Self, Self::Reply>) {
+        for addr in msg.0 {
+            self.heard_from(addr);
+        }
+        self.publish_paths();
+    }
+}
+
+/// An error in receiving from a shared socket.
+struct ReceiveFailed(io::Error);
+
+impl Message<ReceiveFailed> for DirectActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        ReceiveFailed(e): ReceiveFailed,
+        _: &mut Context<Self, Self::Reply>,
+    ) {
+        const ACCEPTABLE_ERR: &[io::ErrorKind] = {
+            use io::ErrorKind::*;
+            &[NetworkDown, NetworkUnreachable, HostUnreachable, TimedOut]
+        };
+        if ACCEPTABLE_ERR.contains(&e.kind()) {
+            tracing::error!(error = %e, "udp receive error");
+        } else {
+            // Receiving goes on after a moment. That helps unless the socket itself is done for.
+            tracing::error!(error = %e, "unexpected udp receive error");
+            self.rebind_dead().await;
+        }
+    }
+}
+
 impl Message<SendDisco> for DirectActor {
     type Reply = ();
 
     async fn handle(
         &mut self,
         SendDisco { ep, buf, asks, .. }: SendDisco,
-        ctx: &mut Context<Self, Self::Reply>,
+        _: &mut Context<Self, Self::Reply>,
     ) {
         let Some(ep) = ep.as_udp() else {
             return;
@@ -797,8 +1075,8 @@ impl Message<SendDisco> for DirectActor {
             return;
         }
 
-        self.try_silent(ep, ctx.actor_ref()).await;
-        let sent = self.send(&buf, ep, ctx.actor_ref()).await;
+        self.try_silent(ep).await;
+        let sent = self.send(&buf, ep).await;
         match &sent {
             Ok(()) if asks => self.sent_disco(ep),
             Ok(()) => {}
@@ -968,136 +1246,43 @@ impl Message<Arc<Report>> for DirectActor {
     }
 }
 
-impl Message<StreamMessage<UdpTx, (), ()>> for DirectActor {
-    type Reply = ();
-
-    async fn handle(
-        &mut self,
-        msg: StreamMessage<UdpTx, (), ()>,
-        ctx: &mut Context<Self, Self::Reply>,
-    ) {
-        let ((ep_info, pkts), _space) = match msg {
-            StreamMessage::Next(msg) => msg.0,
-            StreamMessage::Finished(_) => {
-                tracing::warn!("udp tx stream shut down, closing");
-                ctx.stop();
-                return;
-            }
-            _ => return,
-        };
-
-        if pkts.is_empty() {
-            return;
-        }
-
-        let Some(addr) = ep_info.as_udp() else {
-            tracing::warn!(?ep_info, "invalid endpoint info for udp direct");
-            return;
-        };
-
-        if self.sock(addr.is_ipv4()).is_none() {
-            tracing::debug!("trying to send ipv6 traffic without ipv6 connectivity");
-            return;
-        }
-
-        tracing::trace!(?ep_info, selected_addr = %addr, n_pkts = pkts.len(), "udp tx batch");
-
-        // A socket that the system never lets us write to again, as on an interface that is gone, mustn't
-        // hold up this actor: the dataplane already passes it over after a moment.
-        let deadline = tokio::time::Instant::now() + SEND_TIMEOUT;
-        let rest = &pkts[..];
-        #[cfg(any(
-            target_os = "linux",
-            all(target_os = "macos", feature = "apple-private-batching")
-        ))]
-        let rest = match tokio::time::timeout_at(deadline, self.send_batch(rest, addr)).await {
-            Ok(rest) => rest,
-            Err(_) => {
-                tracing::warn!(%addr, packets = rest.len(), "udp socket takes nothing, dropping packets");
-                self.unsent.add(rest.len());
-                return;
-            }
-        };
-        for (i, pkt) in rest.iter().enumerate() {
-            let sent =
-                tokio::time::timeout_at(deadline, self.send(pkt, addr, ctx.actor_ref())).await;
-            let Ok(sent) = sent else {
-                tracing::warn!(%addr, packets = rest.len() - i, "udp socket takes nothing, dropping packets");
-                self.unsent.add(rest.len() - i);
-                return;
-            };
-            if let Err(e) = sent {
-                tracing::error!(error = %e, "sending packet");
-            }
-        }
-    }
-}
-
-impl Message<StreamMessage<UdpRx, (), ()>> for DirectActor {
-    type Reply = ();
-
-    async fn handle(
-        &mut self,
-        msg: StreamMessage<UdpRx, (), ()>,
-        ctx: &mut Context<Self, Self::Reply>,
-    ) {
-        let msg = match msg {
-            StreamMessage::Next(msg) => msg.0,
-            StreamMessage::Finished(_) => {
-                tracing::warn!("udp rx stream shut down, closing");
-                return;
-            }
-            _ => return,
-        };
-
-        const ACCEPTABLE_ERR: &[io::ErrorKind] = {
-            use io::ErrorKind::*;
-            &[NetworkDown, NetworkUnreachable, HostUnreachable, TimedOut]
-        };
-
-        match msg {
-            Ok(mp) => {
-                for (ep, pkts) in mp {
-                    tracing::trace!(who = %ep, n_pkts = pkts.len(), "udp rx batch (by sender)");
-                    self.heard_from(ep);
-
-                    // If the dataplane is busy, the system keeps or drops what comes meanwhile. One that takes
-                    // nothing for long mustn't stop this actor from sending, disco included.
-                    let pkts = (self.transport_id, DynEndpoint::udp(ep), pkts);
-                    if self.tx.send_within(pkts, SEND_TIMEOUT).await.is_err() {
-                        // Started again, this actor gets the new one.
-                        tracing::error!("the dataplane is gone, starting again");
-                        ctx.stop();
-                        return;
-                    }
-                }
-            }
-            Err(e) if ACCEPTABLE_ERR.contains(&e.kind()) => {
-                tracing::error!(error = %e, "udp receive error");
-            }
-            // Receiving goes on after a moment. That helps unless the socket itself is done for.
-            Err(e) => {
-                tracing::error!(error = %e, "unexpected udp receive error");
-                self.rebind_dead(ctx.actor_ref()).await;
-            }
-        }
-    }
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use std::{
+        borrow::Borrow,
         net::{Shutdown, SocketAddrV4, TcpStream},
         os::fd::AsFd,
     };
 
     use bytes::Bytes;
+    use futures::Stream;
     use kameo::actor::Spawn;
     use tokio::sync::mpsc;
     use ts_keys::NodeState;
 
     use super::*;
     use crate::{dataplane::IncomingStunMsg, test_util};
+
+    struct UdpRx(io::Result<ByPeerAddr>);
+
+    fn udp_rx(sock: impl Borrow<UdpSocket>, batch: Arc<udp::Batch>) -> impl Stream<Item = UdpRx> {
+        // Reused for incoming packets. Each datagram has room for the largest there is, as anything smaller may
+        // drop data with a large MTU or a large fragmented packet.
+        let buf = batch.buffer();
+
+        futures_util::stream::unfold(
+            (sock, batch, buf, vec![], false),
+            async |(sock, batch, mut buf, mut left, failed)| {
+                // It goes on after an error, as when the network was gone for a moment, but not at once.
+                if failed {
+                    tokio::time::sleep(RECEIVE_AGAIN).await;
+                }
+                let received = receive_batch(sock.borrow(), &batch, &mut buf, &mut left).await;
+                let failed = received.is_err();
+                Some((UdpRx(received), (sock, batch, buf, left, failed)))
+            },
+        )
+    }
 
     /// Makes all sends from the IPv4 socket fail, as if the system had closed it, or only blocked the addresses.
     struct Break {
@@ -1401,6 +1586,29 @@ mod tests {
         let (mut buf, mut into) = (batch.buffer(), vec![]);
         batch.try_recv(&sock, &mut buf, 64, &mut into).unwrap();
         assert_eq!(into.len(), udp::Batch::PER_CALL);
+    }
+
+    /// Keeps the actor busy, as opening a socket or a slow disco send does.
+    struct Busy(Duration);
+
+    impl Message<Busy> for DirectActor {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: Busy, _: &mut Context<Self, Self::Reply>) {
+            tokio::time::sleep(msg.0).await;
+        }
+    }
+
+    /// Received packets go to the dataplane past the actor, which neither waits for them nor holds them up.
+    #[tokio::test]
+    async fn packets_are_received_while_the_actor_is_busy() {
+        let mut setup = Setup::new().await;
+        let port = setup.send().await.unwrap();
+        setup.direct.tell(Busy(ARRIVAL * 2)).await.unwrap();
+
+        let peer = local_peer().await;
+        let to = (Ipv4Addr::LOCALHOST, port).into();
+        assert!(setup.receives_from(&peer, to).await);
     }
 
     #[tokio::test]
@@ -1953,9 +2161,9 @@ mod tests {
             async fn handle(
                 &mut self,
                 msg: RepairNow,
-                ctx: &mut Context<Self, Self::Reply>,
+                _: &mut Context<Self, Self::Reply>,
             ) -> Self::Reply {
-                self.repair(msg.0, ctx.actor_ref()).await
+                self.repair(msg.0).await
             }
         }
 
