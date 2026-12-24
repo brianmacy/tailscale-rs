@@ -8,15 +8,9 @@ use ts_transport::OverlayTransportId;
 
 use crate::{Error, InternalErrorKind};
 
-/// How large the slabs are that [`PacketSender::buffer`] cuts packets from: about 200 of 1280 bytes.
-const SLAB: usize = 256 << 10;
-
-/// How many slabs each thread keeps for when their packets are gone.
-const SLABS: usize = 4;
-
 thread_local! {
     /// Where [`PacketSender::buffer`] cuts packets from: one for each thread, so that nobody waits for a lock.
-    static SLABS_HERE: RefCell<Slabs> = RefCell::new(Slabs::new(SLAB, SLABS));
+    static SLABS_HERE: RefCell<Slabs> = RefCell::new(Slabs::default());
 }
 
 /// Both directions of a packet tunnel; see [`Device::packet_tunnel`](crate::Device::packet_tunnel).
@@ -176,7 +170,7 @@ mod tests {
     fn buffers_come_from_a_slab_that_is_used_again() {
         let (tunnel, _from_tunnel, _to_tunnel) = tunnel();
         // Starts a slab of its own, on this test's thread.
-        let first = tunnel.sender.buffer(SLAB - HEAD_ROOM - TAIL_ROOM);
+        let first = tunnel.sender.buffer((256 << 10) - HEAD_ROOM - TAIL_ROOM);
         let at = first.as_ptr();
         drop(first);
 

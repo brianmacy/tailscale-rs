@@ -5948,6 +5948,7 @@ dependencies = [
  "tracing",
  "tracing-panic",
  "ts_cli_util",
+ "ts_packet",
  "tun-rs",
 ]
 

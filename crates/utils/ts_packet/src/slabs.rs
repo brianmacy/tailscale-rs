@@ -27,6 +27,13 @@ pub struct Slabs {
     made: usize,
 }
 
+impl Default for Slabs {
+    /// Slabs for packets the size of a tunnel's: 256 KiB, about 200 of 1280 bytes each, of which it keeps 4.
+    fn default() -> Self {
+        Self::new(256 << 10, 4)
+    }
+}
+
 impl Slabs {
     /// Slabs of `size` bytes, of which it keeps `keep`.
     pub fn new(size: usize, keep: usize) -> Self {

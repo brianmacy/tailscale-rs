@@ -4,16 +4,16 @@ use core::{
     task::{Context, Poll},
 };
 
-use bytes::{Bytes, BytesMut};
 use futures_util::task::AtomicWaker;
 use smoltcp::{
     phy::{ChecksumCapabilities, DeviceCapabilities, Medium},
     time::Instant,
 };
+use ts_packet::{HEAD_ROOM, PacketMut, Slabs, TAIL_ROOM};
 
-use crate::{netcore, netcore::Pipe};
+use crate::netcore;
 
-/// Bidirectional pipe carrying byte buffer payloads.
+/// Bidirectional pipe carrying packets, which move through it without being copied.
 ///
 /// This is like [`netcore::Pipe`], except that it also implements
 /// [`AsyncWakeDevice`][netcore::AsyncWakeDevice], which needs a bit of fiddling to adapt.
@@ -28,10 +28,10 @@ pub struct WakingPipe {
 ///
 /// It wakes the remote [`WakingPipeSender`] when a message is received.
 pub struct WakingPipeReceiver {
-    rx: flume::Receiver<Bytes>,
+    rx: flume::Receiver<PacketMut>,
     /// [`flume::Receiver`] doesn't expose a way to poll until a value is ready without
     /// consuming it. This holds the consumed value.
-    buffered_rx: Option<Bytes>,
+    buffered_rx: Option<PacketMut>,
 
     /// The waker that this end of the pipe polls on in `poll_rx`.
     ///
@@ -49,7 +49,7 @@ pub struct WakingPipeReceiver {
 /// A [`flume::Sender`] that wakes a remote [`WakingPipeReceiver`] when a message is sent.
 #[derive(Clone)]
 pub struct WakingPipeSender {
-    tx: flume::Sender<Bytes>,
+    tx: flume::Sender<PacketMut>,
 
     /// The waker this end of the pipe polls on in `poll_tx`.
     ///
@@ -78,16 +78,18 @@ impl WakingPipe {
 
     /// Construct a new unbounded pipe.
     pub fn unbounded() -> (Self, Self) {
-        let (pipe1, pipe2) = Pipe::unbounded();
+        let (tx1, rx2) = flume::unbounded();
+        let (tx2, rx1) = flume::unbounded();
 
-        Self::_new(pipe1, pipe2)
+        Self::_new((tx1, rx1), (tx2, rx2))
     }
 
     /// Construct a new pipe that can carry at most `limit` packets.
     pub fn bounded(limit: usize) -> (Self, Self) {
-        let (pipe1, pipe2) = Pipe::bounded(limit);
+        let (tx1, rx2) = flume::bounded(limit);
+        let (tx2, rx1) = flume::bounded(limit);
 
-        Self::_new(pipe1, pipe2)
+        Self::_new((tx1, rx1), (tx2, rx2))
     }
 
     /// Construct a new pipe where at most `limit` packets can wait for the first end, and any number for
@@ -96,10 +98,20 @@ impl WakingPipe {
         let (tx1, rx2) = flume::unbounded();
         let (tx2, rx1) = flume::bounded(limit);
 
-        Self::_new(Pipe { tx: tx1, rx: rx1 }, Pipe { tx: tx2, rx: rx2 })
+        Self::_new((tx1, rx1), (tx2, rx2))
     }
 
-    fn _new(pipe1: Pipe, pipe2: Pipe) -> (Self, Self) {
+    fn _new(pipe1: Ends, pipe2: Ends) -> (Self, Self) {
+        let (pipe1, pipe2) = (
+            PipeEnd {
+                tx: pipe1.0,
+                rx: pipe1.1,
+            },
+            PipeEnd {
+                tx: pipe2.0,
+                rx: pipe2.1,
+            },
+        );
         let pipe1_rx_waker = Arc::new(AtomicWaker::new());
         let pipe2_rx_waker = Arc::new(AtomicWaker::new());
 
@@ -139,7 +151,7 @@ impl WakingPipe {
 
 impl WakingPipeReceiver {
     /// Receive a packet.
-    pub fn recv(&mut self) -> Option<Bytes> {
+    pub fn recv(&mut self) -> Option<PacketMut> {
         if let Some(buf) = self.buffered_rx.take() {
             return Some(buf);
         }
@@ -151,7 +163,7 @@ impl WakingPipeReceiver {
     }
 
     /// Receive a packet asynchronously.
-    pub async fn recv_async(&mut self) -> Option<Bytes> {
+    pub async fn recv_async(&mut self) -> Option<PacketMut> {
         if let Some(buf) = self.buffered_rx.take() {
             return Some(buf);
         }
@@ -163,7 +175,7 @@ impl WakingPipeReceiver {
     }
 
     /// Takes a packet if one is there now, without waiting. `None` also when the remote end is gone.
-    pub fn recv_ready(&mut self) -> Option<Bytes> {
+    pub fn recv_ready(&mut self) -> Option<PacketMut> {
         if let Some(buf) = self.buffered_rx.take() {
             return Some(buf);
         }
@@ -177,7 +189,7 @@ impl WakingPipeReceiver {
     }
 
     /// Receive a packet if it's possible to do so without blocking.
-    pub fn try_recv(&mut self) -> Option<Bytes> {
+    pub fn try_recv(&mut self) -> Option<PacketMut> {
         if let Some(buf) = self.buffered_rx.take() {
             return Some(buf);
         }
@@ -195,9 +207,14 @@ impl WakingPipeReceiver {
 }
 
 impl WakingPipeSender {
-    /// Send a packet, blocking until complete.
+    /// Send a copy of a packet, blocking until complete.
     pub fn send(&self, buf: &[u8]) {
-        if let Err(_e) = self.tx.send(Bytes::copy_from_slice(buf)) {
+        self.send_packet(PacketMut::copy_for_tunnel(buf));
+    }
+
+    /// Send a packet, blocking until complete.
+    pub fn send_packet(&self, packet: PacketMut) {
+        if let Err(_e) = self.tx.send(packet) {
             tracing::warn!("send dropped: remote end of pipe is gone");
             return;
         }
@@ -205,9 +222,15 @@ impl WakingPipeSender {
         self.remote_waker.wake();
     }
 
-    /// Send a packet asynchronously.
+    /// Send a copy of a packet asynchronously.
     pub async fn send_async(&self, buf: &[u8]) {
-        if let Err(_e) = self.tx.send_async(Bytes::copy_from_slice(buf)).await {
+        self.send_packet_async(PacketMut::copy_for_tunnel(buf))
+            .await;
+    }
+
+    /// Send a packet asynchronously, as it is.
+    pub async fn send_packet_async(&self, packet: PacketMut) {
+        if let Err(_e) = self.tx.send_async(packet).await {
             tracing::warn!("send dropped: remote end of pipe is gone");
             return;
         }
@@ -219,7 +242,7 @@ impl WakingPipeSender {
     ///
     /// Returns whether the packet was actually sent.
     pub fn try_send(&self, buf: &[u8]) -> bool {
-        match self.tx.try_send(Bytes::copy_from_slice(buf)) {
+        match self.tx.try_send(PacketMut::copy_for_tunnel(buf)) {
             Ok(()) => {
                 self.remote_waker.wake();
                 true
@@ -269,7 +292,14 @@ impl netcore::AsyncWakeDevice for WakingPipeDev {
     }
 }
 
-impl smoltcp::phy::TxToken for WakingPipeSender {
+/// Where the netstack writes a packet that it sends: a packet cut from the device's slabs, with room in front and
+/// behind for WireGuard, so that it is neither copied nor allocated on its way to a peer.
+pub struct TxToken<'a> {
+    tx: &'a WakingPipeSender,
+    slabs: &'a mut Slabs,
+}
+
+impl smoltcp::phy::TxToken for TxToken<'_> {
     #[tracing::instrument(
         name = "WakingPipeSender::consume",
         skip_all,
@@ -280,20 +310,22 @@ impl smoltcp::phy::TxToken for WakingPipeSender {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut b = BytesMut::zeroed(len);
+        let mut packet = self.slabs.packet(HEAD_ROOM, len + TAIL_ROOM);
+        // Zeros, as the netstack may not write all of it.
+        packet.resize(len);
 
-        let ret = f(&mut b);
-        if self.tx.send(b.freeze()).is_err() {
+        let ret = f(&mut packet);
+        if self.tx.tx.send(packet).is_err() {
             tracing::warn!("remote end of dropped on send");
         }
 
-        self.remote_waker.wake();
+        self.tx.remote_waker.wake();
 
         ret
     }
 }
 
-pub struct RxToken(Bytes);
+pub struct RxToken(PacketMut);
 
 impl smoltcp::phy::RxToken for RxToken {
     #[tracing::instrument(name = "WakingPipeRx::consume", skip_all, level = "trace")]
@@ -324,6 +356,21 @@ pub struct WakingPipeDev {
     /// through it, this field is just informational for
     /// [`smoltcp::phy::Device::capabilities`].
     pub mtu: usize,
+
+    /// Where the packets that the netstack sends are cut from.
+    slabs: Slabs,
+}
+
+impl WakingPipeDev {
+    /// A device for `pipe`, of `medium` and `mtu`.
+    pub fn new(pipe: WakingPipe, medium: Medium, mtu: usize) -> Self {
+        Self {
+            pipe,
+            medium,
+            mtu,
+            slabs: Slabs::default(),
+        }
+    }
 }
 
 impl smoltcp::phy::Device for WakingPipeDev {
@@ -333,13 +380,15 @@ impl smoltcp::phy::Device for WakingPipeDev {
         Self: 'a;
 
     type TxToken<'a>
-        = WakingPipeSender
+        = TxToken<'a>
     where
         Self: 'a;
 
     #[tracing::instrument(skip(self), level = "trace")]
-    fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let tx = self.transmit(timestamp)?;
+    fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+        if self.pipe.tx.tx.is_disconnected() {
+            return None;
+        }
 
         let b = if let Some(buf) = self.pipe.rx.buffered_rx.take() {
             buf
@@ -347,7 +396,13 @@ impl smoltcp::phy::Device for WakingPipeDev {
             self.pipe.rx.rx.try_recv().ok()?
         };
 
-        Some((RxToken(b), tx))
+        Some((
+            RxToken(b),
+            TxToken {
+                tx: &self.pipe.tx,
+                slabs: &mut self.slabs,
+            },
+        ))
     }
 
     #[tracing::instrument(skip(self), level = "trace")]
@@ -356,7 +411,10 @@ impl smoltcp::phy::Device for WakingPipeDev {
             return None;
         }
 
-        Some(self.pipe.tx.clone())
+        Some(TxToken {
+            tx: &self.pipe.tx,
+            slabs: &mut self.slabs,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -367,5 +425,63 @@ impl smoltcp::phy::Device for WakingPipeDev {
         caps.checksum = ChecksumCapabilities::ignored();
 
         caps
+    }
+}
+
+/// The two ends of a channel each way, for one end of a [`WakingPipe`].
+type Ends = (flume::Sender<PacketMut>, flume::Receiver<PacketMut>);
+
+/// One end of a [`WakingPipe`], before its wakers.
+struct PipeEnd {
+    tx: flume::Sender<PacketMut>,
+    rx: flume::Receiver<PacketMut>,
+}
+
+#[cfg(test)]
+mod tests {
+    use smoltcp::phy::{Device, RxToken as _, TxToken as _};
+
+    use super::*;
+
+    /// What the netstack sends is written into a packet cut from a slab, with room for WireGuard, and comes
+    /// out of the pipe as it is: one after another in the slab, never copied.
+    #[test]
+    fn a_packet_sent_is_written_where_it_is_sealed() {
+        let (ours, theirs) = WakingPipe::unbounded();
+        let mut dev = WakingPipeDev::new(ours, Medium::Ip, 1280);
+        let mut sent = alloc::vec::Vec::new();
+        for i in 0..2u8 {
+            let token = dev.transmit(Instant::ZERO).unwrap();
+            sent.push(token.consume(100, |buf| {
+                buf.fill(i);
+                buf.as_ptr() as usize
+            }));
+        }
+
+        let mut theirs = theirs.rx;
+        for (i, at) in sent.into_iter().enumerate() {
+            let packet = theirs.recv_ready().unwrap();
+            assert_eq!(packet.as_ptr() as usize, at, "copied on the way");
+            assert_eq!(packet.as_ref(), &[i as u8; 100]);
+            assert_eq!(packet.headroom(), HEAD_ROOM);
+            assert_eq!(packet.capacity(), 100 + TAIL_ROOM);
+        }
+        assert_eq!(dev.slabs.made(), 1);
+    }
+
+    /// A packet for the netstack reaches it as it is.
+    #[test]
+    fn a_packet_received_is_read_where_it_is() {
+        let (ours, theirs) = WakingPipe::unbounded();
+        let mut dev = WakingPipeDev::new(ours, Medium::Ip, 1280);
+        let packet = PacketMut::copy_for_tunnel(&[7; 60]);
+        let at = packet.as_ptr();
+        theirs.tx.send_packet(packet);
+
+        let (rx, _) = dev.receive(Instant::ZERO).unwrap();
+        rx.consume(|buf| {
+            assert_eq!(buf.as_ptr(), at);
+            assert_eq!(buf, &[7; 60]);
+        });
     }
 }

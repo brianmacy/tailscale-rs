@@ -22,11 +22,7 @@ fn create_blocking_client_server(
     server_ep: SocketAddr,
 ) -> (Channel, Channel) {
     let (p1, p2) = WakingPipe::new(None);
-    let dev = |pipe| WakingPipeDev {
-        pipe,
-        mtu: 1500,
-        medium: smoltcp::phy::Medium::Ip,
-    };
+    let dev = |pipe| WakingPipeDev::new(pipe, smoltcp::phy::Medium::Ip, 1500);
     let mut client_stack = Netstack::new(dev(p1), Default::default());
     let mut server_stack = Netstack::new(dev(p2), Default::default());
     let (client_ch, server_ch) = (

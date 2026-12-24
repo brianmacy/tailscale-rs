@@ -132,17 +132,9 @@ pub fn piped_netstacks(
 ) -> Result<(Netstack<WakingPipeDev>, Netstack<WakingPipeDev>)> {
     let (p1, p2) = WakingPipe::new(bound);
 
-    let p1 = WakingPipeDev {
-        pipe: p1,
-        mtu: 1500,
-        medium: smoltcp::phy::Medium::Ip,
-    };
+    let p1 = WakingPipeDev::new(p1, smoltcp::phy::Medium::Ip, 1500);
 
-    let p2 = WakingPipeDev {
-        pipe: p2,
-        mtu: 1500,
-        medium: smoltcp::phy::Medium::Ip,
-    };
+    let p2 = WakingPipeDev::new(p2, smoltcp::phy::Medium::Ip, 1500);
 
     let stack1 = Netstack::new(p1, config.clone());
     let stack2 = Netstack::new(p2, config.clone());

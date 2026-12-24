@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_netstack_smoltcp`): the netstack's pipe carries `ts_packet::PacketMut` rather than `Bytes`. Packets
+  that the netstack sends are written into slabs with room for WireGuard, and packets for it are passed in as they
+  are (`WakingPipeSender::send_packet`, `send_packet_async`), so neither is copied or allocated on its way.
+  `WakingPipeDev` is made with `WakingPipeDev::new`.
 - Changed (`tailscale`, `ts_runtime`): `PacketSender::buffer` and the netstack cut packets from 256 KiB slabs that are
   used again once their packets are sent, instead of allocating each (`ts_packet::Slabs`, which the direct UDP path's
   receive slabs now use too). A packet cut where another was shows none of its bytes.

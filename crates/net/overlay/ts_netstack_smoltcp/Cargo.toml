@@ -21,6 +21,7 @@ tracing.workspace = true
 flume.workspace = true
 heapless.workspace = true
 thiserror.workspace = true
+ts_packet.workspace = true
 
 # Required dependencies for the "tokio" feature.
 tokio = { workspace = true, optional = true, features = ["time"] }

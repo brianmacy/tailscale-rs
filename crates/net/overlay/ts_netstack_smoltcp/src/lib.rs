@@ -60,11 +60,7 @@ const PIPE_LIMIT: usize = 1024;
 pub fn piped(config: netcore::Config) -> (Netstack<WakingPipeDev>, WakingPipe) {
     let (pipe1, pipe2) = WakingPipe::with_rx_limit(PIPE_LIMIT);
 
-    let dev = WakingPipeDev {
-        pipe: pipe1,
-        mtu: config.mtu,
-        medium: smoltcp::phy::Medium::Ip,
-    };
+    let dev = WakingPipeDev::new(pipe1, smoltcp::phy::Medium::Ip, config.mtu);
 
     (Netstack::<WakingPipeDev>::new(dev, config), pipe2)
 }
@@ -75,17 +71,9 @@ pub fn piped(config: netcore::Config) -> (Netstack<WakingPipeDev>, WakingPipe) {
 pub fn piped_pair(config: netcore::Config) -> (Netstack<WakingPipeDev>, Netstack<WakingPipeDev>) {
     let (pipe1, pipe2) = WakingPipe::unbounded();
 
-    let dev1 = WakingPipeDev {
-        pipe: pipe1,
-        mtu: config.mtu,
-        medium: smoltcp::phy::Medium::Ip,
-    };
+    let dev1 = WakingPipeDev::new(pipe1, smoltcp::phy::Medium::Ip, config.mtu);
 
-    let dev2 = WakingPipeDev {
-        pipe: pipe2,
-        mtu: config.mtu,
-        medium: smoltcp::phy::Medium::Ip,
-    };
+    let dev2 = WakingPipeDev::new(pipe2, smoltcp::phy::Medium::Ip, config.mtu);
 
     (
         Netstack::<WakingPipeDev>::new(dev1, config.clone()),
