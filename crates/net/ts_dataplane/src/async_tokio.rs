@@ -7,8 +7,9 @@
 //!
 //! It takes packets from overlays only while the underlays that [wait][Backpressure::Wait] have room for
 //! them, though, so that a faster overlay waits instead of having its packets encrypted and then dropped.
-//! Packets from underlays go on meanwhile. An underlay that has had no room for `STALLED` is passed over
-//! until it has room again, so that one that is stuck does not hold up the others.
+//! Packets from underlays go on meanwhile. An underlay without room that has taken nothing for `STALLED` is
+//! passed over until it takes something or has room again, so that one that is stuck does not hold up the
+//! others. One that is only slow is waited for: it is not stuck, and what it can't take would be dropped.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
@@ -45,7 +46,8 @@ const CONTROL_LIMIT: u32 = 256 << 10;
 /// How much room each underlay needs before packets are taken from overlays: more than a batch of them.
 const ROOM: u32 = TRAFFIC_LIMIT / 8;
 
-/// How long an underlay may have no room before it is passed over. It counts across steps.
+/// How long an underlay without room may take nothing before it is passed over. It counts across steps, and
+/// starts again whenever it takes something.
 const STALLED: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// How many bytes of packets may be sealed or opened at a time, in each direction: a dozen chunks, for as
@@ -189,13 +191,20 @@ const CHUNKS_PER_ROUND: usize = 8;
 struct OutState {
     /// Queue for packets entering the data plane ("coming down") from overlay transports.
     from_overlay: Rx<FromOverlay>,
-    /// Since when each underlay that is waited for has had no [`ROOM`]: from then on, for [`STALLED`]. And
-    /// whether it was said in the log that it is passed over.
-    full_since: HashMap<UnderlayTransportId, (tokio::time::Instant, bool)>,
+    /// For each underlay that is waited for and has no [`ROOM`]: since when it has taken nothing, how many
+    /// batches it had taken by then, and whether it was said in the log that it is passed over.
+    full_since: HashMap<UnderlayTransportId, Stalled>,
     /// Data for peers being sealed, in the order that it goes out for each peer.
     sealing: PerPeer<Sealing>,
     /// Woken as chunks on other workers are done.
     done: work::Done,
+}
+
+/// An underlay that has no room, as far as it has taken nothing since; see [`OutState::full_since`].
+struct Stalled {
+    since: tokio::time::Instant,
+    taken: u64,
+    logged: bool,
 }
 
 /// What the task that takes packets from underlays holds while it waits.
@@ -276,8 +285,8 @@ fn weigh(packets: &[PacketMut]) -> usize {
 /// Whether the dataplane waits for an underlay that has no room, or drops what doesn't fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backpressure {
-    /// Overlays wait while it has no room, for up to `STALLED` at a time. For a path that has no queue of
-    /// its own to drop from, such as the direct UDP sockets.
+    /// Overlays wait while it has no room, as long as it takes packets, and for up to `STALLED` while it
+    /// takes none. For a path that has no queue of its own to drop from, such as the direct UDP sockets.
     Wait,
     /// What doesn't fit is dropped, and nothing waits for it. For a path that may be slow without holding up
     /// the others, such as a DERP server, as in Go.
@@ -522,11 +531,27 @@ impl DataPlane {
                         full_since.remove(id);
                         continue;
                     }
-                    let (since, logged) = full_since.entry(*id).or_insert((now, false));
-                    if now < *since + STALLED {
+                    let taken = tx.taken();
+                    let stalled = full_since.entry(*id).or_insert(Stalled {
+                        since: now,
+                        taken,
+                        logged: false,
+                    });
+                    // Slow, not stuck: it is waited for again from now on.
+                    if stalled.taken != taken {
+                        if stalled.logged {
+                            tracing::debug!(underlay_id = ?id, "underlay takes packets again");
+                        }
+                        *stalled = Stalled {
+                            since: now,
+                            taken,
+                            logged: false,
+                        };
+                    }
+                    if now < stalled.since + STALLED {
                         waiting = true;
-                    } else if !*logged {
-                        *logged = true;
+                    } else if !stalled.logged {
+                        stalled.logged = true;
                         tracing::debug!(underlay_id = ?id, "underlay takes no packets, passing it over");
                     }
                 }

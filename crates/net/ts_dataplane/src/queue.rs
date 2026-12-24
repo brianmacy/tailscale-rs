@@ -73,13 +73,15 @@ pub fn channel<T: Batch>(name: &'static str, limit: u32) -> (Tx<T>, Rx<T>) {
 pub fn counted_channel<T: Batch>(dropped: Arc<Dropped>, limit: u32) -> (Tx<T>, Rx<T>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let space = Arc::new(Semaphore::new(limit as usize));
+    let taken = Arc::new(AtomicU64::new(0));
     let tx = Tx {
         tx,
         space,
         limit,
         dropped: dropped.clone(),
+        taken: taken.clone(),
     };
-    (tx, Rx { rx, dropped })
+    (tx, Rx { rx, dropped, taken })
 }
 
 /// The packets that were dropped because a queue was full.
@@ -128,6 +130,8 @@ pub struct Tx<T> {
     space: Arc<Semaphore>,
     limit: u32,
     dropped: Arc<Dropped>,
+    /// How many batches the receiver took so far.
+    taken: Arc<AtomicU64>,
 }
 
 impl<T> Clone for Tx<T> {
@@ -137,6 +141,7 @@ impl<T> Clone for Tx<T> {
             space: self.space.clone(),
             limit: self.limit,
             dropped: self.dropped.clone(),
+            taken: self.taken.clone(),
         }
     }
 }
@@ -188,6 +193,11 @@ impl<T: Batch> Tx<T> {
         self.space.available_permits() >= bytes.min(self.limit) as usize
     }
 
+    /// How many batches the receiver took so far: whether it takes any, while the queue has no room.
+    pub fn taken(&self) -> u64 {
+        self.taken.load(Ordering::Relaxed)
+    }
+
     /// How many packets this queue, and those that share its count, dropped so far.
     pub fn dropped(&self) -> u64 {
         self.dropped.packets()
@@ -216,6 +226,7 @@ impl<T: Batch> Tx<T> {
 pub struct Rx<T> {
     rx: mpsc::UnboundedReceiver<(T, Space)>,
     dropped: Arc<Dropped>,
+    taken: Arc<AtomicU64>,
 }
 
 impl<T> Rx<T> {
@@ -233,7 +244,11 @@ impl<T> Rx<T> {
     ///
     /// This is for those who put it into a queue of their own.
     pub async fn recv_with_space(&mut self) -> Option<(T, Space)> {
-        self.rx.recv().await
+        let batch = self.rx.recv().await;
+        if batch.is_some() {
+            self.taken.fetch_add(1, Ordering::Relaxed);
+        }
+        batch
     }
 }
 

@@ -88,7 +88,7 @@ Put changes for the upcoming release here!
   most of its packets encrypted and then dropped, without a count; on macOS, a UDP flood between two nodes lost 76 %.
   The dataplane now takes packets from overlays only while the direct UDP path has room, so the sender waits instead.
   DERP is never waited for: what doesn't fit is dropped, as in Go, so a slow DERP server can't hold up other peers. A
-  path that has had no room for 50 ms is passed over. Sending one batch may take 1 s on the direct path and 5 s to a
+  path without room that has taken nothing for 50 ms is passed over until it takes something. Sending one batch may take 1 s on the direct path and 5 s to a
   DERP server, which then reconnects. A UDP flood is as fast as before; netstack TCP is 2–3 % slower
   (docs/adr/0002-backpressure-and-drop-counts.md).
 - Added (`ts_runtime`): `dataplane::DroppedPackets`, through `Runtime`, counts the packets dropped since the node

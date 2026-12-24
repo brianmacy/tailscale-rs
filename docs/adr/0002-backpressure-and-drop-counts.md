@@ -37,10 +37,13 @@ that wait for its handshake, and those 32 when the handshake failed.
   `ts_derp` gives it only 16 KiB beyond what is in flight (`TCP_NOTSENT_LOWAT`). In
   `a_slow_relay_holds_nothing_up_for_long`, a 5 Mbit/s relay that is sent 20 Mbit/s delivers traffic within 140 ms
   instead of 3.8 s and growing, handshakes within 42 ms, and still has 97 % of its rate used.
-- **A stuck underlay:** one that has had no room for 50 ms (`STALLED`), such as a socket on an interface that
-  is gone, is passed over until it has room again. Its packets are dropped and counted, as before. When it
-  became full is kept across the dataplane's steps, so packets that keep arriving from the network don't
-  start the 50 ms anew each time, which would have let it hold up everything for good.
+- **A stuck underlay:** one without room that has taken nothing for 50 ms (`STALLED`), such as a socket on an
+  interface that is gone, is passed over until it takes something or has room again. Its packets are dropped
+  and counted, as before. When it last took something is kept across the dataplane's steps, so packets that
+  keep arriving from the network don't start the 50 ms anew each time, which would have let it hold up
+  everything for good. At first, one that had had no room for 50 ms was passed over: then one short hiccup
+  during a flood was lasting loss, as the flood kept it from ever having the room asked for again, though it
+  took packets all along. A quarter of a flood was lost so on a small macOS runner.
 - **Waits on the way out:** sending one batch on the direct path may take 1 s (`SEND_TIMEOUT`), and writing
   one to a DERP server 5 s (`WRITE_TIMEOUT`, after which it reconnects). Before, a socket that the system
   never let us write to again would have held up the direct path's actor, and with it its other work, for
@@ -93,5 +96,8 @@ waits until a packet gets through, and these drops are counted as `without_sessi
 - `arrivals_do_not_restart_the_wait` (ts_dataplane): the same while a packet arrives from the network every
   10 ms. When the 50 ms started anew in each step, nothing was taken in 10 s.
 - `a_slow_underlay_that_drops_holds_up_nothing` (ts_dataplane): the head-of-line measurement above.
+- `stall.rs` (ts_dataplane): an underlay whose reader stops for 80 ms and then takes packets more slowly than
+  they come is waited for again: nothing is dropped after it goes on. It dropped about 240,000 packets in the
+  second after when only having no room counted.
 - `queues_share_their_count` (ts_dataplane) and `what_is_dropped_counts` (ts_tunnel): the counts.
 - `what_has_no_session_yet_is_counted` (ts_runtime): a burst before the handshake counts at least 32.
