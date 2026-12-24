@@ -151,78 +151,76 @@ struct PollState {
     /// Since when each underlay that is waited for has had no [`ROOM`]: from then on, for [`STALLED`]. And
     /// whether it was said in the log that it is passed over.
     full_since: HashMap<UnderlayTransportId, (tokio::time::Instant, bool)>,
-    /// Data for peers being sealed, in the order that it goes out.
-    sealing: Ordered<Sealing>,
-    /// Batches from peers being opened, in the order that they came.
-    opening: Ordered<Opening>,
+    /// Data for peers being sealed, in the order that it goes out for each peer.
+    sealing: PerPeer<Sealing>,
+    /// Data from peers being opened, in the order that it came from each peer.
+    opening: PerPeer<Opening>,
+    /// Woken as chunks on other workers are done.
+    done: work::Done,
 }
 
 /// A chunk of data for a peer, sealed or being sealed.
 struct Sealing {
     to: (UnderlayTransportId, DynEndpoint),
+    /// The peer's key when it was started: if the peer is gone or has another by the time it is done, it
+    /// isn't sent.
+    key: Option<ts_tunnel::NodePublicKey>,
     work: Work<Vec<PacketMut>>,
 }
 
-/// A received batch, with its data opened or being opened, in chunks.
+/// A chunk of data from a peer, opened or being opened.
 struct Opening {
     from: (UnderlayTransportId, DynEndpoint),
-    later: InboundLater,
-    works: Vec<(ts_tunnel::PeerId, Work<ts_tunnel::Opened>)>,
+    work: Work<ts_tunnel::Opened>,
 }
 
-/// Work in the order that it must be passed on, with the bytes it weighs.
-struct Ordered<T> {
-    queue: VecDeque<(T, usize)>,
+/// Work in flight, in the order that it must be passed on for each peer, and the bytes that it weighs in
+/// all. One peer's chunk that isn't done holds up only that peer's.
+struct PerPeer<T> {
+    queues: HashMap<ts_tunnel::PeerId, VecDeque<(T, usize)>>,
     bytes: usize,
 }
 
-impl<T> Default for Ordered<T> {
+impl<T> Default for PerPeer<T> {
     fn default() -> Self {
         Self {
-            queue: VecDeque::new(),
+            queues: HashMap::new(),
             bytes: 0,
         }
     }
 }
 
-impl<T> Ordered<T> {
-    fn push(&mut self, item: T, bytes: usize) {
+impl<T> PerPeer<T> {
+    fn push(&mut self, peer: ts_tunnel::PeerId, item: T, bytes: usize) {
         self.bytes += bytes;
-        self.queue.push_back((item, bytes));
+        self.queues
+            .entry(peer)
+            .or_default()
+            .push_back((item, bytes));
     }
 
-    /// The first, if `done` says that it is done.
-    fn pop_done(&mut self, done: impl Fn(&T) -> bool) -> Option<T> {
-        if !self.queue.front().is_some_and(|(item, _)| done(item)) {
-            return None;
-        }
-        let (item, bytes) = self.queue.pop_front()?;
-        self.bytes -= bytes;
-        Some(item)
+    /// For each peer, what is done at the front of its queue, in order.
+    fn pop_done(&mut self, mut done: impl FnMut(&mut T) -> bool) -> Vec<(ts_tunnel::PeerId, T)> {
+        let mut out = vec![];
+        self.queues.retain(|&peer, queue| {
+            while let Some((item, _)) = queue.front_mut()
+                && done(item)
+            {
+                let (item, bytes) = queue.pop_front().expect("there is a front");
+                self.bytes -= bytes;
+                out.push((peer, item));
+            }
+            !queue.is_empty()
+        });
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queues.is_empty()
     }
 
     fn is_full(&self) -> bool {
         self.bytes >= IN_FLIGHT_LIMIT
-    }
-}
-
-/// Waits until the first chunk being sealed is done; never, if there is none.
-async fn first_sealed(sealing: &mut Ordered<Sealing>) {
-    match sealing.queue.front_mut() {
-        Some((first, _)) => first.work.wait().await,
-        None => core::future::pending().await,
-    }
-}
-
-/// Waits until the first batch being opened is done; never, if there is none.
-async fn first_opened(opening: &mut Ordered<Opening>) {
-    match opening.queue.front_mut() {
-        Some((first, _)) => {
-            for (_, work) in &mut first.works {
-                work.wait().await;
-            }
-        }
-        None => core::future::pending().await,
     }
 }
 
@@ -301,6 +299,7 @@ impl DataPlane {
                 full_since: HashMap::new(),
                 sealing: Default::default(),
                 opening: Default::default(),
+                done: Default::default(),
             }),
         };
 
@@ -434,7 +433,9 @@ impl DataPlane {
                 full_since,
                 sealing,
                 opening,
+                done,
             } = &mut *poll_state;
+            let working = !sealing.is_empty() || !opening.is_empty();
             // What is already being sealed or opened counts as waiting, too.
             let (sealing_full, opening_full) = (sealing.is_full(), opening.is_full());
             // An underlay that is waited for needs room for what is being sealed, too, which may all be
@@ -493,9 +494,7 @@ impl DataPlane {
                     SelectResult::UnderlayUp((id, ep, underlay_pkts))
                 }
 
-                _ = first_sealed(sealing) => SelectResult::WorkDone,
-
-                _ = first_opened(opening) => SelectResult::WorkDone,
+                _ = done.notified(), if working => SelectResult::WorkDone,
 
                 _ = self.transports_changed.notified() => {
                     tracing::trace!("transports changed");
@@ -520,7 +519,7 @@ impl DataPlane {
         let mut possible_gc = false;
 
         let mut to_seal = vec![];
-        let mut to_open = None;
+        let mut to_open: Option<(_, Vec<(ts_tunnel::PeerId, ts_tunnel::OpenJob)>)> = None;
         match select_result {
             SelectResult::OverlayDown((_overlay_id, overlay_down)) => {
                 let OutboundLater {
@@ -533,8 +532,12 @@ impl DataPlane {
                 to_seal = sealing;
             }
             SelectResult::UnderlayUp((underlay_id, ep, pkts)) => {
-                let later = core.sync.process_inbound_later(&ep, pkts);
-                to_open = Some(((underlay_id, ep), later));
+                let mut later = core.sync.process_inbound_later(&ep, pkts);
+                let opening = core::mem::take(&mut later.received.opening);
+                // Handshakes, disco and STUN go on at once; the data, once it is opened.
+                let result = core.sync.finish_inbound(later, []);
+                deliver_inbound(&core, (underlay_id, ep.clone()), result).await;
+                to_open = Some(((underlay_id, ep), opening));
             }
             SelectResult::Event => {
                 let to_peers = core.sync.process_events();
@@ -546,45 +549,61 @@ impl DataPlane {
 
         // The crypto, without the lock.
         if !to_seal.is_empty() || to_open.is_some() {
+            let keys: HashMap<_, _> = to_seal
+                .iter()
+                .map(|(peer, ..)| (*peer, core.sync.wireguard.peer_key(*peer)))
+                .collect();
             drop(core);
-            for (to, job) in to_seal {
-                for (work, bytes) in work::start(job, weigh) {
+            let PollState {
+                sealing,
+                opening,
+                done,
+                ..
+            } = &mut *poll_state;
+            for (peer, to, job) in to_seal {
+                let key = keys[&peer];
+                for (work, bytes) in work::start(job, weigh, done) {
                     let to = to.clone();
-                    poll_state.sealing.push(Sealing { to, work }, bytes);
+                    sealing.push(peer, Sealing { to, key, work }, bytes);
                 }
             }
-            if let Some((from, mut later)) = to_open {
-                let mut works = vec![];
-                let mut bytes = 0;
-                for (peer, job) in core::mem::take(&mut later.received.opening) {
-                    for (work, weight) in work::start(job, weigh) {
-                        works.push((peer, work));
-                        bytes += weight;
+            if let Some((from, jobs)) = to_open {
+                for (peer, job) in jobs {
+                    for (work, bytes) in work::start(job, weigh, done) {
+                        let from = from.clone();
+                        opening.push(peer, Opening { from, work }, bytes);
                     }
                 }
-                let opening = Opening { from, later, works };
-                poll_state.opening.push(opening, bytes);
             }
             core = self.core_state.lock().await;
         }
 
-        // What is done goes on, in order.
-        while let Some(sealing) = poll_state.sealing.pop_done(|s| s.work.is_done()) {
-            if let Some(packets) = sealing.work.take().await {
-                write_to_underlay(&core, HashMap::from([(sealing.to, packets)])).await;
+        // What is done goes on, in order for each peer.
+        for (peer, sealing) in poll_state.sealing.pop_done(|s| s.work.is_done()) {
+            let Some(packets) = sealing.work.take() else {
+                continue;
+            };
+            if !core.sync.still_sealing_for(peer, sealing.key) {
+                tracing::trace!(
+                    ?peer,
+                    n_packets = packets.len(),
+                    "peer gone or rekeyed, dropping sealed data"
+                );
+                continue;
             }
+            write_to_underlay(&core, HashMap::from([(sealing.to, packets)])).await;
         }
-        while let Some(opening) = poll_state
-            .opening
-            .pop_done(|o| o.works.iter().all(|(_, w)| w.is_done()))
-        {
-            let mut opened = Vec::with_capacity(opening.works.len());
-            for (peer, work) in opening.works {
-                if let Some(work) = work.take().await {
-                    opened.push((peer, work));
-                }
-            }
-            let result = core.sync.finish_inbound(opening.later, opened);
+        for (peer, opening) in poll_state.opening.pop_done(|o| o.work.is_done()) {
+            let Some(opened) = opening.work.take() else {
+                continue;
+            };
+            let later = InboundLater {
+                received: Default::default(),
+                disco: vec![],
+                stun: vec![],
+            };
+            // The tunnel drops what was opened for a session that has gone meanwhile.
+            let result = core.sync.finish_inbound(later, [(peer, opened)]);
             deliver_inbound(&core, opening.from, result).await;
         }
 
@@ -701,6 +720,44 @@ async fn option_sleep_until(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => core::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod per_peer_tests {
+    use super::*;
+
+    /// What is done goes on in order for each peer, and one peer's chunk that isn't done holds up only that
+    /// peer's.
+    #[test]
+    fn one_peer_waits_alone() {
+        let (a, b) = (ts_tunnel::PeerId(1), ts_tunnel::PeerId(2));
+        let mut queues = PerPeer::default();
+        // (name, done)
+        queues.push(a, ("a1", false), 10);
+        queues.push(b, ("b1", true), 10);
+        queues.push(a, ("a2", true), 10);
+        queues.push(b, ("b2", true), 10);
+        let names = |done: Vec<(ts_tunnel::PeerId, (&'static str, bool))>| {
+            let mut names: Vec<_> = done.into_iter().map(|(_, (name, _))| name).collect();
+            names.sort();
+            names
+        };
+
+        assert_eq!(names(queues.pop_done(|(_, done)| *done)), ["b1", "b2"]);
+        assert_eq!(queues.bytes, 20);
+        assert_eq!(
+            names(queues.pop_done(|(_, done)| *done)),
+            Vec::<&str>::new()
+        );
+
+        let done = queues.pop_done(|(name, done)| *done || *name == "a1");
+        assert_eq!(
+            done.iter().map(|(_, (n, _))| *n).collect::<Vec<_>>(),
+            ["a1", "a2"]
+        );
+        assert!(queues.is_empty());
+        assert_eq!(queues.bytes, 0);
     }
 }
 

@@ -140,6 +140,16 @@ impl DataPlane {
         self.flows.rules_changed();
     }
 
+    /// Whether data sealed for `peer` while it had `key` may still go out: not if the peer is gone or has
+    /// another key since, as nothing negotiated with the old key may survive.
+    pub fn still_sealing_for(
+        &self,
+        peer: ts_tunnel::PeerId,
+        key: Option<ts_tunnel::NodePublicKey>,
+    ) -> bool {
+        key.is_some() && self.wireguard.peer_key(peer) == key
+    }
+
     /// Processes packets originating from the local device, sealed at once.
     pub fn process_outbound(&mut self, packets: Vec<PacketMut>) -> OutboundResult {
         let OutboundLater {
@@ -147,7 +157,7 @@ impl DataPlane {
             loopback,
             sealing,
         } = self.process_outbound_later(packets);
-        for (to, job) in sealing {
+        for (_, to, job) in sealing {
             to_peers.entry(to).or_default().extend(job.seal());
         }
         OutboundResult { to_peers, loopback }
@@ -196,7 +206,7 @@ impl DataPlane {
                 if to.is_none() {
                     tracing::trace!(?peer, "no route to peer, dropping");
                 }
-                Some((to?, job))
+                Some((peer, to?, job))
             })
             .collect();
 
@@ -513,8 +523,9 @@ pub struct OutboundLater {
     pub to_peers: underlay_router::outbound::Result,
     /// Packets for this node itself.
     pub loopback: overlay_router::inbound::Result,
-    /// Data to seal, with where it goes; in the order of its nonces for each peer.
+    /// Data to seal, with its peer and where it goes; in the order of its nonces for each peer.
     pub sealing: Vec<(
+        ts_tunnel::PeerId,
         (ts_transport::UnderlayTransportId, DynEndpoint),
         ts_tunnel::SealJob,
     )>,

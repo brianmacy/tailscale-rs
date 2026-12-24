@@ -217,6 +217,23 @@ These fail when a batch costs more; their limits are the CI limits.
 - Read once: whether a socket can do GSO (turned off for good on its first refusal, and counted), and the
   socket buffers' sizes.
 
+## Step three: parallel paths
+
+### Order per peer
+
+- Chunks in flight wait in a queue per peer, not one for everyone: a peer whose chunk isn't done holds up only
+  its own. Each peer's chunks go on in the order of their nonces, and those opened are committed in the
+  order they came. Replay is checked in the session at commit, after authentication, as before.
+- A worker that finishes a chunk sends it on a oneshot channel and wakes the dataplane. The sender is dropped
+  before the wake-up, so a chunk that panicked is found failed and its packets dropped, not waited for.
+- Handshakes, disco and STUN in a received batch go on at once; only its data waits to be opened.
+- A peer removed or given a new key while its data is being sealed: the sealed data is dropped at the end,
+  as the key it was sealed for is not the peer's any more. Its nonces were used up, so none is used twice.
+  Data opened for a session that is gone meanwhile is dropped at commit, which checks the session and its
+  cipher.
+- Tests: `per_peer_tests::one_peer_waits_alone`, `in_flight.rs`, and as before
+  `a_large_batch_arrives_whole_and_in_order` and the tunnel's nonce and replay tests.
+
 ## Measurements
 
 Two nodes in one process (`throughput_test`, release, four Tokio workers between them), Gbit/s received,
