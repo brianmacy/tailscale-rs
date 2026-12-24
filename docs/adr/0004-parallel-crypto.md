@@ -125,6 +125,23 @@ pipe carrying packets. No benchmark ran for this step: the counts below are what
   `PacketReceiver::recv_packets`, the netstack's pipe, the dataplane's queues. The APIs that take `&[u8]`
   (`PacketSender::send`, `batch`) copy once, into a slab.
 
+### Memory that packets hold
+
+A packet that is held keeps its whole slab, however small it is. Read from the code:
+
+- A socket receives into at most 4 slabs of 2 MiB (`udp::SLABS`, `SLAB`): 8 MiB. A receive asks only
+  for as many 64 KiB slots as are left in its slab, and starts a slab again from the front once none of
+  its packets is left, so small datagrams that arrive a few at a time share a slab. While every slab has a
+  packet in it, each datagram is copied into a buffer of its own (`udp::RECEIVED_COPIED`), which holds
+  only its own bytes. So per socket: at most 8 MiB of slabs, plus the copies, which the queues bound.
+- Packets for the tunnel (`for_tunnel`, `PacketSender::buffer`) and the netstack's come from at most 4
+  slabs of 256 KiB per thread, 1 MiB; past that, a packet has a buffer of its own.
+- The worst case per queued byte: a 60-byte packet that keeps a 2 MiB slab, 35,000 times its size. That
+  can happen to no more than 4 slabs per socket; after that, datagrams are copied. The queues count packet bytes: 4 MiB from
+  the underlay, 4 MiB to the overlay, and the netstack's pipe 1,024 packets (`PIPE_LIMIT`, up to 1.5 MB
+  at an MTU of 1500). In all, a slow reader can keep about 8 MiB of slabs per socket, 1 MiB per thread
+  that cuts packets, and the queues' own bytes, not more.
+
 ### Sending, now (read from code; counts marked M are measured by the tests below)
 
 Bulk UDP through an exit node on Linux; per packet unless marked `/b` (per batch of up to 64).

@@ -972,7 +972,8 @@ async fn send(
         // hold up sending: the dataplane already passes it over after a moment.
         let deadline = tokio::time::Instant::now() + SEND_TIMEOUT;
         let mut by_actor = repaired.then_some(0);
-        // How many went, or were given up on.
+        // How many went, or were given up on. It is known only after a batch call returns, so if the socket is
+        // replaced during one, what it sent before is counted as unsent too.
         let mut done = 0;
         let sending = async {
             if by_actor.is_some() {

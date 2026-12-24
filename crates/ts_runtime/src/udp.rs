@@ -251,7 +251,10 @@ impl Batch {
 
     /// Buffers for [`Self::try_recv`], for one socket.
     pub fn buffer(&self) -> Slabs {
-        Slabs::new(SLAB, SLABS)
+        Slabs {
+            slabs: ts_packet::Slabs::new(SLAB, SLABS),
+            scratch: bytes::BytesMut::new(),
+        }
     }
 
     /// Takes what has arrived, as much as one system call gets, but no more than `most` datagrams (at least
@@ -269,9 +272,14 @@ impl Batch {
             return linux::try_recv(state, sock, slabs, most, into);
         }
         let _ = most;
-        let slab = room(slabs, DATAGRAM);
-        let (n, from) = sock.try_recv_from(&mut slab[..DATAGRAM])?;
-        into.push((from, slab.split_to(n).into()));
+        let (buf, _, copy) = slabs.room_for(1);
+        let (n, from) = sock.try_recv_from(&mut buf[..DATAGRAM])?;
+        let packet = if copy {
+            copied(&buf[..n])
+        } else {
+            buf.split_to(n).into()
+        };
+        into.push((from, packet));
         Ok(n)
     }
 
@@ -361,18 +369,55 @@ const SPARSE: usize = DATAGRAM / 4;
 /// Slabs made because none was free, in all sockets. Not reset.
 pub static SLABS_MADE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Where one socket receives: slabs that received packets are slices of, so that none is copied.
-pub type Slabs = ts_packet::Slabs;
+/// Datagrams copied out of where they were received, as every slab of their socket had a packet in it. Not
+/// reset.
+pub static RECEIVED_COPIED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// `n` bytes of room in `slabs`, counting in [`SLABS_MADE`] a slab that it makes for them.
-fn room(slabs: &mut Slabs, n: usize) -> &mut bytes::BytesMut {
-    let before = slabs.made();
-    slabs.room(n);
-    SLABS_MADE.fetch_add(
-        (slabs.made() - before) as u64,
-        core::sync::atomic::Ordering::Relaxed,
-    );
-    slabs.room(n)
+/// Where one socket receives: slabs that received packets are slices of, so that none is copied.
+///
+/// A packet that is held keeps its slab. While every slab has one, datagrams are received into a buffer
+/// that is kept for that, and each is copied into one of its own ([`RECEIVED_COPIED`]): so a socket's slabs
+/// take at most [`SLABS`] × [`SLAB`] bytes, however few bytes the packets that hold them have.
+pub struct Slabs {
+    slabs: ts_packet::Slabs,
+    /// Where datagrams are received while no slab has room, to be copied out. Empty until then.
+    scratch: bytes::BytesMut,
+}
+
+impl Slabs {
+    /// How many slabs it made.
+    #[cfg(test)]
+    pub fn made(&self) -> usize {
+        self.slabs.made()
+    }
+
+    /// Room for as many datagrams as are left in the current slab, at least one and at most `most`, and how
+    /// many; or room in the buffer for copies, if no slab has room (`true`).
+    fn room_for(&mut self, most: usize) -> (&mut bytes::BytesMut, usize, bool) {
+        let before = self.slabs.made();
+        let room = self.slabs.room_for(DATAGRAM, most).is_some();
+        SLABS_MADE.fetch_add(
+            (self.slabs.made() - before) as u64,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        if room {
+            // The same again, now that the slab is there: the borrow checker can't see that the other way
+            // doesn't keep it.
+            let (slab, n) = self.slabs.room_for(DATAGRAM, most).expect("there was room");
+            return (slab, n, false);
+        }
+        let most = most.max(1);
+        if self.scratch.len() < most * DATAGRAM {
+            self.scratch = bytes::BytesMut::zeroed(most * DATAGRAM);
+        }
+        (&mut self.scratch, most, true)
+    }
+}
+
+/// A received datagram copied into a buffer of its own, counted in [`RECEIVED_COPIED`].
+fn copied(datagram: &[u8]) -> PacketMut {
+    RECEIVED_COPIED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    bytes::BytesMut::from(datagram).into()
 }
 
 /// How many times a network card refused datagrams joined for it to split (GSO), after which each socket sends
@@ -666,8 +711,8 @@ mod linux {
         most: usize,
         into: &mut Vec<(SocketAddr, PacketMut)>,
     ) -> io::Result<usize> {
-        let most = most.clamp(1, BATCH_SIZE);
-        let slab = super::room(slabs, most * DATAGRAM);
+        // As many as are left in the slab, so that a few at a time don't use up a slab each.
+        let (slab, most, copy) = slabs.room_for(most.clamp(1, BATCH_SIZE));
         let mut meta = [RecvMeta::default(); BATCH_SIZE];
         let n = {
             let mut chunks = slab[..most * DATAGRAM].chunks_mut(DATAGRAM);
@@ -677,6 +722,17 @@ mod linux {
                 state.recv(sock.into(), &mut bufs[..most], &mut meta)
             })?
         };
+        if copy {
+            let mut bytes = 0;
+            for (i, meta) in meta[..n].iter().enumerate() {
+                let datagram = &slab[i * DATAGRAM..i * DATAGRAM + meta.len];
+                for packet in datagram.chunks(meta.stride.max(1)) {
+                    into.push((meta.addr, super::copied(packet)));
+                }
+                bytes += meta.len;
+            }
+            return Ok(bytes);
+        }
         // Where each message's datagrams start in the slab, once those that came alone in little of their
         // 64 KiB are moved up.
         let mut starts = [0; BATCH_SIZE];
@@ -795,6 +851,75 @@ mod tests {
     /// Enough room in `into` for one call of `recvmmsg` with GRO.
     const BATCH_SIZE_FOR_TESTS: usize = 32 * 64;
 
+    /// Small datagrams received a few at a time and all held fill one slab, rather than each call taking a slab
+    /// of its own.
+    #[tokio::test]
+    async fn small_datagrams_held_share_a_slab() {
+        let sock = bind(IpAddr::from([127, 0, 0, 1]), 0).unwrap();
+        let batch = Batch::new(&sock);
+        let mut slabs = batch.buffer();
+        let mut held = Vec::new();
+        for round in 0..100u16 {
+            let datagrams: Vec<Vec<u8>> = (0..10)
+                .map(|i| (round * 10 + i).to_be_bytes().repeat(600))
+                .collect();
+            send_each(
+                &sock,
+                &datagrams.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            )
+            .await;
+            held.extend(receive(&batch, &sock, &mut slabs, 10).await);
+        }
+        assert_eq!(held.len(), 1000);
+        assert_eq!(slabs.made(), 1);
+    }
+
+    /// A packet that is held keeps its slab, so a slow reader that holds one now and then could keep a slab
+    /// for each; but a socket has no more than [`SLABS`], and past that a datagram is copied into a buffer of
+    /// its own. What is held is intact.
+    #[tokio::test]
+    async fn packets_held_keep_no_more_than_a_few_slabs() {
+        use core::sync::atomic::Ordering::Relaxed;
+
+        let sock = bind(IpAddr::from([127, 0, 0, 1]), 0).unwrap();
+        let batch = Batch::new(&sock);
+        let mut slabs = batch.buffer();
+        let copied = RECEIVED_COPIED.load(Relaxed);
+        let mut held = Vec::new();
+        // 12 MB, enough for six slabs, of which every one has a packet that is held.
+        for round in 0..200u16 {
+            let datagrams: Vec<Vec<u8>> = (0..50)
+                .map(|i| (round * 50 + i).to_be_bytes().repeat(600))
+                .collect();
+            send_each(
+                &sock,
+                &datagrams.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            )
+            .await;
+            let received = receive(&batch, &sock, &mut slabs, 50).await;
+            held.push(received.into_iter().next().unwrap());
+        }
+        assert_eq!(slabs.made(), SLABS);
+        assert!(RECEIVED_COPIED.load(Relaxed) > copied, "nothing copied");
+        for (round, (_, packet)) in held.iter().enumerate() {
+            assert_eq!(
+                packet.as_ref(),
+                ((round * 50) as u16).to_be_bytes().repeat(600)
+            );
+        }
+
+        // Once they are gone, the slabs are used again.
+        drop(held);
+        let copied = RECEIVED_COPIED.load(Relaxed);
+        for _ in 0..20 {
+            let one = [1u8; 1200];
+            send_each(&sock, &[&one[..]; 50]).await;
+            drop(receive(&batch, &sock, &mut slabs, 50).await);
+        }
+        assert_eq!(slabs.made(), SLABS);
+        assert_eq!(RECEIVED_COPIED.load(Relaxed), copied);
+    }
+
     /// A slab whose packets are gone is used again, and a packet received into it shows only its own bytes,
     /// not what an earlier one, perhaps another peer's, left there.
     #[tokio::test]
@@ -810,7 +935,7 @@ mod tests {
             let at = first[0].1.as_ptr();
             drop(first);
             // More than is left of the slab: the next datagram goes into one that is free again.
-            slabs.room(SLAB);
+            slabs.slabs.room(SLAB).unwrap();
 
             send_each(&sock, &[b"short"]).await;
             let mut second = receive(&batch, &sock, &mut slabs, 1).await;

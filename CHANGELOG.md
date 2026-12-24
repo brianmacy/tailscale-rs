@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_packet`, `ts_runtime`): `Slabs` has at most as many slabs as it keeps, and gives a packet a buffer of
+  its own while every slab is in use (`Slabs::missed`). The direct UDP path then copies each datagram it receives
+  (`udp::RECEIVED_COPIED`), so packets that a slow reader holds keep at most 8 MiB of slabs per socket, and a receive
+  takes only as many datagrams as are left in its slab.
 - Changed (`ts_packet`): with the new `std` feature, `PacketMut::for_tunnel` and `copy_for_tunnel` cut packets from
   slabs that each thread keeps, and cost no allocation in steady state (`with_room` costs two). A cloned
   `PacketMut` keeps its room in front and behind.

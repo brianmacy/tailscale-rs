@@ -114,7 +114,7 @@ fn batch(n: usize) -> Vec<PacketMut> {
 /// `sealed` as UDP receive hands it on: side by side in a slab, each a slice of it.
 fn as_received(slabs: &mut ts_packet::Slabs, sealed: Vec<PacketMut>) -> Vec<PacketMut> {
     let total = sealed.iter().map(|p| p.len()).sum();
-    let slab = slabs.room(total);
+    let slab = slabs.room(total).expect("a free slab");
     let mut at = 0;
     for packet in &sealed {
         slab[at..at + packet.len()].copy_from_slice(packet);
