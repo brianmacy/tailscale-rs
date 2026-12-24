@@ -255,3 +255,52 @@ async fn a_large_batch_arrives_whole_and_in_order() {
         assert_eq!(arrived, (0..N).collect::<Vec<_>>(), "round {round}");
     }
 }
+
+/// A batch cut into chunks to be sealed and opened goes on as one again, once its chunks are done: one GSO
+/// train to the underlay, and one write to the overlay, within which its segments can be joined. B getting
+/// one batch shows both, as each that A sent would be opened and passed on alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_in_chunks_goes_on_whole() {
+    let (a_node, mut b_node) = connected().await;
+    let (src, dst) = ("100.64.0.1".parse().unwrap(), "100.64.0.2".parse().unwrap());
+    let packet = |i: u32| {
+        let mut packet = PacketMut::new(0);
+        packet.extend_from_slice(&udp(src, dst, &i.to_be_bytes()));
+        packet
+    };
+
+    // Until the session is up.
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            a_node
+                .up
+                .send((a_node.overlay_id, vec![packet(u32::MAX)]))
+                .await
+                .unwrap();
+            if let Ok(Some(_)) =
+                tokio::time::timeout(Duration::from_millis(200), b_node.down.recv()).await
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the session comes up");
+    while tokio::time::timeout(Duration::from_millis(200), b_node.down.recv())
+        .await
+        .is_ok()
+    {}
+
+    for round in 0..20 {
+        a_node
+            .up
+            .send((a_node.overlay_id, (0..64).map(packet).collect()))
+            .await
+            .unwrap();
+        let batch = tokio::time::timeout(PATIENCE, b_node.down.recv())
+            .await
+            .expect("it arrives")
+            .unwrap();
+        assert_eq!(batch.len(), 64, "round {round}");
+    }
+}

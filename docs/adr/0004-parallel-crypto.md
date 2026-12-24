@@ -244,6 +244,12 @@ These fail when a batch costs more; their limits are the CI limits.
   receiving costs it no wake-up.
 - Test: `packets_from_underlays_do_not_wait_for_those_from_overlays`. It holds the outbound state and shows
   that received packets go on; that the two run on different threads is read from the code, not tested.
+- Done chunks go on together: those for the same underlay address in one batch, a GSO train, and those from
+  the same one in one batch to each overlay, a write to the TUN in which TCP segments can be joined. Nothing
+  waits for chunks that aren't done. Test: `a_batch_in_chunks_goes_on_whole`.
+- What the outbound task sleeps until is kept under the lock, and whoever changes the timers with it held,
+  the inbound task or `inner()`, compares with that and wakes it if sooner. Test:
+  `a_sooner_timer_wakes_the_outbound_task`.
 
 ## Measurements
 

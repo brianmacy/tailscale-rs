@@ -11,7 +11,7 @@
 //! until it has room again, so that one that is stuck does not hold up the others.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     convert::Infallible,
     ops::DerefMut,
     sync::{Arc, atomic::AtomicU32},
@@ -144,6 +144,23 @@ struct CoreState {
 
     /// Send handle for peer activity changes.
     peer_activity_out: watch::Sender<ActivePeers>,
+
+    /// The timer event that the outbound task waits for, as it last read it.
+    sleeping_until: Option<std::time::Instant>,
+}
+
+impl CoreState {
+    /// Wakes the outbound task if a timer event is now due sooner than the one it waits for. Called with the
+    /// lock held, so that the outbound task cannot pass a timer meanwhile.
+    fn wake_if_sooner(&self, events_changed: &tokio::sync::Notify) {
+        let sooner = match (self.sync.next_event(), self.sleeping_until) {
+            (Some(next), Some(until)) => next < until,
+            (next, until) => next.is_some() && until.is_none(),
+        };
+        if sooner {
+            events_changed.notify_one();
+        }
+    }
 }
 
 /// What the task that takes packets from overlays holds while it waits.
@@ -299,6 +316,7 @@ impl DataPlane {
                 stun_out: stun_tx,
                 disco_out: disco_tx,
                 peer_activity_out: peer_tx,
+                sleeping_until: None,
                 overlay_transports: Default::default(),
                 underlay_transports: Default::default(),
                 waited_for: Default::default(),
@@ -443,14 +461,16 @@ impl DataPlane {
 
         let mut out_state = self.out_state.lock().await;
         let (next_event, waited_for) = {
-            let state = self.core_state.lock().await;
+            let mut state = self.core_state.lock().await;
             let waited_for = state
                 .underlay_transports
                 .iter()
                 .filter(|(id, _)| state.waited_for.contains(id))
                 .map(|(id, tx)| (*id, tx.clone()))
                 .collect::<Vec<_>>();
-            (state.sync.next_event(), waited_for)
+            let next_event = state.sync.next_event();
+            state.sleeping_until = next_event;
+            (next_event, waited_for)
         };
 
         let OutState {
@@ -556,7 +576,9 @@ impl DataPlane {
             core = self.core_state.lock().await;
         }
 
-        // What is done goes on, in order for each peer.
+        // What is done goes on, in order for each peer, and together where it goes the same way: one batch
+        // to an underlay is one GSO train.
+        let mut sealed: underlay_router::outbound::Result = HashMap::new();
         for (peer, sealing) in out_state.sealing.pop_done(|s| s.work.is_done()) {
             let Some(packets) = sealing.work.take() else {
                 continue;
@@ -569,7 +591,15 @@ impl DataPlane {
                 );
                 continue;
             }
-            write_to_underlay(&core, HashMap::from([(sealing.to, packets)])).await;
+            match sealed.entry(sealing.to) {
+                Entry::Vacant(entry) => {
+                    entry.insert(packets);
+                }
+                Entry::Occupied(mut entry) => entry.get_mut().extend(packets),
+            }
+        }
+        if !sealed.is_empty() {
+            write_to_underlay(&core, sealed).await;
         }
 
         publish_active_peers(&core, active_peer_count, possible_gc);
@@ -605,7 +635,6 @@ impl DataPlane {
 
         let mut core = self.core_state.lock().await;
         let active_peer_count = core.sync.active_peers.len();
-        let next_event = core.sync.next_event();
 
         if let Some((underlay_id, ep, packets)) = received {
             let mut later = core.sync.process_inbound_later(&ep, packets);
@@ -613,6 +642,7 @@ impl DataPlane {
             // Handshakes, disco and STUN go on at once; the data, once it is opened.
             let result = core.sync.finish_inbound(later, []);
             deliver_inbound(&core, (underlay_id, ep.clone()), result).await;
+            core.wake_if_sooner(&self.events_changed);
 
             // The crypto, without the lock.
             if !jobs.is_empty() {
@@ -629,29 +659,31 @@ impl DataPlane {
             }
         }
 
-        // What is done goes on, in order for each peer.
+        // What is done goes on, in order for each peer, and together where it came the same way: one batch to
+        // an overlay is one write to the TUN, within which its segments can be joined.
+        let mut opened: Vec<(_, Vec<_>)> = vec![];
         for (peer, opening) in in_state.opening.pop_done(|o| o.work.is_done()) {
-            let Some(opened) = opening.work.take() else {
+            let Some(work) = opening.work.take() else {
                 continue;
             };
+            match opened.iter_mut().find(|(from, _)| *from == opening.from) {
+                Some((_, works)) => works.push((peer, work)),
+                None => opened.push((opening.from, vec![(peer, work)])),
+            }
+        }
+        for (from, works) in opened {
             let later = InboundLater {
                 received: Default::default(),
                 disco: vec![],
                 stun: vec![],
             };
             // The tunnel drops what was opened for a session that has gone meanwhile.
-            let result = core.sync.finish_inbound(later, [(peer, opened)]);
-            deliver_inbound(&core, opening.from, result).await;
+            let result = core.sync.finish_inbound(later, works);
+            deliver_inbound(&core, from, result).await;
         }
 
         // A handshake or data may have set a timer sooner than the one that the outbound task waits for.
-        let sooner = match (core.sync.next_event(), next_event) {
-            (Some(now), Some(before)) => now < before,
-            (now, before) => now.is_some() && before.is_none(),
-        };
-        if sooner {
-            self.events_changed.notify_one();
-        }
+        core.wake_if_sooner(&self.events_changed);
         publish_active_peers(&core, active_peer_count, false);
     }
 
@@ -674,8 +706,36 @@ impl DataPlane {
     ///
     /// The returned value is a mutex guard, so limit how long it's held.
     pub async fn inner(&self) -> impl DerefMut<Target = crate::DataPlane> {
-        let core = self.core_state.lock().await;
-        tokio::sync::MutexGuard::map(core, |x| &mut x.sync)
+        Inner {
+            core: self.core_state.lock().await,
+            events_changed: &self.events_changed,
+        }
+    }
+}
+
+/// The synchronous dataplane, locked; dropped, it wakes the outbound task if a change set a sooner timer.
+struct Inner<'a> {
+    core: tokio::sync::MutexGuard<'a, CoreState>,
+    events_changed: &'a tokio::sync::Notify,
+}
+
+impl core::ops::Deref for Inner<'_> {
+    type Target = crate::DataPlane;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core.sync
+    }
+}
+
+impl DerefMut for Inner<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core.sync
+    }
+}
+
+impl Drop for Inner<'_> {
+    fn drop(&mut self) {
+        self.core.wake_if_sooner(self.events_changed);
     }
 }
 
@@ -896,6 +956,31 @@ mod tests {
         assert_eq!(got.len(), 1);
         drop(busy);
         run.abort();
+    }
+
+    /// A change that sets a timer sooner than the one that the outbound task sleeps until wakes it, compared
+    /// with what it sleeps until now: it may have passed the timer it waited for when the change began.
+    #[tokio::test]
+    async fn a_sooner_timer_wakes_the_outbound_task() {
+        let (dp, _disco, _stun, _peers) = DataPlane::new(NodeKeyPair::random());
+        let woken = || tokio::time::timeout(Duration::ZERO, dp.events_changed.notified());
+        let soon = std::time::Instant::now() + Duration::from_secs(3600);
+        dp.core_state.lock().await.sleeping_until = Some(soon);
+        {
+            // The peers' GC, 10 s from now.
+            let mut inner = dp.inner().await;
+            inner
+                .active_peers
+                .insert(PeerId(1), std::time::Instant::now());
+            drop(inner.process_outbound(vec![]));
+        }
+        woken()
+            .await
+            .expect("a timer in 10 s wakes a task sleeping for an hour");
+
+        dp.core_state.lock().await.sleeping_until = Some(std::time::Instant::now());
+        drop(dp.inner().await);
+        assert!(woken().await.is_err(), "a later timer wakes nobody");
     }
 
     /// Packets that keep arriving from the network must not restart the wait for a stuck underlay.
