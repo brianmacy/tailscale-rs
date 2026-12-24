@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_runtime`, Linux): the direct UDP path sends datagrams joined for GSO straight from the packets
+  (`sendmsg` over one `iovec` each) instead of copying them into one buffer first, and those it can't join up to 64
+  per call (`sendmmsg`) instead of one per call. A network card that refuses GSO turns it off for that socket,
+  with a warning and a count (`udp::GSO_REFUSED`), and the datagrams go apart.
 - Added (Rust API): `PacketSender::buffer`, `send_packets` and `send_packets_or_drop`, and
   `PacketReceiver::recv_packets`, pass batches of `tailscale::PacketMut` without copying them. A buffer has room in front
   and behind, so it is sealed where it is; a TUN device can read into it (`bytes::BufMut`) and take its own header

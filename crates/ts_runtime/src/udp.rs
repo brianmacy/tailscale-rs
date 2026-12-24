@@ -191,9 +191,9 @@ const DATAGRAM: usize = u16::MAX as usize;
 pub struct Batch {
     #[cfg(target_os = "linux")]
     state: Option<quinn_udp::UdpSocketState>,
-    /// Whether to join datagrams to send.
+    /// Whether to join datagrams to send. It goes off for good if the network card refuses.
     #[cfg(target_os = "linux")]
-    gso: bool,
+    gso: core::sync::atomic::AtomicBool,
 }
 
 impl Batch {
@@ -205,7 +205,13 @@ impl Batch {
                 tracing::warn!(%error, "one udp datagram per system call, which is slower");
             })
             .ok();
-        Self { state, gso: true }
+        let gso = state
+            .as_ref()
+            .is_some_and(|state| state.max_gso_segments() > 1);
+        Self {
+            state,
+            gso: gso.into(),
+        }
     }
 
     /// As [`Self::new`], but each datagram is sent and received on its own, as where the system can't join
@@ -217,7 +223,7 @@ impl Batch {
         let batch = Self::new(sock);
         linux::set(sock.as_fd(), libc::SOL_UDP, libc::UDP_GRO, 0).unwrap();
         Self {
-            gso: false,
+            gso: false.into(),
             ..batch
         }
     }
@@ -235,7 +241,7 @@ impl Batch {
             #[cfg(target_os = "linux")]
             state: None,
             #[cfg(target_os = "linux")]
-            gso: false,
+            gso: false.into(),
         }
     }
 
@@ -271,7 +277,9 @@ impl Batch {
         Ok(n)
     }
 
-    /// Sends `packets` to `to`. On an error, it says how many it sent before.
+    /// Sends `packets` to `to`, without copying them: same-sized ones as one datagram for the system to split
+    /// (GSO), gathered from where they are, and the others up to [`linux::MOST`] per call (`sendmmsg`). On an
+    /// error, it says how many it sent before.
     #[cfg(target_os = "linux")]
     pub async fn send(
         &self,
@@ -279,44 +287,50 @@ impl Batch {
         packets: &[impl AsRef<[u8]>],
         to: SocketAddr,
     ) -> Result<(), (usize, io::Error)> {
-        let Some(state) = &self.state else {
+        use core::sync::atomic::Ordering::Relaxed;
+
+        if self.state.is_none() {
             for (i, packet) in packets.iter().enumerate() {
                 sock.send_to(packet.as_ref(), to)
                     .await
                     .map_err(|e| (i, e))?;
             }
             return Ok(());
-        };
+        }
+        let to = socket2::SockAddr::from(to);
         let mut start = 0;
-        let mut joined = vec![];
         while start < packets.len() {
-            // It asks the system each time: it stops after a network card refused.
-            let most = if self.gso {
-                state.max_gso_segments()
+            let rest = &packets[start..];
+            let train = if self.gso.load(Relaxed) {
+                linux::joinable(rest, linux::MOST)
             } else {
                 1
             };
-            let end = start + linux::joinable(&packets[start..], most);
-            let (contents, segment_size) = if end - start == 1 {
-                (packets[start].as_ref(), None)
+            let sent = if train > 1 {
+                linux::send(sock, &to, &rest[..train], Some(rest[0].as_ref().len()))
+                    .await
+                    .map(|()| train)
             } else {
-                joined.clear();
-                for packet in &packets[start..end] {
-                    joined.extend_from_slice(packet.as_ref());
+                // Until the next run of same-sized packets, or all of them without GSO.
+                let alone = if self.gso.load(Relaxed) {
+                    (1..rest.len())
+                        .find(|&i| linux::joinable(&rest[i..], linux::MOST) > 1)
+                        .unwrap_or(rest.len())
+                } else {
+                    rest.len()
+                };
+                linux::send_each(sock, &to, &rest[..alone]).await
+            };
+            match sent {
+                Ok(n) => start += n,
+                // Before Linux 5.3, a card that can't compute checksums refuses GSO.
+                Err(error) if train > 1 && error.raw_os_error() == Some(libc::EIO) => {
+                    self.gso.store(false, Relaxed);
+                    GSO_REFUSED.fetch_add(1, Relaxed);
+                    tracing::warn!(%error, "the network card refuses joined datagrams, sending them apart");
                 }
-                (&joined[..], Some(packets[start].as_ref().len()))
-            };
-            let transmit = quinn_udp::Transmit {
-                destination: to,
-                ecn: None,
-                contents,
-                segment_size,
-                src_ip: None,
-            };
-            linux::send(state, sock, &transmit)
-                .await
-                .map_err(|e| (start, e))?;
-            start = end;
+                Err(error) => return Err((start, error)),
+            }
         }
         Ok(())
     }
@@ -333,6 +347,11 @@ impl Batch {
         apple::send(sock, packets, to).await
     }
 }
+
+/// How many times a network card refused datagrams joined for it to split (GSO), after which each socket sends
+/// them apart. Not reset.
+#[cfg(target_os = "linux")]
+pub static GSO_REFUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Sending with `sendmsg_x`, which macOS has had since 10.11 but doesn't document: what XNU's
 /// `sys/socket.h` declares for it, outside the SDK. `quinn-udp` has it too, but
@@ -503,19 +522,111 @@ mod linux {
         n
     }
 
-    /// Sends one datagram, or several joined, once the socket can take it.
-    pub async fn send(
-        state: &UdpSocketState,
+    /// The most datagrams per call, either joined for GSO (the kernel's `UDP_MAX_SEGMENTS`) or apart with
+    /// `sendmmsg`.
+    pub const MOST: usize = 64;
+
+    /// Waits until `sock` takes what `f` sends.
+    async fn when_writable<T>(
         sock: &UdpSocket,
-        transmit: &quinn_udp::Transmit<'_>,
-    ) -> io::Result<()> {
+        mut f: impl FnMut() -> io::Result<T>,
+    ) -> io::Result<T> {
         loop {
-            sock.writable().await?;
-            match sock.try_io(Interest::WRITABLE, || state.try_send(sock.into(), transmit)) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            match sock.try_io(Interest::WRITABLE, &mut f) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => sock.writable().await?,
                 result => return result,
             }
         }
+    }
+
+    /// Sends `packets` as one datagram, gathered from where they are, for the system to split into datagrams
+    /// of `segment` bytes (GSO), or as one datagram if `segment` is `None`. At most [`MOST`].
+    pub async fn send(
+        sock: &UdpSocket,
+        to: &socket2::SockAddr,
+        packets: &[impl AsRef<[u8]>],
+        segment: Option<usize>,
+    ) -> io::Result<()> {
+        assert!(packets.len() <= MOST);
+        when_writable(sock, || {
+            // Made for each try: raw pointers can't wait across an `await`.
+            let mut iovs = iovecs(packets);
+            // Room for one `cmsghdr` and a `u16`, aligned as one.
+            let mut control = [0u64; 4];
+            // SAFETY: an all-zero `msghdr` is valid: no name, no data, no control.
+            let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
+            msg.msg_name = to.as_ptr().cast_mut().cast();
+            msg.msg_namelen = to.len();
+            msg.msg_iov = iovs.as_mut_ptr();
+            msg.msg_iovlen = packets.len() as _;
+            if let Some(segment) = segment {
+                let segment = segment as u16;
+                msg.msg_control = control.as_mut_ptr().cast();
+                // SAFETY: CMSG_SPACE only computes a size.
+                msg.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<u16>() as u32) } as _;
+                // SAFETY: `control` is larger than that space, and aligned for a `cmsghdr`, so the first
+                // header and its data fit in it.
+                unsafe {
+                    let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                    (*cmsg).cmsg_level = libc::SOL_UDP;
+                    (*cmsg).cmsg_type = libc::UDP_SEGMENT;
+                    (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<u16>() as u32) as _;
+                    libc::CMSG_DATA(cmsg).cast::<u16>().write_unaligned(segment);
+                }
+            }
+            // SAFETY: the header points to the address, to `packets.len()` iovecs over packets that live until
+            // the call returns, and to `control`, all of the lengths given. The call only reads them.
+            match unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) } {
+                ..0 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            }
+        })
+        .await
+    }
+
+    /// Sends some of `packets` apart, as many as one call takes, up to [`MOST`]: says how many went.
+    pub async fn send_each(
+        sock: &UdpSocket,
+        to: &socket2::SockAddr,
+        packets: &[impl AsRef<[u8]>],
+    ) -> io::Result<usize> {
+        let n = packets.len().min(MOST);
+        when_writable(sock, || {
+            let mut iovs = iovecs(packets);
+            // SAFETY: all-zero `mmsghdr`s are valid: no name, no data, no control.
+            let mut msgs: [libc::mmsghdr; MOST] = unsafe { core::mem::zeroed() };
+            for (msg, iov) in msgs.iter_mut().zip(&mut iovs[..n]) {
+                msg.msg_hdr.msg_name = to.as_ptr().cast_mut().cast();
+                msg.msg_hdr.msg_namelen = to.len();
+                msg.msg_hdr.msg_iov = iov;
+                msg.msg_hdr.msg_iovlen = 1 as _;
+            }
+            // SAFETY: each of the `n` headers points to the address and to one iovec over a packet, which
+            // live until the call returns. The call writes only each header's `msg_len`.
+            match unsafe { libc::sendmmsg(sock.as_raw_fd(), msgs.as_mut_ptr(), n as _, 0) } {
+                ..0 => Err(io::Error::last_os_error()),
+                // As if the socket were busy, so that it waits.
+                0 => Err(io::ErrorKind::WouldBlock.into()),
+                sent => Ok(sent as usize),
+            }
+        })
+        .await
+    }
+
+    /// `iovec`s over the first [`MOST`] of `packets`, which the system only reads.
+    fn iovecs(packets: &[impl AsRef<[u8]>]) -> [libc::iovec; MOST] {
+        let mut iovs = [libc::iovec {
+            iov_base: core::ptr::null_mut(),
+            iov_len: 0,
+        }; MOST];
+        for (iov, packet) in iovs.iter_mut().zip(packets) {
+            let packet = packet.as_ref();
+            *iov = libc::iovec {
+                iov_base: packet.as_ptr().cast_mut().cast(),
+                iov_len: packet.len(),
+            };
+        }
+        iovs
     }
 
     pub fn try_recv(
@@ -641,9 +752,16 @@ mod tests {
         let packets = (0..64u16)
             .map(|i| i.to_be_bytes().repeat(600))
             .collect::<Vec<_>>();
+        // Sent from where they are: nothing is joined into a buffer of its own.
+        let before = crate::counting_alloc::allocations();
         out.send(&sender, &packets, receiver.local_addr().unwrap())
             .await
             .unwrap();
+        assert_eq!(
+            crate::counting_alloc::allocations() - before,
+            0,
+            "allocations to send"
+        );
 
         let (mut buf, mut received, mut first) = (into.buffer(), vec![], None);
         while received.len() < packets.len() {

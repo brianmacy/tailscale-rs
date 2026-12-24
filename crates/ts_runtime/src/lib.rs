@@ -20,6 +20,8 @@ use crate::{
 mod backoff;
 /// Control runner.
 pub mod control_runner;
+#[cfg(all(test, target_os = "linux"))]
+mod counting_alloc;
 mod dataplane;
 mod direct;
 mod disco;
