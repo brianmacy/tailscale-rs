@@ -228,3 +228,147 @@ fn an_assembler_advances() {
         assert_eq!(assembler.iter_data().collect::<Vec<_>>(), left, "{size}");
     }
 }
+
+/// A socket whose handshake took `timeouts` retransmissions, and that has data to send now, to a remote that takes 100
+/// octets at once. It connects or listens. Returns when it got the last packet of the handshake.
+fn established_after(timeouts: u32, connects: bool) -> (TestSocket, i64) {
+    let mut s = socket_with_buffer_sizes(40 * MSS, 64);
+    s.set_congestion_control(CongestionControl::Cubic);
+    let syn = TcpRepr {
+        control: TcpControl::Syn,
+        seq_number: REMOTE_SEQ,
+        ack_number: None,
+        max_seg_size: Some(MSS as u16),
+        window_len: 60_000,
+        sack_permitted: true,
+        ..SEND_TEMPL
+    };
+    if connects {
+        s.socket
+            .connect(&mut s.cx, REMOTE_END, LOCAL_END.port)
+            .unwrap();
+    } else {
+        s.listen(LISTEN_END).unwrap();
+        send(&mut s, Instant::ZERO, &syn);
+    }
+
+    let mut time = 0;
+    assert_eq!(control_sent(&mut s, time), 1);
+    for timeout in 0..timeouts {
+        time += 1000 << timeout;
+        assert_eq!(control_sent(&mut s, time - 1), 0);
+        assert_eq!(control_sent(&mut s, time), 1);
+    }
+    time += 100;
+    let ack_number = Some(s.local_seq_no + 1);
+    let last = if connects {
+        TcpRepr { ack_number, ..syn }
+    } else {
+        TcpRepr {
+            control: TcpControl::None,
+            seq_number: REMOTE_SEQ + 1,
+            ack_number,
+            window_len: 60_000,
+            ..SEND_TEMPL
+        }
+    };
+    send(&mut s, Instant::from_millis(time), &last);
+    assert_eq!(s.state, State::Established);
+    s.send_slice(&[0; 40 * MSS]).unwrap();
+    (s, time)
+}
+
+/// Has the remote tell that it has the first `segments` of the data.
+fn ack_from(s: &mut TestSocket, time: i64, first: TcpSeqNumber, segments: usize) {
+    let repr = TcpRepr {
+        seq_number: REMOTE_SEQ + 1,
+        ack_number: Some(first + segments * MSS),
+        window_len: 60_000,
+        ..SEND_TEMPL
+    };
+    assert_eq!(send(s, Instant::from_millis(time), &repr), None);
+}
+
+/// How many packets `s` sends at `time`.
+fn control_sent(s: &mut TestSocket, time: i64) -> usize {
+    s.cx.set_now(Instant::from_millis(time));
+    let mut count = 0;
+    loop {
+        let before = count;
+        s.socket
+            .dispatch(&mut s.cx, |_, _, _| {
+                count += 1;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        if count == before {
+            return count;
+        }
+    }
+}
+
+/// On a path whose round trip is longer than the first timeout, the handshake is sent again although nothing was lost.
+/// The connection begins as fast as any other then (RFC 6928 section 2).
+#[test]
+fn a_late_answer_to_the_handshake_is_no_loss() {
+    for connects in [true, false] {
+        let (mut s, time) = established_after(1, connects);
+        let first = s.local_seq_no;
+        assert_eq!(control_sent(&mut s, time), 10, "connects: {connects}");
+        assert_eq!(s.congestion_controller.inner().window(), 10 * MSS);
+        ack_from(&mut s, time + 1100, first, 10);
+        assert_eq!(control_sent(&mut s, time + 1100), 20, "slow start goes on");
+    }
+}
+
+/// The first data has 3 s to be acknowledged then, as the round trip isn't known yet (RFC 6298 section 5.7).
+#[test]
+fn after_a_late_answer_the_first_data_has_more_time() {
+    let (mut s, time) = established_after(1, true);
+    assert_eq!(control_sent(&mut s, time), 10);
+    assert_eq!(control_sent(&mut s, time + 2999), 0);
+    assert_eq!(control_sent(&mut s, time + 3000), 1);
+}
+
+/// If it is lost more than once, the path may be full. The connection begins with one segment, in slow start.
+#[test]
+fn a_handshake_that_is_lost_twice_makes_it_careful() {
+    for connects in [true, false] {
+        let (mut s, time) = established_after(2, connects);
+        let first = s.local_seq_no;
+        assert_eq!(control_sent(&mut s, time), 1, "connects: {connects}");
+        for (round, acked) in [(1, 1), (2, 3), (3, 7)] {
+            let now = time + round * 100;
+            ack_from(&mut s, now, first, acked);
+            assert_eq!(control_sent(&mut s, now), 1 << round);
+        }
+    }
+}
+
+/// A listener that goes on after a handshake that failed doesn't hold that against the next connection.
+#[test]
+fn a_failed_handshake_does_not_slow_the_next() {
+    let mut s = socket_with_buffer_sizes(40 * MSS, 64);
+    s.listen(LISTEN_END).unwrap();
+    let syn = TcpRepr {
+        control: TcpControl::Syn,
+        seq_number: REMOTE_SEQ,
+        ack_number: None,
+        ..SEND_TEMPL
+    };
+    send(&mut s, Instant::ZERO, &syn);
+    assert_eq!(control_sent(&mut s, 0), 1);
+    assert_eq!(control_sent(&mut s, 1000), 1);
+    let rst = TcpRepr {
+        control: TcpControl::Rst,
+        seq_number: REMOTE_SEQ + 1,
+        ack_number: Some(s.local_seq_no + 1),
+        ..SEND_TEMPL
+    };
+    send(&mut s, Instant::from_millis(1100), &rst);
+    assert_eq!(s.state, State::Listen);
+
+    send(&mut s, Instant::from_millis(2000), &syn);
+    assert_eq!(control_sent(&mut s, 2000), 1);
+    assert_eq!(control_sent(&mut s, 3000), 1);
+}

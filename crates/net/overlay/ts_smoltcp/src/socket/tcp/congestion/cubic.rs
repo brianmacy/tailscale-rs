@@ -246,6 +246,12 @@ impl Controller for Cubic {
         }
     }
 
+    fn on_handshake_loss(&mut self) {
+        self.cwnd = self.mss;
+        self.w_est = self.cwnd as f64;
+        self.cwnd_prior = self.cwnd;
+    }
+
     fn on_needless_recovery(&mut self) {
         if let Some(before) = self.before_loss.take() {
             self.w_max = before.w_max;

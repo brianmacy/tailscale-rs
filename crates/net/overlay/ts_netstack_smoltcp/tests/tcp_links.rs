@@ -306,3 +306,22 @@ fn a_link_without_loss_is_used_up_to_the_window() {
         assert_eq!(outcome.dropped, 0);
     }
 }
+
+/// Where the round trip is longer than the first timeout, the answer to the handshake is late, and not lost. The
+/// connection is as fast as that allows, and sends nothing twice.
+#[test]
+fn a_long_round_trip_does_not_count_as_loss() {
+    for rtt in [900, 1100, 2000] {
+        let link = Link {
+            rate: 10_000_000,
+            rtt: Duration::from_millis(rtt),
+            queue: 1_000_000,
+            loss: 0.0,
+            seed: 0,
+        };
+        let outcome = transfer(link, 1);
+        let limit = 64.0 * 1024.0 * 8.0 / (rtt as f64 * 1000.0);
+        assert!(outcome.mbits > 0.8 * limit, "{rtt} ms: {outcome:?}");
+        assert!(outcome.again < 0.001, "{rtt} ms: {outcome:?}");
+    }
+}

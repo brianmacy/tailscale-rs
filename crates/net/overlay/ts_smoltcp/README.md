@@ -19,6 +19,9 @@ What the changes to TCP do (their tests are in `src/socket/tcp/test/changes.rs`)
 - If segments turn out to arrive out of order on a path, a missing one gets a quarter of a round trip before it counts as
   lost, and the cut of the window that was made for nothing is taken back.
 - The retransmission timer waits for 200 ms at least instead of 1 s, and doesn't send again what has arrived.
+- One timeout in the handshake doesn't count as a loss, as the round trip may just be longer than the first timeout. The
+  first data gets 3 s then (RFC 6298 section 5.7). After more than one, a connection begins with one segment (RFC 6928
+  section 2).
 - CUBIC's window grows by all that an ACK tells of, and only while it is used.
 - A window that leaves room for part of a segment only isn't used for that (RFC 1122 section 4.2.3.4). Tiny segments
   would go out between the full ones.

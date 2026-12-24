@@ -143,6 +143,10 @@ impl fmt::Display for State {
 /// set RTO <- 1 second,
 const RTTE_INITIAL_RTO: u32 = 1000;
 
+// RFC 6298 (5.7): what the first data gets if the timer expired in the handshake, as the round trip
+// may be longer than the initial timeout.
+const RTTE_LATE_HANDSHAKE_RTO: u32 = 3000;
+
 // Minimum "safety margin" for the RTO that kicks in when the
 // variance gets very low.
 const RTTE_MIN_MARGIN: u32 = 5;
@@ -274,6 +278,15 @@ impl RttEstimator {
             self.have_measurement = false;
             tcp_trace!("rtte: too many retransmissions, clearing srtt, rttvar.");
         }
+    }
+
+    /// How often the timer expired in the handshake. Each time doubled the initial timeout, and no round trip was
+    /// measured.
+    fn handshake_timeouts(&self) -> u32 {
+        if self.have_measurement {
+            return 0;
+        }
+        (self.rto / RTTE_INITIAL_RTO).checked_ilog2().unwrap_or(0)
     }
 
     fn on_retransmit(&mut self) {
@@ -1449,6 +1462,22 @@ impl<'a> Socket<'a> {
         self.remote_last_seq - self.local_seq_no
     }
 
+    fn in_handshake(&self) -> bool {
+        matches!(self.state, State::SynSent | State::SynReceived)
+    }
+
+    /// Learns from how often the timer expired in the handshake. Once says that the round trip may be longer than the
+    /// initial timeout, and isn't taken for a loss. More often, the path may be full (RFC 6928 section 2).
+    fn on_handshake_done(&mut self) {
+        let timeouts = self.rtte.handshake_timeouts();
+        if timeouts > 0 {
+            self.rtte.rto = self.rtte.rto.max(RTTE_LATE_HANDSHAKE_RTO);
+        }
+        if timeouts > 1 {
+            self.congestion_controller.inner_mut().on_handshake_loss();
+        }
+    }
+
     fn cwnd_remaining(&self) -> usize {
         if let Some(recovery) = &self.recovery
             && !recovery.timeout
@@ -1482,7 +1511,7 @@ impl<'a> Socket<'a> {
 
     /// Whether lost segments are recovered by the remote's selective ACKs.
     fn is_selective(&self) -> bool {
-        self.remote_has_sack && !matches!(self.state, State::SynSent | State::SynReceived)
+        self.remote_has_sack && !self.in_handshake()
     }
 
     /// How far a sequence number is after `local_seq_no`.
@@ -2171,6 +2200,8 @@ impl<'a> Socket<'a> {
             control = TcpControl::None;
         }
 
+        let in_handshake = self.in_handshake();
+
         // Validate and update the state.
         match (self.state, control) {
             // RSTs are not accepted in the LISTEN state.
@@ -2213,6 +2244,8 @@ impl<'a> Socket<'a> {
                     remote: IpEndpoint::new(ip_repr.src_addr(), repr.src_port),
                 });
                 self.local_seq_no = Self::random_seq_no(cx);
+                // An earlier handshake that failed says nothing about this one.
+                self.rtte = RttEstimator::default();
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
                 self.remote_has_sack = repr.sack_permitted;
@@ -2350,6 +2383,10 @@ impl<'a> Socket<'a> {
                 net_debug!("unexpected packet {}", repr);
                 return None;
             }
+        }
+
+        if in_handshake && !self.in_handshake() {
+            self.on_handshake_done();
         }
 
         // Update remote state.
@@ -2767,11 +2804,14 @@ impl<'a> Socket<'a> {
                 // If a retransmit timer expired, we should resend data starting at the last ACK.
                 net_debug!("retransmitting after rto");
 
-                // Inform the congestion controller that we're retransmitting and should enter the slow start state
-                let in_flight = self.window_used();
-                self.congestion_controller
-                    .inner_mut()
-                    .on_rto(cx.now(), in_flight);
+                // Inform the congestion controller that we're retransmitting and should enter the slow start state.
+                // What a timeout in the handshake means is seen when that is done.
+                if !self.in_handshake() {
+                    let in_flight = self.window_used();
+                    self.congestion_controller
+                        .inner_mut()
+                        .on_rto(cx.now(), in_flight);
+                }
 
                 if self.is_selective() && self.sent_len() > 0 {
                     // The remote must keep what it reported, but if it says it has what it waits
