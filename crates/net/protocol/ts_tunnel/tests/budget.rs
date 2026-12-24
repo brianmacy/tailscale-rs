@@ -152,3 +152,61 @@ fn a_batch_is_sealed_and_opened_in_place() {
         "{counts:?}"
     );
 }
+
+/// Packets that arrive side by side in one buffer, as GRO's slices of a slab do, are opened with at least 16
+/// bytes of room in front: enough for a TUN's own header (a 10-byte virtio header, macOS's 4 bytes). Growing
+/// into it never touches the packet before; growing past it moves the packet instead.
+#[test]
+fn an_opened_packet_has_room_in_front_of_its_own() {
+    let (mut a, mut b) = connected();
+    let now = Instant::now();
+    let sealed: Vec<_> = a
+        .send(now, [(PEER, batch(8))])
+        .to_peers
+        .into_values()
+        .flatten()
+        .collect();
+    let mut slab = bytes::BytesMut::new();
+    for packet in &sealed {
+        slab.extend_from_slice(packet);
+    }
+    let arrived: Vec<_> = sealed
+        .iter()
+        .map(|packet| PacketMut::from(slab.split_to(packet.len())))
+        .collect();
+
+    let mut opened: Vec<_> = b
+        .recv(now, addr(1), arrived)
+        .to_local
+        .into_values()
+        .flatten()
+        .collect();
+    assert_eq!(opened.len(), 8);
+    for packet in &opened {
+        assert!(packet.headroom() >= 16, "{}", packet.headroom());
+    }
+    let before: Vec<Vec<u8>> = opened.iter().map(|p| p.as_ref().to_vec()).collect();
+
+    for i in (1..opened.len()).step_by(2) {
+        let at = opened[i].as_ptr();
+        opened[i].grow_front(16);
+        assert_eq!(
+            opened[i].as_ptr(),
+            at.wrapping_sub(16),
+            "moved to grow into its room"
+        );
+        assert_eq!(&opened[i][..16], &[0; 16]);
+        assert_eq!(&opened[i][16..], before[i].as_slice());
+        assert_eq!(
+            opened[i - 1].as_ref(),
+            before[i - 1].as_slice(),
+            "the one before changed"
+        );
+    }
+    // Past its room: moved, and the one before is untouched.
+    let at = opened[2].as_ptr();
+    opened[2].grow_front(17);
+    assert_ne!(opened[2].as_ptr(), at.wrapping_sub(17));
+    assert_eq!(&opened[2][17..], before[2].as_slice());
+    assert_eq!(opened[1][16..], before[1][..]);
+}

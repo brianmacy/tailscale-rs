@@ -117,12 +117,17 @@ fn node(key: NodeKeyPair, me: IpNet, them: IpNet, their_key: &NodeKeyPair) -> Da
 
 /// A UDP packet of 1280 bytes from A to B, numbered, cut from `slabs` as `PacketSender::buffer` does.
 fn packet(slabs: &mut Slabs, i: u16) -> PacketMut {
+    sized(slabs, i, 1280)
+}
+
+/// The same, of `len` bytes, at least 30.
+fn sized(slabs: &mut Slabs, i: u16, len: usize) -> PacketMut {
     let (src, dst): (IpAddr, IpAddr) =
         ("100.64.0.1".parse().unwrap(), "100.64.0.2".parse().unwrap());
     let (IpAddr::V4(src), IpAddr::V4(dst)) = (src, dst) else {
         unreachable!()
     };
-    let payload = i.to_be_bytes().repeat(626);
+    let payload: Vec<u8> = i.to_be_bytes().into_iter().cycle().take(len - 28).collect();
     let builder = etherparse::PacketBuilder::ipv4(src.octets(), dst.octets(), 64).udp(40000, 53000);
     let mut packet = slabs.packet(HEAD_ROOM, builder.size(payload.len()) + TAIL_ROOM);
     let mut bytes = Vec::with_capacity(builder.size(payload.len()));
@@ -211,4 +216,31 @@ fn a_batch_costs_no_allocation_per_packet() {
         counts.iter().all(|&(out, inb)| out <= OUT && inb <= IN),
         "{counts:?}"
     );
+}
+
+/// The largest packet that an embedder sends: the tunnel's MTU, or a common Ethernet one.
+const MTU: usize = 1500;
+
+/// A packet from `PacketSender::buffer(len)`, filled to `len`, is padded and sealed where it is, at no
+/// allocation of its own, for every length up to the MTU.
+#[test]
+fn a_buffer_of_any_size_is_sealed_where_it_is() {
+    let (mut a, _b, _) = connected();
+    let mut slabs = Slabs::default();
+    let lens: Vec<usize> = (30..=MTU).collect();
+    let packets: Vec<_> = lens.iter().map(|&len| sized(&mut slabs, 0, len)).collect();
+    let made: Vec<_> = packets.iter().map(|p| p.as_ptr() as usize).collect();
+
+    let (sent, allocated) = allocations(|| a.process_outbound(packets).to_peers);
+    let sent: Vec<_> = sent.into_values().flatten().collect();
+    assert_eq!(sent.len(), lens.len());
+    for ((packet, at), len) in sent.iter().zip(&made).zip(&lens) {
+        assert_eq!(packet.as_ptr() as usize, at - 16, "{len} bytes moved");
+        assert_eq!(
+            packet.len(),
+            16 + len.next_multiple_of(16) + 16,
+            "{len} bytes"
+        );
+    }
+    assert!(allocated <= OUT, "{allocated}");
 }
