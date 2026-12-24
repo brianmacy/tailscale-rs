@@ -20,3 +20,6 @@ format_macro_matchers = true
 
 # structs
 use_field_init_shorthand = true
+
+# a copy of another project, kept comparable with the original
+ignore = ["crates/net/overlay/ts_smoltcp"]

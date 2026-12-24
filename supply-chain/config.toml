@@ -118,6 +118,9 @@ audit-as-crates-io = false
 [policy.ts_runtime]
 audit-as-crates-io = false
 
+[policy.ts_smoltcp]
+audit-as-crates-io = false
+
 [policy.ts_time]
 audit-as-crates-io = false
 
@@ -664,6 +667,10 @@ criteria = "safe-to-deploy"
 [[exemptions.futures-task]]
 version = "0.3.21"
 criteria = "safe-to-deploy"
+
+[[exemptions.futures-timer]]
+version = "3.0.4"
+criteria = "safe-to-run"
 
 [[exemptions.futures-util]]
 version = "0.3.21"
@@ -1413,6 +1420,14 @@ criteria = "safe-to-deploy"
 version = "0.21.3"
 criteria = "safe-to-deploy"
 
+[[exemptions.rstest]]
+version = "0.17.0"
+criteria = "safe-to-run"
+
+[[exemptions.rstest_macros]]
+version = "0.17.0"
+criteria = "safe-to-run"
+
 [[exemptions.rtnetlink]]
 version = "0.24.0"
 criteria = "safe-to-deploy"
@@ -1611,10 +1626,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.smol_str]]
 version = "0.3.7"
-criteria = "safe-to-deploy"
-
-[[exemptions.smoltcp]]
-version = "0.14.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.socket2]]
