@@ -188,9 +188,11 @@ fn report(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flood_waits_rather_than_being_dropped() {
     let Flood { sent, dropped, .. } = flood(Duration::from_secs(1)).await;
-    // A little, as a busy machine may hold up the socket longer than the dataplane waits for it.
+    // A little: a busy runner may hold up the socket longer than the dataplane waits for an underlay that
+    // takes nothing (`STALLED`, 50 ms), and such a pause costs a few batches by design. The faults this is for
+    // lost 25 % and 75 %. That the loss doesn't last after a pause is `stall.rs`'s test.
     assert!(
-        dropped as usize <= sent / 100,
+        dropped as usize <= sent / 20,
         "{dropped} of {sent} packets dropped"
     );
 }
