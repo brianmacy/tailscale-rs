@@ -22,6 +22,8 @@ What the changes to TCP do (their tests are in `src/socket/tcp/test/changes.rs`)
 - One timeout in the handshake doesn't count as a loss, as the round trip may just be longer than the first timeout. The
   first data gets 3 s then (RFC 6298 section 5.7). After more than one, a connection begins with one segment (RFC 6928
   section 2).
+- Slow start ends before it overflows a queue, by both signs that HyStart (RFC 9406) knows: ACKs that come without a
+  pause for half a round trip, and a longer round trip.
 - CUBIC's window grows by all that an ACK tells of, and only while it is used.
 - A window that leaves room for part of a segment only isn't used for that (RFC 1122 section 4.2.3.4). Tiny segments
   would go out between the full ones.

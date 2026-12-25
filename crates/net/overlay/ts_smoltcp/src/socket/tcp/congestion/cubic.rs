@@ -1,6 +1,8 @@
 use crate::{socket::tcp::RttEstimator, time::Instant};
 
-use super::Controller;
+use core::ops::ControlFlow;
+
+use super::{Controller, hystart::HyStart};
 
 // Constants for the Cubic congestion control algorithm.
 // See RFC 9438.
@@ -34,6 +36,8 @@ pub struct Cubic {
     in_rto_recovery: bool,
     before_loss: Option<BeforeLoss>,
     idle_start: Option<Instant>, // RFC 9438 §4.2: when in-flight last hit 0
+    /// Set in the first slow start.
+    hystart: Option<HyStart>,
 }
 
 /// What `on_loss` changes, to take it back if nothing was lost.
@@ -64,6 +68,7 @@ impl Cubic {
             in_rto_recovery: false,
             before_loss: None,
             idle_start: None,
+            hystart: Some(HyStart::default()),
         };
         cubic.recompute_k();
         cubic
@@ -108,6 +113,18 @@ impl Controller for Cubic {
             return;
         }
 
+        // After a loss, the window from which congestion avoidance begins is known.
+        if self.ssthresh != usize::MAX {
+            self.hystart = None;
+        }
+        let growth = match &mut self.hystart {
+            Some(hystart) => hystart.on_ack(now, len, in_flight),
+            None => ControlFlow::Continue(len),
+        };
+        if growth.is_break() {
+            self.ssthresh = self.cwnd;
+        }
+
         // New data was ACKed: a timer-based loss episode, if any, is over.
         self.in_rto_recovery = false;
 
@@ -126,12 +143,14 @@ impl Controller for Cubic {
             return;
         }
 
-        if self.cwnd < self.ssthresh {
+        if let ControlFlow::Continue(growth) = growth
+            && self.cwnd < self.ssthresh
+        {
             // Slow start: increase `cwnd` by what was ACKed (RFC 3465), as one ACK can stand for
             // many segments.
             self.cwnd = self
                 .cwnd
-                .saturating_add(len)
+                .saturating_add(growth)
                 .min(self.ssthresh)
                 .min(self.rwnd)
                 .max(self.mss);
@@ -204,8 +223,11 @@ impl Controller for Cubic {
         }
     }
 
-    fn post_transmit(&mut self, now: Instant, _len: usize) {
+    fn post_transmit(&mut self, now: Instant, len: usize) {
         self.absorb_idle(now);
+        if let Some(hystart) = &mut self.hystart {
+            hystart.on_send(now, len);
+        }
     }
 
     fn on_loss(&mut self, now: Instant, in_flight: usize) {

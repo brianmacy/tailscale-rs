@@ -7,6 +7,9 @@ pub(super) mod no_control;
 #[cfg(feature = "socket-tcp-cubic")]
 pub(super) mod cubic;
 
+#[cfg(feature = "socket-tcp-cubic")]
+mod hystart;
+
 #[cfg(feature = "socket-tcp-reno")]
 pub(super) mod reno;
 
