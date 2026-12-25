@@ -81,6 +81,12 @@ Put changes for the upcoming release here!
   were dropped and at most 0.12 Mbit/s arrived. Now 6.5 to 9.6 Mbit/s do, and about 1 % are dropped at most. If a few packets are
   lost at random, not because a queue is full, a connection can be slower than before, as with other systems' CUBIC. This
   takes a changed copy of smoltcp, `ts_smoltcp`.
+- Changed (`tailscale`, `ts_netstack_smoltcp`): the buffers of the netstack's TCP connections grow while a connection
+  needs it, up to 8 MiB for receiving and 6 MiB for sending, as in Go. Before, 64 KiB for each round trip was the most:
+  25 Mbit/s at 20 ms and 10 Mbit/s at 50 ms, where a link of 100 Mbit/s now carries 92 and 82. They take memory only
+  while there is data in them, and all together 64 MiB at most, for which Go has no limit (`Config::tcp`:
+  `receive_buffer_max`, `send_buffer_max`, `buffer_memory`; `Netstack::tcp_memory` tells what is used, and how many
+  segments found none and were dropped). See docs/adr/0007-tcp-buffers.md.
 - Changed (`ts_packet`, `ts_runtime`): `Slabs` has at most as many slabs as it keeps, and gives a packet a buffer of
   its own while every slab is in use (`Slabs::missed`). The direct UDP path then copies each datagram it receives
   (`udp::RECEIVED_COPIED`), so packets that a slow reader holds keep at most 8 MiB of slabs per socket, and a receive

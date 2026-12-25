@@ -83,7 +83,7 @@ impl Netstack {
                     );
                 }
 
-                let mut sock = super::tcp_socket(&self.config);
+                let mut sock = super::tcp_socket(&self.config, &self.tcp_memory);
 
                 if let Err(e) = sock.connect(self.iface.context(), remote_endpoint, local_endpoint)
                 {

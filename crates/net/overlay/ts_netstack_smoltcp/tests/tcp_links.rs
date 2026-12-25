@@ -4,13 +4,14 @@
 //! machine is.
 
 use core::{
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
     task::{Context, Poll, Waker},
 };
 use std::collections::VecDeque;
 
 use bytes::Bytes;
+use futures_util::future::join_all;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use smoltcp::{
     phy::Medium,
@@ -19,7 +20,7 @@ use smoltcp::{
 };
 use ts_netstack_smoltcp::{
     netcore::{Config, HasChannel, Netstack, Pipe, PipeDev},
-    netsock::CreateSocket,
+    netsock::{CreateSocket, TcpStream},
 };
 
 /// What a link does to the packets of each direction.
@@ -102,12 +103,7 @@ struct End {
 }
 
 impl End {
-    fn new(ip: &str, link: Link) -> Self {
-        // As in `tailscale`.
-        let config = Config {
-            tcp_buffer_size: 64 * 1024,
-            ..Default::default()
-        };
+    fn new(ip: &str, link: Link, config: Config) -> Self {
         let (near, far) = Pipe::unbounded();
         let dev = PipeDev {
             pipe: near,
@@ -140,41 +136,81 @@ struct Simulation {
     now: Instant,
 }
 
+type Task<T> = Pin<Box<dyn Future<Output = T>>>;
+
+const FROM: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)), 32768);
+const TO: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), 80);
+
 impl Simulation {
+    fn new(link: Link, config: &Config) -> Self {
+        let back = Link {
+            seed: link.seed + 1000,
+            ..link
+        };
+        Self {
+            client: End::new("100.64.0.2", link, config.clone()),
+            server: End::new("100.64.0.1", back, config.clone()),
+            now: Instant::ZERO,
+        }
+    }
+
     /// Runs `task` to its end.
-    fn run<T>(&mut self, mut task: Pin<Box<dyn Future<Output = T>>>) -> T {
+    fn run<T>(&mut self, mut task: Task<T>) -> T {
+        self.run_for(Duration::MAX, &mut task).expect("it ended")
+    }
+
+    /// Runs `task` until it ends, but only for `limit` or as long as something is still to happen.
+    fn run_for<T>(&mut self, limit: Duration, task: &mut Task<T>) -> Option<T> {
         let mut cx = Context::from_waker(Waker::noop());
+        let start = self.now;
         loop {
             // Each poll lets the task do its next steps, until it has to wait for a packet.
             for _ in 0..4 {
                 if let Poll::Ready(output) = task.as_mut().poll(&mut cx) {
-                    return output;
+                    return Some(output);
                 }
                 self.client.poll(self.now);
                 self.server.poll(self.now);
             }
-            self.advance();
+            if self.now - start >= limit || !self.advance() {
+                return None;
+            }
         }
     }
 
-    /// Goes to the next time at which something happens.
-    fn advance(&mut self) {
+    fn next(&mut self) -> Option<Instant> {
+        let now = self.now;
+        let next = [&mut self.client, &mut self.server].map(|end| {
+            let arrives = end.wire.under_way.front().map(|(arrives, _)| *arrives);
+            [arrives, end.stack.poll_at(now)]
+        });
+        next.into_iter().flatten().flatten().min()
+    }
+
+    /// Goes to the next time at which something happens, if there is any.
+    fn advance(&mut self) -> bool {
+        let Some(next) = self.next() else {
+            return false;
+        };
         let Self {
             client,
             server,
             now,
         } = self;
-        let next = [&mut *client, &mut *server].into_iter().flat_map(|end| {
-            let arrives = end.wire.under_way.front().map(|(arrives, _)| *arrives);
-            [arrives, end.stack.poll_at(*now)]
-        });
-        *now = next
-            .flatten()
-            .min()
-            .expect("something is still to happen")
-            .max(*now + Duration::from_micros(1));
+        *now = next.max(*now + Duration::from_micros(1));
         client.wire.deliver(*now, &server.far);
         server.wire.deliver(*now, &client.far);
+        for end in [client, server] {
+            let memory = end.stack.tcp_memory();
+            assert!(memory.used <= memory.limit, "{memory:?}");
+        }
+        true
+    }
+
+    /// Lets time pass.
+    fn rest(&mut self, limit: Duration) {
+        let mut forever: Task<()> = Box::pin(core::future::pending());
+        self.run_for(limit, &mut forever);
     }
 }
 
@@ -191,25 +227,25 @@ struct Outcome {
 
 /// A client sends `megabytes` to a server over one connection. The time includes that to connect.
 fn transfer(link: Link, megabytes: usize) -> Outcome {
-    let mut simulation = Simulation {
-        client: End::new("100.64.0.2", link),
-        server: End::new(
-            "100.64.0.1",
-            Link {
-                seed: link.seed + 1000,
-                ..link
-            },
-        ),
-        now: Instant::ZERO,
-    };
-    let from: SocketAddr = "100.64.0.2:32768".parse().unwrap();
-    let to: SocketAddr = "100.64.0.1:80".parse().unwrap();
+    let mut simulation = Simulation::new(link, &Config::default());
+    exchange(&mut simulation, megabytes * 1_000_000);
+
+    let wire = &simulation.client.wire;
+    Outcome {
+        mbits: megabytes as f64 * 8_000_000.0 / simulation.now.total_micros() as f64,
+        sent: wire.sent,
+        dropped: wire.dropped,
+        again: wire.data as f64 / (megabytes * 1_000_000) as f64 - 1.0,
+    }
+}
+
+/// The client sends `size` bytes to the server. Returns both ends of the connection.
+fn exchange(simulation: &mut Simulation, size: usize) -> (TcpStream, TcpStream) {
     let client = simulation.client.stack.command_channel();
     let server = simulation.server.stack.command_channel();
-    let size = megabytes * 1_000_000;
 
     simulation.run(Box::pin(async move {
-        let listener = server.tcp_listen(to).await.unwrap();
+        let listener = server.tcp_listen(TO).await.unwrap();
         let receive = async move {
             let stream = listener.accept().await.unwrap();
             let mut received = 0;
@@ -219,9 +255,10 @@ fn transfer(link: Link, megabytes: usize) -> Outcome {
                 assert!(data.iter().enumerate().all(|(i, b)| *b == at(received + i)));
                 received += data.len();
             }
+            stream
         };
         let send = async move {
-            let stream = client.tcp_connect(from, to).await.unwrap();
+            let stream = client.tcp_connect(FROM, TO).await.unwrap();
             let mut sent = 0;
             while sent < size {
                 let data: Vec<u8> = (sent..size.min(sent + 32 * 1024)).map(at).collect();
@@ -230,15 +267,7 @@ fn transfer(link: Link, megabytes: usize) -> Outcome {
             stream
         };
         futures_util::join!(receive, send)
-    }));
-
-    let wire = &simulation.client.wire;
-    Outcome {
-        mbits: size as f64 * 8.0 / simulation.now.total_micros() as f64,
-        sent: wire.sent,
-        dropped: wire.dropped,
-        again: wire.data as f64 / size as f64 - 1.0,
-    }
+    }))
 }
 
 /// The byte at a place in the data that is sent.
@@ -289,26 +318,43 @@ fn lost_packets_do_not_stop_a_transfer() {
     assert!(mean > 6.0, "{mean} Mbit/s");
 }
 
-/// Where nothing is lost, only the buffers limit a connection, to 64 KiB for each round trip.
+/// Where nothing is lost, the buffers grow until the link is full, and not so far that its queue overflows.
 #[test]
-fn a_link_without_loss_is_used_up_to_the_window() {
-    for rtt in [20, 50] {
+fn a_link_without_loss_is_used_in_full() {
+    for (rtt, least) in [(1, 95.0), (20, 90.0), (50, 80.0)] {
         let link = Link {
             rate: 100_000_000,
             rtt: Duration::from_millis(rtt),
-            queue: 1_000_000,
+            queue: 1_280_000,
             loss: 0.0,
             seed: 0,
         };
         let outcome = transfer(link, 20);
-        let limit = 64.0 * 1024.0 * 8.0 / (rtt as f64 * 1000.0);
-        assert!(outcome.mbits > 0.95 * limit, "{rtt} ms: {outcome:?}");
+        assert!(outcome.mbits > least, "{rtt} ms: {outcome:?}");
         assert_eq!(outcome.dropped, 0);
     }
 }
 
+/// Slow start ends before it overflows a queue that holds as much as the link itself. If it only ended with that, 1.4 to
+/// 3.7 % of all packets would be dropped.
+#[test]
+fn slow_start_ends_before_a_queue_overflows() {
+    for queue in [30_000, 40_000, 50_000] {
+        let link = Link {
+            rate: 10_000_000,
+            rtt: Duration::from_millis(40),
+            queue,
+            loss: 0.0,
+            seed: 0,
+        };
+        let outcome = transfer(link, 10);
+        assert!(outcome.mbits > 9.5, "{queue}: {outcome:?}");
+        assert!(outcome.dropped * 200 < outcome.sent, "{queue}: {outcome:?}");
+    }
+}
+
 /// Where the round trip is longer than the first timeout, the answer to the handshake is late, and not lost. The
-/// connection is as fast as that allows, and sends nothing twice.
+/// connection grows as fast as slow start lets it, and sends nothing twice.
 #[test]
 fn a_long_round_trip_does_not_count_as_loss() {
     for rtt in [900, 1100, 2000] {
@@ -320,8 +366,96 @@ fn a_long_round_trip_does_not_count_as_loss() {
             seed: 0,
         };
         let outcome = transfer(link, 1);
-        let limit = 64.0 * 1024.0 * 8.0 / (rtt as f64 * 1000.0);
-        assert!(outcome.mbits > 0.8 * limit, "{rtt} ms: {outcome:?}");
+        // Two round trips to connect and for the last data, and seven that double the ten segments of the first.
+        let least = 8.0 / (rtt as f64 / 1000.0 * 9.0);
+        assert!(outcome.mbits > 0.95 * least, "{rtt} ms: {outcome:?}");
         assert!(outcome.again < 0.001, "{rtt} ms: {outcome:?}");
     }
+}
+
+/// Many connections that nobody reads from, on either side, share the memory for buffers. One more still works, and all
+/// of it comes back once they are closed.
+#[test]
+fn unread_connections_share_the_memory() {
+    const COUNT: u16 = 100;
+    let link = Link {
+        rate: 1_000_000_000,
+        rtt: Duration::from_millis(10),
+        queue: 10_000_000,
+        loss: 0.0,
+        seed: 0,
+    };
+    let mut config = Config::default();
+    config.tcp.buffer_memory = 2_000_000;
+    let mut simulation = Simulation::new(link, &config);
+    let client = simulation.client.stack.command_channel();
+    let server = simulation.server.stack.command_channel();
+
+    let (listener, streams) = simulation.run(Box::pin(async move {
+        let listener = server.tcp_listen(TO).await.unwrap();
+        let mut streams = vec![];
+        for i in 0..COUNT {
+            let from = SocketAddr::new(FROM.ip(), FROM.port() + i);
+            let (accepted, connected) =
+                futures_util::join!(listener.accept(), client.tcp_connect(from, TO));
+            streams.extend([accepted.unwrap(), connected.unwrap()]);
+        }
+        (listener, streams)
+    }));
+    let writers = streams.into_iter().map(async |stream| {
+        loop {
+            stream.send(&[1; 16 * 1024]).await.unwrap();
+        }
+    });
+    let mut writers: Task<Vec<()>> = Box::pin(join_all(writers));
+    assert!(
+        simulation
+            .run_for(Duration::from_secs(3), &mut writers)
+            .is_none()
+    );
+    for end in [&simulation.client, &simulation.server] {
+        let memory = end.stack.tcp_memory();
+        assert!(memory.used > memory.limit / 2, "{memory:?}");
+    }
+
+    let client = simulation.client.stack.command_channel();
+    let listener = simulation.run(Box::pin(async move {
+        let from = SocketAddr::new(FROM.ip(), FROM.port() + COUNT);
+        let (accepted, connected) =
+            futures_util::join!(listener.accept(), client.tcp_connect(from, TO));
+        let (accepted, connected) = (accepted.unwrap(), connected.unwrap());
+        for _ in 0..100 {
+            connected.send(b"question").await.unwrap();
+            assert_eq!(accepted.recv_bytes().await.unwrap().as_ref(), b"question");
+            accepted.send(b"answer").await.unwrap();
+            assert_eq!(connected.recv_bytes().await.unwrap().as_ref(), b"answer");
+        }
+        listener
+    }));
+
+    drop(writers);
+    drop(listener);
+    simulation.rest(Duration::from_secs(300));
+    for end in [&simulation.client, &simulation.server] {
+        assert_eq!(end.stack.tcp_memory().used, 0);
+    }
+}
+
+/// A connection that was busy and is idle now keeps no memory.
+#[test]
+fn an_idle_connection_keeps_no_memory() {
+    let link = Link {
+        rate: 100_000_000,
+        rtt: Duration::from_millis(50),
+        queue: 1_280_000,
+        loss: 0.0,
+        seed: 0,
+    };
+    let mut simulation = Simulation::new(link, &Config::default());
+    let streams = exchange(&mut simulation, 20_000_000);
+    let used = |end: &End| end.stack.tcp_memory().used;
+    assert!(used(&simulation.client) > 1_000_000);
+    simulation.rest(Duration::from_secs(31));
+    assert_eq!((used(&simulation.client), used(&simulation.server)), (0, 0));
+    drop(streams);
 }

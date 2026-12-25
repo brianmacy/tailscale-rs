@@ -28,6 +28,11 @@ What the changes to TCP do (their tests are in `src/socket/tcp/test/changes.rs`)
 - A window that leaves room for part of a segment only isn't used for that (RFC 1122 section 4.2.3.4). Tiny segments
   would go out between the full ones.
 
+- With `set_buffer_growth`, the buffers grow with what the application reads in a round trip and with the congestion
+  window, up to a limit for each connection. Their memory comes from a `BufferMemory` that all sockets share, is taken
+  only when data comes, and goes back when a connection is idle or has ended. The window that the remote was offered is
+  never taken back.
+
 To take a newer smoltcp, apply that difference to its `src/`.
 
 [smoltcp]: https://github.com/smoltcp-rs/smoltcp

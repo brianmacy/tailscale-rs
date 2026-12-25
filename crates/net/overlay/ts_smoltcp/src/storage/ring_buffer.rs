@@ -401,6 +401,24 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     }
 }
 
+#[cfg(feature = "alloc")]
+impl RingBuffer<'_, u8> {
+    /// Move the contents to a storage of `capacity` octets. The first `used` ones come along, also those after the
+    /// allocated ones.
+    ///
+    /// # Panics
+    /// Panics if they don't fit.
+    pub fn resize(&mut self, capacity: usize, used: usize) {
+        assert!(self.length <= used && used <= capacity && used <= self.capacity());
+        let mut storage = alloc::vec![0; capacity];
+        let first = used.min(self.capacity() - self.read_at);
+        storage[..first].copy_from_slice(&self.storage[self.read_at..self.read_at + first]);
+        storage[first..used].copy_from_slice(&self.storage[..used - first]);
+        self.storage = storage.into();
+        self.read_at = 0;
+    }
+}
+
 impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
     fn from(slice: ManagedSlice<'a, T>) -> RingBuffer<'a, T> {
         RingBuffer::new(slice)
@@ -410,6 +428,26 @@ impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// What is in the ring comes along, also from both of its ends, and with what is there after a gap.
+    #[test]
+    fn test_buffer_resize() {
+        let mut ring = RingBuffer::new(vec![0; 8]);
+        ring.enqueue_slice(b"abcdef");
+        ring.dequeue_many(5);
+        ring.enqueue_slice(b"ghi");
+        assert_eq!(ring.write_unallocated(1, b"kl"), 2);
+        for capacity in [16, 7] {
+            ring.resize(capacity, 7);
+            assert_eq!((ring.capacity(), ring.len()), (capacity, 4));
+            assert_eq!(ring.get_allocated(0, 4), b"fghi");
+        }
+        ring.write_unallocated(0, b"j");
+        ring.enqueue_unallocated(3);
+        assert_eq!(ring.dequeue_many(7), b"fghijkl");
+        ring.resize(0, 0);
+        assert_eq!((ring.capacity(), ring.len()), (0, 0));
+    }
 
     #[test]
     fn test_buffer_length_changes() {

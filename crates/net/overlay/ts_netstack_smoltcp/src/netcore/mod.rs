@@ -50,6 +50,17 @@ pub use wake_device::AsyncWakeDevice;
 /// rapidly enough. Either is a problem; this value is a crude way of warning about it.
 pub(crate) const WARN_PENDING_CLOSES: usize = 10000;
 
+/// The memory that the buffers of a netstack's TCP connections have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpMemory {
+    /// How many bytes they have now.
+    pub used: usize,
+    /// How many they may have ([`TcpOptions::buffer_memory`]).
+    pub limit: usize,
+    /// How many segments were dropped because no memory was left for their data. Their senders send them again.
+    pub dropped: usize,
+}
+
 /// Internally i/o free userspace network stack built around `smoltcp`.
 pub struct Netstack {
     config: Config,
@@ -91,6 +102,9 @@ pub struct Netstack {
     ///
     /// A socket that makes no progress for a while is aborted (see [`socket_impl::tcp::ClosingSocket`]).
     pending_tcp_closes: Vec<socket_impl::tcp::ClosingSocket>,
+
+    /// What the buffers of TCP connections take their memory from.
+    tcp_memory: smoltcp::socket::tcp::BufferMemory,
 
     /// Sockets that are connecting for a caller, and until when they may.
     connecting: BTreeMap<smoltcp::iface::SocketHandle, socket_impl::tcp::Deadline>,
@@ -151,6 +165,7 @@ impl Netstack {
             returned,
             unread: Default::default(),
             reads: 0,
+            tcp_memory: smoltcp::socket::tcp::BufferMemory::new(ns_config.tcp.buffer_memory),
             config: ns_config,
             blocked_commands: Default::default(),
             pending_tcp_closes: Default::default(),
@@ -167,6 +182,15 @@ impl Netstack {
     /// ended, which can take a while after they were closed, even if nobody holds them anymore.
     pub fn socket_count(&self) -> usize {
         self.socket_set.iter().count()
+    }
+
+    /// Report how much memory the buffers of TCP connections have.
+    pub fn tcp_memory(&self) -> TcpMemory {
+        TcpMemory {
+            used: self.tcp_memory.used(),
+            limit: self.tcp_memory.limit(),
+            dropped: self.tcp_memory.dropped(),
+        }
     }
 
     /// Report the next time the netstack should be polled.

@@ -99,6 +99,11 @@ impl Display for RecvError {
 
 impl core::error::Error for RecvError {}
 
+mod buffers;
+
+use buffers::Buffers;
+pub use buffers::BufferMemory;
+
 /// A TCP socket ring buffer.
 pub type SocketBuffer<'a> = RingBuffer<'a, u8>;
 
@@ -178,6 +183,8 @@ struct RttEstimator {
     timestamp: Option<(Instant, TcpSeqNumber)>,
     max_seq_sent: Option<TcpSeqNumber>,
     rto_count: u8,
+    /// When the round trip was last measured.
+    measured_at: Option<Instant>,
 }
 
 impl Default for RttEstimator {
@@ -190,6 +197,7 @@ impl Default for RttEstimator {
             timestamp: None,
             max_seq_sent: None,
             rto_count: 0,
+            measured_at: None,
         }
     }
 }
@@ -257,6 +265,7 @@ impl RttEstimator {
             && seq >= sent_seq
         {
             self.sample((timestamp - sent_timestamp).total_millis() as u32);
+            self.measured_at = Some(timestamp);
             self.timestamp = None;
         }
     }
@@ -619,6 +628,14 @@ pub struct Socket<'a> {
     remote_last_ack: Option<TcpSeqNumber>,
     /// The last window length sent.
     remote_last_win: u16,
+    /// Where the window ends that the remote was offered. It never moves back, so what the remote sends within it is
+    /// accepted.
+    window_end: Option<TcpSeqNumber>,
+    /// Set if the buffers grow.
+    buffers: Option<Buffers>,
+    /// Whether a write found no memory, and when it can try again.
+    wants_memory: bool,
+    retry_at: Option<Instant>,
     /// The sending window scaling factor advertised to remotes which support RFC 1323.
     /// It is zero if the window <= 64KiB and/or the remote does not support it.
     remote_win_shift: u8,
@@ -732,6 +749,10 @@ impl<'a> Socket<'a> {
             remote_last_seq: TcpSeqNumber::default(),
             remote_last_ack: None,
             remote_last_win: 0,
+            window_end: None,
+            buffers: None,
+            wants_memory: false,
+            retry_at: None,
             remote_win_len: 0,
             remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
             remote_win_scale: None,
@@ -767,6 +788,100 @@ impl<'a> Socket<'a> {
     /// Enable or disable TCP Timestamp.
     pub fn set_tsval_generator(&mut self, generator: Option<TcpTimestampGenerator>) {
         self.tsval_generator = generator;
+    }
+
+    /// Let the buffers grow while the connection needs it, from `first_limit` up to `rx_max` and `tx_max` octets. What
+    /// they hold comes from `memory`, and goes back there. This replaces those that the socket was made with.
+    ///
+    /// Call this before the socket listens or connects, as the remote learns then how large the window can get.
+    ///
+    /// # Panics
+    /// Panics if the socket is open.
+    pub fn set_buffer_growth(
+        &mut self,
+        first_limit: usize,
+        rx_max: usize,
+        tx_max: usize,
+        memory: BufferMemory,
+    ) {
+        assert!(!self.is_open());
+        self.rx_buffer.clear();
+        self.tx_buffer.clear();
+        self.rx_buffer.resize(0, 0);
+        self.tx_buffer.resize(0, 0);
+        self.buffers = Some(Buffers::new(first_limit, rx_max, tx_max, memory));
+        self.remote_win_shift = self.win_shift();
+    }
+
+    /// The scale by which the window can tell the size of the largest receive buffer.
+    fn win_shift(&self) -> u8 {
+        let rx_max = match &self.buffers {
+            Some(buffers) => buffers.rx_max(),
+            None => self.rx_buffer.capacity(),
+        };
+        let log2 = mem::size_of::<usize>() * 8 - rx_max.leading_zeros() as usize;
+        log2.saturating_sub(16).min(14) as u8
+    }
+
+    /// How much more the remote may send. What it was offered stays, also if the buffer may hold less now.
+    fn rx_window(&self) -> usize {
+        let Some(buffers) = &self.buffers else {
+            return self.rx_buffer.window();
+        };
+        let next = self.remote_seq_no + self.rx_buffer.len();
+        let offered = match self.window_end {
+            Some(end) if end > next => end - next,
+            _ => 0,
+        };
+        let room = buffers.rx_limit().saturating_sub(self.rx_buffer.len());
+        room.max(offered)
+    }
+
+    /// Forgets a connection that is closed. The application may still read what has arrived.
+    fn end(&mut self) {
+        self.tuple = None;
+        if let Some(buffers) = &mut self.buffers {
+            buffers.on_end(&mut self.rx_buffer, &mut self.tx_buffer);
+        }
+    }
+
+    /// Remembers what an ACK offers the remote.
+    fn move_window_end(last: &mut Option<TcpSeqNumber>, ack_number: Option<TcpSeqNumber>, window: usize) {
+        if let Some(ack_number) = ack_number {
+            let end = ack_number + window;
+            *last = Some(last.map_or(end, |last| last.max(end)));
+        }
+    }
+
+    /// How much of the receive buffer is in use, with what arrived out of order.
+    fn rx_used(&self) -> usize {
+        let out_of_order = self.assembler.iter_data().last();
+        self.rx_buffer.len() + out_of_order.map_or(0, |(_, end)| end)
+    }
+
+    /// Looks at how fast data arrives, for the size of the receive buffer.
+    fn on_data_received(&mut self, now: Instant) {
+        let next = self.remote_seq_no;
+        let received = next + self.rx_buffer.len();
+        let window_end = received + self.rx_window();
+        let measured_at = self.rtte.measured_at.filter(|_| self.rtte.have_measurement);
+        let measured = measured_at.map(|at| (self.rtte.last_rtt(), at));
+        if let Some(buffers) = &mut self.buffers {
+            buffers.on_received(now, (next, received, window_end), measured, self.remote_mss);
+        }
+    }
+
+    /// Makes room in the transmit buffer for up to `size` more octets, as far as there is memory.
+    fn reserve_tx(&mut self, size: usize) {
+        let len = self.tx_buffer.len();
+        let capacity = self.send_capacity();
+        if let Some(buffers) = &mut self.buffers
+            && size > 0
+            && len < capacity
+        {
+            let has_room = buffers.reserve_tx(&mut self.tx_buffer, len + size, capacity);
+            self.wants_memory = !has_room;
+        }
     }
 
     /// Return whether TCP Timestamp is enabled.
@@ -894,7 +1009,7 @@ impl<'a> Socket<'a> {
     /// Used in internal calculations as well as packet generation.
     #[inline]
     fn scaled_window(&self) -> u16 {
-        u16::try_from(self.rx_buffer.window() >> self.remote_win_shift).unwrap_or(u16::MAX)
+        u16::try_from(self.rx_window() >> self.remote_win_shift).unwrap_or(u16::MAX)
     }
 
     /// Return the last window field value, including scaling according to RFC 1323.
@@ -911,7 +1026,9 @@ impl<'a> Socket<'a> {
         let next_ack = self.remote_seq_no + self.rx_buffer.len();
 
         let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
-        let last_win_adjusted = last_ack + last_win - next_ack;
+        // An earlier ACK may have offered a little more, as the header holds the window in steps.
+        let last_end = (last_ack + last_win).max(self.window_end.unwrap_or(next_ack));
+        let last_win_adjusted = last_end - next_ack;
 
         Some(u16::try_from(last_win_adjusted >> self.remote_win_shift).unwrap_or(u16::MAX))
     }
@@ -1034,15 +1151,18 @@ impl<'a> Socket<'a> {
     }
 
     fn reset(&mut self) {
-        let rx_cap_log2 =
-            mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
-
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
         self.assembler = Assembler::new();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
+        if let Some(buffers) = &mut self.buffers {
+            buffers.reset(&mut self.rx_buffer, &mut self.tx_buffer);
+        }
+        self.window_end = None;
+        self.wants_memory = false;
+        self.retry_at = None;
         self.remote_sacked.clear();
         self.recovery = None;
         self.reorders = false;
@@ -1057,7 +1177,7 @@ impl<'a> Socket<'a> {
         self.remote_last_win = 0;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
-        self.remote_win_shift = rx_cap_log2.saturating_sub(16) as u8;
+        self.remote_win_shift = self.win_shift();
         self.remote_mss = DEFAULT_MSS;
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
@@ -1350,19 +1470,27 @@ impl<'a> Socket<'a> {
             return false;
         }
 
-        !self.tx_buffer.is_full()
+        self.tx_buffer.len() < self.send_capacity()
     }
 
     /// Return the maximum number of bytes inside the recv buffer.
     #[inline]
     pub fn recv_capacity(&self) -> usize {
-        self.rx_buffer.capacity()
+        let limit = self.buffers.as_ref().map_or(0, Buffers::rx_limit);
+        limit.max(self.rx_buffer.capacity())
     }
 
-    /// Return the maximum number of bytes inside the transmit buffer.
+    /// Return the maximum number of bytes inside the transmit buffer. If it grows, this changes.
     #[inline]
     pub fn send_capacity(&self) -> usize {
-        self.tx_buffer.capacity()
+        let limit = |buffers: &Buffers| {
+            let window = self.congestion_controller.inner().window();
+            buffers.tx_limit(window)
+        };
+        self.buffers
+            .as_ref()
+            .map_or(0, limit)
+            .max(self.tx_buffer.capacity())
     }
 
     /// Check whether the receive buffer is not empty.
@@ -1419,6 +1547,9 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&'b mut [u8]) -> (usize, R),
     {
+        if self.may_send() {
+            self.reserve_tx(1);
+        }
         self.send_impl(|tx_buffer| tx_buffer.enqueue_many_with(f))
     }
 
@@ -1429,6 +1560,9 @@ impl<'a> Socket<'a> {
     ///
     /// See also [send](#method.send).
     pub fn send_slice(&mut self, data: &[u8]) -> Result<usize, SendError> {
+        if self.may_send() {
+            self.reserve_tx(data.len());
+        }
         self.send_impl(|tx_buffer| {
             let size = tx_buffer.enqueue_slice(data);
             (size, size)
@@ -1453,6 +1587,10 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&'b mut SocketBuffer<'a>) -> (usize, R),
     {
+        if self.tuple.is_none() && self.rx_buffer.is_empty() {
+            // The application has read all, so its memory can go as well.
+            self.end();
+        }
         self.recv_error_check()?;
 
         let _old_length = self.rx_buffer.len();
@@ -1915,6 +2053,8 @@ impl<'a> Socket<'a> {
         // segments, is right-shifted by [advertised scale value] bits[...]
         reply_repr.window_len = self.scaled_window();
         self.remote_last_win = reply_repr.window_len;
+        let window = (reply_repr.window_len as usize) << self.remote_win_shift;
+        Self::move_window_end(&mut self.window_end, reply_repr.ack_number, window);
 
         // If the remote supports selective acknowledgement, add the option to the outgoing
         // segment.
@@ -2124,7 +2264,9 @@ impl<'a> Socket<'a> {
         }
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
-        let window_end = if let Some(last_ack) = self.remote_last_ack {
+        let window_end = if let Some(end) = self.window_end {
+            end.max(window_start)
+        } else if let Some(last_ack) = self.remote_last_ack {
             last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
         } else {
             window_start
@@ -2317,7 +2459,7 @@ impl<'a> Socket<'a> {
             (_, TcpControl::Rst) => {
                 tcp_trace!("received RST");
                 self.set_state(State::Closed);
-                self.tuple = None;
+                self.end();
                 return None;
             }
 
@@ -2346,9 +2488,11 @@ impl<'a> Socket<'a> {
                 self.remote_has_sack = repr.sack_permitted;
                 self.remote_win_scale = repr.window_scale;
                 // Remote doesn't support window scaling, don't do it.
-                if self.remote_win_scale.is_none() {
-                    self.remote_win_shift = 0;
-                }
+                self.remote_win_shift = match self.remote_win_scale {
+                    Some(_) => self.win_shift(),
+                    None => 0,
+                };
+                self.window_end = None;
                 // Remote doesn't support timestamping, don't do it.
                 if repr.timestamp.is_none() {
                     self.tsval_generator = None;
@@ -2465,7 +2609,7 @@ impl<'a> Socket<'a> {
                 if ack_of_fin {
                     // Clear the remote endpoint, or we'll send an RST there.
                     self.set_state(State::Closed);
-                    self.tuple = None;
+                    self.end();
                 } else if ack_len == 0 {
                     // Duplicate ACK; our FIN has not been acknowledged.
                     // Per RFC 9293 (3.10.7.4), send a challenge ACK.
@@ -2639,6 +2783,17 @@ impl<'a> Socket<'a> {
             return None;
         }
 
+        if self.buffers.is_some() {
+            let used = self.rx_used();
+            let needed = self.rx_buffer.len() + payload_offset + payload_len;
+            if let Some(buffers) = &mut self.buffers
+                && !buffers.reserve_rx(&mut self.rx_buffer, used, needed.max(used))
+            {
+                net_debug!("no memory for {} octets", payload_len);
+                return None;
+            }
+        }
+
         let assembler_was_empty = self.assembler.is_empty();
 
         // Try adding payload octets to the assembler.
@@ -2671,6 +2826,7 @@ impl<'a> Socket<'a> {
                 self.rx_buffer.len() + contig_len
             );
             self.rx_buffer.enqueue_unallocated(contig_len);
+            self.on_data_received(cx.now());
 
             // There's new data in rx_buffer, notify waiting task if any.
             #[cfg(feature = "async")]
@@ -2762,7 +2918,11 @@ impl<'a> Socket<'a> {
         }
 
         // Max amount of octets we can send.
-        let max_send = self.unsent_len().min(self.new_data_limit(effective_mss));
+        // Most connections have nothing to send, and each is asked whenever one has something to do.
+        let max_send = match self.unsent_len() {
+            0 => 0,
+            unsent => unsent.min(self.new_data_limit(effective_mss)),
+        };
 
         // Can we send at least 1 octet?
         let mut can_send = max_send != 0;
@@ -2872,6 +3032,18 @@ impl<'a> Socket<'a> {
             net_debug!("source IP address no longer available, closing socket");
             self.reset();
             return Ok(());
+        }
+
+        if self.buffers.is_some() {
+            let used = self.rx_used();
+            if let Some(buffers) = &mut self.buffers {
+                buffers.review(cx.now(), &mut self.rx_buffer, used, &mut self.tx_buffer);
+            }
+            self.retry_at = if mem::take(&mut self.wants_memory) {
+                Some(cx.now() + buffers::RETRY)
+            } else {
+                self.retry_at.filter(|at| cx.now() < *at)
+            };
         }
 
         if self.remote_last_ts.is_none() {
@@ -3041,7 +3213,7 @@ impl<'a> Socket<'a> {
                 repr.control = TcpControl::Syn;
                 repr.seq_number = self.local_seq_no;
                 // window len must NOT be scaled in SYNs.
-                repr.window_len = u16::try_from(self.rx_buffer.window()).unwrap_or(u16::MAX);
+                repr.window_len = u16::try_from(self.rx_window()).unwrap_or(u16::MAX);
                 if self.state == State::SynSent {
                     repr.ack_number = None;
                     repr.window_scale = Some(self.remote_win_shift);
@@ -3274,6 +3446,13 @@ impl<'a> Socket<'a> {
             .max(repr.seq_number + repr.segment_len());
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
+        // That of a SYN isn't scaled.
+        let shift = match repr.control {
+            TcpControl::Syn => 0,
+            _ => self.remote_win_shift,
+        };
+        let window = (repr.window_len as usize) << shift;
+        Self::move_window_end(&mut self.window_end, self.remote_last_ack, window);
 
         if repr.segment_len() > 0 {
             self.rtte
@@ -3309,7 +3488,7 @@ impl<'a> Socket<'a> {
 
         if self.state == State::Closed {
             // When aborting a connection, forget about it after sending a single RST packet.
-            self.tuple = None;
+            self.end();
             #[cfg(feature = "async")]
             {
                 // Wake tx now so that async users can wait for the RST to be sent
@@ -3361,8 +3540,17 @@ impl<'a> Socket<'a> {
                 None => PollAt::Ingress,
             };
 
+            let review_at = self.buffers.as_ref().and_then(|b| b.review_at(cx.now()));
+            let wants_memory = self.wants_memory.then(|| cx.now() + buffers::RETRY);
+            let retry_at = self.retry_at.or(wants_memory);
+            let memory_poll_at = match review_at.into_iter().chain(retry_at).min() {
+                Some(at) => PollAt::Time(at),
+                None => PollAt::Ingress,
+            };
+
             // We wait for the earliest of our timers to fire.
             *[
+                memory_poll_at,
                 self.timer.poll_at(),
                 timeout_poll_at,
                 delayed_ack_poll_at,

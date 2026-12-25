@@ -409,3 +409,335 @@ fn a_failed_handshake_does_not_slow_the_next() {
     assert_eq!(control_sent(&mut s, 2000), 1);
     assert_eq!(control_sent(&mut s, 3000), 1);
 }
+
+/// An established connection whose buffers grow from `first` to `max` octets, to a remote with a large window.
+fn growing(first: usize, max: usize, memory: &BufferMemory) -> TestSocket {
+    let mut s = socket_established_with_buffer_sizes(0, 0);
+    s.state = State::Closed;
+    s.set_buffer_growth(first, max, max, memory.clone());
+    s.state = State::Established;
+    s.remote_has_sack = true;
+    s.remote_mss = MSS;
+    s.remote_win_len = 1 << 20;
+    s.remote_win_scale = Some(0);
+    s.window_end = Some(REMOTE_SEQ + 1 + first);
+    // A round trip of 100 ms.
+    s.rtte.sample(100);
+    s
+}
+
+/// Has the remote send `len` octets that begin `offset` octets into its data. Returns the answer, if there is one.
+fn arrive(s: &mut TestSocket, time: i64, offset: usize, len: usize) -> Option<TcpRepr<'static>> {
+    s.rtte.measured_at = Some(Instant::from_millis(time));
+    let payload = vec![7; len];
+    let repr = TcpRepr {
+        seq_number: REMOTE_SEQ + 1 + offset,
+        ack_number: Some(s.local_seq_no),
+        payload: &payload,
+        ..SEND_TEMPL
+    };
+    send(s, Instant::from_millis(time), &repr)
+}
+
+/// Has the application read all that is there.
+fn read_all(s: &mut TestSocket) -> usize {
+    let mut len = 0;
+    while s.can_recv() {
+        len += s.recv(|data| (data.len(), data.len())).unwrap();
+    }
+    len
+}
+
+/// Sends what is due, and returns the end of the window that the remote was offered.
+fn offered(s: &mut TestSocket, time: i64) -> usize {
+    sent(s, time);
+    s.window_end.unwrap() - (REMOTE_SEQ + 1)
+}
+
+/// The window grows with what the application reads in a round trip, up to the limit of a connection.
+#[test]
+fn the_receive_buffer_grows_with_what_is_read() {
+    let memory = BufferMemory::new(1 << 24);
+    let mut s = growing(10_000, 50_000, &memory);
+    let mut at = 0;
+    let mut windows = vec![];
+    for round in 0..12 {
+        let window = offered(&mut s, round * 100) - at;
+        windows.push(window);
+        for part in 0..10 {
+            arrive(&mut s, round * 100 + part, at, window / 10);
+            at += window / 10;
+            read_all(&mut s);
+        }
+    }
+    assert_eq!(windows[0], 10_000);
+    assert!(windows[4] > 40_000, "{windows:?}");
+    assert!((49_000..=50_000).contains(&windows[11]), "{windows:?}");
+}
+
+/// It does not if the remote sends less than fits, nor if the application doesn't read.
+#[test]
+fn the_receive_buffer_does_not_grow_without_need() {
+    let memory = BufferMemory::new(1 << 24);
+    let mut slow = growing(10_000, 50_000, &memory);
+    for round in 0..50 {
+        arrive(&mut slow, round * 100, round as usize * 1000, 1000);
+        sent(&mut slow, round * 100 + 50);
+        assert_eq!(read_all(&mut slow), 1000);
+    }
+    assert_eq!(slow.recv_capacity(), 10_000);
+
+    let mut unread = growing(10_000, 50_000, &memory);
+    for round in 0..50 {
+        arrive(&mut unread, round * 100, round as usize * 1000, 1000);
+    }
+    assert_eq!((unread.recv_capacity(), unread.recv_queue()), (10_000, 10_000));
+}
+
+/// The transmit buffer has room for twice the congestion window, between the first limit and the largest.
+#[test]
+fn the_transmit_buffer_grows_with_the_congestion_window() {
+    let memory = BufferMemory::new(1 << 24);
+    let mut s = growing(10_000, 50_000, &memory);
+    s.set_congestion_control(CongestionControl::Cubic);
+    s.congestion_controller.inner_mut().set_mss(MSS);
+    s.congestion_controller.inner_mut().set_remote_window(1 << 20);
+    let data = vec![0; 100_000];
+    assert_eq!(s.send_slice(&data).unwrap(), 10_000);
+    assert_eq!(s.send_slice(&data).unwrap(), 0);
+    let mut acked = 0;
+    for round in 1..12 {
+        let segments: Vec<_> = sent_whole(&mut s, round * 100);
+        acked += segments.len();
+        for next in segments {
+            ack(&mut s, round * 100 + 99, next + 1, &[]);
+        }
+        s.send_slice(&data).unwrap();
+        let window = s.congestion_controller.inner().window();
+        assert_eq!(s.send_queue(), (2 * window).clamp(10_000, 50_000));
+    }
+    assert!(acked > 500);
+    assert_eq!(s.send_queue(), 50_000);
+}
+
+/// Whatever connections do, their buffers don't take more than they may together. One more still gets some.
+#[test]
+fn all_buffers_share_one_limit() {
+    let memory = BufferMemory::new(1_000_000);
+    let mut connections: Vec<_> = (0..40).map(|_| growing(64_000, 500_000, &memory)).collect();
+    assert_eq!(memory.used(), 0, "a connection without data takes nothing");
+    let data = vec![0; 100_000];
+    for (i, s) in connections.iter_mut().enumerate() {
+        if i % 2 == 0 {
+            // The remote doesn't read.
+            s.send_slice(&data).unwrap();
+        } else {
+            // The application doesn't.
+            for part in 0..64 {
+                arrive(s, part, part as usize * 1000, 1000);
+            }
+        }
+        assert!(memory.used() <= memory.limit());
+    }
+    assert!(memory.used() > 800_000);
+    assert!(memory.dropped() > 0);
+
+    let mut new = growing(64_000, 500_000, &memory);
+    arrive(&mut new, 0, 0, 1000);
+    assert_eq!(read_all(&mut new), 1000);
+
+    drop(connections);
+    drop(new);
+    assert_eq!(memory.used(), 0);
+}
+
+/// What finds no memory isn't acknowledged, but counted. It is taken when it comes again.
+#[test]
+fn data_without_memory_is_dropped_and_comes_again() {
+    let memory = BufferMemory::new(20_000);
+    let mut other = growing(8192, 8192, &memory);
+    let mut s = growing(16_000, 16_000, &memory);
+    other.send_slice(&[0; 8192]).unwrap();
+    for part in 0..8 {
+        arrive(&mut s, 0, part * 1000, 1000);
+    }
+    let (taken, dropped) = (s.recv_queue(), memory.dropped());
+    assert!((1000..8000).contains(&taken), "{taken}");
+    assert_eq!(dropped, 8 - taken / 1000);
+    sent(&mut s, 50);
+    assert_eq!(s.remote_last_ack, Some(REMOTE_SEQ + 1 + taken));
+
+    drop(other);
+    assert_eq!(memory.used(), s.rx_buffer.capacity());
+    for at in (taken..8000).step_by(1000) {
+        arrive(&mut s, 100, at, 1000);
+    }
+    assert_eq!((s.recv_queue(), memory.dropped()), (8000, dropped));
+}
+
+/// A write that found no memory is due again before long, and goes on once there is some.
+#[test]
+fn a_write_without_memory_goes_on_later() {
+    let memory = BufferMemory::new(6000);
+    let mut other = growing(4096, 4096, &memory);
+    let mut s = growing(4096, 4096, &memory);
+    arrive(&mut other, 0, 0, 1000);
+    assert_eq!(s.send_slice(&[0; 3000]).unwrap(), 0);
+    sent(&mut s, 0);
+    let PollAt::Time(retry) = s.socket.poll_at(&mut s.cx) else {
+        panic!("nothing is due");
+    };
+    assert!(retry <= Instant::from_millis(100), "{retry}");
+
+    drop(other);
+    assert_eq!(s.send_slice(&[0; 3000]).unwrap(), 3000);
+}
+
+/// If memory is scarce, a buffer gives back what it has as soon as it's empty, so that others needn't wait for it.
+#[test]
+fn an_empty_buffer_makes_way_for_others() {
+    let memory = BufferMemory::new(1 << 20);
+    let mut unread = growing(65_536, 65_536, &memory);
+    arrive(&mut unread, 0, 0, 60_000);
+    let mut connections: Vec<_> = (0..40).map(|_| growing(65_536, 65_536, &memory)).collect();
+    for s in &mut connections {
+        arrive(s, 0, 0, 60_000);
+        assert_eq!(read_all(s), 60_000, "{} octets are taken", memory.used());
+        sent(s, 1);
+    }
+    assert_eq!(memory.dropped(), 0);
+    sent(&mut unread, 1);
+    assert_eq!(read_all(&mut unread), 60_000);
+}
+
+/// A connection that is idle keeps no memory, whatever it had, and works on after that.
+#[test]
+fn an_idle_connection_gives_its_memory_back() {
+    let memory = BufferMemory::new(1 << 24);
+    let mut s = growing(10_000, 100_000, &memory);
+    let mut at = 0;
+    for round in 0..10 {
+        let window = offered(&mut s, round * 100) - at;
+        arrive(&mut s, round * 100, at, window);
+        at += read_all(&mut s);
+    }
+    assert!(memory.used() > 60_000);
+    let end = offered(&mut s, 1000);
+
+    let mut time = 1000;
+    let mut reviews = 0;
+    while let PollAt::Time(due) = s.socket.poll_at(&mut s.cx) {
+        time = due.total_millis();
+        assert!(offered(&mut s, time) >= end);
+        reviews += 1;
+        assert!(reviews < 10, "it never rests");
+    }
+    assert_eq!(memory.used(), 0);
+    assert!(time <= 31_000, "{time}");
+
+    // The remote may still send all that it was offered, although the window would be smaller now.
+    assert_eq!(s.recv_capacity(), 10_000);
+    assert!(end - at > 60_000);
+    let last = arrive(&mut s, time + 1000, end - 1000, 1000).unwrap();
+    assert_eq!(last.ack_number, Some(REMOTE_SEQ + 1 + at));
+    arrive(&mut s, time + 1000, at, end - at - 1000);
+    assert_eq!(read_all(&mut s), end - at);
+    assert!(offered(&mut s, time + 1001) >= end);
+}
+
+/// Nor does one that has ended, although the application still holds it. What it hasn't read yet stays.
+#[test]
+fn an_ended_connection_gives_its_memory_back() {
+    let memory = BufferMemory::new(1 << 24);
+    let rst = TcpRepr {
+        control: TcpControl::Rst,
+        seq_number: REMOTE_SEQ + 1 + 5000,
+        ack_number: Some(LOCAL_SEQ + 1),
+        ..SEND_TEMPL
+    };
+    for is_aborted in [true, false] {
+        let mut s = growing(100_000, 100_000, &memory);
+        arrive(&mut s, 0, 0, 5000);
+        s.send_slice(&[0; 90_000]).unwrap();
+        assert!(memory.used() > 95_000);
+        if is_aborted {
+            s.abort();
+            assert_eq!(control_sent(&mut s, 1), 1);
+        } else {
+            send(&mut s, Instant::from_millis(1), &rst);
+        }
+        assert_eq!(s.state, State::Closed);
+        assert!((5000..10_000).contains(&memory.used()), "{}", memory.used());
+        assert_eq!(read_all(&mut s), 5000);
+        assert_eq!(s.recv(|_| (0, ())), Err(RecvError::InvalidState));
+        assert_eq!(memory.used(), 0);
+    }
+}
+
+/// If the limit is lower than before, the window's end stays until the limit reaches further.
+#[test]
+fn an_offered_window_is_never_taken_back() {
+    let memory = BufferMemory::new(1 << 24);
+    let mut s = growing(10_000, 100_000, &memory);
+    s.window_end = Some(REMOTE_SEQ + 1 + 40_000);
+    let mut last = 0;
+    for part in 0..60 {
+        arrive(&mut s, part * 1000, part as usize * 1000, 1000);
+        assert_eq!(read_all(&mut s), 1000);
+        let end = offered(&mut s, part * 1000 + 500);
+        assert!(end >= last.max(40_000), "{end} after {last}");
+        last = end;
+    }
+    assert!((69_000..71_000).contains(&last), "{last}");
+}
+
+/// The header holds the window in steps, so a later ACK can name a slightly earlier end than one before it. The remote
+/// may still send up to the first, also while the ACK for that waits.
+#[test]
+fn a_window_is_filled_to_its_first_end() {
+    let memory = BufferMemory::new(1 << 24);
+    let mut s = growing(65_536, 1 << 23, &memory);
+    s.set_ack_delay(Some(Duration::from_millis(10)));
+    assert_eq!(s.remote_win_shift, 8);
+    arrive(&mut s, 0, 0, 64_500);
+    assert_eq!(offered(&mut s, 50), 65_536);
+    let named = 64_500 + ((s.remote_last_win as usize) << s.remote_win_shift);
+    assert_eq!(named, 65_524);
+
+    arrive(&mut s, 100, 64_500, 1036);
+    assert_eq!(s.recv_queue(), 65_536);
+    sent(&mut s, 100);
+    assert_eq!(s.remote_last_ack, Some(REMOTE_SEQ + 1 + 64_500));
+    sent(&mut s, 150);
+    assert_eq!(s.remote_last_ack, Some(REMOTE_SEQ + 1 + 65_536));
+    assert_eq!(s.remote_last_win, 0);
+}
+
+/// A listener's window for the next connection has nothing to do with that of a failed one.
+#[test]
+fn a_new_handshake_begins_a_new_window() {
+    let memory = BufferMemory::new(1 << 20);
+    let mut s = socket_with_buffer_sizes(0, 0);
+    s.set_buffer_growth(10_000, 100_000, 100_000, memory);
+    s.listen(LISTEN_END).unwrap();
+    for first in [REMOTE_SEQ, REMOTE_SEQ + 1_000_000_000, REMOTE_SEQ] {
+        let syn = TcpRepr {
+            control: TcpControl::Syn,
+            seq_number: first,
+            ack_number: None,
+            window_scale: Some(0),
+            ..SEND_TEMPL
+        };
+        send(&mut s, Instant::from_millis(0), &syn);
+        assert_eq!(control_sent(&mut s, 0), 1);
+        assert_eq!(s.window_end, Some(first + 1 + 10_000));
+        let rst = TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: first + 1,
+            ack_number: Some(s.local_seq_no + 1),
+            ..SEND_TEMPL
+        };
+        send(&mut s, Instant::from_millis(1), &rst);
+        assert_eq!(s.state, State::Listen);
+    }
+}

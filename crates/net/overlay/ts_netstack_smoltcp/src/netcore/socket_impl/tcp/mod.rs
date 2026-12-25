@@ -10,11 +10,18 @@ mod stream;
 pub use listener::{ListenerHandle, TcpListenerState};
 pub(crate) use stream::{ClosingSocket, Deadline};
 
-/// Makes a TCP socket as the config says.
-fn tcp_socket(config: &netcore::Config) -> tcp::Socket<'static> {
-    let buffer = || tcp::SocketBuffer::new(vec![0; config.tcp_buffer_size]);
+/// Makes a TCP socket as the config says, whose buffers take their memory from `memory`.
+fn tcp_socket(config: &netcore::Config, memory: &tcp::BufferMemory) -> tcp::Socket<'static> {
+    let buffer = || tcp::SocketBuffer::new(vec![]);
     let mut sock = tcp::Socket::new(buffer(), buffer());
-    sock.set_nagle_enabled(config.tcp.nagle);
+    let options = &config.tcp;
+    sock.set_nagle_enabled(options.nagle);
+    sock.set_buffer_growth(
+        config.tcp_buffer_size,
+        options.receive_buffer_max,
+        options.send_buffer_max,
+        memory.clone(),
+    );
     sock
 }
 
