@@ -2,6 +2,7 @@
 // the parts of RFC 1122 that discuss TCP, as well as RFC 7323 for some of the TCP options.
 // Consult RFC 7414 when implementing a new feature.
 
+use alloc::collections::VecDeque;
 use core::fmt::Display;
 #[cfg(feature = "async")]
 use core::task::Waker;
@@ -495,9 +496,10 @@ struct Recovery {
     timeout: bool,
     /// The first missing segment is to be sent (again) whatever the congestion window.
     first_due: bool,
-    /// The end of what was sent when the first missing segment was last sent again. If the remote gets segments from
-    /// after this, but still not the first one, that is lost once more.
-    first_resent_at: TcpSeqNumber,
+    /// The segments that were sent again, in this order, from the first that hasn't arrived on.
+    resent: VecDeque<Resent>,
+    /// Those of them that were lost once more, each with its start and end. They go before all others.
+    lost_again: VecDeque<(TcpSeqNumber, TcpSeqNumber)>,
     /// How much was under way when it began, and how much the remote has received and we have sent since.
     flight: usize,
     delivered: usize,
@@ -505,6 +507,76 @@ struct Recovery {
     /// How much may be sent until the next ACK. This spreads what is sent over the round trip (RFC 6937): without it,
     /// the ACK that fills a gap would let a whole window go at once.
     allowance: usize,
+}
+
+/// A segment that was sent again.
+#[derive(Debug)]
+struct Resent {
+    start: TcpSeqNumber,
+    end: TcpSeqNumber,
+    /// The end of what had been sent by then.
+    sent_to: TcpSeqNumber,
+    arrived: bool,
+}
+
+impl Recovery {
+    /// Learns what has arrived: all before `ack_number`, and all in `ranges`. Finds what was lost once more, which is
+    /// what was sent again before [`LOST_AFTER`] segments that have arrived. For new data that is so if it had been
+    /// sent up to `lost_before` at most. Returns whether there is any.
+    fn find_lost_again(
+        &mut self,
+        ack_number: TcpSeqNumber,
+        ranges: &[Option<(TcpSeqNumber, TcpSeqNumber)>],
+        lost_before: Option<TcpSeqNumber>,
+        mss: usize,
+    ) -> bool {
+        let has_arrived = |start: TcpSeqNumber, end: TcpSeqNumber| {
+            let mut ranges = ranges.iter().flatten();
+            end <= ack_number || ranges.any(|range| range.0 <= start && end <= range.1)
+        };
+        self.lost_again.retain(|&(start, end)| !has_arrived(start, end));
+
+        let known = self.lost_again.len();
+        let mut arrived_later = 0;
+        for segment in self.resent.iter_mut().rev() {
+            segment.arrived |= has_arrived(segment.start, segment.end);
+            if segment.arrived {
+                arrived_later += segment.end - segment.start;
+            } else if arrived_later >= LOST_AFTER * mss
+                || lost_before.is_some_and(|it| segment.sent_to <= it)
+            {
+                self.lost_again.insert(known, (segment.start, segment.end));
+                // Nothing of it is under way anymore.
+                segment.start = segment.end;
+                segment.arrived = true;
+            }
+        }
+        while self.resent.front().is_some_and(|it| it.arrived) {
+            self.resent.pop_front();
+        }
+        self.lost_again.len() > known
+    }
+
+    /// Notes that a segment is sent again.
+    fn on_resend(&mut self, start: TcpSeqNumber, end: TcpSeqNumber, sent_to: TcpSeqNumber) {
+        self.next = self.next.max(end);
+        for lost in &mut self.lost_again {
+            if start <= lost.0 && lost.0 < end {
+                lost.0 = end.min(lost.1);
+            }
+        }
+        self.lost_again.retain(|&(start, end)| start < end);
+        self.resent.push_back(Resent {
+            start,
+            end,
+            sent_to,
+            arrived: false,
+        });
+    }
+
+    fn lost_again_len(&self) -> usize {
+        self.lost_again.iter().map(|&(start, end)| end - start).sum()
+    }
 }
 
 /// A Transmission Control Protocol socket.
@@ -1554,6 +1626,18 @@ impl<'a> Socket<'a> {
             })
     }
 
+    /// Up to where the remote has received `len` octets or more after it, by its selective ACKs.
+    fn sacked_before_last(&self, len: usize) -> Option<TcpSeqNumber> {
+        let mut before = self.sacked_after(0).checked_sub(len)?;
+        for (start, end) in self.remote_sacked.iter_data() {
+            if before < end - start {
+                return Some(self.local_seq_no + start + before);
+            }
+            before -= end - start;
+        }
+        None
+    }
+
     /// How much data after `offset` the remote has received out of order.
     fn sacked_after(&self, offset: usize) -> usize {
         self.remote_sacked
@@ -1578,21 +1662,27 @@ impl<'a> Socket<'a> {
             .map(|(start, end, lost_to)| {
                 (end - lost_to) + lost_to.min(resent_to).saturating_sub(start)
             })
-            .sum()
+            .sum::<usize>()
+            .saturating_sub(self.recovery.as_ref().map_or(0, Recovery::lost_again_len))
     }
 
     /// The offset and length of the data to send again next, if there is any, and the congestion window allows it.
     fn data_to_resend(&self) -> Option<(usize, usize)> {
         let recovery = self.recovery.as_ref()?;
-        let resent_to = if recovery.first_due {
-            0
-        } else {
-            self.offset_of(recovery.next)
+        let from = |resent_to: usize| {
+            self.missing().find_map(|(start, _, lost_to)| {
+                let start = start.max(resent_to);
+                (start < lost_to).then(|| (start, lost_to - start))
+            })
         };
-        let (offset, len) = self.missing().find_map(|(start, _, lost_to)| {
-            let start = start.max(resent_to);
-            (start < lost_to).then(|| (start, lost_to - start))
-        })?;
+        let (offset, len) = match recovery.lost_again.front() {
+            _ if recovery.first_due => from(0),
+            Some(&(start, end)) => {
+                let start = self.offset_of(start);
+                Some((start, self.offset_of(end) - start))
+            }
+            None => from(self.offset_of(recovery.next)),
+        }?;
         let allowed = recovery.first_due || self.cwnd_remaining() >= len.min(self.remote_mss);
         allowed.then_some((offset, len))
     }
@@ -1638,7 +1728,8 @@ impl<'a> Socket<'a> {
             began: None,
             timeout,
             first_due: true,
-            first_resent_at: self.remote_last_seq,
+            resent: VecDeque::new(),
+            lost_again: VecDeque::new(),
             flight: self.window_used().max(1),
             delivered: 0,
             sent: 0,
@@ -1654,7 +1745,7 @@ impl<'a> Socket<'a> {
         now: Instant,
         ack_number: TcpSeqNumber,
         ack_len: usize,
-        ranges: &[Option<(u32, u32)>],
+        ranges: &[Option<(u32, u32)>; 3],
     ) {
         self.rtte.on_ack(now, ack_number);
         let is_new = ack_number > self.local_seq_no;
@@ -1689,12 +1780,8 @@ impl<'a> Socket<'a> {
             self.congestion_controller.inner_mut().on_needless_recovery();
         }
 
-        let remote_last_seq = self.remote_last_seq;
-        match &mut self.recovery {
-            Some(recovery) if ack_number >= recovery.end => self.recovery = None,
-            // Another segment is the first missing one now. It may have been sent again only just before.
-            Some(recovery) if is_new => recovery.first_resent_at = remote_last_seq,
-            _ => {}
+        if self.recovery.as_ref().is_some_and(|it| ack_number >= it.end) {
+            self.recovery = None;
         }
 
         // The window doesn't grow while it recovers from a loss, but it does after a timeout, which it begins with one
@@ -1709,14 +1796,20 @@ impl<'a> Socket<'a> {
             );
         }
 
-        match &self.recovery {
+        let mut is_lost_again = false;
+        let lost_before = self.sacked_before_last(LOST_AFTER * self.remote_mss);
+        match &mut self.recovery {
             None => self.recover_if_lost(now),
             Some(recovery) => {
-                let resent = recovery.next > self.local_seq_no;
-                let received_after = self.sacked_after(self.offset_of(recovery.first_resent_at));
-                if resent && received_after >= LOST_AFTER * self.remote_mss {
-                    self.recovery.as_mut().unwrap().first_due = true;
-                }
+                let ranges = ranges.map(|range| {
+                    range.map(|(start, end)| {
+                        (TcpSeqNumber(start as i32), TcpSeqNumber(end as i32))
+                    })
+                });
+                is_lost_again =
+                    recovery.find_lost_again(ack_number, &ranges, lost_before, self.remote_mss);
+                let is_first = |lost: &(TcpSeqNumber, TcpSeqNumber)| lost.0 <= ack_number;
+                recovery.first_due |= recovery.lost_again.iter().any(is_first);
             }
         }
 
@@ -1729,7 +1822,9 @@ impl<'a> Socket<'a> {
                 (share as usize).saturating_sub(recovery.sent)
             } else {
                 let unanswered = recovery.delivered.saturating_sub(recovery.sent);
-                (unanswered.max(delivered) + self.remote_mss).min(window - pipe)
+                // No more than has arrived while there are further losses (RFC 9937).
+                let more = if is_lost_again { 0 } else { self.remote_mss };
+                (unanswered.max(delivered) + more).min(window - pipe)
             };
         }
     }
@@ -3185,13 +3280,12 @@ impl<'a> Socket<'a> {
                 .on_send(cx.now(), repr.seq_number + repr.segment_len());
             if let Some(recovery) = &mut self.recovery {
                 if let Some((offset, end)) = resent {
-                    recovery.next = recovery.next.max(end);
+                    recovery.on_resend(repr.seq_number, end, self.remote_last_seq);
                     if recovery.first_due && recovery.sent == 0 {
                         recovery.began = Some(cx.now());
                     }
                     if offset == 0 || recovery.first_due {
                         recovery.first_due = false;
-                        recovery.first_resent_at = self.remote_last_seq;
                     }
                 }
                 recovery.sent += repr.payload.len();

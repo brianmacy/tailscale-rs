@@ -13,7 +13,7 @@ What the changes to TCP do (their tests are in `src/socket/tcp/test/changes.rs`)
 
 - A connection begins with 10 segments under way (RFC 6928).
 - What the remote lacks by its selective ACKs is sent again (RFC 6675), spread over the round trip (RFC 6937), also if
-  it's lost once more. That goes on until everything that was under way has arrived, and counts as one loss. An ACK we
+  it's lost once more, however many are in one round trip. That goes on until everything that was under way has arrived, and counts as one loss. An ACK we
   send names up to 3 ranges, and 32 gaps in what we received are remembered instead of 4. A remote without selective ACK
   is treated as before.
 - If segments turn out to arrive out of order on a path, a missing one gets a quarter of a round trip before it counts as

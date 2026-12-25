@@ -110,6 +110,43 @@ fn a_segment_lost_twice_is_sent_again() {
     assert_eq!(sent_whole(&mut s, 200)[0], 0);
 }
 
+/// If several are lost once more, all go again within a round trip, whether later ones or new data tell of it.
+#[test]
+fn several_segments_lost_twice_are_sent_again_at_once() {
+    let mut s = sending(60 * MSS);
+    s.remote_win_len = 20 * MSS;
+    s.set_congestion_control(CongestionControl::None);
+    assert_eq!(sent_whole(&mut s, 0), (0..20).collect::<Vec<_>>());
+    ack(&mut s, 100, 0, &[(8, 20)]);
+    // Only the old ones, not the new data that goes with them.
+    let old = |s: &mut TestSocket, time| {
+        let mut segments = sent_whole(s, time);
+        segments.retain(|&it| it < 20);
+        segments
+    };
+    assert_eq!(old(&mut s, 100), (0..8).collect::<Vec<_>>());
+
+    ack(&mut s, 200, 0, &[(6, 20)]);
+    assert_eq!(old(&mut s, 200), [], "two later ones have arrived: the others may be late");
+    let newest = (s.remote_last_seq - (LOCAL_SEQ + 1)) / MSS;
+    let mut third = vec![];
+    for (time, start, end) in [(201, 5, 20), (202, 4, 20), (203, 4, 21), (204, 4, 22)] {
+        ack(&mut s, time, 0, &[(start, end)]);
+        third.extend(old(&mut s, time));
+    }
+    assert_eq!(third, [0, 1, 2, 3]);
+
+    // What was sent after them arrives, but none of them.
+    ack(&mut s, 210, 0, &[(4, newest)]);
+    assert_eq!(old(&mut s, 210), []);
+    ack(&mut s, 303, 0, &[(4, newest + 2)]);
+    assert_eq!(old(&mut s, 303), []);
+    ack(&mut s, 304, 0, &[(4, newest + 7)]);
+    assert_eq!(old(&mut s, 304), [0, 1, 2, 3]);
+    ack(&mut s, 404, newest + 7, &[]);
+    assert!(old(&mut s, 404).is_empty());
+}
+
 /// After a timeout, what the remote has reported isn't sent again. It begins with one segment.
 #[test]
 fn a_timeout_spares_what_arrived() {
