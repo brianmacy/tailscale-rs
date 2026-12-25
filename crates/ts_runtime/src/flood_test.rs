@@ -88,7 +88,9 @@ async fn pings_are_answered_during(flood: impl Fn(&NodeState, &NodeState) -> Vec
         peer: None,
     };
     direct.ask(hello).await.unwrap();
-    let (_, node) = sock.recv_from(&mut [0; 64]).await.unwrap();
+    let mut buf = [0; 64];
+    let hello = test_util::arrives(&sock, sock.recv_from(&mut buf)).await;
+    let (_, node) = hello.unwrap().unwrap();
     assert!(answers(&sock, node, &peer.disco_keys, &us).await);
 
     let stop = Arc::new(AtomicBool::new(false));

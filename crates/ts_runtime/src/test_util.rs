@@ -3,6 +3,7 @@
 use std::{
     io,
     sync::{Arc, LazyLock, Mutex},
+    time::Duration,
 };
 
 use tracing::{
@@ -14,6 +15,58 @@ use ts_control::{Node, StableNodeId, TailnetAddress};
 use ts_netmon::{Interface, InterfaceId, MonType};
 
 use crate::netmon;
+
+/// Waits for datagrams that `sock` should get, all of `arrival`, for 10 s at most: the system may drop one, and
+/// then nothing more comes. The error says what the system knows about the socket, which tells whether a datagram
+/// was lost or our code doesn't read it.
+pub async fn arrives<T>(
+    sock: &tokio::net::UdpSocket,
+    arrival: impl Future<Output = T>,
+) -> Result<T, String> {
+    const LIMIT: Duration = Duration::from_secs(10);
+    tokio::time::timeout(LIMIT, arrival)
+        .await
+        .map_err(|_| format!("still waiting after {LIMIT:?}; {}", receive_state(sock)))
+}
+
+fn receive_state(sock: &tokio::net::UdpSocket) -> String {
+    use std::os::fd::AsRawFd;
+
+    let mut poll = libc::pollfd {
+        fd: sock.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: the pointer is to one `pollfd`, as the count says, and the call doesn't wait.
+    let readable = unsafe { libc::poll(&mut poll, 1, 0) } == 1;
+    let state = format!(
+        "the socket is {}readable",
+        if readable { "" } else { "not " }
+    );
+    #[cfg(target_os = "linux")]
+    let state = {
+        // As the kernel orders them: bytes in the receive queue, its limit, and last the datagrams dropped.
+        let mut info = [0u32; 9];
+        let mut len = size_of_val(&info) as libc::socklen_t;
+        // SAFETY: the descriptor is open while the socket is borrowed, and both pointers are to local variables.
+        // The call writes at most `len` bytes, the size of `info`.
+        let result = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_MEMINFO,
+                info.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(result, 0, "{}", io::Error::last_os_error());
+        format!(
+            "{state}, holds {} of {} bytes, and dropped {} datagrams (joined ones count as one)",
+            info[0], info[1], info[8]
+        )
+    };
+    state
+}
 
 /// What has been logged.
 #[derive(Clone, Default)]

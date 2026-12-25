@@ -1334,7 +1334,10 @@ mod tests {
     use ts_keys::NodeState;
 
     use super::*;
-    use crate::{dataplane::IncomingStunMsg, test_util};
+    use crate::{
+        dataplane::IncomingStunMsg,
+        test_util::{self, arrives},
+    };
 
     struct UdpRx(io::Result<ByPeerAddr>);
 
@@ -1517,8 +1520,10 @@ mod tests {
         None
     }
 
+    /// With the buffers that our sockets have. The system's are too small for the larger tests: past them, it drops
+    /// datagrams.
     async fn local_peer() -> UdpSocket {
-        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap()
+        udp::bind(Ipv4Addr::LOCALHOST.into(), 0).unwrap()
     }
 
     async fn receive(sock: &UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
@@ -1547,7 +1552,8 @@ mod tests {
             }
             // The system needs a moment for them. If it takes longer, the batches are smaller.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let batch = received.next().await.unwrap().0.unwrap();
+            let batch = arrives(&sock, received.next()).await.unwrap();
+            let batch = batch.unwrap().0.unwrap();
             let read = batch.values().map(Vec::len).sum::<usize>();
             assert!((1..=packets).contains(&read), "{read} packets");
         }
@@ -1598,15 +1604,21 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let mut all = vec![];
-        while all.len() < packets.len() {
-            let batch = received.next().await.unwrap().0.unwrap();
-            let read = batch.values().map(Vec::len).sum::<usize>();
-            let bytes = batch.values().flatten().map(|p| p.len()).sum::<usize>();
-            assert!(
-                read <= MAX_BATCH && bytes <= MAX_BATCH_BYTES,
-                "{read} packets, {bytes} bytes"
-            );
-            all.extend(numbers(&batch));
+        let arrival = async {
+            while all.len() < packets.len() {
+                let batch = received.next().await.unwrap().0.unwrap();
+                let read = batch.values().map(Vec::len).sum::<usize>();
+                let bytes = batch.values().flatten().map(|p| p.len()).sum::<usize>();
+                assert!(
+                    read <= MAX_BATCH && bytes <= MAX_BATCH_BYTES,
+                    "{read} packets, {bytes} bytes"
+                );
+                all.extend(numbers(&batch));
+            }
+        };
+        if let Err(state) = arrives(&sock, arrival).await {
+            let missing = (0..200).filter(|i| !all.contains(i)).collect::<Vec<_>>();
+            panic!("{missing:?} are missing: {state}");
         }
         assert_eq!(all, (0..200).collect::<Vec<_>>());
     }
@@ -1642,9 +1654,9 @@ mod tests {
             let batch = batch(&sock);
             numbered(&sock, 64).await;
             let mut buf = batch.buffer();
-            let received = receive_batch(&sock, &batch, &mut buf, &mut vec![])
-                .await
-                .unwrap();
+            let mut left = vec![];
+            let received = receive_batch(&sock, &batch, &mut buf, &mut left);
+            let received = arrives(&sock, received).await.unwrap().unwrap();
             assert_eq!(numbers(&received), (0..64).collect::<Vec<_>>());
         }
     }

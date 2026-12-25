@@ -816,6 +816,7 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::arrives;
 
     /// Sends `packets` from a new socket to `receiver`, one datagram each.
     async fn send_each(receiver: &UdpSocket, packets: &[&[u8]]) {
@@ -836,14 +837,19 @@ mod tests {
         n: usize,
     ) -> Vec<(SocketAddr, PacketMut)> {
         let mut into = Vec::with_capacity(n.max(BATCH_SIZE_FOR_TESTS));
-        while into.len() < n {
-            sock.readable().await.unwrap();
-            match batch.try_recv(sock, slabs, n - into.len(), &mut into) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                result => {
-                    result.unwrap();
+        let arrival = async {
+            while into.len() < n {
+                sock.readable().await.unwrap();
+                match batch.try_recv(sock, slabs, n - into.len(), &mut into) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    result => {
+                        result.unwrap();
+                    }
                 }
             }
+        };
+        if let Err(state) = arrives(sock, arrival).await {
+            panic!("{} of {n} datagrams came: {state}", into.len());
         }
         into
     }
@@ -1007,7 +1013,8 @@ mod tests {
                 out.send(&sender, &packets, receiver.local_addr().unwrap())
                     .await
                     .unwrap();
-                receiver.readable().await.unwrap();
+                let readable = arrives(&receiver, receiver.readable()).await;
+                readable.unwrap().unwrap();
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 let before = crate::counting_alloc::allocations();
                 into.try_recv(&receiver, &mut slabs, 32, &mut received)
@@ -1084,13 +1091,19 @@ mod tests {
         );
 
         let (mut buf, mut received, mut first) = (into.buffer(), vec![], None);
-        while received.len() < packets.len() {
-            receiver.readable().await.unwrap();
-            match into.try_recv(&receiver, &mut buf, 1, &mut received) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                result => result.unwrap(),
-            };
-            first.get_or_insert(received.len());
+        let arrival = async {
+            while received.len() < packets.len() {
+                receiver.readable().await.unwrap();
+                match into.try_recv(&receiver, &mut buf, 1, &mut received) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    result => result.unwrap(),
+                };
+                first.get_or_insert(received.len());
+            }
+        };
+        if let Err(state) = arrives(&receiver, arrival).await {
+            let came = received.len();
+            panic!("{came} of {} datagrams came: {state}", packets.len());
         }
         let numbers = received
             .iter()
@@ -1147,7 +1160,8 @@ mod tests {
 
         let mut buf = vec![0; DATAGRAM];
         for first in [1, 2, 1, 2] {
-            let (n, _) = receiver.recv_from(&mut buf).await.unwrap();
+            let came = arrives(&receiver, receiver.recv_from(&mut buf)).await;
+            let (n, _) = came.unwrap().unwrap();
             assert_eq!((n, buf[0]), (1000, first));
         }
     }
