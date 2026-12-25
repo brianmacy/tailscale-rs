@@ -6,6 +6,13 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed, security (`ts_dataplane`): a peer whose access was taken away kept it on UDP flows and TCP connections through
+  an exit node or a subnet router, and to this node itself, if the far side went on sending. New rules now decide about
+  everything that a peer opened, whatever is sent to it, and if they allow it, it goes on without a gap. Later fragments
+  of a packet get in only for 60 s after the first, and not past new rules. Behind a subnet router, a TCP connection
+  from the LAN to a peer whose first SYN wasn't seen, as after a restart of the router, needs rules that allow the
+  peer's side of it. A connection to the peer API that is open goes to the rules that its first SYN goes to. New:
+  `DataPlane::set_own_addresses`, which tells what is this node's own from what it forwards.
 - Added (Rust API): `Device::packet_tunnel_queues` gives a packet tunnel with several receivers, one for each reader,
   such as each queue of a TUN device (`PacketTunnelQueues`; `ts_runtime::NewPacketTunnelQueues`,
   `ts_dataplane::async_tokio::DataPlane::new_overlay_queues`). Each packet comes to one of them by its flow (its

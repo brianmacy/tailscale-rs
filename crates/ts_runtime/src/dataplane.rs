@@ -355,6 +355,10 @@ impl Message<Arc<ts_control::StateUpdate>> for DataplaneActor {
         let address = &node.tailnet_address;
         let self_addresses = vec![address.ipv4.addr().into(), address.ipv6.addr().into()];
         if self.self_addresses != self_addresses {
+            self.dataplane
+                .inner()
+                .await
+                .set_own_addresses(self_addresses.clone());
             self.self_addresses = self_addresses;
             self.set_peer_api().await;
         }
@@ -628,6 +632,19 @@ impl Message<HasWireguardPeer> for DataplaneActor {
     }
 }
 
+/// Asks which addresses the dataplane takes for this node's own.
+#[cfg(test)]
+struct OwnAddresses;
+
+#[cfg(test)]
+impl Message<OwnAddresses> for DataplaneActor {
+    type Reply = Vec<core::net::IpAddr>;
+
+    async fn handle(&mut self, _: OwnAddresses, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        self.dataplane.inner().await.own_addresses()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -639,6 +656,39 @@ mod tests {
 
     use super::*;
     use crate::disco::Disco;
+
+    /// The dataplane learns this node's own addresses from the netmap, to tell what it sends from what it forwards.
+    #[tokio::test]
+    async fn the_dataplane_knows_our_own_addresses() {
+        let env = Env::new(NodeState::generate());
+        let actor = DataplaneActor::spawn(env);
+        actor.wait_for_startup().await;
+        let node = crate::test_util::node(1);
+        let address = &node.tailnet_address;
+        let own: Vec<core::net::IpAddr> =
+            vec![address.ipv4.addr().into(), address.ipv6.addr().into()];
+        assert!(actor.ask(OwnAddresses).await.unwrap().is_empty());
+        actor
+            .ask(Arc::new(ts_control::StateUpdate {
+                derp: None,
+                node: Some(node),
+                peer_update: None,
+                user_profiles: vec![],
+                ping: None,
+                packetfilter: None,
+                pop_browser_url: None,
+                dial_plan: None,
+                control_time: None,
+                exit_node_filtered_set: None,
+                dns_config: None,
+                ssh_policy: None,
+                tailnet_lock: None,
+                tailnet_lock_head: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(actor.ask(OwnAddresses).await.unwrap(), own);
+    }
 
     /// Anyone can send us such packets, as many as they like.
     #[tokio::test]

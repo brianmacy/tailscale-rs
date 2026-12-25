@@ -83,6 +83,7 @@ async fn configure(
         }],
     );
     inner.packet_filter = Arc::new(filter);
+    inner.set_own_addresses(me.map(|net| net.addr()).to_vec());
     Node {
         overlay_id,
         up,
@@ -314,6 +315,132 @@ async fn our_flows_outlast_new_rules() {
     assert!(a.gets(&b, &tcp_reply).await, "a TCP reply after new rules");
 }
 
+/// An exit node's client whose access is taken away doesn't keep it on what it has open, although the servers go on
+/// sending (brianmacy/tailscale-rs#28).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_client_gets_nothing_past_the_new_rules() {
+    for (route, far, family) in BEYOND {
+        let (dp, mut a, mut b) = connect_keeping(&[], &[net(route)]).await;
+        let them = THEM[family];
+        let open = Arc::new(rules(&[(
+            &[IpProto::UDP, IpProto::TCP],
+            &["0.0.0.0/0", "::/0"],
+        )]));
+        let closed = Arc::new(udp_from(THEM, ME));
+        dp.inner().await.set_packet_filter(open.clone());
+
+        assert!(
+            a.gets(&b, &tcp_ports(them, far, (50000, 443), true, false))
+                .await
+        );
+        let flows = [
+            (
+                tcp_ports(them, far, (50000, 443), false, true),
+                tcp_ports(far, them, (443, 50000), false, true),
+            ),
+            (udp(them, far, (50001, 443)), udp(far, them, (443, 50001))),
+        ];
+        let [first, second] = fragments(them, far, (50002, 53));
+        assert!(a.gets(&b, &first).await);
+        for (up, down) in &flows {
+            assert!(a.gets(&b, up).await, "{route}");
+            a.sends(&mut b, down.clone()).await;
+        }
+        // Other rules that allow it as well make no gap.
+        dp.inner().await.set_packet_filter(open);
+        for (up, down) in &flows {
+            a.sends(&mut b, down.clone()).await;
+            assert!(a.gets(&b, up).await, "{route}: still allowed");
+        }
+        assert!(a.gets(&b, &first).await);
+
+        for change in 1..=2 {
+            dp.inner().await.set_packet_filter(closed.clone());
+            for (up, down) in &flows {
+                a.sends(&mut b, down.clone()).await;
+                assert!(!a.gets(&b, up).await, "{route}: change {change}");
+            }
+            assert!(!a.gets(&b, &second).await, "{route}: a fragment");
+        }
+    }
+}
+
+/// What the rules refuse still gets in as a reply where this node can't know who opened the flow: to UDP from beyond, as
+/// from a LAN behind a subnet router, and on this node's own connections from before a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replies_get_in_on_flows_of_unknown_origin() {
+    for (route, far, family) in BEYOND {
+        let (dp, mut a, mut b) = connect_keeping(&[], &[net(route)]).await;
+        let (me, them) = (ME[family], THEM[family]);
+        a.sends(&mut b, udp(far, them, (5060, 50000))).await;
+        a.sends(&mut b, tcp_ports(me, them, (50001, 22), false, true))
+            .await;
+        for _ in 0..2 {
+            assert!(a.gets(&b, &udp(them, far, (50000, 5060))).await, "{route}");
+            let segment = tcp_ports(them, me, (22, 50001), false, true);
+            assert!(a.gets(&b, &segment).await, "{route}");
+            dp.inner()
+                .await
+                .set_packet_filter(Arc::new(udp_from(THEM, ME)));
+        }
+        // A connection from beyond needs its first SYN.
+        a.sends(&mut b, tcp_ports(far, them, (443, 50002), false, true))
+            .await;
+        let segment = tcp_ports(them, far, (50002, 443), false, true);
+        assert!(!a.gets(&b, &segment).await, "{route}");
+    }
+}
+
+/// A connection to the peer API goes on under new rules that allow it, and ends with those that don't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_to_the_peer_api_follows_the_rules() {
+    let (dp, mut a, mut b) = connect_keeping(&[], &[]).await;
+    let (me, them) = (ME[0], THEM[0]);
+    // As an exit node's client may use its DNS proxy: the internet, but none of this node's ports.
+    dp.inner().await.peer_api = vec![(addr(me), 5252).into()];
+    let both = Arc::new(rules(&[
+        (&[IpProto::UDP], &["100.64.0.1/32"]),
+        (&[IpProto::TCP], &["0.0.0.0/8"]),
+    ]));
+    dp.inner().await.set_packet_filter(both.clone());
+    assert!(
+        a.gets(&b, &tcp_ports(them, me, (50000, 5252), true, false))
+            .await
+    );
+    let more = tcp_ports(them, me, (50000, 5252), false, true);
+    let answer = tcp_ports(me, them, (5252, 50000), false, true);
+    a.sends(&mut b, answer.clone()).await;
+    assert!(a.gets(&b, &more).await);
+    dp.inner().await.set_packet_filter(both);
+    assert!(a.gets(&b, &more).await, "it goes on");
+    dp.inner()
+        .await
+        .set_packet_filter(Arc::new(udp_from(THEM, ME)));
+    a.sends(&mut b, answer).await;
+    assert!(!a.gets(&b, &more).await, "it ends");
+}
+
+/// Rules that let these protocols from the peer in to these networks.
+fn rules(allowed: &[(&[IpProto], &[&str])]) -> BTreeFilter {
+    let allow = |&(protos, to): &(&[IpProto], &[&str])| Rule {
+        src: SrcMatch {
+            pfxs: THEM.map(|a| addr(a).into()).to_vec(),
+            caps: vec![],
+        },
+        protos: protos.to_vec(),
+        dst: vec![DstMatch {
+            ports: 0..=u16::MAX,
+            ips: to.iter().map(|to| net(to)).collect(),
+        }],
+    };
+    let mut rules = BTreeFilter::new();
+    rules.insert(
+        ts_packetfilter::DEFAULT_RULESET_NAME.into(),
+        allowed.iter().map(allow).collect(),
+    );
+    rules
+}
+
 /// Rules that let UDP from `from` in at `to`, as [`configure`]'s.
 fn udp_from(from: [&str; 2], to: [&str; 2]) -> BTreeFilter {
     let mut rules = BTreeFilter::new();
@@ -376,7 +503,7 @@ async fn a_peer_cannot_send_through_this_node_by_the_shape_of_a_packet() {
         }
         // On a connection from beyond that this node passed on to the peer, the peer's segments get
         // through.
-        a.sends(&mut b, tcp_ports(far, them, (443, 50000), true, true))
+        a.sends(&mut b, tcp_ports(far, them, (443, 50000), true, false))
             .await;
         assert!(a.gets(&b, &ack).await, "{route}: an ACK on a connection");
     }

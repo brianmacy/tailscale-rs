@@ -16,6 +16,8 @@ use ts_time::{Handle, Scheduler, TimeRange};
 use ts_transport::{DynEndpoint, PeerId};
 use ts_tunnel::{Endpoint, NodeKeyPair, Source};
 
+use crate::flows::{Grounds, Known};
+
 #[cfg(feature = "async_tokio")]
 mod arrivals;
 #[cfg(feature = "async_tokio")]
@@ -135,17 +137,29 @@ impl DataPlane {
         });
     }
 
-    /// Puts in new rules. The flows that peers opened under the old ones are forgotten, so that
-    /// what the new rules refuse does not go on.
+    /// Puts in new rules. They are asked again about the flows that peers opened under the old ones, so that what they
+    /// refuse does not go on.
     pub fn set_packet_filter(&mut self, filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>) {
         self.packet_filter = filter;
         self.flows().rules_changed();
     }
 
-    /// Puts in a new source filter. As with new rules, the flows that peers opened are forgotten.
+    /// Puts in a new source filter. As with new rules, the flows that peers opened go to the rules again.
     pub fn set_source_filter(&mut self, filter: Arc<ts_bart::Table<PeerId>>) {
         self.src_filter_in = filter;
         self.flows().rules_changed();
+    }
+
+    /// Sets this node's own addresses in the tailnet. What it sends from any other is forwarded, as by an exit node, and
+    /// may belong to what a peer opened, so a connection from there counts as opened from there only if its first SYN
+    /// was seen.
+    pub fn set_own_addresses(&mut self, addresses: Vec<IpAddr>) {
+        self.flows().set_own(addresses);
+    }
+
+    /// This node's own addresses, from [`Self::set_own_addresses`].
+    pub fn own_addresses(&self) -> Vec<IpAddr> {
+        self.flows().own().to_vec()
     }
 
     fn flows(&self) -> MutexGuard<'_, flows::Flows> {
@@ -404,11 +418,13 @@ impl DataPlane {
                         return false;
                     }
                     // Replies to what this node sent get in whatever the rules say.
-                    let reply = flows.is_reply(&header, now);
-                    let verdict = if reply {
-                        tracing::trace!("a reply to what this node sent");
-                        true
-                    } else if opens_peer_api(&header, peer_api) {
+                    let known = flows.known(&header, now);
+                    if let Known::LetIn(grounds) = known {
+                        tracing::trace!(?grounds, "of a known flow");
+                        flows.let_in(&header, now, grounds);
+                        return true;
+                    }
+                    let verdict = if is_for_peer_api(&header, peer_api) {
                         // Go lets every peer through and leaves it to the peer API. Here the rules
                         // decide: the port itself, or as Go's exit node does for its DNS proxy,
                         // "the internet" on port 53.
@@ -443,10 +459,13 @@ impl DataPlane {
 
                         verdict
                     };
-                    if verdict {
-                        flows.let_in(&header, now, !reply);
-                    }
-                    verdict
+                    let grounds = match (verdict, known) {
+                        (true, _) => Grounds::Rules,
+                        (false, Known::Unsure) => Grounds::Reply,
+                        (false, _) => return false,
+                    };
+                    flows.let_in(&header, now, grounds);
+                    true
                 });
 
                 v
@@ -641,14 +660,13 @@ fn internet(src: IpAddr) -> IpAddr {
     }
 }
 
-/// Whether `packet` opens a TCP connection to this node's peer API.
-fn opens_peer_api(packet: &header::Header, peer_api: &[SocketAddr]) -> bool {
+/// Whether `packet` is a TCP segment to this node's peer API. Not only the first: the rules are asked again about an open
+/// connection when they change.
+fn is_for_peer_api(packet: &header::Header, peer_api: &[SocketAddr]) -> bool {
     match packet.transport {
-        header::Transport::Tcp {
-            dst_port,
-            first_syn: true,
-            ..
-        } => peer_api.contains(&SocketAddr::new(packet.dst, dst_port)),
+        header::Transport::Tcp { dst_port, .. } => {
+            peer_api.contains(&SocketAddr::new(packet.dst, dst_port))
+        }
         _ => false,
     }
 }
@@ -678,13 +696,27 @@ mod peer_api_tests {
     }
 
     #[test]
+    fn the_rest_of_a_connection_to_the_peer_api_is_for_it_too() {
+        let peer_api = [SocketAddr::from((ME, 5252))];
+        let rest = Header {
+            transport: Transport::Tcp {
+                src_port: 40000,
+                dst_port: 5252,
+                first_syn: false,
+            },
+            ..syn(ME, 5252)
+        };
+        assert!(is_for_peer_api(&rest, &peer_api));
+    }
+
+    #[test]
     fn only_connections_to_our_own_peer_api_get_in() {
         let peer_api = [SocketAddr::from((ME, 5252))];
-        assert!(opens_peer_api(&syn(ME, 5252), &peer_api));
-        assert!(!opens_peer_api(&syn(ME, 22), &peer_api));
+        assert!(is_for_peer_api(&syn(ME, 5252), &peer_api));
+        assert!(!is_for_peer_api(&syn(ME, 22), &peer_api));
         // The same port anywhere else, through an exit node, is up to the rules.
-        assert!(!opens_peer_api(&syn(FAR, 5252), &peer_api));
-        assert!(!opens_peer_api(&syn(ME, 5252), &[]));
+        assert!(!is_for_peer_api(&syn(FAR, 5252), &peer_api));
+        assert!(!is_for_peer_api(&syn(ME, 5252), &[]));
         let udp = Header {
             transport: Transport::Datagram {
                 src_port: 40000,
@@ -693,6 +725,6 @@ mod peer_api_tests {
             proto: 17,
             ..syn(ME, 5252)
         };
-        assert!(!opens_peer_api(&udp, &peer_api));
+        assert!(!is_for_peer_api(&udp, &peer_api));
     }
 }

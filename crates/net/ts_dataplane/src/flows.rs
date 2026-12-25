@@ -12,11 +12,15 @@
 //! The rules from control name only tailnet sources, so without this nothing from beyond the
 //! tailnet, such as a reply through an exit node or a subnet router, gets in.
 //!
-//! A flow is forgotten once it has been idle too long, and a flow that a peer opened (one whose
-//! first packet the rules let in) is forgotten when the rules change, so that a peer whose access
-//! was taken away does not keep it on what it opened before (brianmacy/tailscale-rs#28). Flows that
-//! this node opened outlast rule changes, as Go's filter keeps its state (`shareStateWith`): the
-//! rules were never asked about them.
+//! A flow is forgotten once it has been idle too long. Flows that this node opened outlast rule changes, as Go's
+//! filter keeps its state (`shareStateWith`): the rules were never asked about them. A flow that a peer opened (one
+//! that the rules let in) stays known as the peer's, but skips the rules only until they change. Then they are asked
+//! again, whatever the far side sends meanwhile, so that a peer whose access was taken away does not keep it on what it
+//! opened before (brianmacy/tailscale-rs#28).
+//!
+//! What this node sends includes what it forwards from beyond, as an exit node or a subnet router. So a packet to a
+//! peer opens a flow only if it can't be part of one that the peer opened, as far as that can be told
+//! ([`Flows::sent`]).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -27,8 +31,8 @@ use std::{
 
 use crate::header::{Header, Icmp, Quoted, Transport};
 
-/// How many flows are remembered; the least recently used is forgotten. Go remembers 512 UDP
-/// flows (`lruMax`), but here TCP connections count too.
+/// How many flows are remembered of those that peers opened, and as many others; the least recently used is forgotten.
+/// Go remembers 512 UDP flows (`lruMax`), but here TCP connections count too.
 const KEPT: usize = 16384;
 
 /// How many fragmented packets are remembered whose first fragment got in.
@@ -40,6 +44,13 @@ const TCP_IDLE: Duration = Duration::from_secs(2 * 60 * 60 + 4 * 60);
 
 /// How long any other flow is remembered once idle: what RFC 4787 (REQ-5) recommends for UDP.
 const DATAGRAM_IDLE: Duration = Duration::from_secs(5 * 60);
+
+/// How long the later fragments of a packet may follow its first: how long RFC 8200 (section 4.5) lets a receiver wait
+/// for them. RFC 1122 (section 3.3.2) has 60 to 120 s for IPv4.
+const FRAGMENTS_FOLLOW: Duration = Duration::from_secs(60);
+
+/// How many addresses are remembered whose flows were pushed out. Beyond that, it counts for all.
+const LOST_KEPT: usize = 1024;
 
 /// The TCP protocol number.
 const TCP: u8 = 6;
@@ -102,17 +113,64 @@ struct Fragmented {
     id: u32,
 }
 
-/// What is known of a remembered flow.
+/// A flow that this node opened, or someone beyond it.
 #[derive(Clone, Copy, Debug)]
-struct Use {
+struct Ours {
     /// When a packet of it was last seen.
     last: Instant,
-    /// Whether a peer opened it, so that the rules let it in.
-    by_peer: bool,
+    /// Whether it is certain that no peer opened it.
+    certain: bool,
+}
+
+/// A flow that a peer opened.
+#[derive(Clone, Copy, Debug)]
+struct Peers {
+    /// When a packet of it was last seen that got through.
+    last: Instant,
+    /// The rules that let it in last, by [`Flows::rules`]. `None` if they are not known to.
+    rules: Option<u64>,
+}
+
+impl Peers {
+    /// Whether `flow`, which this is known of, gets in under `rules` without asking them again.
+    fn skips(&self, rules: u64, flow: &Flow, now: Instant) -> bool {
+        self.rules == Some(rules) && !idle(flow, self.last, now)
+    }
+}
+
+/// A packet whose first fragment got in.
+#[derive(Clone, Copy, Debug)]
+struct First {
+    at: Instant,
+    /// The rules that let it in, or `None` if it was a reply.
+    rules: Option<u64>,
+}
+
+/// Why a packet is let in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Grounds {
+    /// It replies to what this node sent.
+    Reply,
+    /// It belongs to a flow of the peer's, which the current rules let in.
+    Flow,
+    /// The rules allow it.
+    Rules,
+}
+
+/// What the remembered flows say of a packet that arrived.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Known {
+    /// It is let in, and the rules need not be asked.
+    LetIn(Grounds),
+    /// It is let in, but the peer may have opened its flow. If the rules allow it, the flow counts as the peer's from
+    /// then on, else it is a reply.
+    Unsure,
+    /// It is up to the rules.
+    No,
 }
 
 /// Keys remembered until `kept` others have been used since.
-struct Lru<K, V = ()> {
+struct Lru<K, V> {
     used: HashMap<K, (u64, V)>,
     by_age: BTreeMap<u64, K>,
     clock: u64,
@@ -129,19 +187,23 @@ impl<K: Copy + Eq + Hash, V> Lru<K, V> {
         }
     }
 
-    /// Remembers `key` as the most recently used, with `value` if it was not remembered yet.
-    fn insert(&mut self, key: K, value: V) -> &mut V {
-        if self.touch(&key).is_none() {
-            if self.used.len() >= self.kept
-                && let Some((_, oldest)) = self.by_age.pop_first()
-            {
-                self.used.remove(&oldest);
-            }
-            self.clock += 1;
-            self.used.insert(key, (self.clock, value));
-            self.by_age.insert(self.clock, key);
+    /// Remembers `key` with `value` as the most recently used. Returns the one that it pushed out.
+    fn insert(&mut self, key: K, value: V) -> Option<(K, V)> {
+        if let Some(known) = self.touch(&key) {
+            *known = value;
+            return None;
         }
-        &mut self.used.get_mut(&key).expect("just inserted").1
+        let pushed_out = if self.used.len() >= self.kept
+            && let Some((_, oldest)) = self.by_age.pop_first()
+        {
+            self.used.remove(&oldest).map(|(_, value)| (oldest, value))
+        } else {
+            None
+        };
+        self.clock += 1;
+        self.used.insert(key, (self.clock, value));
+        self.by_age.insert(self.clock, key);
+        pushed_out
     }
 
     /// What is remembered of `key`, which makes it the most recently used.
@@ -164,42 +226,63 @@ impl<K: Copy + Eq + Hash, V> Lru<K, V> {
         }
     }
 
-    /// Forgets every key for which `forget` is true.
-    fn forget(&mut self, mut forget: impl FnMut(&V) -> bool) {
-        let by_age = &mut self.by_age;
-        self.used.retain(|_, (at, value)| {
-            let keep = !forget(value);
-            if !keep {
-                by_age.remove(at);
-            }
-            keep
-        });
-    }
-
     #[cfg(test)]
     fn len(&self) -> usize {
         self.used.len()
     }
 }
 
-/// The flows this node sent recently.
+/// The flows this node sent or let in recently.
 pub struct Flows {
-    flows: Lru<Flow, Use>,
-    fragments: Lru<Fragmented>,
+    /// This node's own addresses: what it sends from others, it forwards.
+    own: Vec<IpAddr>,
+    /// Goes up when the rules change.
+    rules: u64,
+    /// No flow is in both. Peers can't push out what isn't theirs.
+    ours: Lru<Flow, Ours>,
+    peers: Lru<Flow, Peers>,
+    /// To which addresses, or any, and by which protocol a peer's flow may still be going on that was pushed out of
+    /// `peers`, and until when.
+    lost: HashMap<(Option<IpAddr>, u8), Instant>,
+    fragments: Lru<Fragmented, First>,
 }
 
 impl Default for Flows {
     fn default() -> Self {
-        Self {
-            flows: Lru::new(KEPT),
-            fragments: Lru::new(FRAGMENTS_KEPT),
-        }
+        Self::keeping(KEPT)
     }
 }
 
 impl Flows {
-    /// Notes a packet this node sends: a TCP, UDP or SCTP packet, or an echo request, starts or
-    /// refreshes its flow.
+    fn keeping(kept: usize) -> Self {
+        Self {
+            own: Vec::new(),
+            rules: 0,
+            ours: Lru::new(kept),
+            peers: Lru::new(kept),
+            lost: HashMap::new(),
+            fragments: Lru::new(FRAGMENTS_KEPT),
+        }
+    }
+
+    /// Sets this node's own addresses. Until then, all that it sends counts as forwarded.
+    pub fn set_own(&mut self, own: Vec<IpAddr>) {
+        self.own = own;
+    }
+
+    pub fn own(&self) -> &[IpAddr] {
+        &self.own
+    }
+
+    /// Notes a packet this node sends: a TCP, UDP or SCTP packet, or an echo request, refreshes its flow, or opens one if
+    /// there is none. It never makes a peer's flow anyone else's, nor lets it past new rules.
+    ///
+    /// A TCP flow opens with the first SYN. This node's own connections may be older than what is remembered, after a
+    /// restart, so one that is under way counts too, but not as certain: the peer may have opened it. A connection from
+    /// beyond doesn't, as it is far more likely one that the peer opened through an exit node.
+    ///
+    /// UDP has no such sign. What this node sends itself opens its own flow. What comes from beyond does as well, as
+    /// from a subnet router's LAN, but isn't certain either.
     pub fn sent(&mut self, packet: &Header, now: Instant) {
         let (src_port, dst_port) = match packet.transport {
             Transport::Tcp {
@@ -214,82 +297,147 @@ impl Flows {
             return;
         }
         let flow = Flow::reply_to(packet, src_port, dst_port);
-        let fresh = Use {
-            last: now,
-            by_peer: false,
+        let (opens, under_way) = match packet.transport {
+            Transport::Tcp { first_syn, .. } => (first_syn, !first_syn),
+            _ => (false, false),
         };
-        // A flow that went idle is opened anew, here by this node.
-        if self
-            .flows
-            .get(&flow)
-            .is_some_and(|known| idle(&flow, known, now))
-        {
-            self.flows.remove(&flow);
+
+        if let Some(known) = self.peers.touch(&flow) {
+            if !idle(&flow, known.last, now) {
+                known.last = now;
+                return;
+            }
+            // Of a connection that goes on after all, it's still known whose it is.
+            if under_way {
+                *known = Peers {
+                    last: now,
+                    rules: None,
+                };
+                return;
+            }
+            self.peers.remove(&flow);
         }
-        self.flows.insert(flow, fresh).last = now;
+        if let Some(known) = self.ours.touch(&flow) {
+            if !idle(&flow, known.last, now) {
+                known.last = now;
+                known.certain |= opens;
+                return;
+            }
+            self.ours.remove(&flow);
+        }
+
+        let own = self.own.contains(&packet.src);
+        if under_way && !own {
+            return;
+        }
+        if !opens && self.may_be_lost(&flow, now) {
+            self.insert_peers(
+                flow,
+                Peers {
+                    last: now,
+                    rules: None,
+                },
+                now,
+            );
+            return;
+        }
+        self.ours.insert(
+            flow,
+            Ours {
+                last: now,
+                certain: opens || own && !under_way,
+            },
+        );
     }
 
-    /// Whether a packet that arrived is a reply to what this node sent, so it is let in whatever the
-    /// rules say.
-    pub fn is_reply(&mut self, packet: &Header, now: Instant) -> bool {
+    /// Whether a packet that arrived is let in for what was sent or let in before.
+    pub fn known(&mut self, packet: &Header, now: Instant) -> Known {
         match packet.transport {
             // A new connection is for the rules, even on the ports of one that was.
             Transport::Tcp {
                 first_syn: true, ..
-            } => false,
+            } => Known::No,
             Transport::Tcp {
                 src_port, dst_port, ..
             }
             | Transport::Datagram { src_port, dst_port } => {
-                self.refresh(Flow::of(packet, src_port, dst_port), now)
+                self.refresh(&Flow::of(packet, src_port, dst_port), now)
             }
-            Transport::Icmp(Icmp::Reply { id }) => self.refresh(Flow::of(packet, id, id), now),
+            Transport::Icmp(Icmp::Reply { id }) => self.refresh(&Flow::of(packet, id, id), now),
             // The error may come from a router on the way, but it must be about what this node sent.
             Transport::Icmp(Icmp::Error {
                 quoted: Some(quoted),
-            }) => {
+            }) if packet.dst == quoted.src => {
                 let flow = Flow::reply_to_quoted(&quoted);
-                packet.dst == quoted.src
-                    && self
-                        .flows
-                        .get(&flow)
-                        .is_some_and(|known| !idle(&flow, known, now))
+                if let Some(known) = self.peers.get(&flow) {
+                    return match known.skips(self.rules, &flow, now) {
+                        true => Known::LetIn(Grounds::Flow),
+                        false => Known::No,
+                    };
+                }
+                match self.ours.get(&flow) {
+                    Some(known) if !idle(&flow, known.last, now) => Known::LetIn(Grounds::Reply),
+                    _ => Known::No,
+                }
             }
-            Transport::LaterFragment => packet
-                .fragment
-                .is_some_and(|id| self.fragments.touch(&Fragmented::of(packet, id)).is_some()),
-            Transport::Icmp(_) | Transport::Other => false,
+            Transport::LaterFragment => {
+                let first = packet
+                    .fragment
+                    .and_then(|id| self.fragments.get(&Fragmented::of(packet, id)));
+                match first {
+                    Some(first) if now.saturating_duration_since(first.at) >= FRAGMENTS_FOLLOW => {
+                        Known::No
+                    }
+                    Some(First { rules: None, .. }) => Known::LetIn(Grounds::Reply),
+                    Some(First { rules, .. }) if *rules == Some(self.rules) => {
+                        Known::LetIn(Grounds::Flow)
+                    }
+                    _ => Known::No,
+                }
+            }
+            Transport::Icmp(_) | Transport::Other => Known::No,
         }
     }
 
-    /// Whether `flow` is remembered and not idle, which makes it used now.
-    fn refresh(&mut self, flow: Flow, now: Instant) -> bool {
-        let Some(known) = self.flows.touch(&flow) else {
-            return false;
+    /// What is known of `flow`. If a packet of it is let in, it's used now.
+    fn refresh(&mut self, flow: &Flow, now: Instant) -> Known {
+        if let Some(known) = self.peers.touch(flow) {
+            if !known.skips(self.rules, flow, now) {
+                return Known::No;
+            }
+            known.last = now;
+            return Known::LetIn(Grounds::Flow);
+        }
+        let Some(known) = self.ours.touch(flow) else {
+            return Known::No;
         };
-        if idle(&flow, known, now) {
-            self.flows.remove(&flow);
-            return false;
+        if idle(flow, known.last, now) {
+            self.ours.remove(flow);
+            return Known::No;
         }
         known.last = now;
-        true
+        match known.certain {
+            true => Known::LetIn(Grounds::Reply),
+            false => Known::Unsure,
+        }
     }
 
-    /// Forgets the flows that peers opened: the rules that let them in have changed.
+    /// From now on, the rules are asked again about the flows that peers opened.
     pub fn rules_changed(&mut self) {
-        self.flows.forget(|known| known.by_peer);
+        self.rules += 1;
     }
 
-    /// Notes a packet that got in: if it is the first fragment of a packet, its later fragments
-    /// may follow. If the rules let it in, rather than as a reply, the flow it opens is a peer's;
-    /// a reply leaves its flow as this node's (brianmacy/tailscale-rs#30).
-    pub fn let_in(&mut self, packet: &Header, now: Instant, by_rules: bool) {
+    /// Notes a packet that got in: if it is the first fragment of a packet, its later fragments may follow. If the rules
+    /// let it in, its flow is the peer's; a reply leaves its flow as this node's (brianmacy/tailscale-rs#30).
+    pub fn let_in(&mut self, packet: &Header, now: Instant, grounds: Grounds) {
+        let rules = (grounds != Grounds::Reply).then_some(self.rules);
         if let Some(id) = packet.fragment
             && packet.transport != Transport::LaterFragment
         {
-            self.fragments.insert(Fragmented::of(packet, id), ());
+            self.fragments
+                .insert(Fragmented::of(packet, id), First { at: now, rules });
         }
-        if !by_rules {
+        if grounds != Grounds::Rules {
             return;
         }
         let flow = match packet.transport {
@@ -302,15 +450,44 @@ impl Flows {
         if goes_nowhere(packet.src) {
             return;
         }
-        let known = self.flows.insert(
-            flow,
-            Use {
-                last: now,
-                by_peer: true,
-            },
-        );
-        known.last = now;
-        known.by_peer = true;
+        self.ours.remove(&flow);
+        self.insert_peers(flow, Peers { last: now, rules }, now);
+    }
+
+    /// Remembers a peer's flow. If that pushes out one that may still be going on, this is noted.
+    fn insert_peers(&mut self, flow: Flow, peers: Peers, now: Instant) {
+        let Some((lost, known)) = self.peers.insert(flow, peers) else {
+            return;
+        };
+        if idle(&lost, known.last, now) {
+            return;
+        }
+        let until = known.last + idle_after(lost.proto);
+        if self.lost.len() >= LOST_KEPT {
+            self.lost.retain(|_, until| *until > now);
+        }
+        // With too many addresses, it counts for all of them, by the protocol.
+        if self.lost.len() >= LOST_KEPT {
+            for ((_, proto), until) in core::mem::take(&mut self.lost) {
+                self.note_lost(None, proto, until);
+            }
+        }
+        self.note_lost(Some(lost.src), lost.proto, until);
+    }
+
+    fn note_lost(&mut self, addr: Option<IpAddr>, proto: u8, until: Instant) {
+        let known = self.lost.entry((addr, proto)).or_insert(until);
+        *known = until.max(*known);
+    }
+
+    /// Whether `flow` may be one that a peer opened and that was pushed out since.
+    fn may_be_lost(&self, flow: &Flow, now: Instant) -> bool {
+        !self.lost.is_empty()
+            && [Some(flow.src), None].into_iter().any(|addr| {
+                self.lost
+                    .get(&(addr, flow.proto))
+                    .is_some_and(|until| *until > now)
+            })
     }
 }
 
@@ -325,14 +502,16 @@ impl Fragmented {
     }
 }
 
-/// Whether `known` has been idle too long to be a flow still.
-fn idle(flow: &Flow, known: &Use, now: Instant) -> bool {
-    let timeout = if flow.proto == TCP {
-        TCP_IDLE
-    } else {
-        DATAGRAM_IDLE
-    };
-    now.saturating_duration_since(known.last) >= timeout
+/// Whether a flow whose last packet was at `last` has been idle too long to be one still.
+fn idle(flow: &Flow, last: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last) >= idle_after(flow.proto)
+}
+
+fn idle_after(proto: u8) -> Duration {
+    match proto {
+        TCP => TCP_IDLE,
+        _ => DATAGRAM_IDLE,
+    }
 }
 
 /// Multicast and link-local addresses, which no tailnet routes.
@@ -407,17 +586,29 @@ mod tests {
         read(&out)
     }
 
+    /// Flows as ME remembers them.
+    fn keeping(kept: usize) -> Flows {
+        let mut flows = Flows::keeping(kept);
+        flows.set_own(vec![ME.into()]);
+        flows
+    }
+
+    /// Whether `packet` gets in if the rules refuse it.
+    fn lets_in(flows: &mut Flows, packet: &Header, now: Instant) -> bool {
+        flows.known(packet, now) != Known::No
+    }
+
     #[test]
     fn a_udp_reply_gets_in_only_to_the_flow_that_was_sent() {
         let now = Instant::now();
-        let mut flows = Flows::default();
-        assert!(!flows.is_reply(&udp(FAR, ME, 53, 40000), now));
+        let mut flows = keeping(KEPT);
+        assert!(!lets_in(&mut flows, &udp(FAR, ME, 53, 40000), now));
         flows.sent(&udp(ME, FAR, 40000, 53), now);
-        assert!(flows.is_reply(&udp(FAR, ME, 53, 40000), now));
+        assert!(lets_in(&mut flows, &udp(FAR, ME, 53, 40000), now));
         // Another port of ours, another port of theirs, another address: not replies.
-        assert!(!flows.is_reply(&udp(FAR, ME, 53, 40001), now));
-        assert!(!flows.is_reply(&udp(FAR, ME, 54, 40000), now));
-        assert!(!flows.is_reply(&udp([1, 1, 1, 1], ME, 53, 40000), now));
+        assert!(!lets_in(&mut flows, &udp(FAR, ME, 53, 40001), now));
+        assert!(!lets_in(&mut flows, &udp(FAR, ME, 54, 40000), now));
+        assert!(!lets_in(&mut flows, &udp([1, 1, 1, 1], ME, 53, 40000), now));
     }
 
     /// A TCP segment gets in before the rules only on a connection this node sent on: a peer can't
@@ -425,139 +616,363 @@ mod tests {
     #[test]
     fn tcp_gets_in_only_on_a_connection_that_was_sent() {
         let now = Instant::now();
-        let mut flows = Flows::default();
-        assert!(!flows.is_reply(&ack(PEER, FAR, 40000, 443), now));
-        assert!(!flows.is_reply(&ack(FAR, ME, 443, 40000), now));
+        let mut flows = keeping(KEPT);
+        assert!(!lets_in(&mut flows, &ack(PEER, FAR, 40000, 443), now));
+        assert!(!lets_in(&mut flows, &ack(FAR, ME, 443, 40000), now));
         flows.sent(&ack(ME, FAR, 40000, 443), now);
-        assert!(flows.is_reply(&ack(FAR, ME, 443, 40000), now));
-        assert!(!flows.is_reply(&ack(FAR, ME, 443, 40001), now));
-        assert!(!flows.is_reply(&ack(PEER, FAR, 40000, 443), now));
+        assert!(lets_in(&mut flows, &ack(FAR, ME, 443, 40000), now));
+        assert!(!lets_in(&mut flows, &ack(FAR, ME, 443, 40001), now));
+        assert!(!lets_in(&mut flows, &ack(PEER, FAR, 40000, 443), now));
         // A connection that a peer opened to this node: once this node answers, the rest is in.
         flows.sent(&ack(ME, PEER, 22, 50000), now);
-        assert!(flows.is_reply(&ack(PEER, ME, 50000, 22), now));
+        assert!(lets_in(&mut flows, &ack(PEER, ME, 50000, 22), now));
     }
 
     /// A new connection on the ports of one that was goes to the rules (brianmacy/tailscale-rs#28).
     #[test]
     fn a_first_syn_is_never_a_reply() {
         let now = Instant::now();
-        let mut flows = Flows::default();
+        let mut flows = keeping(KEPT);
         flows.sent(&ack(ME, PEER, 22, 50000), now);
-        assert!(flows.is_reply(&ack(PEER, ME, 50000, 22), now));
-        assert!(!flows.is_reply(&syn(PEER, ME, 50000, 22), now));
+        assert!(lets_in(&mut flows, &ack(PEER, ME, 50000, 22), now));
+        assert!(!lets_in(&mut flows, &syn(PEER, ME, 50000, 22), now));
     }
 
     /// Flows end once idle: UDP after minutes, TCP after hours (brianmacy/tailscale-rs#28).
     #[test]
     fn idle_flows_are_forgotten() {
         let now = Instant::now();
-        let mut flows = Flows::default();
+        let mut flows = keeping(KEPT);
         flows.sent(&udp(ME, FAR, 40000, 53), now);
         flows.sent(&ack(ME, FAR, 40000, 443), now);
         // Each packet keeps its flow going.
         let later = now + DATAGRAM_IDLE / 2;
-        assert!(flows.is_reply(&udp(FAR, ME, 53, 40000), later));
-        assert!(flows.is_reply(&udp(FAR, ME, 53, 40000), later + DATAGRAM_IDLE / 2));
+        assert!(lets_in(&mut flows, &udp(FAR, ME, 53, 40000), later));
+        assert!(lets_in(
+            &mut flows,
+            &udp(FAR, ME, 53, 40000),
+            later + DATAGRAM_IDLE / 2
+        ));
         let idle = later + DATAGRAM_IDLE / 2 + DATAGRAM_IDLE;
-        assert!(!flows.is_reply(&udp(FAR, ME, 53, 40000), idle));
-        assert!(flows.is_reply(&ack(FAR, ME, 443, 40000), idle));
-        assert!(!flows.is_reply(&ack(FAR, ME, 443, 40000), idle + TCP_IDLE));
+        assert!(!lets_in(&mut flows, &udp(FAR, ME, 53, 40000), idle));
+        assert!(lets_in(&mut flows, &ack(FAR, ME, 443, 40000), idle));
+        assert!(!lets_in(
+            &mut flows,
+            &ack(FAR, ME, 443, 40000),
+            idle + TCP_IDLE
+        ));
         // An ICMP error about a flow that went idle is not let in either.
         let unreachable = Icmpv4Type::DestinationUnreachable(DestUnreachableHeader::Port);
         let sent = udp_bytes(ME, FAR, 40001, 53);
         flows.sent(&read(&sent), now);
         let error = icmp([192, 0, 2, 1], ME, unreachable, &sent);
-        assert!(flows.is_reply(&error, now));
-        assert!(!flows.is_reply(&error, now + DATAGRAM_IDLE));
+        assert!(lets_in(&mut flows, &error, now));
+        assert!(!lets_in(&mut flows, &error, now + DATAGRAM_IDLE));
         // Sending again opens it anew.
         flows.sent(&udp(ME, FAR, 40000, 53), idle);
-        assert!(flows.is_reply(&udp(FAR, ME, 53, 40000), idle));
+        assert!(lets_in(&mut flows, &udp(FAR, ME, 53, 40000), idle));
     }
 
-    /// What the rules let a peer open ends when the rules change; what this node opened does not
-    /// (brianmacy/tailscale-rs#28).
+    /// What the rules let a peer open goes to them again when they change, whatever the far side sends meanwhile; what this
+    /// node opened does not (brianmacy/tailscale-rs#28).
     #[test]
     fn new_rules_end_what_peers_opened() {
         let now = Instant::now();
-        let mut flows = Flows::default();
+        let mut flows = keeping(KEPT);
         // A peer reaches this node, and through it the internet, as an exit node's client does.
-        flows.let_in(&udp(PEER, ME, 50000, 53), now, true);
-        flows.sent(&udp(ME, PEER, 53, 50000), now);
-        flows.let_in(&udp(PEER, FAR, 50001, 443), now, true);
+        let peers = [
+            (udp(PEER, ME, 50000, 53), udp(ME, PEER, 53, 50000)),
+            (udp(PEER, FAR, 50001, 443), udp(FAR, PEER, 443, 50001)),
+            (ack(PEER, ME, 50002, 22), ack(ME, PEER, 22, 50002)),
+            (ack(PEER, FAR, 50003, 443), ack(FAR, PEER, 443, 50003)),
+        ];
+        for (from_peer, answer) in &peers {
+            flows.let_in(from_peer, now, Grounds::Rules);
+            flows.sent(answer, now);
+            assert_eq!(flows.known(from_peer, now), Known::LetIn(Grounds::Flow));
+        }
         // This node opens its own.
         flows.sent(&udp(ME, FAR, 40000, 53), now);
-        flows.sent(&ack(ME, PEER, 40001, 22), now);
-        assert!(flows.is_reply(&udp(PEER, ME, 50000, 53), now));
-        assert!(flows.is_reply(&udp(PEER, FAR, 50001, 443), now));
+        flows.sent(&syn(ME, PEER, 40001, 22), now);
 
+        for change in 1..=2 {
+            flows.rules_changed();
+            for (from_peer, answer) in &peers {
+                assert_eq!(flows.known(from_peer, now), Known::No, "change {change}");
+                flows.sent(answer, now);
+                assert_eq!(flows.known(from_peer, now), Known::No, "change {change}");
+            }
+            for ours in [udp(FAR, ME, 53, 40000), ack(PEER, ME, 22, 40001)] {
+                assert_eq!(flows.known(&ours, now), Known::LetIn(Grounds::Reply));
+            }
+        }
+        // If the new rules allow it, it goes on, until the next ones.
+        for (from_peer, _) in &peers {
+            flows.let_in(from_peer, now, Grounds::Rules);
+            assert_eq!(flows.known(from_peer, now), Known::LetIn(Grounds::Flow));
+        }
         flows.rules_changed();
-        assert!(!flows.is_reply(&udp(PEER, ME, 50000, 53), now));
-        assert!(!flows.is_reply(&udp(PEER, FAR, 50001, 443), now));
-        assert!(flows.is_reply(&udp(FAR, ME, 53, 40000), now));
-        assert!(flows.is_reply(&ack(PEER, ME, 22, 40001), now));
+        for (from_peer, _) in &peers {
+            assert_eq!(flows.known(from_peer, now), Known::No);
+        }
+    }
+
+    /// An error about what this node sent on a peer's flow gets in only as long as the flow does.
+    #[test]
+    fn new_rules_end_errors_about_what_peers_opened() {
+        let now = Instant::now();
+        let mut flows = keeping(KEPT);
+        let unreachable = Icmpv4Type::DestinationUnreachable(DestUnreachableHeader::Port);
+        let answer = udp_bytes(FAR, PEER, 443, 50000);
+        let error = icmp(PEER, FAR, unreachable, &answer);
+        flows.let_in(&udp(PEER, FAR, 50000, 443), now, Grounds::Rules);
+        assert_eq!(flows.known(&error, now), Known::LetIn(Grounds::Flow));
+        flows.rules_changed();
+        flows.sent(&read(&answer), now);
+        assert_eq!(flows.known(&error, now), Known::No);
+    }
+
+    /// Of a connection that nothing is remembered of, as after a restart, only this node's own goes on, and only until
+    /// the rules allow the peer's side of it: then it counts as the peer's.
+    #[test]
+    fn a_connection_that_is_under_way_opens_only_our_own_flow() {
+        let now = Instant::now();
+        let mut flows = keeping(KEPT);
+        flows.sent(&ack(FAR, PEER, 443, 50000), now);
+        assert_eq!(flows.known(&ack(PEER, FAR, 50000, 443), now), Known::No);
+        flows.sent(&syn(FAR, PEER, 443, 50000), now);
+        let reply = Known::LetIn(Grounds::Reply);
+        assert_eq!(flows.known(&ack(PEER, FAR, 50000, 443), now), reply);
+
+        let from_peer = ack(PEER, ME, 50001, 22);
+        flows.sent(&ack(ME, PEER, 22, 50001), now);
+        assert_eq!(flows.known(&from_peer, now), Known::Unsure);
+        flows.rules_changed();
+        assert_eq!(flows.known(&from_peer, now), Known::Unsure);
+        flows.let_in(&from_peer, now, Grounds::Reply);
+        assert_eq!(flows.known(&from_peer, now), Known::Unsure);
+        flows.let_in(&from_peer, now, Grounds::Rules);
+        flows.rules_changed();
+        flows.sent(&ack(ME, PEER, 22, 50001), now);
+        assert_eq!(flows.known(&from_peer, now), Known::No);
+    }
+
+    /// UDP from beyond opens a flow to a peer, as from a LAN behind a subnet router. If the rules allow the peer's side
+    /// anyway, it is the peer's: an exit node may only have forgotten in a restart who opened it.
+    #[test]
+    fn udp_from_beyond_opens_a_flow_until_the_rules_allow_it() {
+        let now = Instant::now();
+        let mut flows = keeping(KEPT);
+        let from_peer = udp(PEER, FAR, 50000, 443);
+        flows.sent(&udp(FAR, PEER, 443, 50000), now);
+        assert_eq!(flows.known(&from_peer, now), Known::Unsure);
+        flows.let_in(&from_peer, now, Grounds::Rules);
+        flows.rules_changed();
+        flows.sent(&udp(FAR, PEER, 443, 50000), now);
+        assert_eq!(flows.known(&from_peer, now), Known::No);
+    }
+
+    /// A peer's flow that others pushed out does not come back as anyone else's while it may still be going on.
+    #[test]
+    fn a_flow_that_was_pushed_out_stays_the_peers() {
+        let now = Instant::now();
+        let mut flows = keeping(4);
+        let idle_later = now + DATAGRAM_IDLE;
+        let from_peer = [udp(PEER, FAR, 50000, 443), ack(PEER, ME, 50001, 22)];
+        let answers = [udp(FAR, PEER, 443, 50000), ack(ME, PEER, 22, 50001)];
+        for packet in &from_peer {
+            flows.let_in(packet, now, Grounds::Rules);
+        }
+        let other = [100, 64, 0, 3];
+        for port in 0..4 {
+            flows.let_in(&udp(other, ME, port, 53), now, Grounds::Rules);
+        }
+        flows.rules_changed();
+        for (packet, answer) in from_peer.iter().zip(&answers) {
+            assert_eq!(flows.known(packet, now), Known::No);
+            flows.sent(answer, now);
+            assert_eq!(flows.known(packet, now), Known::No);
+        }
+        // For other addresses and for new connections, nothing changes.
+        flows.sent(&udp(FAR, [100, 64, 0, 4], 443, 50000), now);
+        let from_other = udp([100, 64, 0, 4], FAR, 50000, 443);
+        assert_eq!(flows.known(&from_other, now), Known::Unsure);
+        flows.sent(&syn(ME, PEER, 40000, 22), now);
+        let reply = Known::LetIn(Grounds::Reply);
+        assert_eq!(flows.known(&ack(PEER, ME, 22, 40000), now), reply);
+        // Nor after it would have been idle.
+        flows.sent(&udp(FAR, PEER, 443, 50009), idle_later);
+        let later = flows.known(&udp(PEER, FAR, 50009, 443), idle_later);
+        assert_eq!(later, Known::Unsure);
+    }
+
+    /// The addresses whose flows were pushed out take a limited room too. Beyond that, all count.
+    #[test]
+    fn many_flows_that_were_pushed_out_count_for_all() {
+        let now = Instant::now();
+        let mut flows = keeping(1);
+        let peer = |i: u16| [100, 65, (i >> 8) as u8, i as u8];
+        for i in 0..=2 * LOST_KEPT as u16 {
+            flows.let_in(&udp(peer(i), FAR, 50000, 443), now, Grounds::Rules);
+            assert!(flows.lost.len() <= LOST_KEPT);
+        }
+        flows.sent(&udp(FAR, peer(0), 443, 50000), now);
+        assert_eq!(flows.known(&udp(peer(0), FAR, 50000, 443), now), Known::No);
+    }
+
+    /// Peers' flows don't push out this node's own.
+    #[test]
+    fn peers_flows_leave_ours_alone() {
+        let now = Instant::now();
+        let mut flows = keeping(4);
+        flows.sent(&udp(ME, FAR, 40000, 53), now);
+        for port in 0..10 {
+            flows.let_in(&udp(PEER, ME, port, 53), now, Grounds::Rules);
+        }
+        let reply = Known::LetIn(Grounds::Reply);
+        assert_eq!(flows.known(&udp(FAR, ME, 53, 40000), now), reply);
+        assert_eq!(flows.peers.len(), 4);
+    }
+
+    /// With all the flows there can be: looking at each of them this often would take minutes.
+    #[test]
+    fn new_rules_cost_the_same_with_many_flows() {
+        let now = Instant::now();
+        let mut flows = keeping(KEPT);
+        for port in 0..KEPT as u16 {
+            flows.let_in(&udp(PEER, FAR, port, 443), now, Grounds::Rules);
+        }
+        let start = Instant::now();
+        for _ in 0..100_000 {
+            flows.rules_changed();
+        }
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(flows.known(&udp(PEER, FAR, 1, 443), now), Known::No);
+    }
+
+    /// Fragments follow the first one for a minute, and only under the rules that let it in. Those of a reply need none.
+    #[test]
+    fn later_fragments_get_in_for_a_while_and_not_past_new_rules() {
+        let now = Instant::now();
+        let mut flows = keeping(KEPT);
+        flows.let_in(&fragment(PEER, FAR, 1, true), now, Grounds::Rules);
+        flows.let_in(&fragment(PEER, FAR, 2, true), now, Grounds::Flow);
+        flows.let_in(&fragment(FAR, ME, 3, true), now, Grounds::Reply);
+        let later = [
+            fragment(PEER, FAR, 1, false),
+            fragment(PEER, FAR, 2, false),
+            fragment(FAR, ME, 3, false),
+        ];
+        // Those that follow don't make it longer.
+        let last = now + FRAGMENTS_FOLLOW - Duration::from_millis(1);
+        for packet in &later {
+            assert_ne!(flows.known(packet, last), Known::No);
+            assert_eq!(flows.known(packet, now + FRAGMENTS_FOLLOW), Known::No);
+        }
+        flows.rules_changed();
+        assert_eq!(flows.known(&later[0], now), Known::No);
+        assert_eq!(flows.known(&later[1], now), Known::No);
+        let reply = Known::LetIn(Grounds::Reply);
+        assert_eq!(flows.known(&later[2], now), reply);
+        // The same identification again, let in under the new rules.
+        flows.let_in(&fragment(PEER, FAR, 1, true), now, Grounds::Rules);
+        assert_ne!(flows.known(&later[0], now), Known::No);
     }
 
     #[test]
     fn an_echo_reply_gets_in_only_after_its_request() {
         let now = Instant::now();
-        let mut flows = Flows::default();
+        let mut flows = keeping(KEPT);
         let echo = |id| IcmpEchoHeader { id, seq: 1 };
-        assert!(!flows.is_reply(&icmp(FAR, ME, Icmpv4Type::EchoReply(echo(7)), &[]), now));
+        assert!(!lets_in(
+            &mut flows,
+            &icmp(FAR, ME, Icmpv4Type::EchoReply(echo(7)), &[]),
+            now
+        ));
         flows.sent(&icmp(ME, FAR, Icmpv4Type::EchoRequest(echo(7)), &[]), now);
-        assert!(flows.is_reply(&icmp(FAR, ME, Icmpv4Type::EchoReply(echo(7)), &[]), now));
-        assert!(!flows.is_reply(&icmp(FAR, ME, Icmpv4Type::EchoReply(echo(8)), &[]), now));
-        assert!(!flows.is_reply(&icmp(PEER, FAR, Icmpv4Type::EchoReply(echo(7)), &[]), now));
+        assert!(lets_in(
+            &mut flows,
+            &icmp(FAR, ME, Icmpv4Type::EchoReply(echo(7)), &[]),
+            now
+        ));
+        assert!(!lets_in(
+            &mut flows,
+            &icmp(FAR, ME, Icmpv4Type::EchoReply(echo(8)), &[]),
+            now
+        ));
+        assert!(!lets_in(
+            &mut flows,
+            &icmp(PEER, FAR, Icmpv4Type::EchoReply(echo(7)), &[]),
+            now
+        ));
     }
 
     #[test]
     fn an_icmp_error_gets_in_only_about_what_was_sent() {
         let now = Instant::now();
-        let mut flows = Flows::default();
+        let mut flows = keeping(KEPT);
         let unreachable = Icmpv4Type::DestinationUnreachable(DestUnreachableHeader::Port);
         let sent = udp_bytes(ME, FAR, 40000, 53);
         let router = [192, 0, 2, 1];
-        assert!(!flows.is_reply(&icmp(router, ME, unreachable.clone(), &sent), now));
+        assert!(!lets_in(
+            &mut flows,
+            &icmp(router, ME, unreachable.clone(), &sent),
+            now
+        ));
         flows.sent(&read(&sent), now);
-        assert!(flows.is_reply(&icmp(router, ME, unreachable.clone(), &sent), now));
+        assert!(lets_in(
+            &mut flows,
+            &icmp(router, ME, unreachable.clone(), &sent),
+            now
+        ));
         // About something else, or sent on to someone else: not in.
         let other = udp_bytes(ME, FAR, 40001, 53);
-        assert!(!flows.is_reply(&icmp(router, ME, unreachable.clone(), &other), now));
-        assert!(!flows.is_reply(&icmp(router, FAR, unreachable.clone(), &sent), now));
+        assert!(!lets_in(
+            &mut flows,
+            &icmp(router, ME, unreachable.clone(), &other),
+            now
+        ));
+        assert!(!lets_in(
+            &mut flows,
+            &icmp(router, FAR, unreachable.clone(), &sent),
+            now
+        ));
         // An error that quotes nothing readable.
-        assert!(!flows.is_reply(&icmp(router, ME, unreachable, &[]), now));
+        assert!(!lets_in(
+            &mut flows,
+            &icmp(router, ME, unreachable, &[]),
+            now
+        ));
     }
 
     #[test]
     fn later_fragments_get_in_only_after_their_first() {
         let now = Instant::now();
-        let mut flows = Flows::default();
-        assert!(!flows.is_reply(&fragment(PEER, FAR, 9, false), now));
-        flows.let_in(&fragment(PEER, FAR, 9, true), now, true);
-        assert!(flows.is_reply(&fragment(PEER, FAR, 9, false), now));
-        assert!(!flows.is_reply(&fragment(PEER, FAR, 10, false), now));
-        assert!(!flows.is_reply(&fragment(PEER, ME, 9, false), now));
+        let mut flows = keeping(KEPT);
+        assert!(!lets_in(&mut flows, &fragment(PEER, FAR, 9, false), now));
+        flows.let_in(&fragment(PEER, FAR, 9, true), now, Grounds::Rules);
+        assert!(lets_in(&mut flows, &fragment(PEER, FAR, 9, false), now));
+        assert!(!lets_in(&mut flows, &fragment(PEER, FAR, 10, false), now));
+        assert!(!lets_in(&mut flows, &fragment(PEER, ME, 9, false), now));
         // A whole packet that got in leaves no room for fragments.
-        flows.let_in(&udp(PEER, ME, 53, 40000), now, true);
+        flows.let_in(&udp(PEER, ME, 53, 40000), now, Grounds::Rules);
         assert_eq!(flows.fragments.len(), 1);
     }
 
     #[test]
     fn the_least_recently_used_flow_is_forgotten() {
         let now = Instant::now();
-        let mut flows = Flows {
-            flows: Lru::new(4),
-            fragments: Lru::new(4),
-        };
+        let mut flows = keeping(4);
         for port in 0..4 {
             flows.sent(&udp(ME, FAR, 10000 + port, 53), now);
         }
         // The first is used again, so the second is the oldest when one more is sent.
-        assert!(flows.is_reply(&udp(FAR, ME, 53, 10000), now));
+        assert!(lets_in(&mut flows, &udp(FAR, ME, 53, 10000), now));
         flows.sent(&udp(ME, FAR, 20000, 53), now);
-        assert_eq!(flows.flows.len(), 4);
-        assert!(flows.is_reply(&udp(FAR, ME, 53, 10000), now));
-        assert!(!flows.is_reply(&udp(FAR, ME, 53, 10001), now));
-        assert!(flows.is_reply(&udp(FAR, ME, 53, 20000), now));
+        assert_eq!(flows.ours.len(), 4);
+        assert!(lets_in(&mut flows, &udp(FAR, ME, 53, 10000), now));
+        assert!(!lets_in(&mut flows, &udp(FAR, ME, 53, 10001), now));
+        assert!(lets_in(&mut flows, &udp(FAR, ME, 53, 20000), now));
     }
 
     #[test]
@@ -567,20 +982,20 @@ mod tests {
             proto: 132,
             ..packet
         };
-        let mut flows = Flows::default();
+        let mut flows = keeping(KEPT);
         flows.sent(&sctp(udp(ME, FAR, 40000, 53)), now);
-        assert!(flows.is_reply(&sctp(udp(FAR, ME, 53, 40000)), now));
-        assert!(!flows.is_reply(&udp(FAR, ME, 53, 40000), now));
+        assert!(lets_in(&mut flows, &sctp(udp(FAR, ME, 53, 40000)), now));
+        assert!(!lets_in(&mut flows, &udp(FAR, ME, 53, 40000), now));
     }
 
     #[test]
     fn what_goes_nowhere_takes_no_room() {
         let now = Instant::now();
-        let mut flows = Flows::default();
+        let mut flows = keeping(KEPT);
         flows.sent(&udp(ME, [224, 0, 0, 251], 5353, 5353), now);
         flows.sent(&udp(ME, [169, 254, 3, 4], 40000, 53), now);
-        assert_eq!(flows.flows.len(), 0);
+        assert_eq!(flows.ours.len(), 0);
         flows.sent(&udp(ME, [169, 254, 169, 254], 40000, 53), now);
-        assert_eq!(flows.flows.len(), 1);
+        assert_eq!(flows.ours.len(), 1);
     }
 }
