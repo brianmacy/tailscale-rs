@@ -224,7 +224,12 @@ impl Shared {
     }
 
     fn wake_waiters(&self) {
-        if self.room_waiters.load(Ordering::SeqCst) > 0 {
+        // With the fence in `Waiter::new`: room freed in all lanes (`bytes`, Relaxed) and then a load of the
+        // count here, against an increase of the count and then a load of `bytes` there. Without both fences,
+        // each load could be done before the other side's change, and the one who waits would miss this and
+        // drop after `HELD_WAIT`. A lane's own bytes need none: its mutex orders them.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.room_waiters.load(Ordering::Relaxed) > 0 {
             self.room.notify_waiters();
         }
     }
@@ -560,8 +565,10 @@ struct Waiter<'a>(&'a AtomicUsize);
 
 impl<'a> Waiter<'a> {
     fn new(count: &'a AtomicUsize) -> Self {
-        // SeqCst with the count's reader, so that one who frees room either sees this one or is seen by it.
-        count.fetch_add(1, Ordering::SeqCst);
+        count.fetch_add(1, Ordering::Relaxed);
+        // With the fence in `Shared::wake_waiters`, which this pairs with: one who frees room either sees this
+        // one, or is seen by it when it looks at the room. Both are needed.
+        core::sync::atomic::fence(Ordering::SeqCst);
         Self(count)
     }
 }

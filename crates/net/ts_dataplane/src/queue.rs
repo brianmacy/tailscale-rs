@@ -73,6 +73,11 @@ impl RoomFreed {
     /// for the last time, so that room freed in between isn't missed.
     pub fn want(&self) {
         self.wanted.store(true, Ordering::SeqCst);
+        // With the fence in `freed`: a store here and a load of the room after it, against a change of the
+        // room and a load of `wanted` there. Without both fences, each load could be done before the other
+        // side's store, and both miss it. Looking at the room is an `Acquire` load in Tokio, which a `SeqCst`
+        // store alone doesn't keep behind it; arm64 may do it first.
+        core::sync::atomic::fence(Ordering::SeqCst);
     }
 
     /// Waits until room is freed after [`Self::want`], or was since the last wait.
@@ -81,7 +86,8 @@ impl RoomFreed {
     }
 
     fn freed(&self) {
-        // Against `want`: either it sees the room freed before, or this sees that it is wanted.
+        // With the fence in `want`, which this pairs with: either it sees the room freed before, or this sees
+        // that it is wanted. Both are needed.
         core::sync::atomic::fence(Ordering::SeqCst);
         if self.wanted.load(Ordering::Relaxed) && self.wanted.swap(false, Ordering::SeqCst) {
             self.notify.notify_one();

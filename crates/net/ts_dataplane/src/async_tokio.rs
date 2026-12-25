@@ -1141,8 +1141,8 @@ async fn deliver_inbound(
 
 /// How many bytes the inbound task may take from its lanes now: as many as the fullest queue of the overlays
 /// that are waited for has room for; or, if one of them has less than [`OVERLAY_ROOM`] and takes packets, or
-/// took some within [`STALLED`], when the first such would be passed over. One that takes none for longer is passed over until it takes again, as
-/// the outbound task does with underlays; one that is gone, too.
+/// took some within [`STALLED`], when the first such would be passed over. One that takes none for longer is
+/// passed over until it takes again, as the outbound task does with underlays; one that is gone, too.
 fn overlay_room(
     overlays: &HashMap<OverlayTransportId, Overlay>,
     full_since: &mut HashMap<(OverlayTransportId, usize), Stalled>,
