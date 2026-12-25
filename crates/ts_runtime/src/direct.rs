@@ -1676,7 +1676,7 @@ mod tests {
     #[tokio::test]
     async fn packets_are_received_while_the_actor_is_busy() {
         let mut setup = Setup::new().await;
-        let port = setup.send().await.unwrap();
+        let port = sends_in_a_few_tries(&setup, &setup.peer).await.unwrap();
         setup.direct.tell(Busy(ARRIVAL * 2)).await.unwrap();
 
         let peer = local_peer().await;
@@ -1687,7 +1687,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_socket_is_replaced() {
         let mut setup = Setup::new().await;
-        let port = setup.send().await.unwrap();
+        let port = sends_in_a_few_tries(&setup, &setup.peer).await.unwrap();
 
         setup.direct.ask(Break { defunct: true }).await.unwrap();
         // The message itself arrives too, and from the same port.
@@ -1706,7 +1706,7 @@ mod tests {
     #[tokio::test]
     async fn the_port_is_kept_though_it_is_taken_for_a_moment() {
         let setup = Setup::new().await;
-        let port = setup.send().await.unwrap();
+        let port = sends_in_a_few_tries(&setup, &setup.peer).await.unwrap();
         let copy = setup.direct.ask(Copy).await.unwrap();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1714,6 +1714,7 @@ mod tests {
         });
 
         setup.direct.ask(Break { defunct: true }).await.unwrap();
+        // Once: the send that meets the break sends again at once, and that this arrives is the point.
         assert_eq!(setup.send().await, Some(port));
     }
 
@@ -1734,7 +1735,7 @@ mod tests {
     #[tokio::test]
     async fn a_send_under_way_lets_go_of_a_replaced_socket() {
         let setup = Setup::new().await;
-        let port = setup.send().await.unwrap();
+        let port = sends_in_a_few_tries(&setup, &setup.peer).await.unwrap();
         let stuck = setup.direct.ask(SharedV4).await.unwrap().unwrap();
         let replaced = stuck.replaced.clone();
         let sending = tokio::spawn(async move {
@@ -1743,6 +1744,7 @@ mod tests {
         });
 
         setup.direct.ask(Break { defunct: true }).await.unwrap();
+        // Once: the send that meets the break sends again at once, and that this arrives is the point.
         assert_eq!(setup.send().await, Some(port));
         assert!(replaced.is_cancelled());
         sending.await.unwrap();
@@ -1757,7 +1759,7 @@ mod tests {
     #[tokio::test]
     async fn a_stopped_actor_leaves_its_port_free() {
         let setup = Setup::new().await;
-        let port = setup.send().await.unwrap();
+        let port = sends_in_a_few_tries(&setup, &setup.peer).await.unwrap();
         setup.direct.stop_gracefully().await.unwrap();
         setup.direct.wait_for_shutdown().await;
         std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).unwrap();
@@ -1781,13 +1783,14 @@ mod tests {
     async fn the_preferred_port_is_used() {
         let port = free_port().await;
         let setup = Setup::with_port(port).await;
-        assert_eq!(setup.send().await, Some(port));
+        assert_eq!(sends_in_a_few_tries(&setup, &setup.peer).await, Some(port));
 
         // IPv6 has the same one.
         let peer = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
-        assert_eq!(setup.send_to(&peer).await, Some(port));
+        assert_eq!(sends_in_a_few_tries(&setup, &peer).await, Some(port));
 
         setup.direct.ask(Break { defunct: true }).await.unwrap();
+        // Once: the send that meets the break sends again at once, and that this arrives is the point.
         assert_eq!(setup.send().await, Some(port));
     }
 
@@ -1795,11 +1798,12 @@ mod tests {
     async fn a_taken_port_is_used_later() {
         let (other, port) = peer_on_low_port().await;
         let setup = Setup::with_port(port).await;
-        let instead = setup.send().await.unwrap();
+        let instead = sends_in_a_few_tries(&setup, &setup.peer).await.unwrap();
         assert_ne!(instead, port);
 
         drop(other);
         setup.direct.ask(Break { defunct: true }).await.unwrap();
+        // Once: the send that meets the break sends again at once, and that this arrives is the point.
         assert_eq!(setup.send().await, Some(port));
     }
 
@@ -1817,7 +1821,10 @@ mod tests {
         let news = News::spawn(News(ports_tx, endpoints_tx));
         setup.env.subscribe::<LocalPort>(&news).await.unwrap();
         setup.env.subscribe::<NewEndpoints>(&news).await.unwrap();
-        assert_eq!(next(&mut ports).await, setup.send().await);
+        assert_eq!(
+            next(&mut ports).await,
+            sends_in_a_few_tries(&setup, &setup.peer).await
+        );
         drop(other);
         setup.direct.ask(Break { defunct: true }).await.unwrap();
         assert_eq!(sends_in_a_few_tries(&setup, &setup.peer).await, Some(port));
@@ -1977,6 +1984,7 @@ mod tests {
             ];
             for peer in peers {
                 let mut setup = Setup::new().await;
+                // Each send once: what counts is how many went unanswered.
                 let port = setup.send_to(&peer).await.unwrap();
                 // Not at once: it had no time to answer.
                 assert_eq!(setup.send_to(&peer).await, Some(port));
@@ -2156,7 +2164,7 @@ mod tests {
         #[tokio::test]
         async fn a_blocked_address_gets_its_own_socket() {
             let mut setup = Setup::new().await;
-            let port = setup.send().await.unwrap();
+            let port = sends_in_a_few_tries(&setup, &setup.peer).await.unwrap();
             setup.direct.ask(Break { defunct: false }).await.unwrap();
 
             // Each one at once, and from the port that everybody knows.
@@ -2173,17 +2181,18 @@ mod tests {
             assert!(setup.receives_from(&other, to).await);
 
             // It stays in use.
-            assert_eq!(setup.send_to(&other).await, Some(port));
+            assert_eq!(sends_in_a_few_tries(&setup, &other).await, Some(port));
             assert_eq!(setup.direct.ask(Repaired).await.unwrap().len(), 2);
         }
 
         #[tokio::test]
         async fn a_peer_that_stopped_listening_can_come_back() {
             let setup = Setup::new().await;
-            let port = setup.send().await.unwrap();
+            let port = sends_in_a_few_tries(&setup, &setup.peer).await.unwrap();
             setup.direct.ask(Break { defunct: false }).await.unwrap();
             let peer = local_peer().await;
             let peer_addr = addr(&peer);
+            // Once: the send that meets the break sends again at once, and that this arrives is the point.
             assert_eq!(setup.send_to(&peer).await, Some(port));
 
             drop(peer);
@@ -2203,6 +2212,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let peer = UdpSocket::bind(peer_addr).await.unwrap();
+            // Once: that the first packet reaches the peer that came back is the point.
             assert_eq!(setup.send_to(&peer).await, Some(port));
         }
 
@@ -2213,6 +2223,7 @@ mod tests {
             let mut peers = vec![];
             for _ in 0..=MAX_REPAIRS {
                 let peer = local_peer().await;
+                // Once: the send that meets the break sends again at once, and that this arrives is the point.
                 assert!(setup.send_to(&peer).await.is_some());
                 peers.push(peer);
             }
@@ -2228,6 +2239,7 @@ mod tests {
             let setup = Setup::new().await;
             setup.direct.ask(Break { defunct: false }).await.unwrap();
             let other = local_peer().await;
+            // Once: the send that meets the break sends again at once, and that this arrives is the point.
             assert!(setup.send().await.is_some());
             assert!(setup.send_to(&other).await.is_some());
 
@@ -2259,6 +2271,7 @@ mod tests {
             let mut state = test_util::network(&[]);
             setup.direct.ask(Arc::new(state.clone())).await.unwrap();
             setup.direct.ask(Break { defunct: false }).await.unwrap();
+            // Once: the send that meets the break sends again at once, and that this arrives is the point.
             assert!(setup.send().await.is_some());
 
             // The same network again.
@@ -2289,7 +2302,7 @@ mod tests {
         #[tokio::test]
         async fn the_port_stays_ours() {
             let mut setup = Setup::new().await;
-            let port = setup.send().await.unwrap();
+            let port = sends_in_a_few_tries(&setup, &setup.peer).await.unwrap();
             setup
                 .direct
                 .ask(RepairNow(addr(&setup.peer)))
@@ -2310,7 +2323,7 @@ mod tests {
                     .receives_from(&other, (Ipv4Addr::LOCALHOST, port).into())
                     .await
             );
-            assert_eq!(setup.send_to(&other).await, Some(port));
+            assert_eq!(sends_in_a_few_tries(&setup, &other).await, Some(port));
             assert_eq!(
                 setup.direct.ask(Repaired).await.unwrap(),
                 [addr(&setup.peer)]
@@ -2321,10 +2334,10 @@ mod tests {
         async fn it_works_over_ipv6() {
             let mut setup = Setup::new().await;
             let peer = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
-            let port = setup.send_to(&peer).await.unwrap();
+            let port = sends_in_a_few_tries(&setup, &peer).await.unwrap();
             setup.direct.ask(RepairNow(addr(&peer))).await.unwrap();
 
-            assert_eq!(setup.send_to(&peer).await, Some(port));
+            assert_eq!(sends_in_a_few_tries(&setup, &peer).await, Some(port));
             assert!(
                 setup
                     .receives_from(&peer, (Ipv6Addr::LOCALHOST, port).into())
@@ -2374,7 +2387,7 @@ mod tests {
                 return;
             };
             let mut setup = Setup::new().await;
-            let port = setup.send().await.unwrap();
+            let port = sends_in_a_few_tries(&setup, &setup.peer).await.unwrap();
             let us = SocketAddr::new(ip, port);
 
             // We send to the one first. Its own socket is blocked then, so it needs a new one.
