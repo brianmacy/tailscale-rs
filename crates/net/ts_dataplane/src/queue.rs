@@ -6,12 +6,12 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
 use ts_packet::PacketMut;
 
 /// What a packet takes in addition to its content, roughly.
@@ -47,7 +47,46 @@ impl<A, B> Batch for (A, B, Vec<PacketMut>) {
 /// The space of a batch in the queue. It is free again when this is dropped.
 #[derive(Debug)]
 pub struct Space {
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
+    wake: Option<Arc<RoomFreed>>,
+}
+
+impl Drop for Space {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        if let Some(wake) = &self.wake {
+            wake.freed();
+        }
+    }
+}
+
+/// Wakes a task that waits for room in the queues that share this, see [`waking_channel`], when one of them
+/// frees some. It costs the receivers nothing while nobody waits.
+#[derive(Debug, Default)]
+pub struct RoomFreed {
+    notify: Notify,
+    wanted: AtomicBool,
+}
+
+impl RoomFreed {
+    /// The next room freed in one of the queues wakes [`Self::wait`]: say so before looking at their room
+    /// for the last time, so that room freed in between isn't missed.
+    pub fn want(&self) {
+        self.wanted.store(true, Ordering::SeqCst);
+    }
+
+    /// Waits until room is freed after [`Self::want`], or was since the last wait.
+    pub async fn wait(&self) {
+        self.notify.notified().await;
+    }
+
+    fn freed(&self) {
+        // Against `want`: either it sees the room freed before, or this sees that it is wanted.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if self.wanted.load(Ordering::Relaxed) && self.wanted.swap(false, Ordering::SeqCst) {
+            self.notify.notify_one();
+        }
+    }
 }
 
 /// The other end of the queue is gone.
@@ -71,6 +110,23 @@ pub fn channel<T: Batch>(name: &'static str, limit: u32) -> (Tx<T>, Rx<T>) {
 
 /// As [`channel`], but what it drops counts in `dropped`, which other queues may share.
 pub fn counted_channel<T: Batch>(dropped: Arc<Dropped>, limit: u32) -> (Tx<T>, Rx<T>) {
+    channel_with(dropped, limit, None)
+}
+
+/// As [`counted_channel`], and room freed in it wakes a task that waits for it on `wake`.
+pub fn waking_channel<T: Batch>(
+    dropped: Arc<Dropped>,
+    limit: u32,
+    wake: Arc<RoomFreed>,
+) -> (Tx<T>, Rx<T>) {
+    channel_with(dropped, limit, Some(wake))
+}
+
+fn channel_with<T: Batch>(
+    dropped: Arc<Dropped>,
+    limit: u32,
+    wake: Option<Arc<RoomFreed>>,
+) -> (Tx<T>, Rx<T>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let space = Arc::new(Semaphore::new(limit as usize));
     let taken = Arc::new(AtomicU64::new(0));
@@ -80,6 +136,7 @@ pub fn counted_channel<T: Batch>(dropped: Arc<Dropped>, limit: u32) -> (Tx<T>, R
         limit,
         dropped: dropped.clone(),
         taken: taken.clone(),
+        wake,
     };
     (tx, Rx { rx, dropped, taken })
 }
@@ -138,6 +195,7 @@ pub struct Tx<T> {
     dropped: Arc<Dropped>,
     /// How many batches the receiver took so far.
     taken: Arc<AtomicU64>,
+    wake: Option<Arc<RoomFreed>>,
 }
 
 impl<T> Clone for Tx<T> {
@@ -148,6 +206,7 @@ impl<T> Clone for Tx<T> {
             limit: self.limit,
             dropped: self.dropped.clone(),
             taken: self.taken.clone(),
+            wake: self.wake.clone(),
         }
     }
 }
@@ -159,13 +218,19 @@ impl<T: Batch> Tx<T> {
         u32::try_from(size).unwrap_or(u32::MAX).min(self.limit)
     }
 
+    fn space(&self, permit: OwnedSemaphorePermit) -> Space {
+        Space {
+            permit: Some(permit),
+            wake: self.wake.clone(),
+        }
+    }
+
     /// Sends a batch, and waits for space first if there is none.
     pub async fn send(&self, batch: T) -> Result<(), Closed> {
         let size = self.size(&batch);
         let space = self.space.clone().acquire_many_owned(size);
         // The space of what still waits is free when the receiver is gone, so this ends then, too.
-        let _permit = space.await.map_err(|_| Closed)?;
-        let space = Space { _permit };
+        let space = self.space(space.await.map_err(|_| Closed)?);
         self.tx.send((batch, space)).map_err(|_| Closed)
     }
 
@@ -177,9 +242,7 @@ impl<T: Batch> Tx<T> {
         let space = self.space.clone().acquire_many_owned(size);
         match tokio::time::timeout(wait, space).await {
             Ok(permit) => {
-                let space = Space {
-                    _permit: permit.map_err(|_| Closed)?,
-                };
+                let space = self.space(permit.map_err(|_| Closed)?);
                 self.tx.send((batch, space)).map_err(|_| Closed)
             }
             Err(_) => {
@@ -221,8 +284,8 @@ impl<T: Batch> Tx<T> {
         }
         let size = self.size(&batch);
         match self.space.clone().try_acquire_many_owned(size) {
-            Ok(_permit) => {
-                let space = Space { _permit };
+            Ok(permit) => {
+                let space = self.space(permit);
                 self.tx.send((batch, space)).map_err(|_| Closed)
             }
             Err(_) => {

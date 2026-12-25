@@ -25,8 +25,9 @@ receiver on the TUN.
   one hop, one wake-up and one lock per batch less, and no queue that drops between the dataplane and the TUN.
 - **The dataplane waits for a packet tunnel.** Every packet tunnel is made with `Backpressure::Wait`. Before each
   step takes from the peers' lanes, the inbound task looks at the room in each of the tunnel's queues: with less
-  than `OVERLAY_ROOM` (256 KiB) in one of them, it takes nothing from the lanes, and looks again after `RECHECK`
-  (1 ms), as the outbound task does for underlays; otherwise it takes no more than the least room any of them
+  than `OVERLAY_ROOM` (256 KiB) in one of them, it takes nothing from the lanes until one of them frees room,
+  which wakes it (`queue::RoomFreed`, which costs the readers nothing while nobody waits), or until one would be
+  passed over; otherwise it takes no more than the least room any of them
   has, checking each chunk's size before taking it, so that nothing taken is dropped for lack of room. What a
   lane counts (the sealed packets, with 128 bytes each) is more than what they open to.
 - **Back to the socket.** The direct UDP path's reader hands its batches over with `Arrivals::receive_waiting`:
@@ -57,6 +58,23 @@ receiver on the TUN.
   30 % of the flood with no drop counted by us, in the receiving socket's buffer while its reader waited. So a
   queue too short for a hiccup moves the loss where it isn't counted. 1 MiB is 4 ms at 2 Gbit/s.
 
+- **Woken, not polled.** At first the held inbound task looked again every 1 ms (`RECHECK`, as the outbound task
+  does for underlays; 1 to 2 ms with Tokio's timer). A queue is held from 768 KiB on, which a TUN device's writer
+  takes in 1.5 ms at 4 Gbit/s, and in 0.6 ms at 10: it ran dry meanwhile. Measured with
+  `a_paced_reader_is_kept_busy` (ts_dataplane, release, Linux arm64 in an Apple `container` VM with 7 cores,
+  3 rounds taking turns): readers on threads of their own, paced as a TUN device's writer is, with four flows
+  each, while B sends more than they take. The share of time that a reader on time found nothing:
+
+  | Queues and pace | Polled every 1 ms | Woken |
+  |---|---|---|
+  | 1 at 2 Gbit/s | 1.2–1.4 % | 0.8 % |
+  | 1 at 4 Gbit/s | 15.2–15.7 % | 0.8 % |
+  | 4 at 2 Gbit/s (0.5 each) | 0.2 % | 0.5 % |
+
+  Faster paces are beyond what the dataplane opens on that machine (4.8 Gbit/s for one queue, 3.9 for four, the
+  readers' threads included), so the readers wait for the dataplane there, both ways alike. The few hundred
+  packets that the measurement counts as dropped for the tunnel are those after its readers stop.
+
 ## Consequences
 
 - What isn't taken now waits in the system's socket buffer, and if that overflows, the system drops it, and
@@ -76,5 +94,7 @@ receiver on the TUN.
   flow all arrives.
 - `handshakes_and_sending_go_on_while_a_tunnel_is_behind`: while a tunnel is read once every 20 ms under a flood,
   a new peer's handshake through the same socket gets through, and A sends to both peers.
+- `freed_room_wakes_the_way_in`: on a paused clock, once a held tunnel's queue is emptied, the next packets
+  come with no time passed. They came 1 ms later while the inbound task was polled.
 - `a_flow_keeps_its_queue_and_flows_are_spread` and `the_key_decides` (ts_dataplane, `flow_queue`), and
   `each_flow_comes_to_one_queue` (ts_runtime): the spreading.

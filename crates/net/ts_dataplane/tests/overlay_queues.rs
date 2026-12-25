@@ -472,3 +472,156 @@ async fn handshakes_and_sending_go_on_while_a_tunnel_is_behind() {
     flood.abort();
     reader.abort();
 }
+
+/// A tunnel whose reader frees room gets packets again at once, not when the inbound task next looks: a TUN
+/// device's writer takes a 1 MiB queue's last 768 KiB in under a millisecond at 10 Gbit/s, and would run dry
+/// meanwhile. On a paused clock, which goes on only while every task waits: once B's flood holds the inbound
+/// task back, A's queue is emptied, and the next packets must come with no time passed. They came after the
+/// 1 ms that the task slept while held.
+#[tokio::test(start_paused = true)]
+async fn freed_room_wakes_the_way_in() {
+    let mut t = tunnel(1, Backpressure::Wait).await;
+    let sender = mixed(&t, 7, 8, 20_000, 0);
+    // Less than the 50 ms after which a queue that takes nothing is passed over.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    // The clock's ticks are whole milliseconds: what else wakes in this one finds the queue still full.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    // All that is there, without Tokio's budget for a task ending it early.
+    let mut emptied = 0;
+    let rx = &mut t.queues[0];
+    while let Ok(Some(batch)) =
+        tokio::task::unconstrained(tokio::time::timeout(Duration::ZERO, rx.recv())).await
+    {
+        emptied += batch.len();
+    }
+    assert!(emptied > 500, "the queue was full: {emptied} packets");
+    let freed = tokio::time::Instant::now();
+    rx.recv().await.expect("more come");
+    assert_eq!(freed.elapsed(), Duration::ZERO, "the next packets waited");
+    sender.abort();
+}
+
+/// What [`paced`] measured.
+struct Paced {
+    /// Bits per second that the readers got, in all.
+    rate: f64,
+    /// The share of the time that the readers, on time, found nothing to take.
+    starved: f64,
+    /// What A dropped meanwhile, for the tunnel and in the lanes.
+    dropped: (u64, u64),
+}
+
+/// A's tunnel of `queues` queues, each read by a thread of its own no faster than `rate / queues` bits per second,
+/// as a TUN device's queue is written, while B sends four flows for each queue, as fast as A takes them. For
+/// [`a_paced_reader_is_kept_busy`].
+async fn paced(queues: usize, rate: f64) -> Paced {
+    const WARM: Duration = Duration::from_millis(500);
+    const WINDOW: Duration = Duration::from_secs(2);
+    let mut t = tunnel(queues, Backpressure::Wait).await;
+    let by_queue = queue_of_flows(&mut t, 100..228).await;
+    let ports: Vec<u16> = by_queue
+        .iter()
+        .flat_map(|ports| {
+            assert!(ports.len() >= 4, "a queue with few flows: {by_queue:?}");
+            ports[..4].iter().copied()
+        })
+        .collect();
+    let template: Vec<PacketMut> = ports
+        .iter()
+        .map(|&port| flow_packet(&t.b, &t.a, port, 0))
+        .collect();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flood = {
+        let (up, id, stop) = (t.b.up.clone(), t.b.overlay_id, stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                let batch = (0..64)
+                    .map(|i| template[i % template.len()].clone())
+                    .collect();
+                up.send((id, batch)).await.unwrap();
+            }
+        })
+    };
+    let before = t.a.dp.dropped().await;
+    let each = rate / queues as f64;
+    let readers: Vec<_> = t
+        .queues
+        .drain(..)
+        .map(|mut rx| {
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                let start = Instant::now();
+                let (mut bytes, mut starved) = (0usize, Duration::ZERO);
+                let mut at_warm = None;
+                while start.elapsed() < WARM + WINDOW {
+                    if at_warm.is_none() && start.elapsed() >= WARM {
+                        at_warm = Some((bytes, starved));
+                    }
+                    let asked = Instant::now();
+                    let got = rt.block_on(async {
+                        tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+                    });
+                    starved += asked.elapsed();
+                    let Ok(Some(batch)) = got else {
+                        break;
+                    };
+                    bytes += batch.iter().map(|p| p.as_ref().len()).sum::<usize>();
+                    // Taking a batch as a TUN device's writer would, at `each`.
+                    let due = start + Duration::from_secs_f64(bytes as f64 * 8.0 / each);
+                    if let Some(early) = due.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(early);
+                    }
+                }
+                let (warm_bytes, warm_starved) = at_warm.unwrap_or_default();
+                (bytes - warm_bytes, starved - warm_starved)
+            })
+        })
+        .collect();
+    let mut got = (0, Duration::ZERO);
+    for reader in readers {
+        let (bytes, starved) = reader.join().unwrap();
+        got = (got.0 + bytes, got.1 + starved);
+    }
+    stop.store(true, Ordering::Relaxed);
+    let after = t.a.dp.dropped().await;
+    flood.abort();
+    Paced {
+        rate: got.0 as f64 * 8.0 / WINDOW.as_secs_f64(),
+        starved: got.1.as_secs_f64() / (WINDOW.as_secs_f64() * queues as f64),
+        dropped: (
+            after.to_overlay - before.to_overlay,
+            after.from_underlay - before.from_underlay,
+        ),
+    }
+}
+
+/// Whether a tunnel whose readers are held back only by their own pace, as a TUN device's writers are, is kept
+/// busy while the dataplane holds the peers' packets back for it: it should get its rate in full, and find
+/// nothing to take only rarely. First without a pace, for what the dataplane gives here at most. Run it with
+/// `cargo test --release -p ts_dataplane --test overlay_queues paced -- --ignored --nocapture`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement; run it in release mode"]
+async fn a_paced_reader_is_kept_busy() {
+    for queues in [1, 4] {
+        for rate in [f64::INFINITY, 2e9, 4e9, 6e9, 8e9, 10e9] {
+            let Paced {
+                rate: got,
+                starved,
+                dropped,
+            } = paced(queues, rate).await;
+            println!(
+                "paced: {queues} queues at {:.0} Gbit/s: got {:.2} Gbit/s ({:.0} %), starved {:.1} %, \
+                 dropped {dropped:?}",
+                rate / 1e9,
+                got / 1e9,
+                100.0 * got / rate,
+                100.0 * starved,
+            );
+        }
+    }
+}
