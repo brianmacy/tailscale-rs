@@ -2010,7 +2010,9 @@ mod tests {
         #[tokio::test]
         async fn an_address_that_got_only_answers_is_not_silent() {
             let setup = Setup::new().await;
-            let ep = DynEndpoint::udp(addr(&local_peer().await));
+            // Open while it counts, as a peer's would be.
+            let peer = local_peer().await;
+            let ep = DynEndpoint::udp(addr(&peer));
             let buf = Bytes::from_static(b"pong");
             let pong = SendDisco {
                 ep,
@@ -2098,16 +2100,17 @@ mod tests {
         #[tokio::test]
         async fn sockets_on_trial_give_way_to_those_of_blocked_addresses() {
             let setup = Setup::new().await;
+            // Each peer's socket stays open for the whole test, so that no two get the same port.
+            let mut peers = vec![];
             let mut blocked = vec![];
             for _ in 0..MAX_REPAIRS - 1 {
                 let peer = local_peer().await;
                 setup.direct.ask(RepairNow(addr(&peer))).await.unwrap();
                 blocked.push(addr(&peer));
+                peers.push(peer);
             }
-            let silent: Vec<_> = [local_peer().await, local_peer().await]
-                .iter()
-                .map(addr)
-                .collect();
+            let silent_peers = [local_peer().await, local_peer().await];
+            let silent: Vec<_> = silent_peers.iter().map(addr).collect();
             for _ in 0..2 {
                 for &peer in &silent {
                     ping(&setup, peer).await;
