@@ -254,6 +254,8 @@ impl Batch {
         Slabs {
             slabs: ts_packet::Slabs::new(SLAB, SLABS),
             scratch: bytes::BytesMut::new(),
+            #[cfg(test)]
+            copied: 0,
         }
     }
 
@@ -280,6 +282,10 @@ impl Batch {
             buf.split_to(n).into()
         };
         into.push((from, packet));
+        #[cfg(test)]
+        {
+            slabs.copied += usize::from(copy);
+        }
         Ok(n)
     }
 
@@ -382,6 +388,9 @@ pub struct Slabs {
     slabs: ts_packet::Slabs,
     /// Where datagrams are received while no slab has room, to be copied out. Empty until then.
     scratch: bytes::BytesMut,
+    /// As [`RECEIVED_COPIED`], but of this socket only: tests that run at the same time share that one.
+    #[cfg(test)]
+    copied: usize,
 }
 
 impl Slabs {
@@ -723,6 +732,8 @@ mod linux {
             })?
         };
         if copy {
+            #[cfg(test)]
+            let before = into.len();
             let mut bytes = 0;
             for (i, meta) in meta[..n].iter().enumerate() {
                 let datagram = &slab[i * DATAGRAM..i * DATAGRAM + meta.len];
@@ -730,6 +741,10 @@ mod linux {
                     into.push((meta.addr, super::copied(packet)));
                 }
                 bytes += meta.len;
+            }
+            #[cfg(test)]
+            {
+                slabs.copied += into.len() - before;
             }
             return Ok(bytes);
         }
@@ -906,7 +921,8 @@ mod tests {
             held.push(received.into_iter().next().unwrap());
         }
         assert_eq!(slabs.made(), SLABS);
-        assert!(RECEIVED_COPIED.load(Relaxed) > copied, "nothing copied");
+        assert!(slabs.copied > 0, "nothing copied");
+        assert!(RECEIVED_COPIED.load(Relaxed) >= copied + slabs.copied as u64);
         for (round, (_, packet)) in held.iter().enumerate() {
             assert_eq!(
                 packet.as_ref(),
@@ -916,14 +932,14 @@ mod tests {
 
         // Once they are gone, the slabs are used again.
         drop(held);
-        let copied = RECEIVED_COPIED.load(Relaxed);
+        let copied = slabs.copied;
         for _ in 0..20 {
             let one = [1u8; 1200];
             send_each(&sock, &[&one[..]; 50]).await;
             drop(receive(&batch, &sock, &mut slabs, 50).await);
         }
         assert_eq!(slabs.made(), SLABS);
-        assert_eq!(RECEIVED_COPIED.load(Relaxed), copied);
+        assert_eq!(slabs.copied, copied);
     }
 
     /// A slab whose packets are gone is used again, and a packet received into it shows only its own bytes,
