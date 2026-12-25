@@ -9,7 +9,8 @@ A copy of [smoltcp] 0.14.0 with changes to its TCP, for `ts_netstack_smoltcp`. I
   variables are in `config` in `src/lib.rs`, which replaces its build script.
 - Licensed as the original, under `LICENSE-0BSD.txt`, our changes included.
 
-What the changes to TCP do (their tests are in `src/socket/tcp/test/changes.rs`):
+What the changes to TCP do (their tests are in `src/socket/tcp/test/changes.rs`, or beside the code where it has a file
+of its own):
 
 - A connection begins with 10 segments under way (RFC 6928).
 - What the remote lacks by its selective ACKs is sent again (RFC 6675), spread over the round trip (RFC 6937), also if
