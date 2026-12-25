@@ -2,6 +2,8 @@
 //! not one after the other on the task that routes them. In a file of its own: it counts the chunks that all
 //! dataplanes of the process run on other workers.
 
+#![cfg(feature = "async_tokio")]
+
 mod common;
 
 use std::time::Duration;

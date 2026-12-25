@@ -1,6 +1,8 @@
 //! Packets from peers are taken by the task that reads them without waiting for the dataplane: one peer whose
 //! packets are held up fills only its own lane, and the others' arrive.
 
+#![cfg(feature = "async_tokio")]
+
 mod common;
 
 use std::{

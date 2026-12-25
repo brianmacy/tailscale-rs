@@ -1,6 +1,8 @@
 //! What the dataplane costs a batch on its way through, counted: allocations, and whether a packet's bytes
 //! were moved. A batch costs a few allocations in each direction, the same whatever its size: none per packet.
 
+#![cfg(feature = "async_tokio")]
+
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,

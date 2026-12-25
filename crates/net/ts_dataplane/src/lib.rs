@@ -16,9 +16,13 @@ use ts_time::{Handle, Scheduler, TimeRange};
 use ts_transport::{DynEndpoint, PeerId};
 use ts_tunnel::{Endpoint, NodeKeyPair, Source};
 
+#[cfg(feature = "async_tokio")]
 mod arrivals;
+#[cfg(feature = "async_tokio")]
 pub mod async_tokio;
+#[cfg(feature = "async_tokio")]
 mod departures;
+#[cfg(feature = "async_tokio")]
 mod flow_queue;
 mod flows;
 mod group;
@@ -222,6 +226,7 @@ impl DataPlane {
     /// What follows data that was sent without the dataplane, with nonces from a snapshot: for each peer,
     /// when it was sent first and last. See [`ts_tunnel::Endpoint::sent_later`]. The handshakes that this
     /// starts come back.
+    #[cfg(feature = "async_tokio")]
     fn sent_later(
         &mut self,
         notes: impl IntoIterator<Item = (ts_tunnel::PeerId, (Instant, Instant))>,

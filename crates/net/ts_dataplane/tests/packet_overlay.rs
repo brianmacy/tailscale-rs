@@ -2,6 +2,8 @@
 //! WireGuard sessions. This is the contract that an embedder's packet tunnel (a TUN device or a
 //! macOS packet tunnel) relies on.
 
+#![cfg(feature = "async_tokio")]
+
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use ipnet::IpNet;

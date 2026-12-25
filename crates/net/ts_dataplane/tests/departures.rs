@@ -1,5 +1,7 @@
 //! Packets for peers sent without the dataplane's lock, and with it. See the `departures` module.
 
+#![cfg(feature = "async_tokio")]
+
 mod common;
 
 use std::time::Duration;

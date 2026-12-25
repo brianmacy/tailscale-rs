@@ -1,6 +1,8 @@
 //! An underlay that is waited for and stops taking packets for a moment is passed over meanwhile; once it takes
 //! them again, packets from overlays wait for it again, rather than being sealed and then dropped.
 
+#![cfg(feature = "async_tokio")]
+
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use ipnet::IpNet;

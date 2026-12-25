@@ -2,6 +2,8 @@
 //! this node sent, although the packet filter's rules name only the tailnet, as Go's filter does.
 //! Real WireGuard sessions between two data planes.
 
+#![cfg(feature = "async_tokio")]
+
 use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use etherparse::{Icmpv6Type, IpHeaders, Ipv4HeaderSlice, PacketBuilder, PacketBuilderStep};

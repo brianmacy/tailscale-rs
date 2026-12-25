@@ -1,6 +1,8 @@
 //! A peer that is removed, or gets a new key, while its packets are being sealed or opened on other threads:
 //! nothing negotiated with the old key may reach anyone.
 
+#![cfg(feature = "async_tokio")]
+
 mod common;
 
 use common::*;

@@ -2,6 +2,8 @@
 //! instead of having them dropped: as long as it takes some. One that takes nothing, or is gone, is passed over,
 //! and handshakes and sending go on meanwhile.
 
+#![cfg(feature = "async_tokio")]
+
 mod common;
 
 use std::{
