@@ -13,7 +13,9 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 
-use crate::util::{ParseError, parse_hex, random_x25519_private, to_hex_string, write_hex};
+#[cfg(any(feature = "serde", test))]
+use crate::util::to_hex_string;
+use crate::util::{ParseError, parse_hex, random_x25519_private, write_hex};
 
 /// The ed25519 public key of a Tailscale node for use with Tailnet Lock (Go: `key.TLPublic`).
 #[derive(

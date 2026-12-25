@@ -1,3 +1,4 @@
+#[cfg(any(feature = "serde", test))]
 use alloc::string::String;
 use core::{fmt, fmt::Write};
 
@@ -76,6 +77,7 @@ pub fn write_hex(key: &[u8; 32], prefix: &'static str, out: &mut impl Write) -> 
     Ok(())
 }
 
+#[cfg(any(feature = "serde", test))]
 pub fn to_hex_string(key: &[u8; 32], prefix: &'static str) -> String {
     let mut ret = String::with_capacity(key_hex_str_len(prefix));
     write_hex(key, prefix, &mut ret).unwrap();
