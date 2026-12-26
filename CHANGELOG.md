@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed, security (key file, Unix): a key file of root's that any user can read or change, such as one with mode
+  0644, is no longer loaded: the node does not start. One that its group can change is still loaded, with a warning.
+  Mode 0640 or less stays fine. (#54)
 - Fixed, security (`ts_runtime`): anything that came from an address that left disco unanswered, which anyone can send
   with a forged source, counted as its answer and ended its trial, so that on macOS the address went back to the
   shared socket that the system may block. Only a pong that the peer sealed and that answers one of our pings counts

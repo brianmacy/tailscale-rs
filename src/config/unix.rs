@@ -39,10 +39,33 @@ impl Owner {
     }
 }
 
-/// Whether others than root and the file's group can read the file, or others than root can change it.
-/// Only root can fix that for a file of root's.
-pub async fn is_open_to_others(f: &tokio::fs::File) -> std::io::Result<bool> {
-    Ok(f.metadata().await?.permissions().mode() & 0o027 != 0)
+/// What a key file of root's lets others do. Only root can fix that.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RootFile {
+    /// Only root and the file's group can read it, as for a service that runs as another user, and only root can
+    /// change it.
+    Fine,
+    /// Its group can change it, as well as read it.
+    GroupCanWrite,
+    /// Any user can read or change it, and so know or replace the keys.
+    OpenToOthers,
+}
+
+impl RootFile {
+    /// What the file lets others do.
+    pub async fn of(f: &tokio::fs::File) -> std::io::Result<Self> {
+        Ok(Self::of_mode(f.metadata().await?.permissions().mode()))
+    }
+
+    fn of_mode(mode: u32) -> Self {
+        if mode & 0o007 != 0 {
+            Self::OpenToOthers
+        } else if mode & 0o020 != 0 {
+            Self::GroupCanWrite
+        } else {
+            Self::Fine
+        }
+    }
 }
 
 /// Check perms on the given file, emitting a warning (and returning `false`) if not `0600`.
@@ -78,11 +101,14 @@ mod test {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let ours = tokio::fs::File::from_std(tmp.into_file());
         assert_eq!(Owner::of(&ours).await.unwrap(), Owner::Us);
-        assert!(!is_open_to_others(&ours).await.unwrap());
+        assert_eq!(RootFile::of(&ours).await.unwrap(), RootFile::Fine);
         if !rustix::process::geteuid().is_root() {
             let of_root = tokio::fs::File::open("/").await.unwrap();
             assert_eq!(Owner::of(&of_root).await.unwrap(), Owner::Root);
-            assert!(is_open_to_others(&of_root).await.unwrap());
+            assert_eq!(
+                RootFile::of(&of_root).await.unwrap(),
+                RootFile::OpenToOthers
+            );
         }
         assert_eq!(Owner::new(501, 502), Owner::Other);
         assert_eq!(Owner::new(501, 0), Owner::Other);
@@ -90,12 +116,29 @@ mod test {
     }
 
     /// The administrator may provide the key file of a service that runs as another user
-    /// (brianmacy/tailscale-rs#13).
+    /// (brianmacy/tailscale-rs#13), for its group to read, but not for everyone.
+    #[test]
+    fn a_file_of_root_may_be_for_its_group() {
+        assert_eq!(RootFile::of_mode(0o100600), RootFile::Fine);
+        assert_eq!(RootFile::of_mode(0o100640), RootFile::Fine);
+        assert_eq!(RootFile::of_mode(0o100660), RootFile::GroupCanWrite);
+        for mode in [0o100644, 0o100666, 0o100602, 0o100601] {
+            assert_eq!(RootFile::of_mode(mode), RootFile::OpenToOthers, "{mode:o}");
+        }
+    }
+
+    /// Anyone can read it, and so know the keys.
     #[tokio::test]
-    async fn a_file_of_root_is_loaded() {
-        // One that every system has.
-        let contents = crate::config::read_file("/etc/hosts").await.unwrap();
-        assert!(!contents.is_empty());
+    async fn a_file_of_root_that_anyone_can_read_is_refused() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        // One that every system has, with mode 0644.
+        let read = crate::config::read_file("/etc/hosts").await;
+        assert_eq!(
+            read.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
     }
 
     /// The new contents are there once the file is renamed, so that is no failure even if the

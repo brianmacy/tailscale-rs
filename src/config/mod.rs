@@ -349,10 +349,17 @@ async fn read_file(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
             // TODO(npry): bail with std::io::Error::other, see
             //  https://github.com/tailscale/tailscale-rs/issues/510
             if owner == unix::Owner::Root {
-                if unix::is_open_to_others(&f).await? {
-                    tracing::warn!(
-                        "tailscale-rs keyfile of root has dangerous permissions (expected 0640 or less), which only root can fix"
-                    );
+                match unix::RootFile::of(&f).await? {
+                    unix::RootFile::Fine => {}
+                    unix::RootFile::GroupCanWrite => tracing::warn!(
+                        "tailscale-rs keyfile of root can be changed by its group (expected 0640 or less), which only root can fix"
+                    ),
+                    unix::RootFile::OpenToOthers => {
+                        tracing::error!(
+                            "tailscale-rs keyfile of root can be read or changed by anyone (expected 0640 or less), refusing to load"
+                        );
+                        return Err(std::io::ErrorKind::PermissionDenied.into());
+                    }
                 }
             } else if !unix::check_perms(&mut f).await? {
                 tracing::warn!(
