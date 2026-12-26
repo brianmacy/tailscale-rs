@@ -330,15 +330,18 @@ impl Peer {
         self.session
             .activate(endpoint, self.config.id, session, now);
         let mut packets = self.queue.drain();
-        if packets.is_empty() {
+        let keepalive = packets.is_empty();
+        if keepalive {
             // Initiator must transmit one packet to confirm session. If there are none queued,
             // send a keepalive.
             packets.push(PacketMut::new(0));
-        } else {
+        }
+        let Some(packets) = self.send_queued(endpoint, packets, keepalive, now, out) else {
+            return;
+        };
+        if !keepalive {
             self.data_sent(&mut endpoint.scheduler, now);
         }
-        // Session was just activated, so can always send.
-        self.session.send(&mut packets, now).unwrap();
         if core::mem::take(&mut self.answer_at_source) {
             // The peer only uses the session once this arrives.
             out.to_source.extend(packets);
@@ -369,7 +372,11 @@ impl Peer {
         if tentative_id != session_id {
             return;
         }
-        let Some((session, packets)) = self.handshake.confirm(packets) else {
+        let Some((session, packets)) = self.handshake.confirm(packets, now) else {
+            if self.handshake.session_id().is_none() && !self.queue.is_empty() {
+                // It had expired: what waits for the peer needs a session all the same.
+                self.maybe_start_handshake(endpoint, now, out);
+            }
             return;
         };
 
@@ -379,13 +386,36 @@ impl Peer {
 
         self.session
             .activate(endpoint, self.config.id, session, now);
-        let mut packets = self.queue.drain();
-        if !packets.is_empty() {
-            // Session was just activated, so can always send.
-            self.session.send(&mut packets, now).unwrap();
+        let packets = self.queue.drain();
+        if packets.is_empty() {
+            return;
+        }
+        if let Some(packets) = self.send_queued(endpoint, packets, false, now, out) {
             out.queue_to_peer(self.config.id, packets);
             self.data_sent(&mut endpoint.scheduler, now);
         }
+    }
+
+    /// Seals the packets that waited for the session just activated. It can have ended at once, if it is
+    /// older by the wall clock than by the monotonic one: then they wait again, but for `keepalive`, and a
+    /// new handshake starts.
+    fn send_queued(
+        &mut self,
+        endpoint: &mut EndpointState,
+        mut packets: Vec<PacketMut>,
+        keepalive: bool,
+        now: Instant,
+        out: &mut RecvResult,
+    ) -> Option<Vec<PacketMut>> {
+        if self.session.send(&mut packets, now).is_ok() {
+            return Some(packets);
+        }
+        tracing::debug!("a session ended as it began; its packets wait for a new one");
+        if !keepalive {
+            self.queue.append(packets);
+        }
+        self.maybe_start_handshake(endpoint, now, out);
+        None
     }
 
     /// Whether a handshake may be started in place of a refused one. Without a live session, the
@@ -2510,6 +2540,64 @@ mod tests {
         // Only the latest sent packet survives, packet(1) and packet(2) are lost.
         assert_no_packets(&p.received_at_b);
         p.assert_received_at_a([packet(3)]);
+    }
+
+    /// A's first data, delivered after B's tentative session has expired by the wall clock (B slept, or its
+    /// clock stepped), while B has data queued for A: B refuses the session instead of ending at once the
+    /// session it just began, which panicked; what it queued waits for a new handshake, and arrives.
+    #[test]
+    fn a_late_first_data_packet_is_refused() {
+        use PacketMatcher::*;
+
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(1));
+        p.assert_b_to_a([HandshakeResponse]);
+        p.recv_at_a(t.at(2));
+        p.assert_a_to_b([TransportData]);
+        // B has data for A while its session is tentative.
+        p.send_from_b(t.at(3), [packet(2)]);
+        assert_no_packets(&p.b_to_a);
+
+        p.b.peers
+            .get_mut(&PeerId(1))
+            .expect("peer")
+            .handshake
+            .age_responded(SESSION_LIFETIME + Duration::from_secs(1));
+        p.recv_at_b(t.at(4));
+        assert_no_packets(&p.received_at_b);
+        p.assert_b_to_a([HandshakeInitiation]);
+
+        p.recv_at_a(t.at(5));
+        p.recv_at_b(t.at(6));
+        p.assert_b_to_a([TransportData]);
+        p.recv_at_a(t.at(7));
+        p.assert_received_at_a([packet(2)]);
+    }
+
+    /// The same without data queued at B: the expired session isn't installed, so it can't push the live one
+    /// out, and B starts no handshake of its own.
+    #[test]
+    fn a_late_first_data_packet_installs_no_session() {
+        use PacketMatcher::*;
+
+        let mut p = EndpointPair::new();
+        let t = TestClock::new();
+        p.send_from_a(t.at(0), [packet(1)]);
+        p.recv_at_b(t.at(1));
+        p.assert_b_to_a([HandshakeResponse]);
+        p.recv_at_a(t.at(2));
+        p.assert_a_to_b([TransportData]);
+        p.b.peers
+            .get_mut(&PeerId(1))
+            .expect("peer")
+            .handshake
+            .age_responded(SESSION_LIFETIME + Duration::from_secs(1));
+        p.recv_at_b(t.at(3));
+        assert_no_packets(&p.received_at_b);
+        assert_no_packets(&p.b_to_a);
+        assert!(!p.b.peers[&PeerId(1)].session.is_active(t.at(3)));
     }
 
     /// A pair with a session that A started, all done at second 3.

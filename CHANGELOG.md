@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed, security (`ts_tunnel`): a first data packet for a session that this node answered, delivered after the session
+  expired by the wall clock (the node slept, or its clock stepped forward), ended the inbound dataplane task if data
+  was queued for the peer; a recorded packet was enough. Such a session is now refused and dropped, what was queued
+  waits for a new handshake, which starts at once, and it can no longer push a live session out. (#52)
 - Fixed, security (`ts_dataplane`): a peer whose access was taken away kept it on UDP flows and TCP connections through
   an exit node or a subnet router, and to this node itself, if the far side went on sending. New rules now decide about
   everything that a peer opened, whatever is sent to it, and if they allow it, it goes on without a gap. Later fragments

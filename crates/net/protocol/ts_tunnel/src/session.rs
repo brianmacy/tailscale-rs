@@ -719,6 +719,12 @@ impl BidiSession {
         self.recv.expired(now)
     }
 
+    /// Makes it older by the wall clock. For tests.
+    #[cfg(test)]
+    pub(crate) fn age(&mut self, by: Duration) {
+        self.recv.created -= by;
+    }
+
     /// Whether we started this session and it is time for a new one, by the monotonic or the wall
     /// clock: see [`ReceiveSession::expired`].
     pub fn needs_rotation(&self, now: Instant) -> bool {

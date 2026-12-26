@@ -484,10 +484,15 @@ impl Handshake {
     ///
     /// Upon successful confirmation, returns the newly established sessions as well as the one
     /// or more packets that decrypted successfully
+    ///
+    /// A tentative session that has expired, by either clock (see [`BidiSession::expired`]), is refused
+    /// and dropped: data for it may have been recorded and replayed.
     pub fn confirm(
         &mut self,
         mut packets: Vec<PacketMut>,
+        now: Instant,
     ) -> Option<(BidiSession, Vec<PacketMut>)> {
+        self.cleanup_expired(now);
         let tentative = self.responded.as_mut()?;
 
         packets = tentative.decrypt(packets);
@@ -506,6 +511,14 @@ impl Handshake {
     /// reply merely updates the state that will be used in future handshakes.
     pub fn cookie_reply(&mut self, packet: &CookieReply) {
         self.cookie_sender.receive_cookie(packet);
+    }
+
+    /// Makes the tentative session older by the wall clock, as if the node had slept. For tests.
+    #[cfg(test)]
+    pub(crate) fn age_responded(&mut self, by: Duration) {
+        if let Some(tentative) = &mut self.responded {
+            tentative.age(by);
+        }
     }
 
     /// clean up expired responded handshake state, if any.
@@ -564,7 +577,9 @@ mod tests {
         a_session.encrypt(packets.iter_mut());
 
         // Peer B confirms and decrypts packet
-        let (b_session, mut packets) = b_handshake.confirm(packets).expect("B should confirm");
+        let (b_session, mut packets) = b_handshake
+            .confirm(packets, Instant::now())
+            .expect("B should confirm");
         assert_eq!(packets, a_plaintext);
 
         let b_plaintext = vec![PacketMut::from("plover".as_bytes())];
