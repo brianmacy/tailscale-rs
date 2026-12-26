@@ -9,11 +9,25 @@ use crate::StateUpdate;
 /// Path requested in HTTP GET via a Control-to-Node (C2N) [`ts_control_serde::PingRequest`] to
 /// invoke the C2N echo handler.
 const C2N_PATH_ECHO: &str = "/echo";
+/// Path that control requests to have the node update its software, or to ask how that goes.
+const C2N_PATH_UPDATE: &str = "/update";
 /// HTTP 400 Bad Request response sent for all unimplemented C2N methods/paths.
 const C2N_PATH_UNKNOWN: &str = "HTTP/1.1 400 Bad Request\r\n\r\nunknown c2n path";
 /// The start of an HTTP/1.1 200 response with no headers, just missing the body. Intended for use
 /// with C2N echo responses, which can append the request body.
 const C2N_RESPONSE_ECHO_PREAMBLE: &str = "HTTP/1.1 200 OK\r\n\r\n";
+
+/// How Go's client answers a request to update where it can't (`C2NUpdateResponse`).
+#[derive(serde::Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct UpdateResponse {
+    #[serde(skip_serializing_if = "str::is_empty")]
+    err: &'static str,
+    /// Whether the user agreed to updates that control starts.
+    enabled: bool,
+    supported: bool,
+    started: bool,
+}
 
 #[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
 pub enum PingError {
@@ -58,10 +72,43 @@ fn parse_c2n_ping(payload: &str) -> Result<Request<String>, PingError> {
     Ok(req)
 }
 
+/// Answers a C2N request with a full HTTP response.
+fn answer_c2n(request: &Request<String>) -> String {
+    let path = request.uri().path();
+    match path {
+        C2N_PATH_ECHO => {
+            tracing::trace!(path, "handling c2n echo");
+            format!("{C2N_RESPONSE_ECHO_PREAMBLE}{}", request.body())
+        }
+        C2N_PATH_UPDATE => {
+            let update = match request.method().as_str() {
+                "GET" => false,
+                "POST" => true,
+                _ => return "HTTP/1.1 405 Method Not Allowed\r\n\r\nbad method".to_owned(),
+            };
+            if update {
+                tracing::info!("control asked this node to update itself, which it can't");
+            }
+            let answer = serde_json::to_string(&UpdateResponse {
+                err: if update { "not supported" } else { "" },
+                enabled: false,
+                supported: false,
+                started: false,
+            })
+            .expect("only strings and booleans");
+            format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{answer}")
+        }
+        _ => {
+            tracing::debug!(path, "no handler for c2n path");
+            C2N_PATH_UNKNOWN.to_owned()
+        }
+    }
+}
+
 /// Handles [`ts_control_serde::PingRequest`]s from the control plane to this Tailscale node.
-/// Currently only handles Control-to-Node (C2N) echo requests; non-C2N requests are skipped with a
-/// warning, while C2N requests for an unhandled path return a "400 Bad Request" to the control
-/// plane.
+/// Currently only handles Control-to-Node (C2N) echo requests, and answers that updates started by control aren't
+/// supported; non-C2N requests are skipped with a warning, while C2N requests for an unhandled path return a "400 Bad
+/// Request" to the control plane.
 ///
 /// ## C2N Mechanism
 ///
@@ -110,17 +157,7 @@ pub async fn handle_ping(
             }
         };
 
-        let c2n_request_path = c2n_request.uri().path();
-        let c2n_response = match c2n_request_path {
-            C2N_PATH_ECHO => {
-                tracing::trace!(c2n_request_path, "handling c2n echo");
-                format!("{}{}", C2N_RESPONSE_ECHO_PREAMBLE, c2n_request.body())
-            }
-            _ => {
-                tracing::debug!(c2n_request_path, "no handler for c2n path");
-                C2N_PATH_UNKNOWN.to_string()
-            }
-        };
+        let c2n_response = answer_c2n(&c2n_request);
 
         let ping_response_url = control_url.join(ping_request.url.path())?;
         tracing::trace!(%ping_response_url, ?c2n_response, "posting c2n response");

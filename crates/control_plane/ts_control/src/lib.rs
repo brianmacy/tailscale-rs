@@ -17,6 +17,7 @@ mod control_dialer;
 mod derp;
 mod dial_plan;
 mod dns;
+mod host_facts;
 mod map_request_builder;
 mod node;
 
@@ -28,11 +29,12 @@ pub use client::{
     ssh_action, tka_bootstrap, tka_sync_offer, tka_sync_send,
 };
 #[doc(inline)]
-pub use config::{Config, DEFAULT_CONTROL_SERVER};
+pub use config::{AppInfo, Config, DEFAULT_CONTROL_SERVER};
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
 pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
 pub use dial_plan::{DialCandidate, DialMode, DialPlan};
 pub use dns::{DnsConfig, DnsRecord, DnsResolver, DnsResolverAddr};
+pub use host_facts::{DISTRO_FILES, HostFacts};
 pub use map_request_builder::MapRequestBuilder;
 pub use node::{
     Id as NodeId, Node, NodeLastSeen, NodeStatus, NodeUpdate, RoutePrefs, StableId as StableNodeId,

@@ -2,7 +2,7 @@ use std::fmt;
 
 use bytes::Bytes;
 use ts_capabilityversion::CapabilityVersion;
-use ts_control_serde::{HostInfo, RegisterAuth, RegisterRequest, RegisterResponse};
+use ts_control_serde::{RegisterAuth, RegisterRequest, RegisterResponse};
 use ts_http_util::{BytesBody, ClientExt, Http2, ResponseExt};
 use url::Url;
 
@@ -129,7 +129,6 @@ impl From<InternalErrorKind> for crate::InternalErrorKind {
 
 fn register_request<'a>(
     config: &'a crate::Config,
-    client_name: &'a str,
     auth_key: Option<&'a str>,
     followup: Option<Url>,
     node_keystate: &ts_keys::NodeState,
@@ -137,16 +136,7 @@ fn register_request<'a>(
     RegisterRequest {
         version: CapabilityVersion::CURRENT,
         node_key: node_keystate.node_keys.public,
-        hostinfo: HostInfo {
-            hostname: config.hostname.as_deref().map(Into::into),
-            app: client_name.into(),
-            ipn_version: crate::PKG_VERSION.into(),
-            request_tags: config
-                .request_tags()
-                .map(|tags| tags.into_iter().map(Into::into).collect()),
-            routable_ips: config.routable_ips(),
-            ..Default::default()
-        },
+        hostinfo: config.host_info(),
         nl_key: Some(node_keystate.network_lock_keys.public),
         auth: auth_key.map(RegisterAuth::from),
         followup,
@@ -182,14 +172,7 @@ pub async fn register(
     node_keystate: &ts_keys::NodeState,
     http2_conn: &Http2<BytesBody>,
 ) -> Result<(), RegistrationError> {
-    let client_name = config.format_client_name();
-    let register_req = register_request(
-        config,
-        &client_name,
-        auth_key,
-        followup.clone(),
-        node_keystate,
-    );
+    let register_req = register_request(config, auth_key, followup.clone(), node_keystate);
     let body = send(&register_req, control_url, http2_conn).await?;
     let register_resp: RegisterResponse = serde_json::from_str(&body)?;
     let (Some(old_signature), Some(old_node_key)) = (
@@ -205,7 +188,7 @@ pub async fn register(
     let signature = resign(old_signature, old_node_key, node_keystate);
     let retry = RegisterRequest {
         node_key_signature: signature.as_deref(),
-        ..register_request(config, &client_name, auth_key, followup, node_keystate)
+        ..register_request(config, auth_key, followup, node_keystate)
     };
     let body = send(&retry, control_url, http2_conn).await?;
     let register_resp: RegisterResponse = serde_json::from_str(&body)?;
@@ -276,8 +259,7 @@ pub async fn logout(
     node_keystate: &ts_keys::NodeState,
     http2_conn: &Http2<BytesBody>,
 ) -> Result<(), RegistrationError> {
-    let client_name = config.format_client_name();
-    let logout_req = logout_request(config, &client_name, node_keystate);
+    let logout_req = logout_request(config, node_keystate);
     let body = send(&logout_req, control_url, http2_conn).await?;
     let resp: RegisterResponse = serde_json::from_str(&body)?;
     if resp.error.is_empty() {
@@ -290,12 +272,11 @@ pub async fn logout(
 /// The register request that signs out: the current node key, expiring at Go's `time.Unix(123, 0)`.
 fn logout_request<'a>(
     config: &'a crate::Config,
-    client_name: &'a str,
     node_keystate: &ts_keys::NodeState,
 ) -> RegisterRequest<'a> {
     RegisterRequest {
         expiry: Some(jiff::Timestamp::from_second(123).expect("in range")),
-        ..register_request(config, client_name, None, None, node_keystate)
+        ..register_request(config, None, None, node_keystate)
     }
 }
 
@@ -419,7 +400,7 @@ mod tests {
             .parse()
             .unwrap();
         tracing::subscriber::with_default(subscriber, || {
-            let request = register_request(&config, "", Some(AUTH_KEY), None, &keys);
+            let request = register_request(&config, Some(AUTH_KEY), None, &keys);
             trace_request(&url, &request);
             // Whatever else formats the request must not show the key either.
             tracing::trace!(?request, "debug-formatted request");
@@ -435,7 +416,7 @@ mod tests {
         let keys = ts_keys::NodeState::generate();
         let mut config = crate::Config::default();
         let hostinfo = |config: &crate::Config| {
-            let request = register_request(config, "", None, None, &keys);
+            let request = register_request(config, None, None, &keys);
             serde_json::to_value(&request).unwrap()["Hostinfo"].clone()
         };
 
@@ -456,12 +437,12 @@ mod tests {
         let mut config = crate::Config::default();
         let json = |request: &RegisterRequest| serde_json::to_value(request).unwrap();
 
-        let request = json(&register_request(&config, "", None, None, &keys));
+        let request = json(&register_request(&config, None, None, &keys));
         assert_eq!(request["OldNodeKey"], serde_json::Value::Null);
         assert_eq!(request["Expiry"], serde_json::Value::Null);
 
         config.old_node_key = Some(old);
-        let request = json(&register_request(&config, "", None, None, &keys));
+        let request = json(&register_request(&config, None, None, &keys));
         assert_eq!(request["OldNodeKey"], serde_json::json!(old.to_string()));
         assert_eq!(
             request["NodeKey"],
@@ -469,7 +450,7 @@ mod tests {
         );
 
         config.old_node_key = None;
-        let request = json(&logout_request(&config, "", &keys));
+        let request = json(&logout_request(&config, &keys));
         assert_eq!(request["Expiry"], serde_json::json!("1970-01-01T00:02:03Z"));
         assert_eq!(
             request["NodeKey"],
@@ -578,12 +559,12 @@ mod tests {
         let config = crate::Config::default();
         let request = RegisterRequest {
             node_key_signature: Some(&resigned),
-            ..register_request(&config, "", None, None, &new)
+            ..register_request(&config, None, None, &new)
         };
         let json = serde_json::to_value(&request).unwrap();
         assert_eq!(json["NodeKeySignature"], serde_json::json!(resigned));
         assert_eq!(
-            serde_json::to_value(register_request(&config, "", None, None, &new))
+            serde_json::to_value(register_request(&config, None, None, &new))
                 .unwrap()
                 .get("NodeKeySignature"),
             None
@@ -619,7 +600,7 @@ mod tests {
         let keys = ts_keys::NodeState::generate();
         let mut config = crate::Config::default();
         let hostinfo = |config: &crate::Config| {
-            let request = register_request(config, "", None, None, &keys);
+            let request = register_request(config, None, None, &keys);
             serde_json::to_value(&request).unwrap()["Hostinfo"].clone()
         };
 

@@ -33,6 +33,8 @@ mod expiry;
 #[cfg(test)]
 mod flood_test;
 mod home_region;
+#[cfg(target_os = "linux")]
+mod host_watch;
 mod kv;
 mod multiderp;
 mod netmon;
@@ -96,6 +98,8 @@ pub struct Runtime {
     mappings: Mappings,
     /// The routes this node offers, shared with the [`ControlRunner`].
     advertise_routes: Arc<std::sync::Mutex<Vec<ipnet::IpNet>>>,
+    /// What the application says of itself, shared in the same way.
+    app_info: Arc<std::sync::Mutex<ts_control::AppInfo>>,
     /// The overlay transport of the embedder's packet tunnel, if it has asked for one.
     packet_tunnel: Option<ts_transport::OverlayTransportId>,
 }
@@ -216,6 +220,7 @@ impl kameo::Actor for Runtime {
         let params =
             control_runner::Params::new(config.control_config, config.auth_key, env.clone());
         let advertise_routes = params.advertise_routes.clone();
+        let app_info = params.app_info.clone();
         ControlRunner::supervise(&slf, params)
             // It stops whenever the connection to control is lost, however often that happens.
             .restart_limit(u32::MAX, Duration::ZERO)
@@ -234,6 +239,7 @@ impl kameo::Actor for Runtime {
             env,
             mappings,
             advertise_routes,
+            app_info,
             packet_tunnel: None,
         })
     }
@@ -330,18 +336,23 @@ impl kameo::message::Message<SetAdvertisedRoutes> for Runtime {
         msg: SetAdvertisedRoutes,
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
-        {
-            let mut routes = control_runner::lock(&self.advertise_routes);
-            if *routes == msg.0 {
-                return Ok(());
-            }
-            *routes = msg.0;
-        }
-        // While control is out of reach the actor is restarting, and it registers with the
-        // routes as they are now; it needs no message then.
-        self.env
-            .tell::<ControlRunner, _>(None, control_runner::RoutesChanged)
-            .await
+        control_runner::change(&self.env, &self.advertise_routes, msg.0).await
+    }
+}
+
+/// What the application says of itself from now on.
+#[derive(Debug, Clone)]
+pub struct SetAppInfo(pub ts_control::AppInfo);
+
+impl kameo::message::Message<SetAppInfo> for Runtime {
+    type Reply = Result<(), Error>;
+
+    async fn handle(
+        &mut self,
+        msg: SetAppInfo,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        control_runner::change(&self.env, &self.app_info, msg.0).await
     }
 }
 

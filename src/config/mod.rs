@@ -3,6 +3,8 @@
 use std::path::Path;
 
 use tokio::io::AsyncReadExt;
+#[doc(inline)]
+pub use ts_control::AppInfo;
 use ts_keys::PersistState;
 
 #[cfg(unix)]
@@ -26,6 +28,12 @@ pub struct Config {
     ///
     /// This is reported to control in the `Hostinfo.App` field.
     pub client_name: Option<String>,
+
+    /// What the application says of itself: its version, how it was installed, whether it updates itself, and whether
+    /// it keeps this node's keys encrypted. [`Device::set_app_info`](crate::Device::set_app_info) changes it later.
+    ///
+    /// What the device is and runs is read from the system.
+    pub app_info: AppInfo,
 
     /// Public keys of an SSH server that the application runs on this node, such as
     /// `ssh-ed25519 AAAA...`.
@@ -226,6 +234,8 @@ impl From<&Config> for ts_control::Config {
     fn from(value: &Config) -> ts_control::Config {
         ts_control::Config {
             client_name: value.client_name.clone(),
+            app_info: value.app_info.clone(),
+            host: Default::default(),
             ssh_host_keys: value.ssh_host_keys.clone(),
             hostname: value.requested_hostname.clone(),
             server_url: value.control_server_url.clone(),
@@ -252,6 +262,7 @@ impl Default for Config {
         Self {
             key_state: Default::default(),
             client_name: None,
+            app_info: AppInfo::default(),
             ssh_host_keys: vec![],
             control_server_url: ts_control::DEFAULT_CONTROL_SERVER.clone(),
             requested_hostname: None,

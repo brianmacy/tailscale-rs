@@ -98,7 +98,7 @@ pub struct TestNode {
     pub keys: NodeState,
     /// Its UDP port for peers, on the loopback.
     pub port: u16,
-    control: TestControl,
+    pub(crate) control: TestControl,
     /// Its runtime.
     pub runtime: ActorRef<Runtime>,
 }

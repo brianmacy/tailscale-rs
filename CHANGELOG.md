@@ -6,6 +6,16 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (`tailscale`, `ts_control`): control hears what the device is and runs, in the registration and in the map
+  requests: operating system and version, Linux distribution, machine type and model, each read from the system and
+  left out if it can't be. `Config::app_info` and `Device::set_app_info` add what only the application knows: its own
+  version (shown after `client_name`), how it was installed, whether it updates itself, and whether it keeps the node's
+  keys encrypted. All of these are unset by default. Control is told again when one changes, on Linux also when the
+  distribution is upgraded under a running node. See [docs/device-posture.md](docs/device-posture.md). (#42, #55)
+- Changed (`ts_control`): when control asks the node to update itself, it answers "not supported", as Go's client does
+  where it can't, instead of an error about an unknown path. (#55)
+- Changed (`ts_control`): `Config` has the new fields `app_info` and `host`, and the registration has the SSH host keys,
+  as the map requests do. (#55)
 - Fixed, security (`ts_dataplane`): a UDP flow that a peer opened to this node's own service, idle for 5 minutes and
   then taken up again by the service first, became the node's own and outlasted later rule changes. It stays the
   peer's, and the rules are asked again; only a new TCP connection that the node opens is its own. (#28, #54)

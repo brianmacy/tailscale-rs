@@ -74,6 +74,7 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 quinn-udp = { version = "0.5.16", default-features = false, features = ["tracing"] }
 
 [dev-dependencies]

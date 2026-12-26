@@ -1,10 +1,39 @@
 use core::fmt::Debug;
 
+use ts_control_serde::HostInfo;
 use url::Url;
+
+use crate::HostFacts;
 
 lazy_static::lazy_static! {
     /// The default [`Url`] of the control plane server (aka "coordination server").
     pub static ref DEFAULT_CONTROL_SERVER: Url = Url::parse("https://controlplane.tailscale.com/").unwrap();
+}
+
+/// What only the application knows of itself, for the tailnet's admins and their device posture rules. Unset by
+/// default: say only what is so.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AppInfo {
+    /// The application's own version, such as `1.4.0`. It is shown after the application's name, and left out if that
+    /// isn't set.
+    pub version: Option<String>,
+
+    /// How this copy of the application was installed, such as `homebrew`, `appstore` or `deb`
+    /// (`HostInfo.Package`). `None` if that isn't known.
+    pub package: Option<String>,
+
+    /// Whether the application installs its updates by itself now (`HostInfo.AllowsUpdate`). Set it from the updater's
+    /// own setting.
+    ///
+    /// Control may take it as consent to updates that an admin starts from the admin console, too, as Go's client means
+    /// it. This client doesn't carry those out: it answers that they aren't supported.
+    pub allows_update: bool,
+
+    /// Whether the node's keys are stored encrypted (`HostInfo.StateEncrypted`): `Some(true)` only if they are in the
+    /// Keychain or sealed by a TPM, `Some(false)` if they are in a plain file, as
+    /// `Config::default_with_key_file` keeps them, and `None` if that isn't known. An encrypted disk doesn't count.
+    pub state_encrypted: Option<bool>,
 }
 
 /// Configuration for the control server.
@@ -20,6 +49,14 @@ pub struct Config {
     ///
     /// This will be reported to the control server in the `HostInfo.App` field.
     pub client_name: Option<String>,
+
+    /// What the application says of itself.
+    #[serde(default)]
+    pub app_info: AppInfo,
+
+    /// What the system says of itself. The runtime reads it again for each request.
+    #[serde(default)]
+    pub host: HostFacts,
 
     /// Public keys of an SSH server on this node, as in `known_hosts` but without the host.
     ///
@@ -57,15 +94,53 @@ pub struct Config {
 impl Config {
     /// Get the full client name as a string.
     ///
-    /// This takes the form `tailscale-rs ({client_name})`, where the parenthetical is only
-    /// provided if self.client_name is set.
+    /// This takes the form `tailscale-rs ({client_name} {version})`, where the parenthetical is only
+    /// provided if self.client_name is set, and the version if the application gave its own.
     pub fn format_client_name(&self) -> String {
         let mut full_name = "tailscale-rs".to_owned();
         if let Some(client_name) = &self.client_name {
-            full_name.push_str(&format!(" ({client_name})"));
+            let version = self.app_info.version.iter();
+            let version = version.map(|version| format!(" {version}"));
+            full_name.push_str(&format!(" ({client_name}{})", version.collect::<String>()));
         }
 
         full_name
+    }
+
+    /// What control is told of this node, in the registration as in the map requests.
+    pub fn host_info(&self) -> HostInfo<'_> {
+        let HostFacts {
+            os,
+            os_version,
+            distro,
+            distro_version,
+            distro_code_name,
+            machine,
+            device_model,
+        } = &self.host;
+        let ssh_host_keys = self.ssh_host_keys.iter().map(Into::into);
+
+        HostInfo {
+            hostname: self.hostname.as_deref().map(Into::into),
+            app: self.format_client_name().into(),
+            ipn_version: crate::PKG_VERSION.into(),
+            os: os.into(),
+            os_version: os_version.into(),
+            distro: distro.into(),
+            distro_version: distro_version.into(),
+            distro_code_name: distro_code_name.into(),
+            machine: machine.into(),
+            device_model: device_model.into(),
+            package: self.app_info.package.as_deref().unwrap_or_default().into(),
+            allows_update: self.app_info.allows_update,
+            state_encrypted: self.app_info.state_encrypted,
+            ssh_host_keys: (!self.ssh_host_keys.is_empty()).then(|| ssh_host_keys.collect()),
+            request_tags: self
+                .request_tags()
+                .map(|tags| tags.into_iter().map(Into::into).collect()),
+            routable_ips: self.routable_ips(),
+            ..Default::default()
+        }
     }
 
     /// Get the tags as `HostInfo.RequestTags` has them: sorted, each once, `None` without any.
@@ -101,6 +176,8 @@ impl Default for Config {
             server_url: DEFAULT_CONTROL_SERVER.clone(),
             hostname: gethostname::gethostname().into_string().ok(),
             client_name: None,
+            app_info: AppInfo::default(),
+            host: HostFacts::default(),
             ssh_host_keys: Vec::new(),
             tags: Default::default(),
             advertise_routes: Vec::new(),

@@ -1,6 +1,7 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
 use std::{
     net::UdpSocket,
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -20,8 +21,8 @@ use tokio::{
 };
 use tokio_util::task::AbortOnDropHandle;
 use ts_control::{
-    ControlDialer, DialPlan, Endpoint, Error as ControlError, NetInfo, Node, PeerUpdate,
-    RegistrationError, Service, ServiceProto, StateUpdate,
+    AppInfo, ControlDialer, DialPlan, Endpoint, Error as ControlError, HostFacts, NetInfo, Node,
+    PeerUpdate, RegistrationError, Service, ServiceProto, StateUpdate,
     client::{HttpConn, MapStreamError, handle_ping, map_stream, send_map_request},
 };
 use ts_http_util::ConnAddrs;
@@ -226,6 +227,12 @@ pub struct Params {
     /// `config.advertise_routes` only gives their first value.
     pub(crate) advertise_routes: Arc<Mutex<Vec<ipnet::IpNet>>>,
 
+    /// What the application says of itself, shared in the same way.
+    pub(crate) app_info: Arc<Mutex<AppInfo>>,
+
+    /// Where the files of the system are: `/` but in tests.
+    host_root: PathBuf,
+
     kept: Arc<Mutex<Kept>>,
 
     /// Tailnet Lock: the chain, and the peers it lets in. Held only between requests to control.
@@ -235,12 +242,15 @@ pub struct Params {
 impl Params {
     pub(crate) fn new(config: ts_control::Config, auth_key: Option<String>, env: Env) -> Self {
         let advertise_routes = Arc::new(Mutex::new(config.advertise_routes.clone()));
+        let app_info = Arc::new(Mutex::new(config.app_info.clone()));
         let tailnet_lock = tailnet_lock::TailnetLock::open(config.tailnet_lock_dir.clone());
         Self {
             config,
             auth_key,
             env,
             advertise_routes,
+            app_info,
+            host_root: "/".into(),
             kept: Default::default(),
             tailnet_lock: Arc::new(tokio::sync::Mutex::new(tailnet_lock)),
         }
@@ -258,10 +268,12 @@ impl Params {
         self.env.publish(ControlConnected(connected)).await
     }
 
-    /// The config, with the routes as they are now.
+    /// The config, with the routes and all that describes this node as they are now.
     fn current_config(&self) -> ts_control::Config {
         ts_control::Config {
             advertise_routes: lock(&self.advertise_routes).clone(),
+            app_info: lock(&self.app_info).clone(),
+            host: HostFacts::read(&self.host_root),
             ..self.config.clone()
         }
     }
@@ -273,15 +285,48 @@ pub(crate) fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The routes this node offers have changed: tell control.
+/// The routes this node offers, or something else that describes it, have changed: tell control.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RoutesChanged;
+pub(crate) struct NodeChanged;
 
-impl Message<RoutesChanged> for ControlRunner {
+impl Message<NodeChanged> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, _: RoutesChanged, ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, _: NodeChanged, ctx: &mut Context<Self, Self::Reply>) {
         self.update_map_request(ctx).await;
+    }
+}
+
+/// Replaces something that describes this node, and tells control if that is news.
+pub(crate) async fn change<T: PartialEq>(
+    env: &Env,
+    shared: &Mutex<T>,
+    new: T,
+) -> Result<(), crate::Error> {
+    {
+        let mut current = lock(shared);
+        if *current == new {
+            return Ok(());
+        }
+        *current = new;
+    }
+    // While control is out of reach the actor is restarting, and it registers with everything as it is now; it needs
+    // no message then.
+    env.tell::<ControlRunner, _>(None, NodeChanged).await
+}
+
+#[cfg(target_os = "linux")]
+impl Message<StreamMessage<NodeChanged, (), ()>> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        message: StreamMessage<NodeChanged, (), ()>,
+        ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        if let StreamMessage::Next(NodeChanged) = message {
+            self.update_map_request(ctx).await;
+        }
     }
 }
 
@@ -458,6 +503,13 @@ impl kameo::Actor for ControlRunner {
         params.env.subscribe::<PortMapped>(&slf).await?;
         params.env.subscribe::<crate::PeerApiPort>(&slf).await?;
         params.env.subscribe_store::<kv::HomeRegion>(&slf, KV_OWNER);
+        #[cfg(target_os = "linux")]
+        match crate::host_watch::changes(params.host_root.clone()) {
+            Ok(changes) => drop(slf.attach_stream(changes, (), ())),
+            Err(error) => {
+                tracing::warn!(%error, "control hears of an upgrade of the system only with other news");
+            }
+        }
 
         params.env.register(None, &slf).await?;
 
@@ -499,8 +551,8 @@ async fn expire_key_dialing(params: &Params) -> LoggedOut {
 
 /// Has control expire the node key now.
 async fn expire_key(params: &Params, conn: &HttpConn) -> LoggedOut {
-    let config = &params.config;
-    let logout = ts_control::logout(config, &config.server_url, &params.env.keys, conn);
+    let config = params.current_config();
+    let logout = ts_control::logout(&config, &config.server_url, &params.env.keys, conn);
     match tokio::time::timeout(ANSWER_TIMEOUT, logout).await {
         Ok(Ok(())) => {
             tracing::info!("signed out: control expired the node key");
@@ -788,10 +840,6 @@ impl ControlRunner {
         mrb = mrb.endpoints(self.endpoints.clone());
         mrb = mrb.net_info(self.net_info.clone());
 
-        if let Some(hostname) = self.params.config.hostname.as_deref() {
-            mrb = mrb.hostname(hostname);
-        }
-
         let store = self.params.env.kv_store();
         if let Some(id) = home_region(store, KV_OWNER) {
             mrb = mrb.preferred_derp(id);
@@ -801,19 +849,15 @@ impl ControlRunner {
             mrb = mrb.derp_latencies(self.derp_latency.clone());
         }
 
-        let client_name = self.params.config.format_client_name();
+        let config = self.params.current_config();
         let tka_head = self.params.tailnet_lock.lock().await.head();
         let tka_head = tka_head.map(|head| head.to_string()).unwrap_or_default();
 
         let mut request = mrb.build();
         request.tka_head = &tka_head;
-        let host_info = request.host_info.get_or_insert_default();
-        host_info.app = client_name.into();
-        host_info.ipn_version = ts_control::PKG_VERSION.into();
-        let ssh_host_keys = &self.params.config.ssh_host_keys;
-        if !ssh_host_keys.is_empty() {
-            host_info.ssh_host_keys = Some(ssh_host_keys.iter().map(Into::into).collect());
-        }
+        let net_info = request.host_info.take().and_then(|info| info.net_info);
+        let host_info = request.host_info.insert(config.host_info());
+        host_info.net_info = net_info;
         if let Some(port) = self.peerapi_port {
             let mut services = vec![
                 (ServiceProto::PeerApi4, port),
@@ -833,12 +877,6 @@ impl ControlRunner {
             });
             host_info.services = Some(services.collect());
         }
-        host_info.request_tags = self
-            .params
-            .config
-            .request_tags()
-            .map(|tags| tags.into_iter().map(Into::into).collect());
-        host_info.routable_ips = self.params.current_config().routable_ips();
 
         f(request).await
     }
@@ -1457,6 +1495,7 @@ mod tests {
     use crate::{
         home_region, netmon,
         test_control::{Requests, TestControl, TkaAnswers},
+        test_node::{Relay, TestNode, free_port},
         test_util,
     };
 
@@ -2445,7 +2484,7 @@ mod tests {
 
         // Withdrawn: Go leaves the field out.
         lock(&routes).clear();
-        env.tell::<ControlRunner, _>(None, RoutesChanged)
+        env.tell::<ControlRunner, _>(None, NodeChanged)
             .await
             .unwrap();
         control
@@ -2455,7 +2494,7 @@ mod tests {
 
         // Offered again.
         *lock(&routes) = vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
-        env.tell::<ControlRunner, _>(None, RoutesChanged)
+        env.tell::<ControlRunner, _>(None, NodeChanged)
             .await
             .unwrap();
         control
@@ -2465,6 +2504,247 @@ mod tests {
             control.host_info()["RoutableIPs"],
             serde_json::json!(["0.0.0.0/0", "::/0"])
         );
+    }
+
+    /// Both requests describe the node in the same way: as the system and the application do.
+    #[tokio::test]
+    async fn control_hears_what_the_node_is() {
+        let control = TestControl::start().await;
+        let env = Env::new(NodeState::generate());
+        let params = Params::new(
+            ts_control::Config {
+                server_url: control.url.clone(),
+                client_name: Some("Example".to_owned()),
+                app_info: AppInfo {
+                    version: Some("1.2.3".to_owned()),
+                    package: Some("homebrew".to_owned()),
+                    allows_update: true,
+                    state_encrypted: Some(false),
+                },
+                ..Default::default()
+            },
+            None,
+            env.clone(),
+        );
+        let app_info = params.app_info.clone();
+        let _node = Node::spawn(params);
+        control.wait_for(|requests| requests.streams == 1).await;
+
+        let facts = HostFacts::read("/".as_ref());
+        assert!(!facts.os.is_empty());
+        let or_null = |fact: &str| match fact {
+            "" => serde_json::Value::Null,
+            fact => fact.into(),
+        };
+        for told in [control.registered_host_info(), control.host_info()] {
+            for (name, fact) in [
+                ("OS", &facts.os),
+                ("OSVersion", &facts.os_version),
+                ("Distro", &facts.distro),
+                ("DistroVersion", &facts.distro_version),
+                ("DistroCodeName", &facts.distro_code_name),
+                ("Machine", &facts.machine),
+                ("DeviceModel", &facts.device_model),
+            ] {
+                assert_eq!(told[name], or_null(fact), "{name}");
+            }
+            assert_eq!(told["App"], "tailscale-rs (Example 1.2.3)");
+            assert_eq!(told["IPNVersion"], ts_control::PKG_VERSION);
+            assert_eq!(told["Package"], "homebrew");
+            assert_eq!(told["AllowsUpdate"], true);
+            assert_eq!(told["StateEncrypted"], false);
+        }
+
+        // Taken back.
+        let updates = control.requests().updates;
+        change(&env, &app_info, AppInfo::default()).await.unwrap();
+        control
+            .wait_for(|requests| requests.updates == updates + 1)
+            .await;
+        let told = control.host_info();
+        assert_eq!(told["App"], "tailscale-rs (Example)");
+        for name in ["Package", "AllowsUpdate", "StateEncrypted"] {
+            assert!(told[name].is_null(), "{name}");
+        }
+    }
+
+    /// An application that says nothing of itself has nothing said for it, only what the system says.
+    #[tokio::test]
+    async fn an_application_that_says_nothing_adds_nothing() {
+        let (_node, _env, control) = start().await;
+        let hostname = ts_control::Config::default().hostname;
+        for told in [control.registered_host_info(), control.host_info()] {
+            let mut told = told.as_object().unwrap().clone();
+            for fact in [
+                "OS",
+                "OSVersion",
+                "Distro",
+                "DistroVersion",
+                "DistroCodeName",
+                "Machine",
+                "DeviceModel",
+            ] {
+                told.remove(fact);
+            }
+            told.remove("NetInfo");
+            assert_eq!(
+                serde_json::Value::Object(told),
+                serde_json::json!({
+                    "App": "tailscale-rs",
+                    "Hostname": hostname,
+                    "IPNVersion": ts_control::PKG_VERSION,
+                })
+            );
+        }
+    }
+
+    /// Control hears of a change once, and of none if it is the same again. It outlives the connection.
+    #[tokio::test]
+    async fn control_hears_once_what_an_application_changes() {
+        let control = TestControl::start().await;
+        let env = Env::new(NodeState::generate());
+        let config = ts_control::Config {
+            server_url: control.url.clone(),
+            ..Default::default()
+        };
+        let params = Params::new(config, None, env.clone());
+        let app_info = params.app_info.clone();
+        let _node = Node::spawn(params);
+        control.wait_for(|requests| requests.streams == 1).await;
+        let before = control.requests();
+
+        let mut info = AppInfo {
+            allows_update: true,
+            state_encrypted: Some(true),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            change(&env, &app_info, info.clone()).await.unwrap();
+        }
+        control
+            .wait_for(|requests| requests.updates > before.updates)
+            .await;
+        assert_eq!(control.host_info()["AllowsUpdate"], true);
+        // The next change is the next update, so there was none in between.
+        info.allows_update = false;
+        change(&env, &app_info, info).await.unwrap();
+        control
+            .wait_for(|requests| requests.updates > before.updates + 1)
+            .await;
+        assert!(control.host_info()["AllowsUpdate"].is_null());
+        assert_eq!(control.requests().updates, before.updates + 2);
+
+        control.end_stream();
+        control
+            .wait_for(|requests| requests.streams == before.streams + 1)
+            .await;
+        assert_eq!(control.requests().registers, before.registers + 1);
+        for told in [control.registered_host_info(), control.host_info()] {
+            assert_eq!(told["StateEncrypted"], true);
+            assert!(told["AllowsUpdate"].is_null());
+        }
+    }
+
+    /// As Go's client answers where it can't update itself.
+    #[tokio::test]
+    async fn an_update_that_control_asks_for_is_not_supported() {
+        let (_node, _env, control) = start().await;
+        for (request, status, body) in [
+            (
+                "POST /update?force=true HTTP/1.1\r\nHost: \r\nContent-Length: 0\r\n\r\n",
+                "200 OK",
+                r#"{"Err":"not supported","Enabled":false,"Supported":false,"Started":false}"#,
+            ),
+            (
+                "GET /update HTTP/1.1\r\nHost: \r\n\r\n",
+                "200 OK",
+                r#"{"Enabled":false,"Supported":false,"Started":false}"#,
+            ),
+            (
+                "PUT /update HTTP/1.1\r\nHost: \r\n\r\n",
+                "405 Method Not Allowed",
+                "bad method",
+            ),
+            (
+                "POST /echo HTTP/1.1\r\nHost: \r\nContent-Length: 5\r\n\r\nhello",
+                "200 OK",
+                "hello",
+            ),
+            (
+                "GET /none HTTP/1.1\r\nHost: \r\n\r\n",
+                "400 Bad Request",
+                "unknown c2n path",
+            ),
+        ] {
+            let answer = control.ask_node(request).await;
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+                "{answer}"
+            );
+            assert!(answer.ends_with(&format!("\r\n\r\n{body}")), "{answer}");
+        }
+    }
+
+    /// The application says something new of itself while its node runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_application_can_change_what_it_says_of_itself() {
+        let relay = Relay::default();
+        let port = free_port().await;
+        let node = TestNode::start(1, NodeState::generate(), port, &relay).await;
+        let control = &node.control;
+        assert!(control.host_info()["AllowsUpdate"].is_null());
+
+        for allows_update in [true, false] {
+            let info = AppInfo {
+                allows_update,
+                state_encrypted: Some(true),
+                ..Default::default()
+            };
+            node.runtime.ask(crate::SetAppInfo(info)).await.unwrap();
+            let told = |_: &Requests| {
+                let told = control.host_info();
+                told["StateEncrypted"] == true && (told["AllowsUpdate"] == true) == allows_update
+            };
+            control.wait_for(told).await;
+        }
+    }
+
+    /// A distribution's upgrade puts new files in the place of the old ones, while the node runs.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn control_hears_of_an_upgrade_of_the_system() {
+        let root = tempfile::tempdir().unwrap();
+        let etc = root.path().join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        let write = |file: &str, text: &str| {
+            let new = etc.join("new");
+            std::fs::write(&new, text).unwrap();
+            std::fs::rename(new, etc.join(file)).unwrap();
+        };
+        write("os-release", "ID=debian\nVERSION_ID=\"12\"\n");
+        write("debian_version", "12.5\n");
+
+        let control = TestControl::start().await;
+        let config = ts_control::Config {
+            server_url: control.url.clone(),
+            ..Default::default()
+        };
+        let mut params = Params::new(config, None, Env::new(NodeState::generate()));
+        params.host_root = root.path().into();
+        let _node = Node::spawn(params);
+        control.wait_for(|requests| requests.streams == 1).await;
+        assert_eq!(control.host_info()["DistroVersion"], "12.5");
+        let updates = control.requests().updates;
+
+        // Nothing new in these.
+        write("hosts", "");
+        write("os-release", "ID=debian\nVERSION_ID=\"12\"\n");
+        write("debian_version", "12.6\n");
+        control
+            .wait_for(|requests| requests.updates > updates)
+            .await;
+        assert_eq!(control.requests().updates, updates + 1);
+        assert_eq!(control.host_info()["DistroVersion"], "12.6");
     }
 
     #[tokio::test]

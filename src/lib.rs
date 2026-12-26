@@ -135,7 +135,7 @@ use std::{
 };
 
 #[doc(inline)]
-pub use config::Config;
+pub use config::{AppInfo, Config};
 #[doc(inline)]
 pub use error::{Error, InternalErrorKind};
 pub use packet_tunnel::{PacketReceiver, PacketSender, PacketTunnel, PacketTunnelQueues};
@@ -383,6 +383,17 @@ impl Device {
     pub async fn set_advertised_routes(&self, routes: Vec<ipnet::IpNet>) -> Result<(), Error> {
         self.runtime()?
             .ask(ts_runtime::SetAdvertisedRoutes(routes))
+            .await
+            .map_err(ts_runtime::Error::from)?;
+
+        Ok(())
+    }
+
+    /// Replace what the application says of itself, first given in [`Config::app_info`], and tell control if that is
+    /// news: for example when the user turns automatic updates on or off.
+    pub async fn set_app_info(&self, info: AppInfo) -> Result<(), Error> {
+        self.runtime()?
+            .ask(ts_runtime::SetAppInfo(info))
             .await
             .map_err(ts_runtime::Error::from)?;
 

@@ -74,6 +74,7 @@ struct State {
     requests: watch::Sender<Requests>,
     /// The `Hostinfo` of the last map request, a stream's or an update's.
     host_info: Mutex<Value>,
+    registered_host_info: Mutex<Value>,
     /// The disco key in the node's last map request.
     disco_key: Mutex<Value>,
     /// How many updates to refuse.
@@ -92,6 +93,8 @@ struct State {
     sign_ins_held: AtomicBool,
     /// The DNS records the node asked for, as it sent them.
     dns_records: Mutex<Vec<Value>>,
+    /// What the node answered to pings.
+    pongs: watch::Sender<Vec<String>>,
     /// Tailnet Lock, while it is on.
     tka: Mutex<Option<Tka>>,
     /// The secret that turns Tailnet Lock off, which control hands out once it is off.
@@ -159,6 +162,7 @@ impl TestControl {
             keys: MachineKeyPair::random(),
             requests: Default::default(),
             host_info: Default::default(),
+            registered_host_info: Default::default(),
             disco_key: Default::default(),
             refuse: Default::default(),
             answer: watch::Sender::new(true),
@@ -168,6 +172,7 @@ impl TestControl {
             sign_ins_fail: Default::default(),
             sign_ins_held: Default::default(),
             dns_records: Default::default(),
+            pongs: Default::default(),
             tka: Default::default(),
             tka_secret: Default::default(),
             node_tka_head: Default::default(),
@@ -207,6 +212,11 @@ impl TestControl {
     /// The `Hostinfo` of the last map request, a stream's or an update's.
     pub fn host_info(&self) -> Value {
         self.state.host_info.lock().unwrap().clone()
+    }
+
+    /// What the node said of itself when it last registered.
+    pub fn registered_host_info(&self) -> Value {
+        self.state.registered_host_info.lock().unwrap().clone()
     }
 
     /// The disco key in the node's last map request, as control would put it in peers' netmaps.
@@ -263,6 +273,23 @@ impl TestControl {
     /// Sets whether updates are answered. Those that wait for an answer get it as well.
     pub fn answer_updates(&self, answer: bool) {
         self.state.answer.send_replace(answer);
+    }
+
+    /// Sends the node an HTTP request (control to node), and returns its answer.
+    pub async fn ask_node(&self, request: &str) -> String {
+        let mut pongs = self.state.pongs.subscribe();
+        let before = pongs.borrow_and_update().len();
+        self.send(&json!({"PingRequest": {
+            "URL": self.url.join("/machine/pong").unwrap(),
+            "URLIsNoise": true,
+            "Types": "c2n",
+            "IP": "",
+            "Payload": STANDARD.encode(request),
+        }}));
+        let pongs = pongs.wait_for(|pongs| pongs.len() > before);
+        let pongs = tokio::time::timeout(Duration::from_secs(30), pongs).await;
+        let pongs = pongs.expect("the node did not answer").unwrap();
+        pongs[before].clone()
     }
 
     /// Sends a netmap.
@@ -421,6 +448,11 @@ async fn http2_request(
     let Ok(body) = body.collect().await else {
         return Ok(response(StatusCode::BAD_REQUEST, String::new()));
     };
+    if parts.uri.path() == "/machine/pong" {
+        let pong = String::from_utf8_lossy(&body.to_bytes()).into_owned();
+        state.pongs.send_modify(|pongs| pongs.push(pong));
+        return Ok(response(StatusCode::OK, String::new()));
+    }
     if parts.uri.path() == "/machine/set-dns" {
         // As the real server, only for an ACME challenge.
         let request: Value = serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
@@ -479,6 +511,7 @@ async fn http2_request(
             return Ok(wait);
         }
         let request: Value = serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
+        *state.registered_host_info.lock().unwrap() = request["Hostinfo"].clone();
         if request["Expiry"] == "1970-01-01T00:02:03Z" {
             state.requests.send_modify(|requests| requests.logouts += 1);
         }
