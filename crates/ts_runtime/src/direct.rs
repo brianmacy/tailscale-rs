@@ -1540,7 +1540,12 @@ mod tests {
     /// Otherwise it would never end while packets come faster than they are read.
     #[tokio::test]
     async fn a_batch_has_a_limit() {
-        for (size, packets) in [(10, MAX_BATCH), (9000, MAX_BATCH_BYTES / 9000)] {
+        // Empty datagrams too, which hold no bytes: they count as packets.
+        for (size, packets) in [
+            (0, MAX_BATCH),
+            (10, MAX_BATCH),
+            (9000, MAX_BATCH_BYTES / 9000),
+        ] {
             let (sock, peer) = (Arc::new(local_peer().await), local_peer().await);
             let batch = Arc::new(udp::Batch::new(&sock));
             let mut received = udp_rx(sock.clone(), batch).boxed();

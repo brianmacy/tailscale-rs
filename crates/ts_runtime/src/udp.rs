@@ -737,6 +737,11 @@ mod linux {
             let mut bytes = 0;
             for (i, meta) in meta[..n].iter().enumerate() {
                 let datagram = &slab[i * DATAGRAM..i * DATAGRAM + meta.len];
+                // An empty datagram is a packet too, as on other systems: else it doesn't count toward the batch's
+                // limits, and a flood of them is read for as long as it lasts.
+                if datagram.is_empty() {
+                    into.push((meta.addr, super::copied(datagram)));
+                }
                 for packet in datagram.chunks(meta.stride.max(1)) {
                     into.push((meta.addr, super::copied(packet)));
                 }
@@ -767,6 +772,10 @@ mod linux {
         for (meta, &start) in meta[..n].iter().zip(&starts) {
             drop(slab.split_to(start - cut));
             let mut left = meta.len;
+            // As above: an empty datagram is a packet.
+            if left == 0 {
+                into.push((meta.addr, slab.split_to(0).into()));
+            }
             while left > 0 {
                 let len = left.min(meta.stride.max(1));
                 into.push((meta.addr, slab.split_to(len).into()));

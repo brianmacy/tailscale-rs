@@ -6,6 +6,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_runtime`): on Linux an empty UDP datagram was read but not passed on, so a batch of them never reached
+  its limit and the receive loop went on reading for as long as they came, holding up what came behind. (#54)
 - Fixed (`ts_dataplane`): while a packet tunnel that is waited for was behind, the peer whose lane came first took
   nearly all the room each round, as long as it had data: another peer that sent as much got about a twelfth as far.
   A round now ends where the room ran out, and the next one starts with the first lane that got none. (#54)
