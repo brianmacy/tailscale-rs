@@ -50,7 +50,9 @@ that wait for its handshake, and those 32 when the handshake failed.
   good. What is given up counts as `to_underlay`.
 - **Counts:** `ts_runtime::dataplane::DroppedPackets` (forwarded by `Runtime`) gives the packets dropped
   since the node started for each reason: `to_underlay`, `to_overlay`, `from_underlay`, `disco`, `stun`
-  and `without_session`. `from_underlay` counts what the direct path received and couldn't hand to the
+  `without_session` and, on Linux, `in_socket`: what the system dropped in a direct socket's receive buffer, read
+  with `SO_MEMINFO` after a batch that waited for the dataplane and otherwise at most every 100 ms (#46).
+  `from_underlay` counts what the direct path received and couldn't hand to the
   dataplane within 1 s, so that a dataplane that takes nothing doesn't stop it from sending. All queues of one kind share one count, so transports that come and go don't lose
   theirs. The warning in the log stays.
 

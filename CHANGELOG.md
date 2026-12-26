@@ -10,7 +10,7 @@ Put changes for the upcoming release here!
   server's answer could end a connection that had already answered: the timer and the answer were both there, and
   whichever came first decided. The connection now reads on for 100 ms once the wait is over, and is given up only
   if the answer still isn't there. (#43)
-- Added (`ts_dataplane`, `ts_runtime`): `DroppedPackets::in_socket` counts the datagrams that the system dropped in a
+- Added (`tailscale`, `ts_dataplane`, `ts_runtime`): `DroppedPackets::in_socket` counts the datagrams that the system dropped in a
   direct UDP socket's receive buffer before they were read, as when the dataplane was behind and the reader waited for
   it. Read on Linux with `SO_MEMINFO`, after a batch that waited and otherwise at most every 100 ms; other systems
   don't tell, and it stays 0 there. (#46)

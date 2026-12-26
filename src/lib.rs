@@ -704,6 +704,7 @@ impl Device {
             disco: dropped.disco,
             stun: dropped.stun,
             without_session: dropped.without_session,
+            in_socket: dropped.in_socket,
         })
     }
 
@@ -807,7 +808,7 @@ pub struct DroppedPackets {
     /// netstack drops itself, such as datagrams for a UDP socket that is read too slowly.
     pub to_overlay: u64,
     /// Packets from peers, still encrypted, that arrived faster than they could be decrypted. Without what the system
-    /// drops because its socket buffer is full, before the device sees it.
+    /// drops because its socket buffer is full, before the device sees it: that is [`Self::in_socket`].
     pub from_underlay: u64,
     /// Messages of peers for finding a direct path, which arrived faster than they could be answered. They are
     /// repeated.
@@ -817,6 +818,10 @@ pub struct DroppedPackets {
     /// Packets for peers that had no WireGuard session yet: beyond the few that wait for its handshake, and those when
     /// the handshake failed.
     pub without_session: u64,
+    /// Datagrams from peers that the system dropped in a direct UDP socket's buffer before the device read them, as
+    /// when it was behind. Only Linux tells: elsewhere this stays 0. Datagrams that the system had joined into one
+    /// count as one.
+    pub in_socket: u64,
 }
 
 /// The effect of trying to shut down.
