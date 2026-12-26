@@ -48,6 +48,8 @@ struct Wire {
     sent: u64,
     data: u64,
     dropped: u64,
+    /// Whether the far end is away, so that nothing arrives.
+    is_down: bool,
 }
 
 impl Wire {
@@ -60,6 +62,7 @@ impl Wire {
             sent: 0,
             data: 0,
             dropped: 0,
+            is_down: false,
         }
     }
 
@@ -71,7 +74,7 @@ impl Wire {
         self.sent += 1;
         let segment = Ipv4Packet::new_checked(&packet).unwrap().payload();
         self.data += TcpPacket::new_checked(segment).unwrap().payload().len() as u64;
-        if self.rng.random_bool(self.link.loss) {
+        if self.is_down || self.rng.random_bool(self.link.loss) {
             self.dropped += 1;
             return;
         }
@@ -172,9 +175,11 @@ impl Simulation {
                 self.client.poll(self.now);
                 self.server.poll(self.now);
             }
-            if self.now - start >= limit || !self.advance() {
+            let next = self.next()?.max(self.now);
+            if next - start > limit {
                 return None;
             }
+            self.advance_to(next);
         }
     }
 
@@ -187,11 +192,7 @@ impl Simulation {
         next.into_iter().flatten().flatten().min()
     }
 
-    /// Goes to the next time at which something happens, if there is any.
-    fn advance(&mut self) -> bool {
-        let Some(next) = self.next() else {
-            return false;
-        };
+    fn advance_to(&mut self, next: Instant) {
         let Self {
             client,
             server,
@@ -204,13 +205,14 @@ impl Simulation {
             let memory = end.stack.tcp_memory();
             assert!(memory.used <= memory.limit, "{memory:?}");
         }
-        true
     }
 
     /// Lets time pass.
     fn rest(&mut self, limit: Duration) {
+        let end = self.now + limit;
         let mut forever: Task<()> = Box::pin(core::future::pending());
         self.run_for(limit, &mut forever);
+        self.now = end;
     }
 }
 
@@ -458,4 +460,108 @@ fn an_idle_connection_keeps_no_memory() {
     simulation.rest(Duration::from_secs(31));
     assert_eq!((used(&simulation.client), used(&simulation.server)), (0, 0));
     drop(streams);
+}
+
+/// Has `from` send `size` bytes to `to`. Returns how long that took, in milliseconds.
+fn message(
+    simulation: &mut Simulation,
+    (from, to): (TcpStream, TcpStream),
+    size: usize,
+) -> (f64, (TcpStream, TcpStream)) {
+    let start = simulation.now;
+    let streams = simulation.run(Box::pin(async move {
+        let send = async {
+            let data = vec![1; size];
+            let mut sent = 0;
+            while sent < size {
+                sent += from.send(&data[sent..]).await.unwrap();
+            }
+        };
+        let receive = async {
+            let mut received = 0;
+            while received < size {
+                received += to.recv_bytes().await.unwrap().len();
+            }
+        };
+        futures_util::join!(send, receive);
+        (from, to)
+    }));
+    let millis = (simulation.now - start).total_micros() as f64 / 1000.0;
+    (millis, streams)
+}
+
+/// If one of the last packets of a message is lost, too little follows that would tell. It is sent again after two round
+/// trips, or a quarter of one if anything follows. With the retransmission timer only, the slowest messages took 262 ms
+/// on average, and all of them 37 ms.
+#[test]
+fn a_message_whose_end_is_lost_is_not_slow() {
+    const COUNT: usize = 1000;
+    let link = Link {
+        rate: 100_000_000,
+        rtt: Duration::from_millis(20),
+        queue: 1_000_000,
+        loss: 0.01,
+        seed: 1,
+    };
+    let mut simulation = Simulation::new(link, &Config::default());
+    let (to, from) = exchange(&mut simulation, 100_000);
+    let mut streams = (from, to);
+    let mut times = vec![];
+    for _ in 0..COUNT {
+        let (millis, rest) = message(&mut simulation, streams, 12_000);
+        times.push(millis);
+        streams = rest;
+    }
+    times.sort_by(f64::total_cmp);
+    let mean = |times: &[f64]| times.iter().sum::<f64>() / times.len() as f64;
+    let (all, slowest) = (mean(&times), mean(&times[COUNT * 98 / 100..]));
+    assert!(
+        all < 32.0 && slowest < 150.0,
+        "{all} ms, the slowest {slowest} ms"
+    );
+}
+
+/// A peer sleeps while something is under way to it, as the question of an SSH server whether it is still there. When
+/// it is back and sends something, the answer takes two round trips, and not until the retransmission timer expires.
+#[test]
+fn a_peer_that_slept_gets_its_answer_at_once() {
+    for asleep in [45, 70, 150, 600] {
+        let link = Link {
+            rate: 100_000_000,
+            rtt: Duration::from_millis(50),
+            queue: 1_000_000,
+            loss: 0.0,
+            seed: 0,
+        };
+        let mut simulation = Simulation::new(link, &Config::default());
+        let (server, client) = exchange(&mut simulation, 100_000);
+        simulation.rest(Duration::from_secs(1));
+
+        simulation.server.wire.is_down = true;
+        let server = simulation.run(Box::pin(async move {
+            server.send(b"there?").await.unwrap();
+            server
+        }));
+        simulation.rest(Duration::from_secs(asleep));
+        simulation.server.wire.is_down = false;
+
+        let start = simulation.now;
+        let streams = simulation.run(Box::pin(async move {
+            client.send(b"question").await.unwrap();
+            assert_eq!(server.recv_bytes().await.unwrap().as_ref(), b"question");
+            server.send(b"answer").await.unwrap();
+            let mut received = vec![];
+            while received.len() < b"there?answer".len() {
+                received.extend_from_slice(&client.recv_bytes().await.unwrap());
+            }
+            assert_eq!(received, b"there?answer");
+            (client, server)
+        }));
+        let took = simulation.now - start;
+        assert!(
+            took <= link.rtt * 2 + Duration::from_millis(5),
+            "{asleep} s: {took}"
+        );
+        drop(streams);
+    }
 }

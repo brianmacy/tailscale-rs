@@ -25,6 +25,9 @@ Put changes for the upcoming release here!
 - Changed (`tailscale`, `ts_netstack_smoltcp`): a TCP connection of the netstack that may send much at once, as after a
   pause or a lost ACK, sends a small burst and spreads the rest over the round trip: up to 10 segments, or 1 ms worth
   up to 64 KiB. With large buffers it could send thousands at once, which overflows routers with short queues. (#51)
+- Changed (`tailscale`, `ts_netstack_smoltcp`): when one of the last packets of a message is lost, a TCP connection of
+  the netstack sends it again after about two round trips, or a quarter of one if later ones arrive (RFC 8985). Before,
+  it waited 200 ms or more and began again with one packet at a time. (#51)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when a peer was away, as in sleep, for a minute or more while a TCP
   connection of the netstack had something to send to it, the connection stood still for up to another minute after the
   peer was back, until the retransmission timer expired. It now goes on as soon as the peer is heard from. (#48)

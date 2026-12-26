@@ -840,3 +840,137 @@ fn a_remote_that_only_sends_does_not_draw_resends() {
     }
     assert!(count <= 6, "{count} resends in 10 s");
 }
+
+/// Sends five segments at 0 ms, of which the remote has three at 100 ms. The probe for the others goes at 310 ms.
+fn probed() -> TestSocket {
+    let mut s = sending(5 * MSS);
+    s.set_congestion_control(CongestionControl::Cubic);
+    s.congestion_controller.inner_mut().set_mss(MSS);
+    assert_eq!(sent_whole(&mut s, 0), [0, 1, 2, 3, 4]);
+    ack(&mut s, 100, 3, &[]);
+    assert_eq!(sent(&mut s, 309), []);
+    s
+}
+
+/// Where the retransmission timer is sooner than two round trips, the probe goes in its place, and the timer starts
+/// again.
+#[test]
+fn a_probe_goes_no_later_than_the_timeout() {
+    let mut s = sending(MSS);
+    for _ in 0..50 {
+        s.rtte.sample(150);
+    }
+    let rto = s.rtte.retransmission_timeout().total_millis() as i64;
+    assert!(rto < 2 * 150);
+    assert_eq!(sent_whole(&mut s, 0), [0]);
+    assert_eq!(sent(&mut s, rto - 1), []);
+    assert_eq!(sent_whole(&mut s, rto), [0]);
+    assert!(s.recovery.is_none());
+    assert_eq!(sent(&mut s, 2 * rto - 1), []);
+    assert_eq!(sent_whole(&mut s, 2 * rto), [0]);
+    assert!(s.recovery.is_some());
+}
+
+fn window(s: &TestSocket) -> usize {
+    s.congestion_controller.inner().window()
+}
+
+/// Nothing follows the last segments, so the remote can't tell that they are lost. The last one goes again after two
+/// round trips, and the answer to it tells of the others (RFC 8985 section 7). The window isn't begun anew.
+#[test]
+fn a_lost_end_is_found_before_the_timeout() {
+    let mut s = probed();
+    let before = window(&s);
+    let due = PollAt::Time(Instant::from_millis(310));
+    assert_eq!(s.socket.poll_at(&mut s.cx), due);
+    assert_eq!(sent_whole(&mut s, 310), [4]);
+    ack(&mut s, 410, 3, &[(4, 5)]);
+    assert_eq!(sent_whole(&mut s, 410), [3]);
+    assert!(window(&s) < before);
+    ack(&mut s, 510, 5, &[]);
+    assert!(s.timer.is_idle());
+}
+
+/// If nothing answers, the retransmission timer goes on from the probe, and there is no second one.
+#[test]
+fn there_is_one_probe_before_the_timeout() {
+    let mut s = probed();
+    let rto = s.rtte.retransmission_timeout().total_millis() as i64;
+    assert_eq!(sent_whole(&mut s, 310), [4]);
+    assert_eq!(sent(&mut s, 310 + rto - 1), []);
+    assert_eq!(sent_whole(&mut s, 310 + rto)[0], 3);
+}
+
+/// Sends another segment and has it ACKed, so that it is clear what became of the probe.
+fn one_more(s: &mut TestSocket, time: i64) {
+    s.send_slice(&[0; MSS]).unwrap();
+    assert_eq!(sent_whole(s, time), [5]);
+    ack(s, time + 100, 6, &[]);
+}
+
+/// If the probe itself filled the gap, there was a loss all the same, and the window shrinks once.
+#[test]
+fn a_loss_that_the_probe_repaired_counts() {
+    let mut s = probed();
+    let before = window(&s);
+    assert_eq!(sent_whole(&mut s, 310), [4]);
+    ack(&mut s, 410, 5, &[]);
+    assert!(window(&s) >= before);
+    one_more(&mut s, 500);
+    assert!(window(&s) < before);
+    let after = window(&s);
+    s.send_slice(&[0; MSS]).unwrap();
+    assert_eq!(sent_whole(&mut s, 700), [6]);
+    ack(&mut s, 800, 7, &[]);
+    assert!(window(&s) >= after);
+}
+
+/// If the remote says that it got the last segment twice, nothing was lost.
+#[test]
+fn a_needless_probe_does_not_count_as_loss() {
+    for ranges in [&[][..], &[(4, 5)]] {
+        let mut s = probed();
+        let before = window(&s);
+        assert_eq!(sent_whole(&mut s, 310), [4]);
+        // The answer to the first ones, late, and to the probe.
+        ack(&mut s, 320, 5, &[]);
+        ack(&mut s, 410, 5, ranges);
+        one_more(&mut s, 500);
+        assert!(window(&s) >= before);
+    }
+}
+
+/// If fewer than three segments arrive after a missing one, it may only be late. It gets a quarter of a round trip, as
+/// with RACK (RFC 8985), and not until the retransmission timer expires.
+#[test]
+fn a_gap_near_the_end_is_filled_soon() {
+    for (gap, ranges) in [(&[3][..], [(4, 5)]), (&[2], [(3, 5)]), (&[2, 3], [(4, 5)])] {
+        let mut s = sending(5 * MSS);
+        assert_eq!(sent_whole(&mut s, 0), [0, 1, 2, 3, 4]);
+        ack(&mut s, 100, gap[0], &ranges);
+        assert_eq!(sent(&mut s, 100), []);
+        // Another ACK doesn't put it off.
+        ack(&mut s, 110, gap[0], &ranges);
+        let due = PollAt::Time(Instant::from_millis(125));
+        assert_eq!(s.socket.poll_at(&mut s.cx), due);
+        assert_eq!(sent_whole(&mut s, 125), gap);
+        ack(&mut s, 225, 5, &[]);
+        assert!(s.timer.is_idle());
+    }
+}
+
+/// Where segments arrive out of order, a lost one is only known a quarter of a round trip after others arrived. What the
+/// window let go for those doesn't go a second time then.
+#[test]
+fn a_recovery_that_waited_does_not_begin_with_a_burst() {
+    let mut s = sending(100 * MSS);
+    s.set_congestion_control(CongestionControl::Cubic);
+    s.congestion_controller.inner_mut().set_mss(MSS);
+    s.reorders = true;
+    let first = sent_whole(&mut s, 0).len();
+    for i in 1..first {
+        ack(&mut s, 100 + i as i64, 0, &[(1, i + 1)]);
+        sent(&mut s, 100 + i as i64);
+    }
+    assert_eq!(sent_whole(&mut s, 126), [0]);
+}

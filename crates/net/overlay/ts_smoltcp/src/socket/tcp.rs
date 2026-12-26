@@ -101,11 +101,13 @@ impl core::error::Error for RecvError {}
 
 mod buffers;
 mod pacer;
+mod probe;
 mod resends;
 
 use buffers::Buffers;
 pub use buffers::BufferMemory;
 use pacer::{Pace, Pacer};
+use probe::{Answer, Probe};
 use resends::Resends;
 
 /// A TCP socket ring buffer.
@@ -522,8 +524,10 @@ struct Recovery {
     next: TcpSeqNumber,
     /// When the segment that was missing first was sent again, until the remote has it.
     began: Option<Instant>,
-    /// The retransmission timer began it, so all that the remote doesn't report is lost.
+    /// The retransmission timer began it.
     timeout: bool,
+    /// What the remote doesn't report before this is lost, however little it reports after it.
+    lost_to: TcpSeqNumber,
     /// The first missing segment is to be sent (again) whatever the congestion window.
     first_due: bool,
     /// What was sent again. What of it was lost once more goes before all others.
@@ -635,6 +639,10 @@ pub struct Socket<'a> {
 
     /// Spreads what the congestion window allows over the round trip.
     pacer: Pacer,
+    /// When the last segment is sent again if nothing answers.
+    probe_at: Option<Instant>,
+    /// Set from then on until it is clear what became of it.
+    probe: Option<Probe>,
 
     /// tsval generator - if some, tcp timestamp is enabled
     tsval_generator: Option<TcpTimestampGenerator>,
@@ -727,6 +735,8 @@ impl<'a> Socket<'a> {
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
             pacer: Pacer::default(),
+            probe_at: None,
+            probe: None,
 
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
@@ -1121,6 +1131,8 @@ impl<'a> Socket<'a> {
         self.reorders = false;
         self.late = None;
         self.pacer = Pacer::default();
+        self.probe_at = None;
+        self.probe = None;
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
@@ -1712,10 +1724,7 @@ impl<'a> Socket<'a> {
     /// The gaps in what the remote has received of the data sent to it, each with its start and end, and up to where it
     /// is lost and not just late.
     fn missing(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
-        let timed_out_to = match &self.recovery {
-            Some(recovery) if recovery.timeout => self.offset_of(recovery.end),
-            _ => 0,
-        };
+        let known_lost_to = self.recovery.as_ref().map_or(0, |r| self.offset_of(r.lost_to));
         let sent = self.sent_len();
         let mut received_after: usize = self.sacked_after(0);
         let mut start = 0;
@@ -1726,7 +1735,7 @@ impl<'a> Socket<'a> {
                 let lost_to = if received_after >= LOST_AFTER * self.remote_mss {
                     end
                 } else {
-                    timed_out_to.clamp(start, end.max(start))
+                    known_lost_to.clamp(start, end.max(start))
                 };
                 let gap = (start, end, lost_to);
                 received_after -= next - end;
@@ -1804,43 +1813,52 @@ impl<'a> Socket<'a> {
         allowed.then_some((offset, len))
     }
 
-    /// Whether the segment that is missing first is lost. If segments arrive out of order here, that takes a quarter of
-    /// a round trip, as with RACK (RFC 8985).
-    fn is_first_lost(&mut self, now: Instant) -> bool {
+    /// If the segment that is missing first is lost: before where others are lost as well, however little arrived after
+    /// them. If only little arrived after the first, or segments arrive out of order here, that takes a quarter of a
+    /// round trip, as with RACK (RFC 8985).
+    fn first_lost(&mut self, now: Instant) -> Option<TcpSeqNumber> {
         let first = self.local_seq_no;
-        let is_lost = |(start, _, lost_to): (usize, usize, usize)| start < lost_to;
-        if self.recovery.is_some() || !self.missing().next().is_some_and(is_lost) {
+        let last_sacked = self.remote_sacked.iter_data().last();
+        let (Some((_, sacked_end)), None) = (last_sacked, &self.recovery) else {
             self.late = None;
-            return false;
-        }
-        if !self.reorders {
-            return true;
+            return None;
+        };
+        let is_clear = self
+            .missing()
+            .next()
+            .is_some_and(|(start, _, lost_to)| start < lost_to);
+        if is_clear && !self.reorders {
+            return Some(first);
         }
         let lost_at = match self.late {
             Some((seq, lost_at)) if seq == first => lost_at,
             _ => now + self.rtte.last_rtt() / 4,
         };
         self.late = Some((first, lost_at));
-        lost_at <= now
+        let lost_to = if is_clear { first } else { first + sacked_end };
+        (lost_at <= now).then_some(lost_to)
     }
 
     /// Begins to send again what the remote lacks, unless it may only be late.
     fn recover_if_lost(&mut self, now: Instant) {
-        if self.is_first_lost(now) {
+        if let Some(lost_to) = self.first_lost(now) {
             net_debug!("segments are lost, sending them again");
             self.late = None;
             let in_flight = self.window_used();
             self.congestion_controller
                 .inner_mut()
                 .on_loss(now, in_flight);
-            self.recover(false);
+            self.recover(false, lost_to);
         }
     }
 
-    /// Begins to send again what the remote lacks.
-    fn recover(&mut self, timeout: bool) {
+    /// Begins to send again what the remote lacks, of which all before `lost_to` is lost.
+    fn recover(&mut self, timeout: bool, lost_to: TcpSeqNumber) {
+        self.probe_at = None;
+        self.probe = None;
         self.recovery = Some(Recovery {
             end: self.local_seq_no + self.sent_len(),
+            lost_to,
             next: self.local_seq_no,
             began: None,
             timeout,
@@ -1851,8 +1869,69 @@ impl<'a> Socket<'a> {
             sent: 0,
             allowance: 0,
         });
+        // If a timer began it, there is no ACK now that would tell how much may go.
+        let window = self.congestion_controller.inner().window();
+        let allowance =
+            (self.sacked_after(0) + self.remote_mss).min(window.saturating_sub(self.pipe()));
+        if let Some(recovery) = &mut self.recovery {
+            recovery.allowance = allowance;
+        }
         // The time until an ACK says little about the round trip now.
         self.rtte.on_retransmit();
+    }
+
+    /// Decides anew when to ask for the last segments, as after each new one and each ACK for some.
+    fn schedule_probe(&mut self, now: Instant) {
+        self.probe_at = None;
+        let Timer::Retransmit { expires_at } = self.timer else {
+            return;
+        };
+        // An answer that tells of gaps does all that a probe could.
+        let is_needed = self.is_selective()
+            && self.probe.is_none()
+            && self.recovery.is_none()
+            && self.remote_sacked.is_empty()
+            && self.rtte.have_measurement
+            && self.sent_len() > 0;
+        if is_needed {
+            let is_alone = self.flight_size() <= self.remote_mss;
+            let at = now + probe::wait(self.rtte.last_rtt(), is_alone);
+            self.probe_at = Some(at.min(expires_at));
+        }
+    }
+
+    /// Learns from an ACK what became of the probe.
+    fn on_probe_ack(
+        &mut self,
+        now: Instant,
+        ack_number: TcpSeqNumber,
+        is_repeated: bool,
+        ranges: &[Option<(u32, u32)>; 3],
+    ) {
+        let Some(probe) = self.probe else {
+            return;
+        };
+        let first_range = ranges[0]
+            .map(|(start, end)| (TcpSeqNumber(start as i32), TcpSeqNumber(end as i32)));
+        match probe.on_ack(ack_number, is_repeated, first_range) {
+            Answer::Unclear => {}
+            Answer::Needless => self.probe = None,
+            Answer::Repaired => {
+                net_debug!("the last segment was lost, and the probe took its place");
+                self.probe = None;
+                self.congestion_controller
+                    .inner_mut()
+                    .on_loss(now, probe.in_flight);
+            }
+        }
+    }
+
+    /// If the remote got what was sent last, but not all before it: the end of that. It was sent more than a round trip
+    /// ago, so what is missing is lost.
+    fn lost_by_probe(&self) -> Option<TcpSeqNumber> {
+        let end = self.probe?.end;
+        let last = self.offset_of(end).checked_sub(1)?;
+        (self.sacked_after(last) > 0).then_some(end)
     }
 
     /// Begins to send again all that the remote hasn't reported, as after a timeout.
@@ -1863,7 +1942,7 @@ impl<'a> Socket<'a> {
             if self.remote_sacked.peek_front() > 0 {
                 self.remote_sacked.clear();
             }
-            self.recover(true);
+            self.recover(true, self.local_seq_no + self.sent_len());
         } else {
             // Rewind "last sequence number sent", as if we never
             // had sent them. This will cause all data in the queue
@@ -1934,10 +2013,20 @@ impl<'a> Socket<'a> {
             );
         }
 
+        let in_flight = self.window_used();
         let mut is_lost_again = false;
         let lost_before = self.sacked_before_last(LOST_AFTER * self.remote_mss);
         match &mut self.recovery {
-            None => self.recover_if_lost(now),
+            None => match self.lost_by_probe() {
+                Some(end) => {
+                    net_debug!("the last segments are lost, sending them again");
+                    self.congestion_controller
+                        .inner_mut()
+                        .on_loss(now, in_flight);
+                    self.recover(false, end);
+                }
+                None => self.recover_if_lost(now),
+            },
             Some(recovery) => {
                 let ranges = ranges.map(|range| {
                     range.map(|(start, end)| {
@@ -2669,6 +2758,11 @@ impl<'a> Socket<'a> {
 
             match self.local_rx_last_ack {
                 _ if self.is_selective() => {
+                    let is_repeated = ack_len == 0
+                        && repr.segment_len() == 0
+                        && !is_window_update
+                        && repr.sack_ranges[0].is_none();
+                    self.on_probe_ack(cx.now(), ack_number, is_repeated, &repr.sack_ranges);
                     self.on_selective_ack(cx.now(), ack_number, ack_len, &repr.sack_ranges);
                 }
                 // Duplicate ACK if payload empty and ACK doesn't move send window ->
@@ -2792,6 +2886,10 @@ impl<'a> Socket<'a> {
         if self.remote_win_len != 0 && self.timer.is_zero_window_probe() {
             tcp_trace!("stopping zero-window-probe timer");
             self.timer.set_for_idle(cx.now(), self.keep_alive);
+        }
+
+        if ack_len > 0 || !self.remote_sacked.is_empty() {
+            self.schedule_probe(cx.now());
         }
 
         let payload_len = payload.len();
@@ -3078,11 +3176,17 @@ impl<'a> Socket<'a> {
             .inner_mut()
             .pre_transmit(cx.now());
 
+        // It goes once, and before the retransmission timer. If it can't be sent, that timer is next.
+        let is_probe =
+            self.probe_at.take_if(|at| *at <= cx.now()).is_some() && !self.timed_out(cx.now());
+
         // Check if any state needs to be changed because of a timer.
         if self.timed_out(cx.now()) {
             // If a timeout expires, we should abort the connection.
             net_debug!("timeout exceeded");
             self.set_state(State::Closed);
+        } else if is_probe {
+            // Its answer gets a full timeout.
         } else if self.timer.should_retransmit(cx.now()) {
             if let Timer::Retransmit { .. } = self.timer {
                 // If a retransmit timer expired, we should resend data starting at the last ACK.
@@ -3134,7 +3238,9 @@ impl<'a> Socket<'a> {
         }
 
         // Decide whether we're sending a packet.
-        if self.seq_to_transmit(cx) {
+        if is_probe {
+            tcp_trace!("outgoing segment will ask whether the last ones arrived");
+        } else if self.seq_to_transmit(cx) {
             // If we have data to transmit and it fits into partner's window, do it.
             tcp_trace!("outgoing segment will send data or flags");
         } else if self.ack_to_transmit() && self.delayed_ack_expired(cx.now()) {
@@ -3260,6 +3366,13 @@ impl<'a> Socket<'a> {
                     repr.seq_number = self.local_seq_no + offset;
                     repr.payload = self.tx_buffer.get_allocated(offset, len.min(effective_mss));
                     resent = Some((offset, repr.seq_number + repr.payload.len()));
+
+                    offset
+                } else if is_probe {
+                    let end = self.sent_len();
+                    let offset = end.saturating_sub(effective_mss);
+                    repr.seq_number = self.local_seq_no + offset;
+                    repr.payload = self.tx_buffer.get_allocated(offset, end - offset);
 
                     offset
                 } else {
@@ -3490,12 +3603,22 @@ impl<'a> Socket<'a> {
 
         // Also when the first segment is sent again, which has a full RTO to arrive.
         let resent_first = matches!(resent, Some((0, _)));
-        if repr.segment_len() > 0 && (!self.timer.is_retransmit() || resent_first) {
+        if repr.segment_len() > 0 && (!self.timer.is_retransmit() || resent_first || is_probe) {
             // RFC 6298 (5.1) Every time a packet containing data is sent (including a
             // retransmission), if the timer is not running, start it running
             // so that it will expire after RTO seconds.
             let rto = self.rtte.retransmission_timeout();
             self.timer.set_for_retransmit(cx.now(), rto);
+        }
+        if is_probe {
+            self.probe = Some(Probe {
+                end: self.remote_last_seq,
+                in_flight: self.window_used(),
+            });
+            // An ACK can be for either copy.
+            self.rtte.on_retransmit();
+        } else if repr.segment_len() > 0 {
+            self.schedule_probe(cx.now());
         }
 
         if self.state == State::Closed {
@@ -3565,8 +3688,14 @@ impl<'a> Socket<'a> {
                 _ => PollAt::Ingress,
             };
 
+            let probe_poll_at = match self.probe_at {
+                Some(at) => PollAt::Time(at),
+                None => PollAt::Ingress,
+            };
+
             // We wait for the earliest of our timers to fire.
             *[
+                probe_poll_at,
                 pace_poll_at,
                 memory_poll_at,
                 self.timer.poll_at(),

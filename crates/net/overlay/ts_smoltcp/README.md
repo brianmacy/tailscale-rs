@@ -32,6 +32,8 @@ of its own):
   follows at twice the window per round trip (`src/socket/tcp/pacer.rs`).
 - When a remote is heard from again after a silence longer than the retransmission timer first waited, what it hasn't
   acknowledged goes again at once, and the timer isn't doubled any more.
+- If nothing answers for two round trips, the last segment is sent again as a probe, and a segment that is missing before
+  one or two others counts as lost after a quarter of a round trip (RFC 8985, `src/socket/tcp/probe.rs`).
 - With `set_buffer_growth`, the buffers grow with what the application reads in a round trip and with the congestion
   window, up to a limit for each connection. Their memory comes from a `BufferMemory` that all sockets share, is taken
   only when data comes, and goes back when a connection is idle or has ended. The window that the remote was offered is
