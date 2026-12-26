@@ -28,8 +28,10 @@ of its own):
 - CUBIC's window grows by all that an ACK tells of, and only while it is used.
 - A window that leaves room for part of a segment only isn't used for that (RFC 1122 section 4.2.3.4). Tiny segments
   would go out between the full ones.
-- One ACK that opens much of the window lets a burst of 10 segments go, or what goes in 1 ms up to 64 KiB. The rest
-  follows at twice the window per round trip (`src/socket/tcp/pacer.rs`).
+- One ACK that opens much of the window lets only as much go as fits in 1 ms, or 10 segments if that is more. The rest
+  follows at twice the window per round trip, in bursts of at most 64 KiB. What ACKs let go within that 1 ms doesn't
+  wait for a timer, as on a fast network many are taken at a time and timers are no more exact than that
+  (`src/socket/tcp/pacer.rs`).
 - When a remote is heard from again after a silence longer than the retransmission timer first waited, what it hasn't
   acknowledged goes again at once, and the timer isn't doubled any more.
 - If nothing answers for two round trips, the last segment is sent again as a probe, and a segment that is missing before

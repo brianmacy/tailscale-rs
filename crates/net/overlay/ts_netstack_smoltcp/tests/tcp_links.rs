@@ -137,6 +137,25 @@ struct Simulation {
     client: End,
     server: End,
     now: Instant,
+    /// How exact the machines are. By default they are perfect.
+    machine: Machine,
+}
+
+/// What real machines do to packets and timers.
+#[derive(Debug, Clone, Copy, Default)]
+struct Machine {
+    /// How far apart the times are at which packets are taken from the network: all that came meanwhile at once.
+    receives_every: Duration,
+    /// A timer expires at the next multiple of this.
+    tick: Duration,
+}
+
+/// The next multiple of `step`, unless that is zero.
+fn round_up(at: Instant, step: Duration) -> Instant {
+    match step.total_micros() {
+        0 => at,
+        step => Instant::from_micros((at.total_micros() as u64).next_multiple_of(step) as i64),
+    }
 }
 
 type Task<T> = Pin<Box<dyn Future<Output = T>>>;
@@ -154,6 +173,7 @@ impl Simulation {
             client: End::new("100.64.0.2", link, config.clone()),
             server: End::new("100.64.0.1", back, config.clone()),
             now: Instant::ZERO,
+            machine: Machine::default(),
         }
     }
 
@@ -184,10 +204,20 @@ impl Simulation {
     }
 
     fn next(&mut self) -> Option<Instant> {
-        let now = self.now;
+        let (now, machine) = (self.now, self.machine);
         let next = [&mut self.client, &mut self.server].map(|end| {
             let arrives = end.wire.under_way.front().map(|(arrives, _)| *arrives);
-            [arrives, end.stack.poll_at(now)]
+            let expires = end.stack.poll_at(now);
+            [
+                arrives.map(|at| round_up(at, machine.receives_every)),
+                expires.map(|at| {
+                    if at > now {
+                        round_up(at, machine.tick)
+                    } else {
+                        at
+                    }
+                }),
+            ]
         });
         next.into_iter().flatten().flatten().min()
     }
@@ -197,6 +227,7 @@ impl Simulation {
             client,
             server,
             now,
+            ..
         } = self;
         *now = next.max(*now + Duration::from_micros(1));
         client.wire.deliver(*now, &server.far);
@@ -467,6 +498,24 @@ fn an_idle_connection_keeps_no_memory() {
     drop(streams);
 }
 
+/// Sends `size` bytes from one end of a connection to the other.
+async fn stream(from: &TcpStream, to: &TcpStream, size: usize) {
+    let send = async {
+        let data = vec![1; size];
+        let mut sent = 0;
+        while sent < size {
+            sent += from.send(&data[sent..]).await.unwrap();
+        }
+    };
+    let receive = async {
+        let mut received = 0;
+        while received < size {
+            received += to.recv_bytes().await.unwrap().len();
+        }
+    };
+    futures_util::join!(send, receive);
+}
+
 /// Has `from` send `size` bytes to `to`. Returns how long that took, in milliseconds.
 fn message(
     simulation: &mut Simulation,
@@ -475,20 +524,7 @@ fn message(
 ) -> (f64, (TcpStream, TcpStream)) {
     let start = simulation.now;
     let streams = simulation.run(Box::pin(async move {
-        let send = async {
-            let data = vec![1; size];
-            let mut sent = 0;
-            while sent < size {
-                sent += from.send(&data[sent..]).await.unwrap();
-            }
-        };
-        let receive = async {
-            let mut received = 0;
-            while received < size {
-                received += to.recv_bytes().await.unwrap().len();
-            }
-        };
-        futures_util::join!(send, receive);
+        stream(&from, &to, size).await;
         (from, to)
     }));
     let millis = (simulation.now - start).total_micros() as f64 / 1000.0;
@@ -566,6 +602,52 @@ fn a_peer_that_slept_gets_its_answer_at_once() {
         assert!(
             took <= link.rtt * 2 + Duration::from_millis(5),
             "{asleep} s: {took}"
+        );
+        drop(streams);
+    }
+}
+
+/// Real machines take many ACKs at a time, and their timers are exact to 1 ms at best. What an ACK lets go doesn't wait
+/// for such a timer, so a fast network is used in full, in both directions too.
+#[test]
+fn a_fast_network_does_not_wait_for_timers() {
+    const SIZE: usize = 40_000_000;
+    // Less than the link's queue, so that nothing is lost.
+    let mut config = Config::default();
+    config.tcp.receive_buffer_max = 4_000_000;
+    config.tcp.send_buffer_max = 4_000_000;
+    for (receives_every, rtt) in [(50, 200), (100, 500), (250, 500), (250, 1000)] {
+        let link = Link {
+            rate: 10_000_000_000,
+            rtt: Duration::from_micros(rtt),
+            queue: 5_000_000,
+            loss: 0.0,
+            seed: 0,
+        };
+        let mut simulation = Simulation::new(link, &config);
+        simulation.machine = Machine {
+            receives_every: Duration::from_micros(receives_every),
+            tick: Duration::from_millis(1),
+        };
+        // Until the buffers have grown.
+        let streams = exchange(&mut simulation, 20_000_000);
+        let gbits = |millis: f64| SIZE as f64 * 8.0 / millis / 1e6;
+        let (millis, (client, server)) = message(&mut simulation, streams, SIZE);
+        let one_way = gbits(millis);
+
+        let start = simulation.now;
+        let streams = simulation.run(Box::pin(async move {
+            futures_util::join!(
+                stream(&client, &server, SIZE),
+                stream(&server, &client, SIZE)
+            );
+            (client, server)
+        }));
+        let both = gbits((simulation.now - start).total_micros() as f64 / 1000.0);
+        // Without a pace it is 6.8 to 10 Gbit/s. When what ACKs let go waited for timers, it was 2 to 5 in most cases.
+        assert!(
+            one_way > 6.0 && both > 6.0,
+            "ACKs every {receives_every} µs, round trip {rtt} µs: {one_way:.1} one way, {both:.1} both"
         );
         drop(streams);
     }

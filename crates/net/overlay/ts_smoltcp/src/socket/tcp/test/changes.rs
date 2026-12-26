@@ -756,19 +756,48 @@ fn a_new_handshake_begins_a_new_window() {
     }
 }
 
+/// A socket with a congestion window of `window` segments, at a round trip of `rtt` ms, and more than that to send.
+fn with_window(window: usize, rtt: u32) -> TestSocket {
+    let mut s = sending(20 * window * MSS);
+    s.rtte = RttEstimator::default();
+    s.rtte.sample(rtt);
+    s.set_congestion_control(CongestionControl::Cubic);
+    let controller = s.congestion_controller.inner_mut();
+    controller.set_mss(MSS);
+    controller.set_remote_window(window * MSS);
+    let estimator = RttEstimator::default();
+    controller.on_ack(Instant::ZERO, (window - 10) * MSS, window * MSS, &estimator);
+    assert_eq!(controller.window(), window * MSS);
+    s.remote_win_len = 2 * window * MSS;
+    s
+}
+
+/// On a fast network, many ACKs are taken before the socket may send again, or one for just as much, and a timer is
+/// exact to 1 ms. What they let go doesn't wait for that, however much it is.
+#[test]
+fn a_batch_of_acks_does_not_wait_for_a_timer() {
+    const WINDOW: usize = 4000;
+    const BATCH: usize = 1024;
+    for acks in [32, 1] {
+        let mut s = with_window(WINDOW, 5);
+        s.remote_win_scale = Some(4);
+        let sent: usize = (0..10).map(|time| sent_whole(&mut s, time).len()).sum();
+        assert_eq!(sent, WINDOW);
+        for (time, acked) in (10..13).zip((0..).step_by(BATCH)) {
+            for i in 1..=acks {
+                ack(&mut s, time, acked + i * BATCH / acks, &[]);
+            }
+            let sent = sent_whole(&mut s, time).len();
+            assert!(sent >= BATCH, "{acks} ACKs let {sent} go at {time} ms");
+        }
+    }
+}
+
 /// An ACK that opens much of a large window lets a small burst go. The rest follows within the round trip.
 #[test]
 fn one_ack_does_not_let_a_whole_window_go() {
     const WINDOW: usize = 500;
-    let mut s = sending(3 * WINDOW * MSS);
-    s.set_congestion_control(CongestionControl::Cubic);
-    let controller = s.congestion_controller.inner_mut();
-    controller.set_mss(MSS);
-    controller.set_remote_window(WINDOW * MSS);
-    let rtt = RttEstimator::default();
-    controller.on_ack(Instant::ZERO, (WINDOW - 10) * MSS, WINDOW * MSS, &rtt);
-    assert_eq!(controller.window(), WINDOW * MSS);
-    s.remote_win_len = 2 * WINDOW * MSS;
+    let mut s = with_window(WINDOW, 100);
 
     let mut count = 0;
     let mut time = 0;

@@ -2,17 +2,22 @@
 //!
 //! One ACK can open much of the window: when a recovery ends, when the application has more to send after a pause, or
 //! when the ACKs before it were lost. All of that at once would overflow a router with a short queue. So a small burst
-//! goes at once, and the rest twice as fast as the window goes in a round trip. While each ACK is for a few segments,
-//! nothing waits: twice as much may go at once, as in slow start.
+//! goes at once, and the rest twice as fast as the window goes in a round trip.
+//!
+//! What ACKs say was delivered came through the path at its own pace, so twice as much may go at once, as in slow start.
+//! On a fast network that is far more than a burst, as many ACKs are taken at a time. It must not wait for a timer.
 
 use crate::time::{Duration, Instant};
 
 /// How many segments may always go at once: as many as when a connection begins (RFC 6928).
 const MIN_BURST: usize = 10;
 
-/// How much may go at once at most, unless [`MIN_BURST`] is more. In between it is what goes in 1 ms, below which timers
-/// aren't exact.
+/// How much may go at once at most without ACKs, unless [`MIN_BURST`] is more. In between it is what goes in a
+/// [`TICK`].
 const MAX_BURST: usize = 64 * 1024;
+
+/// How exact timers are.
+const TICK: Duration = Duration::from_millis(1);
 
 /// How fast data may go.
 #[derive(Debug, Clone, Copy)]
@@ -20,6 +25,8 @@ pub(super) struct Pace {
     /// In octets per second.
     rate: u64,
     burst: u64,
+    /// How much may go at once after ACKs for half as much. Even one ACK doesn't let more go than fits in a [`TICK`].
+    acked_burst: u64,
 }
 
 impl Pace {
@@ -29,10 +36,12 @@ impl Pace {
             return None;
         }
         let rate = 2 * window as u64 * 1_000_000 / round_trip.total_micros().max(1);
-        let burst = (rate / 1000).min(MAX_BURST as u64);
+        let per_tick = rate.saturating_mul(TICK.total_micros()) / 1_000_000;
+        let burst = per_tick.min(MAX_BURST as u64).max((MIN_BURST * mss) as u64);
         Some(Self {
             rate: rate.max(1),
-            burst: burst.max((MIN_BURST * mss) as u64),
+            burst,
+            acked_burst: per_tick.max(burst),
         })
     }
 }
@@ -50,6 +59,9 @@ impl Pacer {
         let Some((left, at)) = self.last else {
             return burst;
         };
+        if left > burst {
+            return if now - at < TICK { left } else { burst };
+        }
         let more = pace.rate.saturating_mul((now - at).total_micros()) / 1_000_000;
         left.saturating_add(more as i64).min(burst)
     }
@@ -65,10 +77,10 @@ impl Pacer {
         Some(now + Duration::from_micros(micros.max(1)))
     }
 
-    /// Lets twice as much go as was `delivered`, but no more than a burst.
+    /// Lets twice as much go as was `delivered`. What of it is more than a burst is for the next [`TICK`] only.
     pub(super) fn on_ack(&mut self, now: Instant, delivered: usize, pace: Pace) {
         let left = self.left(now, pace).saturating_add(2 * delivered as i64);
-        self.last = Some((left.min(pace.burst as i64), now));
+        self.last = Some((left.min(pace.acked_burst as i64), now));
     }
 
     pub(super) fn on_send(&mut self, now: Instant, len: usize, pace: Pace) {
