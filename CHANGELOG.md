@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (`tailscale`, `ts_netns`): `set_resolver` looks the node's own names up (control's, and DERP's and STUN's
+  where the DERP map gives no address) with a function of the embedder's, so that a host that routes its traffic
+  into the tunnel can send these queries past it too. `ts_http_util::connect_tcp` takes a host and a port now, and
+  `connect_tcp_to` takes addresses.
 - Added (`tailscale`, `ts_netns`): `set_socket_mark` marks the node's own sockets (Linux's `SO_MARK`): those of the
   tunnel and STUN, of control, DERP and netcheck's HTTPS, of port mapping, and the one that looks up the route that
   the node's connections take. A host that routes its traffic into the tunnel, as one that uses an exit node, can

@@ -12,6 +12,10 @@ rust-version.workspace = true
 
 [dependencies]
 socket2 = { version = "0.6", features = ["all"] }
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

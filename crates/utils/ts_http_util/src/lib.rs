@@ -9,7 +9,7 @@ pub use http::{
 };
 use http_body_util::{Empty, Full};
 use hyper::body::Incoming;
-use tokio::net::{TcpSocket, TcpStream, ToSocketAddrs};
+use tokio::net::{TcpSocket, TcpStream};
 
 mod client;
 mod error;
@@ -136,14 +136,19 @@ pub fn host_header(u: &url::Url) -> Option<(HeaderName, HeaderValue)> {
     Some((HOST, HeaderValue::from_str(u.host_str()?).ok()?))
 }
 
-/// Opens a TCP connection that sends small packets at once (`TCP_NODELAY`), as Go's do, from a
-/// socket with the node's mark ([`ts_netns`]).
+/// Opens a TCP connection to `host` (a name or an address) that sends small packets at once
+/// (`TCP_NODELAY`), as Go's do, from a socket with the node's mark. The name is looked up as
+/// [`ts_netns::lookup`] does.
 ///
 /// Otherwise, the system holds each back until the one before is acknowledged, which takes a round trip.
-/// The addresses are tried in turn, as [`TcpStream::connect`] does; the last one's error is returned.
-pub async fn connect_tcp(addr: impl ToSocketAddrs) -> std::io::Result<TcpStream> {
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
-    connect_each(&addrs, connect_marked).await
+pub async fn connect_tcp(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    connect_tcp_to(&ts_netns::lookup(host, port).await?).await
+}
+
+/// As [`connect_tcp`], to the first of `addrs` that answers, in turn, as [`TcpStream::connect`]
+/// does; the last one's error is returned.
+pub async fn connect_tcp_to(addrs: &[SocketAddr]) -> std::io::Result<TcpStream> {
+    connect_each(addrs, connect_marked).await
 }
 
 /// A connection to `addr` from a new socket with the node's mark.
@@ -203,12 +208,12 @@ impl ConnAddrs {
 }
 
 async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
-    let conn = connect_tcp((
+    let conn = connect_tcp(
         url.host_str().ok_or(Error::InvalidInput)?,
         url.port_or_known_default()
             .ok_or(Error::InvalidInput)
             .inspect_err(|_err| tracing::error!("unknown url port"))?,
-    ))
+    )
     .await
     .map_err(|e| {
         tracing::error!(error = %e, %url, "dialing tcp");
@@ -252,12 +257,35 @@ mod tests {
     async fn connections_have_the_mark() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let conn = connect_tcp(("127.0.0.1", port)).await.unwrap();
+        let conn = connect_tcp("127.0.0.1", port).await.unwrap();
         assert_eq!(ts_netns::mark_of(&conn).unwrap(), Some(0));
         ts_netns::set_mark(0x80000).unwrap();
-        let conn = connect_tcp(("127.0.0.1", port)).await.unwrap();
+        let conn = connect_tcp("127.0.0.1", port).await.unwrap();
         assert_eq!(ts_netns::mark_of(&conn).unwrap(), Some(0x80000));
         assert!(conn.nodelay().unwrap());
+    }
+
+    /// A name is looked up by the resolver that the embedder set.
+    #[tokio::test]
+    async fn names_are_looked_up_by_the_embedder_s_resolver() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        ts_netns::set_resolver(Some(std::sync::Arc::new(|name: String| {
+            Box::pin(async move {
+                match name.as_str() {
+                    "control.test" => Ok(vec![std::net::Ipv4Addr::LOCALHOST.into()]),
+                    _ => Err(std::io::Error::other("unknown")),
+                }
+            })
+        })));
+        let conn = connect_tcp("control.test", port).await;
+        let unknown = connect_tcp("localhost", port).await;
+        ts_netns::set_resolver(None);
+        assert_eq!(
+            conn.unwrap().peer_addr().unwrap(),
+            listener.local_addr().unwrap()
+        );
+        assert!(unknown.is_err());
     }
 
     /// Of several addresses, the first that answers is taken; with none answering, the last error
@@ -270,12 +298,11 @@ mod tests {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap()
         };
-        let conn = connect_tcp(&[closed, open][..]).await.unwrap();
+        let conn = connect_tcp_to(&[closed, open]).await.unwrap();
         assert_eq!(conn.peer_addr().unwrap(), open);
-        let error = connect_tcp(&[closed][..]).await.unwrap_err();
+        let error = connect_tcp_to(&[closed]).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
-        let none: &[SocketAddr] = &[];
-        let error = connect_tcp(none).await.unwrap_err();
+        let error = connect_tcp_to(&[]).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 

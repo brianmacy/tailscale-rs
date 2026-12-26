@@ -6,5 +6,5 @@ A host that routes its traffic into the tunnel, as one that uses an exit node, c
 these out past it with a rule for the mark.
 
 The mark is the process's, as in Go: every such socket that is made after [`set_mark`] gets it.
-Setting one takes `CAP_NET_ADMIN`. Names are still looked up by the system's resolver, whose
-sockets this can't mark.
+Setting one takes `CAP_NET_ADMIN`. Names are looked up by the system's resolver, whose sockets
+this can't mark, unless [`set_resolver`] gives one that sends its queries past the tunnel too.

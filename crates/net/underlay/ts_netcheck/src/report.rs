@@ -268,8 +268,8 @@ async fn stun_addr(server: &ServerConnInfo, ipv4: bool) -> Option<SocketAddr> {
         return Some((ip, port).into());
     }
 
-    match tokio::net::lookup_host((server.hostname.as_str(), port)).await {
-        Ok(mut addrs) => addrs.find(|addr| addr.is_ipv4() == ipv4),
+    match ts_netns::lookup(&server.hostname, port).await {
+        Ok(addrs) => addrs.into_iter().find(|addr| addr.is_ipv4() == ipv4),
         Err(error) => {
             tracing::debug!(server = server.hostname, %error, "looking up a stun server");
             None

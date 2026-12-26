@@ -85,7 +85,7 @@ impl TcpDialer for ControlTcpDialer<'_> {
     async fn dial(self, host: &str, port: u16) -> tokio::io::Result<TcpStream> {
         match self {
             ControlTcpDialer::UseDns => {
-                ts_http_util::connect_tcp(format!("{host}:{port}"))
+                ts_http_util::connect_tcp(host, port)
                     .timeout(SETUP_TIMEOUT)
                     .await?
             }
@@ -98,7 +98,7 @@ impl TcpDialer for ControlTcpDialer<'_> {
 
                 match candidate.mode {
                     DialMode::Ip(ip) => {
-                        ts_http_util::connect_tcp((ip, port))
+                        ts_http_util::connect_tcp_to(&[(ip, port).into()])
                             .timeout(candidate.timeout)
                             .await?
                     }
