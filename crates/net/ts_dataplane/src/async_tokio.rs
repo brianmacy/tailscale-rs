@@ -30,7 +30,7 @@ use crate::{
     InboundLater, InboundResult, OutboundLater,
     arrivals::{self, Lane, Taken},
     departures::{self, Departures},
-    queue,
+    express, queue,
     queue::{Dropped, RoomFreed},
     underlay_router,
     work::{self, Work},
@@ -312,6 +312,8 @@ struct Sealing {
     /// The peer's key when it was started: if the peer is gone or has another by the time it is done, it
     /// isn't sent.
     key: Option<ts_tunnel::NodePublicKey>,
+    /// Whether it went ahead on the way here, and goes ahead to the underlay too.
+    ahead: bool,
     work: Work<Vec<PacketMut>>,
 }
 
@@ -401,7 +403,14 @@ impl DataPlane {
         Rx<StunBatch>,
         watch::Receiver<ActivePeers>,
     ) {
-        let (overlay_up, overlay_down) = queue::channel("from overlay", TRAFFIC_LIMIT);
+        // Pings and the acknowledgements of other flows go ahead of the bulk data from the overlays.
+        let (overlay_up, overlay_down) = queue::express_channel(
+            Dropped::new("from overlay"),
+            TRAFFIC_LIMIT,
+            express::LIMIT,
+            Some(express::plain),
+            usize::MAX,
+        );
         let from_underlay_dropped = Dropped::new("from underlay");
         let (underlay_down, underlay_up) =
             queue::counted_channel(from_underlay_dropped.clone(), TRAFFIC_LIMIT);
@@ -482,7 +491,14 @@ impl DataPlane {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .into();
 
-        let (tx, rx) = queue::counted_channel(self.to_underlay_dropped.clone(), TRAFFIC_LIMIT);
+        // Sealed, they go ahead of the bulk data for the underlay, too: see `step_out`.
+        let (tx, rx) = queue::express_channel(
+            self.to_underlay_dropped.clone(),
+            TRAFFIC_LIMIT,
+            express::LIMIT,
+            None,
+            express::SEALED_OVERTAKES,
+        );
 
         {
             let mut rest = self.core_state.lock().await;
@@ -628,7 +644,8 @@ impl DataPlane {
     #[tracing::instrument(skip_all, level = "trace")]
     async fn step_out(&self) {
         enum Woken {
-            Packets(Vec<PacketMut>),
+            /// And whether they went ahead.
+            Packets(Vec<PacketMut>, bool),
             Event,
             Done,
             Other,
@@ -698,14 +715,14 @@ impl DataPlane {
                 }
                 tokio::time::sleep(RECHECK).await;
             }
-            from_overlay.recv().await
+            from_overlay.recv_with_space().await
         };
 
         let woken = tokio::select! {
             packets = overlay_down => {
-                let (_overlay_id, packets) = packets.expect("the dataplane holds a sender");
+                let ((_overlay_id, packets), space) = packets.expect("the dataplane holds a sender");
                 tracing::trace!(n_overlay_pkts = packets.len());
-                Woken::Packets(packets)
+                Woken::Packets(packets, space.went_ahead())
             }
             _ = done.notified(), if working => Woken::Done,
             _ = self.transports_changed.notified() => {
@@ -726,8 +743,10 @@ impl DataPlane {
         let now = std::time::Instant::now();
         let mut fast = departures::Fast::default();
         let event = matches!(woken, Woken::Event);
-        let quick = matches!(woken, Woken::Packets(_) | Woken::Done);
-        if let Woken::Packets(packets) = woken {
+        let quick = matches!(woken, Woken::Packets(..) | Woken::Done);
+        let mut ahead = false;
+        if let Woken::Packets(packets, went_ahead) = woken {
+            ahead = went_ahead;
             crate::DataPlane::note_flows(&self.flows, &packets, now);
             fast = if self.departures.slow_only.load(Relaxed) {
                 departures::Fast {
@@ -755,10 +774,11 @@ impl DataPlane {
         } else {
             Some(self.core_state.lock().await)
         };
-        let mut to_seal: Vec<(crate::Sealing, Option<ts_tunnel::NodePublicKey>)> = fast
+        // What went ahead goes ahead to the underlay, too, once sealed.
+        let mut to_seal: Vec<(crate::Sealing, Option<ts_tunnel::NodePublicKey>, bool)> = fast
             .sealing
             .into_iter()
-            .map(|(job, key)| (job, Some(key)))
+            .map(|(job, key)| (job, Some(key), ahead))
             .collect();
         if let Some(mut core) = core {
             let active_peer_count = core.sync.active_peers.len();
@@ -784,7 +804,7 @@ impl DataPlane {
                 self.departures.sent_slow.fetch_add(sealing.len(), Relaxed);
                 to_seal.extend(sealing.into_iter().map(|job| {
                     let key = core.sync.wireguard.peer_key(job.0);
-                    (job, key)
+                    (job, key, false)
                 }));
             }
 
@@ -801,9 +821,15 @@ impl DataPlane {
             let OutState { sealing, done, .. } = &mut *out_state;
             let jobs = to_seal
                 .into_iter()
-                .map(|((peer, to, job), key)| ((peer, to, key), job));
-            for ((peer, to, key), work, bytes) in work::start(jobs, weigh, done) {
-                sealing.push(peer, Sealing { to, key, work }, bytes);
+                .map(|((peer, to, job), key, ahead)| ((peer, to, key, ahead), job));
+            for ((peer, to, key, ahead), work, bytes) in work::start(jobs, weigh, done) {
+                let sealing_job = Sealing {
+                    to,
+                    key,
+                    ahead,
+                    work,
+                };
+                sealing.push(peer, sealing_job, bytes);
             }
         }
 
@@ -811,6 +837,7 @@ impl DataPlane {
         // to an underlay is one GSO train. Only for a peer that the latest snapshot has with the same key.
         let latest = self.departures.load();
         let mut sealed: underlay_router::outbound::Result = HashMap::new();
+        let mut sealed_ahead: underlay_router::outbound::Result = HashMap::new();
         for (peer, sealing) in out_state.sealing.pop_done(|s| s.work.is_done()) {
             let Some(packets) = sealing.work.take() else {
                 continue;
@@ -823,11 +850,26 @@ impl DataPlane {
                 );
                 continue;
             }
+            let sealed = if sealing.ahead {
+                &mut sealed_ahead
+            } else {
+                &mut sealed
+            };
             match sealed.entry(sealing.to) {
                 Entry::Vacant(entry) => {
                     entry.insert(packets);
                 }
                 Entry::Occupied(mut entry) => entry.get_mut().extend(packets),
+            }
+        }
+        for (tid, endpoint, packets) in sealed_ahead
+            .into_iter()
+            .map(|((tid, endpoint), packets)| (tid, endpoint, packets))
+        {
+            if let Some(queue) = latest.routes.transports.get(&tid)
+                && queue.send_ahead_or_drop((endpoint, packets)).is_err()
+            {
+                tracing::debug!(underlay_id = ?tid, "underlay transport is gone, packets dropped");
             }
         }
         if !sealed.is_empty() {

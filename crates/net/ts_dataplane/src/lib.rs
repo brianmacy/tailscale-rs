@@ -25,6 +25,8 @@ pub mod async_tokio;
 #[cfg(feature = "async_tokio")]
 mod departures;
 #[cfg(feature = "async_tokio")]
+mod express;
+#[cfg(feature = "async_tokio")]
 mod flow_queue;
 mod flows;
 mod group;

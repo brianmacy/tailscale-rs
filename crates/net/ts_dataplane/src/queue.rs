@@ -2,11 +2,14 @@
 //!
 //! Others decide how many packets come, and how large they are, so a limit for the number of batches would
 //! not say much. At the limit, the sender can either [wait][Tx::send] or [drop][Tx::send_or_drop] the batch.
+//!
+//! A queue can have a second, small one beside it, for the few small packets that shouldn't wait behind bulk
+//! data, as pings and the acknowledgements of other flows: see [`express_channel`].
 
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,6 +27,15 @@ const LOG_INTERVAL: Duration = Duration::from_secs(10);
 pub trait Batch {
     /// The packets in it.
     fn packets(&self) -> &[PacketMut];
+
+    /// Takes the packets for which `ahead` holds out of the batch, in their order, as a batch of their own for
+    /// the same destination. `None` if this kind of batch can't be split.
+    fn split_off(&mut self, _ahead: fn(&[u8]) -> bool) -> Option<Self>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 impl Batch for Vec<PacketMut> {
@@ -32,9 +44,17 @@ impl Batch for Vec<PacketMut> {
     }
 }
 
-impl<A> Batch for (A, Vec<PacketMut>) {
+impl<A: Clone> Batch for (A, Vec<PacketMut>) {
     fn packets(&self) -> &[PacketMut] {
         &self.1
+    }
+
+    fn split_off(&mut self, ahead: fn(&[u8]) -> bool) -> Option<Self> {
+        let (taken, rest) = core::mem::take(&mut self.1)
+            .into_iter()
+            .partition(|packet| ahead(packet.as_ref()));
+        self.1 = rest;
+        Some((self.0.clone(), taken))
     }
 }
 
@@ -49,6 +69,17 @@ impl<A, B> Batch for (A, B, Vec<PacketMut>) {
 pub struct Space {
     permit: Option<OwnedSemaphorePermit>,
     wake: Option<Arc<RoomFreed>>,
+    /// In a queue with an express side, the count of packets in the main queue, and those of this batch.
+    behind: Option<(Arc<AtomicUsize>, usize)>,
+    /// Whether the batch went on the express side.
+    ahead: bool,
+}
+
+impl Space {
+    /// Whether the batch went ahead, on the express side of its queue.
+    pub fn went_ahead(&self) -> bool {
+        self.ahead
+    }
 }
 
 impl Drop for Space {
@@ -143,8 +174,53 @@ fn channel_with<T: Batch>(
         dropped: dropped.clone(),
         taken: taken.clone(),
         wake,
+        express: None,
     };
-    (tx, Rx { rx, dropped, taken })
+    let rx = Rx {
+        rx,
+        dropped,
+        taken,
+        express: None,
+    };
+    (tx, rx)
+}
+
+/// The express side of a queue.
+struct Express<T> {
+    tx: Tx<T>,
+    ahead: Option<Ahead>,
+    /// The packets that wait in the main queue, which those on the express side would overtake.
+    behind: Arc<AtomicUsize>,
+    /// The most that they may overtake: with more waiting, all keep their order.
+    overtakes: usize,
+}
+
+/// Picks the packets that go ahead: only those that may overtake the others of their own flow, as pings and
+/// acknowledgements without data may.
+pub type Ahead = fn(&[u8]) -> bool;
+
+/// As [`counted_channel`], with a second queue of `express_limit` bytes beside it, which the receiver takes from
+/// first: for the packets of each batch that `ahead` picks, and for batches sent with
+/// [`Tx::send_ahead_or_drop`]. They go there only while it has room for them, and while at most `overtakes`
+/// packets wait in the main queue; otherwise they keep their place. So they are never dropped for lack of room
+/// on the express side, and never overtake more packets than that.
+pub fn express_channel<T: Batch>(
+    dropped: Arc<Dropped>,
+    limit: u32,
+    express_limit: u32,
+    ahead: Option<Ahead>,
+    overtakes: usize,
+) -> (Tx<T>, Rx<T>) {
+    let (mut tx, mut rx) = counted_channel(dropped.clone(), limit);
+    let (express_tx, express_rx) = counted_channel(dropped, express_limit);
+    tx.express = Some(Arc::new(Express {
+        tx: express_tx,
+        ahead,
+        behind: Default::default(),
+        overtakes,
+    }));
+    rx.express = Some(Box::new(express_rx));
+    (tx, rx)
 }
 
 /// The packets that were dropped because a queue was full.
@@ -202,6 +278,7 @@ pub struct Tx<T> {
     /// How many batches the receiver took so far.
     taken: Arc<AtomicU64>,
     wake: Option<Arc<RoomFreed>>,
+    express: Option<Arc<Express<T>>>,
 }
 
 impl<T> Clone for Tx<T> {
@@ -213,6 +290,7 @@ impl<T> Clone for Tx<T> {
             dropped: self.dropped.clone(),
             taken: self.taken.clone(),
             wake: self.wake.clone(),
+            express: self.express.clone(),
         }
     }
 }
@@ -228,28 +306,96 @@ impl<T: Batch> Tx<T> {
         Space {
             permit: Some(permit),
             wake: self.wake.clone(),
+            behind: None,
+            ahead: false,
         }
+    }
+
+    /// Room on the express side for `bytes` of packets, if there is one, it has that room, and they would
+    /// overtake no more than they may.
+    fn room_ahead(&self, bytes: usize) -> Option<(&Tx<T>, Space)> {
+        let express = self.express.as_ref()?;
+        if express.behind.load(Ordering::Relaxed) > express.overtakes {
+            return None;
+        }
+        let size = u32::try_from(bytes).unwrap_or(u32::MAX);
+        let permit = express.tx.space.clone().try_acquire_many_owned(size).ok()?;
+        let mut space = express.tx.space(permit);
+        space.ahead = true;
+        Some((&express.tx, space))
+    }
+
+    /// Sends the packets of `batch` that the express side picks there, if it has room, and returns the rest, or
+    /// `None` if nothing is left.
+    fn send_ahead(&self, mut batch: T) -> Result<Option<T>, Closed> {
+        let Some(ahead) = self.express.as_ref().and_then(|express| express.ahead) else {
+            return Ok(Some(batch));
+        };
+        let picked = batch.packets().iter().filter(|p| ahead(p.as_ref()));
+        let (count, bytes) =
+            picked.fold((0, 0), |(n, b), p| (n + 1, b + p.len() + PACKET_OVERHEAD));
+        if count == 0 {
+            return Ok(Some(batch));
+        }
+        let Some((express, space)) = self.room_ahead(bytes) else {
+            return Ok(Some(batch));
+        };
+        if count == batch.packets().len() {
+            express.tx.send((batch, space)).map_err(|_| Closed)?;
+            return Ok(None);
+        }
+        let Some(picked) = batch.split_off(ahead) else {
+            return Ok(Some(batch));
+        };
+        express.tx.send((picked, space)).map_err(|_| Closed)?;
+        Ok(Some(batch))
+    }
+
+    /// As [`Self::send_or_drop`], but the whole batch goes on the express side, if there is one and it has
+    /// room: for packets that came from an express side before, as when they have been sealed since.
+    pub fn send_ahead_or_drop(&self, batch: T) -> Result<(), Closed> {
+        let bytes = batch.packets().iter().map(|p| p.len() + PACKET_OVERHEAD);
+        match self.room_ahead(bytes.sum()) {
+            Some((express, space)) => express.tx.send((batch, space)).map_err(|_| Closed),
+            None => self.send_or_drop(batch),
+        }
+    }
+
+    /// Puts a batch that has its space into the main queue.
+    fn send_with(&self, batch: T, mut space: Space) -> Result<(), Closed> {
+        if let Some(express) = &self.express {
+            let packets = batch.packets().len();
+            express.behind.fetch_add(packets, Ordering::Relaxed);
+            space.behind = Some((express.behind.clone(), packets));
+        }
+        self.tx.send((batch, space)).map_err(|_| Closed)
     }
 
     /// Sends a batch, and waits for space first if there is none.
     pub async fn send(&self, batch: T) -> Result<(), Closed> {
+        let Some(batch) = self.send_ahead(batch)? else {
+            return Ok(());
+        };
         let size = self.size(&batch);
         let space = self.space.clone().acquire_many_owned(size);
         // The space of what still waits is free when the receiver is gone, so this ends then, too.
         let space = self.space(space.await.map_err(|_| Closed)?);
-        self.tx.send((batch, space)).map_err(|_| Closed)
+        self.send_with(batch, space)
     }
 
     /// As [`Self::send`], but waits for space for no longer than `wait`: then it drops the batch, and counts
     /// it as [`Self::send_or_drop`] does. For a sender that has other work, which a receiver that takes
     /// nothing for so long mustn't hold up.
     pub async fn send_within(&self, batch: T, wait: std::time::Duration) -> Result<(), Closed> {
+        let Some(batch) = self.send_ahead(batch)? else {
+            return Ok(());
+        };
         let size = self.size(&batch);
         let space = self.space.clone().acquire_many_owned(size);
         match tokio::time::timeout(wait, space).await {
             Ok(permit) => {
                 let space = self.space(permit.map_err(|_| Closed)?);
-                self.tx.send((batch, space)).map_err(|_| Closed)
+                self.send_with(batch, space)
             }
             Err(_) => {
                 self.dropped.add(batch.packets().len());
@@ -288,11 +434,14 @@ impl<T: Batch> Tx<T> {
         if self.tx.is_closed() {
             return Err(Closed);
         }
+        let Some(batch) = self.send_ahead(batch)? else {
+            return Ok(());
+        };
         let size = self.size(&batch);
         match self.space.clone().try_acquire_many_owned(size) {
             Ok(permit) => {
                 let space = self.space(permit);
-                self.tx.send((batch, space)).map_err(|_| Closed)
+                self.send_with(batch, space)
             }
             Err(_) => {
                 self.dropped.add(batch.packets().len());
@@ -307,6 +456,8 @@ pub struct Rx<T> {
     rx: mpsc::UnboundedReceiver<(T, Space)>,
     dropped: Arc<Dropped>,
     taken: Arc<AtomicU64>,
+    /// The express side.
+    express: Option<Box<Rx<T>>>,
 }
 
 impl<T> Rx<T> {
@@ -324,7 +475,20 @@ impl<T> Rx<T> {
     ///
     /// This is for those who put it into a queue of their own.
     pub async fn recv_with_space(&mut self) -> Option<(T, Space)> {
-        let batch = self.rx.recv().await;
+        let batch = match &mut self.express {
+            // Both end together, as they have the same senders; what is left on the express side comes first.
+            Some(express) => tokio::select! {
+                biased;
+                Some(batch) = express.rx.recv() => Some(batch),
+                batch = self.rx.recv() => batch.map(|(batch, mut space)| {
+                    if let Some((behind, packets)) = space.behind.take() {
+                        behind.fetch_sub(packets, Ordering::Relaxed);
+                    }
+                    (batch, space)
+                }),
+            },
+            None => self.rx.recv().await,
+        };
         if batch.is_some() {
             self.taken.fetch_add(1, Ordering::Relaxed);
         }
@@ -348,6 +512,132 @@ mod tests {
 
     fn count<T>(rx: &mut Rx<T>) -> usize {
         core::iter::from_fn(|| rx.rx.try_recv().ok()).count()
+    }
+
+    /// Small packets for the express side.
+    fn small(packet: &[u8]) -> bool {
+        packet.len() < 100
+    }
+
+    /// A batch with packets of these lengths, numbered by their first byte, for one destination.
+    fn mixed(lengths: &[(u8, usize)]) -> ((), Vec<PacketMut>) {
+        let packets = lengths.iter().map(|&(n, len)| {
+            let mut bytes = vec![0; len];
+            bytes[0] = n;
+            PacketMut::from(&bytes[..])
+        });
+        ((), packets.collect())
+    }
+
+    /// What comes out of `rx` now, by the packets' numbers, batch by batch.
+    async fn numbers(rx: &mut Rx<((), Vec<PacketMut>)>) -> Vec<Vec<u8>> {
+        let mut got = vec![];
+        while let Ok(Some((_, batch))) = timeout(SOON, rx.recv()).await {
+            got.push(batch.iter().map(|p| p.as_ref()[0]).collect());
+        }
+        got
+    }
+
+    /// Small packets go ahead of what waits, and the others keep their order.
+    #[tokio::test]
+    async fn small_packets_go_ahead() {
+        let (tx, mut rx) = express_channel(
+            Dropped::new("test"),
+            100_000,
+            10_000,
+            Some(small),
+            usize::MAX,
+        );
+        tx.send(mixed(&[(1, 1000), (2, 1000)])).await.unwrap();
+        tx.send(mixed(&[(3, 1000), (4, 50), (5, 1000), (6, 60)]))
+            .await
+            .unwrap();
+        tx.send_or_drop(mixed(&[(7, 50)])).unwrap();
+        assert_eq!(
+            numbers(&mut rx).await,
+            [vec![4, 6], vec![7], vec![1, 2], vec![3, 5]]
+        );
+        assert_eq!(tx.dropped(), 0);
+
+        // The same, sent as a plain queue does it: in order.
+        let (tx, mut rx) = counted_channel(Dropped::new("test"), 100_000);
+        tx.send(mixed(&[(1, 1000), (2, 1000)])).await.unwrap();
+        tx.send_or_drop(mixed(&[(7, 50)])).unwrap();
+        assert_eq!(numbers(&mut rx).await, [vec![1, 2], vec![7]]);
+    }
+
+    /// A batch sent ahead goes ahead whole, whatever its packets, and says so when it comes out.
+    #[tokio::test]
+    async fn a_batch_sent_ahead_goes_ahead() {
+        let (tx, mut rx) = express_channel(Dropped::new("test"), 100_000, 10_000, None, usize::MAX);
+        tx.send(mixed(&[(1, 1000), (2, 50)])).await.unwrap();
+        tx.send_ahead_or_drop(mixed(&[(3, 1000), (4, 60)])).unwrap();
+        let mut got = vec![];
+        while let Ok(Some((batch, space))) = timeout(SOON, rx.recv_with_space()).await {
+            got.push((batch.1[0].as_ref()[0], space.went_ahead()));
+        }
+        assert_eq!(got, [(3, true), (1, false)]);
+
+        // Without an express side, it keeps its place.
+        let (tx, mut rx) = counted_channel(Dropped::new("test"), 100_000);
+        tx.send(mixed(&[(1, 1000)])).await.unwrap();
+        tx.send_ahead_or_drop(mixed(&[(3, 50)])).unwrap();
+        assert_eq!(numbers(&mut rx).await, [vec![1], vec![3]]);
+    }
+
+    /// When the express side is full, small packets keep their place, rather than being dropped; and once more
+    /// than `overtakes` packets wait, too.
+    #[tokio::test]
+    async fn small_packets_keep_their_place_when_they_cant_go_ahead() {
+        let room = 2 * (50 + PACKET_OVERHEAD);
+        let (tx, mut rx) = express_channel(
+            Dropped::new("test"),
+            100_000,
+            u32::try_from(room).unwrap(),
+            Some(small),
+            3,
+        );
+        tx.send(mixed(&[(1, 50), (2, 50), (3, 1000)]))
+            .await
+            .unwrap();
+        tx.send(mixed(&[(4, 50), (5, 1000)])).await.unwrap();
+        assert_eq!(numbers(&mut rx).await, [vec![1, 2], vec![3], vec![4, 5]]);
+        assert_eq!(tx.dropped(), 0);
+
+        tx.send(mixed(&[(1, 1000), (2, 1000), (3, 1000)]))
+            .await
+            .unwrap();
+        tx.send(mixed(&[(4, 50)])).await.unwrap();
+        tx.send(mixed(&[(5, 1000)])).await.unwrap();
+        // Four wait now: this one overtakes none.
+        tx.send(mixed(&[(6, 50)])).await.unwrap();
+        assert_eq!(
+            numbers(&mut rx).await,
+            [vec![4], vec![1, 2, 3], vec![5], vec![6]]
+        );
+        // All were taken, so the count of what waits is back at 0.
+        tx.send(mixed(&[(1, 1000)])).await.unwrap();
+        tx.send(mixed(&[(2, 50)])).await.unwrap();
+        assert_eq!(numbers(&mut rx).await, [vec![2], vec![1]]);
+    }
+
+    /// The receiver ends once all senders are gone, after what was left on both sides.
+    #[tokio::test]
+    async fn both_sides_end_together() {
+        let (tx, mut rx) = express_channel(
+            Dropped::new("test"),
+            100_000,
+            10_000,
+            Some(small),
+            usize::MAX,
+        );
+        tx.send(mixed(&[(1, 1000), (2, 50)])).await.unwrap();
+        drop(tx);
+        let mut got = vec![];
+        while let Some((_, batch)) = rx.recv().await {
+            got.push(batch[0].as_ref()[0]);
+        }
+        assert_eq!(got, [2, 1]);
     }
 
     #[tokio::test]

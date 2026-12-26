@@ -14,6 +14,11 @@ Put changes for the upcoming release here!
   direct UDP socket's receive buffer before they were read, as when the dataplane was behind and the reader waited for
   it. Read on Linux with `SO_MEMINFO`, after a batch that waited and otherwise at most every 100 ms; other systems
   don't tell, and it stays 0 there. (#46)
+- Changed (`ts_dataplane`): pings and the acknowledgements of other flows no longer wait behind bulk data in the
+  dataplane's queues. The queue from the overlays and those to the underlays have a small express side, which is
+  taken from first. From the overlays, ICMP and TCP without data go there (not FIN or RST, so none overtakes its own
+  flow's data); what went ahead there goes ahead to its underlay too, once sealed, overtaking at most half of
+  WireGuard's replay window. A packet that can't go ahead keeps its place and isn't dropped. Part of #47.
 
 - Added (`tailscale`, `ts_control`): control hears what the device is and runs, in the registration and in the map
   requests: operating system and version, Linux distribution, machine type and model, each read from the system and
