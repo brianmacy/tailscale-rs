@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed, security (`ts_dataplane`): a UDP flow that a peer opened to this node's own service, idle for 5 minutes and
+  then taken up again by the service first, became the node's own and outlasted later rule changes. It stays the
+  peer's, and the rules are asked again; only a new TCP connection that the node opens is its own. (#28, #54)
 - Fixed, security (`ts_dataplane`): on a subnet router or an exit node, hosts beyond it, as on its LAN, could push the
   node's own flows out of what it remembers by opening many of their own, so that replies to the node were left to
   the rules. What the node forwards is now remembered apart, in as many flows again. (#54)

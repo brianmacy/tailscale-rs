@@ -312,8 +312,9 @@ impl Flows {
                 known.last = now;
                 return;
             }
-            // Of a connection that goes on after all, it's still known whose it is.
-            if under_way {
+            // Of a flow that goes on after all, it's still known whose it is, even if this node speaks first, as a
+            // service that answers late does (brianmacy/tailscale-rs#28). Only a new connection is this node's.
+            if !opens {
                 *known = Peers {
                     last: now,
                     rules: None,
@@ -867,6 +868,29 @@ mod tests {
         assert_eq!(flows.forwarded.len(), 4);
         let from_peer = udp(PEER, [192, 168, 1, 7], 53, 9);
         assert_eq!(flows.known(&from_peer, now), Known::Unsure);
+    }
+
+    /// A peer's flow that went idle stays the peer's when this node's own service speaks first on it, so that it does not
+    /// outlast the rules that let it in (brianmacy/tailscale-rs#28). A new connection is this node's.
+    #[test]
+    fn an_idle_flow_of_a_peers_stays_the_peers() {
+        let now = Instant::now();
+        let later = now + TCP_IDLE;
+        let mut flows = keeping(KEPT);
+        let from_peer = udp(PEER, ME, 50000, 53);
+        flows.let_in(&from_peer, now, Grounds::Rules);
+        flows.sent(&udp(ME, PEER, 53, 50000), later);
+        assert_eq!(flows.known(&from_peer, later), Known::No);
+        flows.let_in(&from_peer, later, Grounds::Rules);
+        flows.rules_changed();
+        assert_eq!(flows.known(&from_peer, later), Known::No);
+
+        let from_peer = ack(PEER, ME, 50001, 22);
+        flows.let_in(&from_peer, now, Grounds::Rules);
+        flows.sent(&syn(ME, PEER, 22, 50001), later + TCP_IDLE);
+        flows.rules_changed();
+        let reply = Known::LetIn(Grounds::Reply);
+        assert_eq!(flows.known(&from_peer, later + TCP_IDLE), reply);
     }
 
     /// With all the flows there can be: looking at each of them this often would take minutes.
