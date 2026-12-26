@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_runtime`): after a network change, the ping that asks a DERP server for a sign of life waited for the
+  write that was going on, which went on only while the ping was not awaited: with a slow relay, nothing more was
+  sent for up to 10 s, and then the connection was given up. The ping now waits beside the write. (#54)
 - Fixed (`ts_runtime`): on Linux an empty UDP datagram was read but not passed on, so a batch of them never reached
   its limit and the receive loop went on reading for as long as they came, holding up what came behind. (#54)
 - Fixed (`ts_dataplane`): while a packet tunnel that is waited for was behind, the peer whose lane came first took

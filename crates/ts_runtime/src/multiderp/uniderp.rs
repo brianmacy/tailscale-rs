@@ -348,6 +348,9 @@ impl Runner {
             }
         };
         let mut sending = std::pin::pin!(Fuse::terminated());
+        // A ping after a network change, polled beside `sending` rather than awaited in place: it waits for the
+        // write that `sending` may be in, which goes on only while it is polled.
+        let mut pinging = std::pin::pin!(Fuse::terminated());
 
         loop {
             let span = tracing::trace_span!("derp_loop");
@@ -420,7 +423,13 @@ impl Runner {
                         return Ok(());
                     }
                     // The same address may be in another network.
-                    transport.ping().await?;
+                    if pinging.is_terminated() {
+                        pinging.set(transport.ping().fuse());
+                    }
+                },
+
+                sent = &mut pinging => {
+                    sent?;
                     pinged = Some(Instant::now());
                 },
 
@@ -677,5 +686,63 @@ mod tests {
         assert!(!ends.is_finished());
         ends.abort();
         drop(sender);
+    }
+
+    /// A network change while a write to a slow relay waits: the ping after it waits for that write, which goes on
+    /// meanwhile. Awaited in place, it held the write up until it gave up after 10 s, and the connection with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_ping_after_a_change_holds_no_write_up() {
+        const RATE: usize = 625;
+        let keys = NodeKeyPair::random();
+        let (node, link_in) = tokio::io::duplex(16 << 10);
+        let (link_out, server) = tokio::io::duplex(16 << 10);
+        let (from_node, to_node) = tokio::io::split(link_in);
+        let (from_server, to_server) = tokio::io::split(link_out);
+        tokio::spawn(slow_link(from_node, to_server, RATE));
+        tokio::spawn(slow_link(from_server, to_node, RATE));
+        let (client, mut server) = test_derp::handshake(&keys, node, server).await;
+
+        let network = NetworkWatch::default();
+        let (mut runner, queue) = runner(keys, network.clone()).await;
+        let mut changes = network.changes();
+        let ends = tokio::spawn(async move { runner.run_transport(client, &mut changes).await });
+
+        // Four times what the relay takes, so that a write always waits.
+        let sender = tokio::spawn(async move {
+            let to = DynEndpoint::derp(NodeKeyPair::random().public);
+            let mut tick = tokio::time::interval(Duration::from_millis(2));
+            loop {
+                tick.tick().await;
+                let packets = vec![PacketMut::from(&[4u8; 1250][..]); 4];
+                if queue.send_or_drop((to.clone(), packets)).is_err() {
+                    return;
+                }
+            }
+        });
+        let start = Instant::now();
+        let mut changed = false;
+        let (mut last, mut gap, mut ponged) = (start, Duration::ZERO, false);
+        while start.elapsed() < Duration::from_secs(13) {
+            if !changed && start.elapsed() > Duration::from_secs(1) {
+                network.set(&Arc::new(test_util::network(&["192.0.2.1/32"])));
+                changed = true;
+            }
+            let Ok(Some(frame)) = timeout(Duration::from_millis(500), server.frames.next()).await
+            else {
+                continue;
+            };
+            let frame = frame.unwrap();
+            gap = gap.max(last.elapsed());
+            last = Instant::now();
+            if let Some((&ping, _)) = frame.get().as_type::<Ping>() {
+                server.send(&Pong::from(ping), &[]).await;
+                ponged = true;
+            }
+        }
+        assert!(changed && ponged, "the ping after the change came");
+        assert!(gap < Duration::from_secs(2), "nothing came for {gap:?}");
+        assert!(!ends.is_finished(), "{:?}", ends.await);
+        ends.abort();
+        sender.abort();
     }
 }
