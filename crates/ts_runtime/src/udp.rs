@@ -396,13 +396,14 @@ impl Batch {
 
     /// Sends `packets` to `to`, without copying them: same-sized ones as one datagram for the system to split
     /// (GSO), gathered from where they are, and the others up to [`linux::MOST`] per call (`sendmmsg`). On an
-    /// error, it says how many it sent before.
+    /// error, it says how many it sent before. `sent` tells how many have gone so far, after each call.
     #[cfg(target_os = "linux")]
     pub async fn send(
         &self,
         sock: &UdpSocket,
         packets: &[impl AsRef<[u8]>],
         to: SocketAddr,
+        sent: &core::sync::atomic::AtomicUsize,
     ) -> Result<(), (usize, io::Error)> {
         use core::sync::atomic::Ordering::Relaxed;
 
@@ -411,6 +412,7 @@ impl Batch {
                 sock.send_to(packet.as_ref(), to)
                     .await
                     .map_err(|e| (i, e))?;
+                sent.store(i + 1, Relaxed);
             }
             return Ok(());
         }
@@ -423,7 +425,7 @@ impl Batch {
             } else {
                 1
             };
-            let sent = if train > 1 {
+            let went = if train > 1 {
                 linux::send(sock, &to, &rest[..train], Some(rest[0].as_ref().len()))
                     .await
                     .map(|()| train)
@@ -438,8 +440,11 @@ impl Batch {
                 };
                 linux::send_each(sock, &to, &rest[..alone]).await
             };
-            match sent {
-                Ok(n) => start += n,
+            match went {
+                Ok(n) => {
+                    start += n;
+                    sent.store(start, Relaxed);
+                }
                 // Before Linux 5.3, a card that can't compute checksums refuses GSO.
                 Err(error) if train > 1 && error.raw_os_error() == Some(libc::EIO) => {
                     self.gso.store(false, Relaxed);
@@ -453,15 +458,16 @@ impl Batch {
     }
 
     /// Sends `packets` to `to`, up to [`apple::MOST`] per system call. On an error, it says how many it sent
-    /// before.
+    /// before. `sent` tells how many have gone so far, after each call.
     #[cfg(all(target_os = "macos", feature = "apple-private-batching"))]
     pub async fn send(
         &self,
         sock: &UdpSocket,
         packets: &[impl AsRef<[u8]>],
         to: SocketAddr,
+        sent: &core::sync::atomic::AtomicUsize,
     ) -> Result<(), (usize, io::Error)> {
-        apple::send(sock, packets, to).await
+        apple::send(sock, packets, to, sent).await
     }
 }
 
@@ -580,20 +586,24 @@ mod apple {
     }
 
     /// Sends `packets` to `to`, as many at once as the system takes, once the socket can. On an error,
-    /// it says how many it sent before.
+    /// it says how many it sent before. `sent` tells how many have gone so far, after each call.
     pub async fn send(
         sock: &UdpSocket,
         packets: &[impl AsRef<[u8]>],
         to: SocketAddr,
+        sent: &core::sync::atomic::AtomicUsize,
     ) -> Result<(), (usize, io::Error)> {
         let mut start = 0;
         while start < packets.len() {
             let end = packets.len().min(start + MOST);
-            let sent = sock.try_io(Interest::WRITABLE, || {
+            let went = sock.try_io(Interest::WRITABLE, || {
                 try_send(sock, &packets[start..end], to)
             });
-            match sent {
-                Ok(n) => start += n,
+            match went {
+                Ok(n) => {
+                    start += n;
+                    sent.store(start, core::sync::atomic::Ordering::Relaxed);
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     sock.writable().await.map_err(|e| (start, e))?;
                 }
@@ -1218,9 +1228,14 @@ mod tests {
             let mut allocations = 0;
             for _ in 0..2 {
                 received.clear();
-                out.send(&sender, &packets, receiver.local_addr().unwrap())
-                    .await
-                    .unwrap();
+                out.send(
+                    &sender,
+                    &packets,
+                    receiver.local_addr().unwrap(),
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
                 let readable = arrives(&receiver, receiver.readable()).await;
                 readable.unwrap().unwrap();
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1289,9 +1304,11 @@ mod tests {
             .collect::<Vec<_>>();
         // Sent from where they are: nothing is joined into a buffer of its own.
         let before = crate::counting_alloc::allocations();
-        out.send(&sender, &packets, receiver.local_addr().unwrap())
+        let sent = Default::default();
+        out.send(&sender, &packets, receiver.local_addr().unwrap(), &sent)
             .await
             .unwrap();
+        assert_eq!(sent.into_inner(), packets.len(), "all of them are told of");
         assert_eq!(
             crate::counting_alloc::allocations() - before,
             0,
@@ -1359,11 +1376,13 @@ mod tests {
         ];
 
         assert_eq!(apple::try_send(&sender, &packets, to).unwrap(), 2);
+        let told = Default::default();
         let (sent, error) = Batch::new(&sender)
-            .send(&sender, &packets, to)
+            .send(&sender, &packets, to, &told)
             .await
             .unwrap_err();
         assert_eq!(sent, 2, "{error}");
+        assert_eq!(told.into_inner(), 2, "what went is told of");
         assert_eq!(error.raw_os_error(), Some(libc::EMSGSIZE), "{error}");
 
         let mut buf = vec![0; DATAGRAM];

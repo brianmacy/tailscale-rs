@@ -14,6 +14,12 @@ Put changes for the upcoming release here!
   direct UDP socket's receive buffer before they were read, as when the dataplane was behind and the reader waited for
   it. Read on Linux with `SO_MEMINFO`, after a batch that waited and otherwise at most every 100 ms; other systems
   don't tell, and it stays 0 there. (#46)
+- Fixed (`ts_dataplane`, `ts_runtime`): a slow link was taken for a stuck one. The dataplane waits for a
+  direct path without room as long as it takes packets, but counted only whole batches, and passed it over
+  after 50 ms without one: a batch can take longer than that at a few Mbit/s, and what was sealed meanwhile
+  was dropped. The direct sender now tells it after each system call that sent some
+  (`queue::Rx::progress`), and gives a batch up only once nothing of it has gone for 1 s, instead of after 1 s
+  in all, which at 1 Mbit/s was about 90 full packets. (#44)
 - Fixed (`ts_runtime`): a peer that flooded a node faster than it took the packets could have the system drop the
   others' handshakes and path probes in the node's full socket, as the reader waited for the dataplane meanwhile.
   It now waits only while the socket's buffer is less than half full, read on Linux with `SO_MEMINFO` and on macOS

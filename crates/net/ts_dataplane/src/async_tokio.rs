@@ -7,9 +7,10 @@
 //!
 //! It takes packets from overlays only while the underlays that [wait][Backpressure::Wait] have room for
 //! them, though, so that a faster overlay waits instead of having its packets encrypted and then dropped.
-//! Packets from underlays go on meanwhile. An underlay without room that has taken nothing for `STALLED` is
-//! passed over until it takes something or has room again, so that one that is stuck does not hold up the
-//! others. One that is only slow is waited for: it is not stuck, and what it can't take would be dropped.
+//! Packets from underlays go on meanwhile. An underlay without room that has taken nothing for `STALLED`, nor
+//! told of [progress](queue::Progress) with what it took, is passed over until it does or has room again, so
+//! that one that is stuck does not hold up the others. One that is only slow is waited for: it is not stuck, and
+//! what it can't take would be dropped.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
@@ -378,8 +379,9 @@ fn weigh(packets: &[PacketMut]) -> usize {
 /// Whether the dataplane waits for an underlay that has no room, or drops what doesn't fit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backpressure {
-    /// Overlays wait while it has no room, as long as it takes packets, and for up to `STALLED` while it
-    /// takes none. For a path that has no queue of its own to drop from, such as the direct UDP sockets.
+    /// Overlays wait while it has no room, as long as it takes packets or tells of [progress](queue::Progress)
+    /// with them, and for up to `STALLED` while it does neither. For a path that has no queue of its own to
+    /// drop from, such as the direct UDP sockets.
     Wait,
     /// What doesn't fit is dropped, and nothing waits for it. For a path that may be slow without holding up
     /// the others, such as a DERP server, as in Go.

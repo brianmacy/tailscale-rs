@@ -419,7 +419,8 @@ impl<T: Batch> Tx<T> {
         self.space.available_permits() >= bytes.min(self.limit) as usize
     }
 
-    /// How many batches the receiver took so far: whether it takes any, while the queue has no room.
+    /// How many batches the receiver took so far, and how often it told of [progress](Progress) with one:
+    /// whether it gets on, while the queue has no room.
     pub fn taken(&self) -> u64 {
         self.taken.load(Ordering::Relaxed)
     }
@@ -451,6 +452,18 @@ impl<T: Batch> Tx<T> {
     }
 }
 
+/// What a receiver tells while it passes on a batch that takes long, such as one for a slow link: that it gets on,
+/// and so is not stuck, though it takes no more batches meanwhile.
+#[derive(Debug, Clone)]
+pub struct Progress(Arc<AtomicU64>);
+
+impl Progress {
+    /// Some more of what was taken went on.
+    pub fn made(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// The end of a queue where batches come out.
 pub struct Rx<T> {
     rx: mpsc::UnboundedReceiver<(T, Space)>,
@@ -464,6 +477,11 @@ impl<T> Rx<T> {
     /// The queue's count of dropped packets, for those that the receiver took and then couldn't pass on.
     pub fn dropped(&self) -> Arc<Dropped> {
         self.dropped.clone()
+    }
+
+    /// How the receiver tells that it gets on with a batch that it takes long to pass on.
+    pub fn progress(&self) -> Progress {
+        Progress(self.taken.clone())
     }
 
     /// Receives the next batch, or `None` if all senders are gone.

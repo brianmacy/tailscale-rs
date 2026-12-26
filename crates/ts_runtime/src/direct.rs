@@ -28,7 +28,10 @@ use std::{
     io,
     io::ErrorKind,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -72,9 +75,13 @@ const REBIND_INTERVAL: Duration = Duration::from_secs(5);
 /// How many addresses can have a socket of their own.
 const MAX_REPAIRS: usize = 8;
 
-/// The longest that sending one batch of packets may take, if the system lets us write to the socket that
-/// slowly or never.
+/// The longest that sending a batch of packets may get nowhere, if the system lets us write to the socket that
+/// slowly or never. One that goes on, however slowly, as over a slow link, is sent whole.
 const SEND_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How often a batch that takes long to send is looked at: whether it gets on, which the dataplane is told, so
+/// that it doesn't take the path to be stuck. Well within its 50 ms.
+const LOOK_AT_SENDING: Duration = Duration::from_millis(10);
 
 /// When the socket of an address is closed if we send nothing there.
 const REPAIR_TIMEOUT: Duration = Duration::from_secs(60);
@@ -961,6 +968,7 @@ async fn send(
     actor: WeakActorRef<DirectActor>,
     unsent: Arc<ts_dataplane::queue::Dropped>,
 ) {
+    let progress = rx.progress();
     let mut batches = core::pin::pin!(dataplane::stream(rx));
     // The batch counts in the dataplane's queue until it has gone.
     while let Some(((ep, mut pkts), _space)) = batches.next().await {
@@ -988,13 +996,10 @@ async fn send(
         };
         tracing::trace!(%addr, n_pkts = pkts.len(), "udp tx batch");
 
-        // A socket that the system never lets us write to again, as on an interface that is gone, mustn't
-        // hold up sending: the dataplane already passes it over after a moment.
-        let deadline = tokio::time::Instant::now() + SEND_TIMEOUT;
         let mut by_actor = repaired.then_some(0);
         // How many went, or were given up on. It is known only after a batch call returns, so if the socket is
         // replaced during one, what it sent before is counted as unsent too.
-        let mut done = 0;
+        let done = AtomicUsize::new(0);
         let sending = async {
             if by_actor.is_some() {
                 return;
@@ -1004,52 +1009,49 @@ async fn send(
                 target_os = "linux",
                 all(target_os = "macos", feature = "apple-private-batching")
             ))]
-            let rest = match tokio::time::timeout_at(deadline, _batch.send(&sock, rest, addr)).await
-            {
-                Ok(Ok(())) => &[],
-                Ok(Err((sent, error))) => {
+            let rest = match _batch.send(&sock, rest, addr, &done).await {
+                Ok(()) => &[],
+                Err((sent, error)) => {
                     tracing::debug!(%error, sent, "sending a batch of packets");
                     &rest[sent..]
                 }
-                Err(_) => {
-                    tracing::warn!(%addr, packets = rest.len(), "udp socket takes nothing, dropping packets");
-                    unsent.add(rest.len());
-                    done = pkts.len();
-                    return;
-                }
             };
-            done = pkts.len() - rest.len();
             for pkt in rest {
-                match tokio::time::timeout_at(deadline, sock.send_to(pkt, addr)).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error))
+                match sock.send_to(pkt, addr).await {
+                    Ok(_) => {}
+                    Err(error)
                         if matches!(
                             error.kind(),
                             ErrorKind::BrokenPipe | ErrorKind::NotConnected
                         ) =>
                     {
-                        by_actor = Some(done);
+                        by_actor = Some(done.load(Relaxed));
                         return;
                     }
-                    Ok(Err(error)) => tracing::error!(%error, "sending packet"),
-                    Err(_) => {
-                        tracing::warn!(%addr, packets = pkts.len() - done, "udp socket takes nothing, dropping packets");
-                        unsent.add(pkts.len() - done);
-                        done = pkts.len();
-                        return;
-                    }
+                    Err(error) => tracing::error!(%error, "sending packet"),
                 }
-                done += 1;
+                done.fetch_add(1, Relaxed);
+            }
+        };
+        // A socket that the system never lets us write to again, as on an interface that is gone, mustn't
+        // hold up sending: the dataplane already passes it over after a moment.
+        let sent_or_stuck = async {
+            if !until_stuck(sending, &done, &progress, SEND_TIMEOUT).await {
+                let unsent_now = pkts.len() - done.load(Relaxed);
+                tracing::warn!(%addr, packets = unsent_now, "udp socket takes nothing, dropping packets");
+                unsent.add(unsent_now);
+                done.store(pkts.len(), Relaxed);
             }
         };
         tokio::select! {
             biased;
             () = replaced.cancelled() => {
                 // The actor opens it again on the same port, which this mustn't keep.
-                tracing::debug!(%addr, packets = pkts.len() - done, "udp socket replaced, dropping packets");
-                unsent.add(pkts.len() - done);
+                let unsent_now = pkts.len() - done.load(Relaxed);
+                tracing::debug!(%addr, packets = unsent_now, "udp socket replaced, dropping packets");
+                unsent.add(unsent_now);
             }
-            () = sending => {}
+            () = sent_or_stuck => {}
         }
         // The actor may replace the socket, which it can't free while this has it.
         drop((sock, _batch));
@@ -1063,7 +1065,7 @@ async fn send(
                 .ask(SendSlowly {
                     addr,
                     pkts,
-                    deadline,
+                    progress: progress.clone(),
                 })
                 .await
                 .is_err()
@@ -1078,11 +1080,11 @@ async fn send(
     }
 }
 
-/// Packets that the actor sends one at a time, as they may need a new socket.
+/// Packets that the actor sends one at a time, as they may need a new socket. It tells the dataplane of each.
 struct SendSlowly {
     addr: SocketAddr,
     pkts: Vec<PacketMut>,
-    deadline: tokio::time::Instant,
+    progress: ts_dataplane::queue::Progress,
 }
 
 impl Message<SendSlowly> for DirectActor {
@@ -1092,16 +1094,44 @@ impl Message<SendSlowly> for DirectActor {
         let SendSlowly {
             addr,
             pkts,
-            deadline,
+            progress,
         } = msg;
         for (i, pkt) in pkts.iter().enumerate() {
-            let Ok(sent) = tokio::time::timeout_at(deadline, self.send(pkt, addr)).await else {
+            let Ok(sent) = tokio::time::timeout(SEND_TIMEOUT, self.send(pkt, addr)).await else {
                 tracing::warn!(%addr, packets = pkts.len() - i, "udp socket takes nothing, dropping packets");
                 self.unsent.add(pkts.len() - i);
                 return;
             };
             if let Err(e) = sent {
                 tracing::error!(error = %e, "sending packet");
+            }
+            progress.made();
+        }
+    }
+}
+
+/// Runs `sending` until it ends, and says so; or until `sent` stays the same for `limit`, and says that it got
+/// stuck. Each time it looks and `sent` grew, it tells `progress`.
+async fn until_stuck(
+    sending: impl Future<Output = ()>,
+    sent: &AtomicUsize,
+    progress: &ts_dataplane::queue::Progress,
+    limit: Duration,
+) -> bool {
+    let mut sending = core::pin::pin!(sending);
+    let (mut seen, mut since) = (sent.load(Relaxed), tokio::time::Instant::now());
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut sending => return true,
+            () = tokio::time::sleep(LOOK_AT_SENDING) => {
+                let now = sent.load(Relaxed);
+                if now != seen {
+                    (seen, since) = (now, tokio::time::Instant::now());
+                    progress.made();
+                } else if since.elapsed() >= limit {
+                    return false;
+                }
             }
         }
     }
@@ -1348,6 +1378,36 @@ mod tests {
         dataplane::IncomingStunMsg,
         test_util::{self, arrives},
     };
+
+    /// A batch that goes on slowly is sent whole, however long it takes, and the dataplane hears that it gets
+    /// on; one that gets nowhere is given up after the limit. Before, one second was the most that any batch
+    /// could take: at 1 Mbit/s, about 90 full packets.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_send_that_gets_nowhere_is_given_up() {
+        let (tx, rx) = ts_dataplane::queue::channel::<ToUnderlay>("test", 1 << 20);
+        let progress = rx.progress();
+        let sent = AtomicUsize::new(0);
+        // One packet each 100 ms, 5 s in all.
+        let slowly = async {
+            for _ in 0..50 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                sent.fetch_add(1, Relaxed);
+            }
+        };
+        let start = tokio::time::Instant::now();
+        assert!(until_stuck(slowly, &sent, &progress, SEND_TIMEOUT).await);
+        assert!(start.elapsed() >= Duration::from_secs(5));
+        assert!(tx.taken() >= 45, "the dataplane heard of {}", tx.taken());
+
+        let start = tokio::time::Instant::now();
+        let nowhere = core::future::pending();
+        assert!(!until_stuck(nowhere, &sent, &progress, SEND_TIMEOUT).await);
+        let took = start.elapsed();
+        assert!(
+            took >= SEND_TIMEOUT && took <= SEND_TIMEOUT + LOOK_AT_SENDING,
+            "{took:?}"
+        );
+    }
 
     struct UdpRx(io::Result<ByPeerAddr>);
 
@@ -1623,7 +1683,12 @@ mod tests {
             })
             .collect::<Vec<_>>();
         udp::Batch::new(&peer)
-            .send(&peer, &packets, sock.local_addr().unwrap())
+            .send(
+                &peer,
+                &packets,
+                sock.local_addr().unwrap(),
+                &Default::default(),
+            )
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
