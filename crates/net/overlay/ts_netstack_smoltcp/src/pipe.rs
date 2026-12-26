@@ -64,6 +64,9 @@ pub struct WakingPipeSender {
     ///
     /// We wake this when we send a packet.
     remote_waker: Arc<AtomicWaker>,
+
+    /// How many packets the stack sent while the pipe was full, which were dropped.
+    dropped: Arc<core::sync::atomic::AtomicU64>,
 }
 
 impl WakingPipe {
@@ -87,15 +90,6 @@ impl WakingPipe {
     /// Construct a new pipe that can carry at most `limit` packets.
     pub fn bounded(limit: usize) -> (Self, Self) {
         let (tx1, rx2) = flume::bounded(limit);
-        let (tx2, rx1) = flume::bounded(limit);
-
-        Self::_new((tx1, rx1), (tx2, rx2))
-    }
-
-    /// Construct a new pipe where at most `limit` packets can wait for the first end, and any number for
-    /// the second one.
-    pub fn with_rx_limit(limit: usize) -> (Self, Self) {
-        let (tx1, rx2) = flume::unbounded();
         let (tx2, rx1) = flume::bounded(limit);
 
         Self::_new((tx1, rx1), (tx2, rx2))
@@ -130,6 +124,7 @@ impl WakingPipe {
                     tx: pipe1.tx,
                     remote_waker: pipe2_rx_waker.clone(),
                     self_waker: pipe1_tx_waker.clone(),
+                    dropped: Default::default(),
                 },
             },
             Self {
@@ -143,6 +138,7 @@ impl WakingPipe {
                     tx: pipe2.tx,
                     remote_waker: pipe1_rx_waker,
                     self_waker: pipe2_tx_waker,
+                    dropped: Default::default(),
                 },
             },
         )
@@ -198,6 +194,16 @@ impl WakingPipeReceiver {
         self.remote_waker.wake();
 
         ret
+    }
+
+    /// How many packets wait to be received.
+    pub fn len(&self) -> usize {
+        usize::from(self.buffered_rx.is_some()) + self.rx.len()
+    }
+
+    /// Whether no packet waits: as [`Self::rx_ready`], the other way round.
+    pub fn is_empty(&self) -> bool {
+        !self.rx_ready()
     }
 
     /// Report whether there is a packet ready to be received.
@@ -262,6 +268,12 @@ impl WakingPipeSender {
     pub fn tx_ready(&self) -> bool {
         !self.tx.is_full()
     }
+
+    /// How many packets the stack sent through this end while the pipe was full, which were dropped. None
+    /// should be: see [`WakingPipeDev`].
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(core::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 impl netcore::AsyncWakeDevice for WakingPipeDev {
@@ -315,8 +327,19 @@ impl smoltcp::phy::TxToken for TxToken<'_> {
         packet.resize(len);
 
         let ret = f(&mut packet);
-        if self.tx.tx.send(packet).is_err() {
-            tracing::warn!("remote end of dropped on send");
+        // A token is only given out while there is room, and the stack is the only sender, so the pipe isn't
+        // full here; should it be, the packet is dropped and counted rather than block the stack's thread.
+        match self.tx.tx.try_send(packet) {
+            Ok(()) => {}
+            Err(flume::TrySendError::Full(_)) => {
+                self.tx
+                    .dropped
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                tracing::debug!("pipe full, packet dropped");
+            }
+            Err(flume::TrySendError::Disconnected(_)) => {
+                tracing::warn!("remote end of pipe dropped on send");
+            }
         }
 
         self.tx.remote_waker.wake();
@@ -386,7 +409,8 @@ impl smoltcp::phy::Device for WakingPipeDev {
 
     #[tracing::instrument(skip(self), level = "trace")]
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        if self.pipe.tx.tx.is_disconnected() {
+        // What is received may need an answer: it waits until there is room for one.
+        if self.pipe.tx.tx.is_disconnected() || !self.pipe.tx.tx_ready() {
             return None;
         }
 
@@ -407,7 +431,8 @@ impl smoltcp::phy::Device for WakingPipeDev {
 
     #[tracing::instrument(skip(self), level = "trace")]
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        if self.pipe.tx.tx.is_disconnected() {
+        // While the pipe is full, the stack keeps what it would send.
+        if self.pipe.tx.tx.is_disconnected() || !self.pipe.tx.tx_ready() {
             return None;
         }
 

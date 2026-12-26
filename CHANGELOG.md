@@ -6,6 +6,13 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed, security (`ts_netstack_smoltcp`, `ts_runtime`): what the netstack sent while the dataplane had no room for
+  it waited without limit, so a peer that drew answers faster than the node could send them, such as with pings,
+  could fill its memory. The netstack's pipe now holds 1024 packets each way (`PIPE_LIMIT`). While what the stack sent
+  fills it, the stack neither sends nor reads: TCP's data waits in its buffers, and new packets for the stack are
+  dropped by the dataplane and counted in `DroppedPackets::to_overlay`. What the stack sends is still never dropped
+  for lack of room. `WakingPipe::with_rx_limit` is gone; `WakingPipeReceiver::len` and `WakingPipeSender::dropped`
+  are new. (#53)
 - Fixed, security (`ts_tunnel`): a first data packet for a session that this node answered, delivered after the session
   expired by the wall clock (the node slept, or its clock stepped forward), ended the inbound dataplane task if data
   was queued for the peer; a recorded packet was enough. Such a session is now refused and dropped, what was queued
