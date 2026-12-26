@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (`tailscale`, `ts_netns`): `set_socket_mark` marks the node's own sockets (Linux's `SO_MARK`): those of the
+  tunnel and STUN, of control, DERP and netcheck's HTTPS, of port mapping, and the one that looks up the route that
+  the node's connections take. A host that routes its traffic into the tunnel, as one that uses an exit node, can
+  let them out past it with a rule for the mark, as Go does with `0x80000`. It is the process's and needs
+  `CAP_NET_ADMIN`; Linux only. Names are still looked up by the system's resolver, without the mark.
 - Fixed (`ts_netcheck`): a report no longer waits out the whole timeout for a region whose probes all couldn't be
   sent (no route or no address of their family), as with a single DERP region, self-hosted, and no IPv6: it ends once
   the last of them was due. This differs from Go, which waits; a probe that left, or a send that failed as a datagram

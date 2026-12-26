@@ -329,13 +329,15 @@ impl NetworkChanges {
     }
 }
 
-/// The address from which the system would send to `remote` now. This sends nothing.
+/// The address from which the system would send to `remote` now, with the node's mark, as its
+/// own connections would go. This sends nothing.
 fn source_address(remote: SocketAddr) -> io::Result<IpAddr> {
     let any = match remote {
         SocketAddr::V4(_) => IpAddr::from(Ipv4Addr::UNSPECIFIED),
         SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
     };
     let socket = UdpSocket::bind((any, 0))?;
+    ts_netns::prepare(&socket)?;
     socket.connect(remote)?;
     Ok(socket.local_addr()?.ip())
 }

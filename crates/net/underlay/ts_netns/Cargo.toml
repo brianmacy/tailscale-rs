@@ -1,0 +1,17 @@
+[package]
+name = "ts_netns"
+version.workspace = true
+description = "the mark that tailscale's own sockets get, so that the system's routing can tell them apart"
+categories = ["network-programming"]
+keywords = ["tailscale", "socket", "fwmark"]
+
+repository.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+socket2 = { version = "0.6", features = ["all"] }
+
+[lints]
+workspace = true

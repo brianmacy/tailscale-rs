@@ -12,6 +12,7 @@ rust-version.workspace = true
 
 [dependencies]
 # Our crates.
+ts_netns.workspace = true
 ts_tls_util.workspace = true
 
 # Unconditionally required dependencies.

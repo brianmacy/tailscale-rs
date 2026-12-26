@@ -4900,6 +4900,7 @@ dependencies = [
  "ts_control",
  "ts_dataplane",
  "ts_keys",
+ "ts_netns",
  "ts_netstack_smoltcp",
  "ts_packet",
  "ts_runtime",
@@ -5830,6 +5831,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-test",
+ "ts_netns",
  "ts_test_util",
  "ts_tls_util",
  "url",
@@ -5928,6 +5930,13 @@ dependencies = [
  "ts_util",
  "windows 0.101.0",
  "zerocopy",
+]
+
+[[package]]
+name = "ts_netns"
+version = "0.8.0+brianmacy.36"
+dependencies = [
+ "socket2",
 ]
 
 [[package]]
@@ -6047,6 +6056,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "ts_netns",
  "ts_test_util",
  "url",
 ]
@@ -6110,6 +6120,7 @@ dependencies = [
  "ts_kv_store_kameo",
  "ts_netcheck",
  "ts_netmon",
+ "ts_netns",
  "ts_netstack_smoltcp",
  "ts_noise",
  "ts_packet",

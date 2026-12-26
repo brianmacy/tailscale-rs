@@ -32,6 +32,7 @@ ts_packet = { workspace = true, features = ["std"] }
 ts_packetfilter = { workspace = true, features = ["checking-filter"] }
 ts_packetfilter_state.workspace = true
 ts_portmapper.workspace = true
+ts_netns.workspace = true
 ts_transport.workspace = true
 ts_derp.workspace = true
 ts_tunnel.workspace = true

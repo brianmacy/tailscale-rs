@@ -9,7 +9,7 @@ pub use http::{
 };
 use http_body_util::{Empty, Full};
 use hyper::body::Incoming;
-use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::net::{TcpSocket, TcpStream, ToSocketAddrs};
 
 mod client;
 mod error;
@@ -136,13 +136,51 @@ pub fn host_header(u: &url::Url) -> Option<(HeaderName, HeaderValue)> {
     Some((HOST, HeaderValue::from_str(u.host_str()?).ok()?))
 }
 
-/// Opens a TCP connection that sends small packets at once (`TCP_NODELAY`), as Go's do.
+/// Opens a TCP connection that sends small packets at once (`TCP_NODELAY`), as Go's do, from a
+/// socket with the node's mark ([`ts_netns`]).
 ///
 /// Otherwise, the system holds each back until the one before is acknowledged, which takes a round trip.
+/// The addresses are tried in turn, as [`TcpStream::connect`] does; the last one's error is returned.
 pub async fn connect_tcp(addr: impl ToSocketAddrs) -> std::io::Result<TcpStream> {
-    let conn = TcpStream::connect(addr).await?;
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
+    connect_each(&addrs, connect_marked).await
+}
+
+/// A connection to `addr` from a new socket with the node's mark.
+async fn connect_marked(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    ts_netns::prepare(&socket)?;
+    let conn = socket.connect(addr).await?;
     conn.set_nodelay(true)?;
     Ok(conn)
+}
+
+/// The connection that `connect` opens to the first of `addrs` that it can. Each failure is that
+/// address's, also a socket that can't be made or marked, as an IPv6 one on a host whose kernel
+/// has no IPv6: the next address is tried.
+async fn connect_each<F>(
+    addrs: &[SocketAddr],
+    connect: impl Fn(SocketAddr) -> F,
+) -> std::io::Result<TcpStream>
+where
+    F: Future<Output = std::io::Result<TcpStream>>,
+{
+    let mut last = None;
+    for &addr in addrs {
+        match connect(addr).await {
+            Ok(conn) => return Ok(conn),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "could not resolve to any address",
+        )
+    }))
 }
 
 /// The two ends of a TCP connection.
@@ -205,6 +243,59 @@ async fn dial_tls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Connections to control and DERP come from sockets with the node's mark, and to the first
+    /// address that answers.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs CAP_NET_ADMIN, in a process of its own (nextest)"]
+    async fn connections_have_the_mark() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conn = connect_tcp(("127.0.0.1", port)).await.unwrap();
+        assert_eq!(ts_netns::mark_of(&conn).unwrap(), Some(0));
+        ts_netns::set_mark(0x80000).unwrap();
+        let conn = connect_tcp(("127.0.0.1", port)).await.unwrap();
+        assert_eq!(ts_netns::mark_of(&conn).unwrap(), Some(0x80000));
+        assert!(conn.nodelay().unwrap());
+    }
+
+    /// Of several addresses, the first that answers is taken; with none answering, the last error
+    /// comes back.
+    #[tokio::test]
+    async fn the_first_address_that_answers_is_taken() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = listener.local_addr().unwrap();
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
+        let conn = connect_tcp(&[closed, open][..]).await.unwrap();
+        assert_eq!(conn.peer_addr().unwrap(), open);
+        let error = connect_tcp(&[closed][..]).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        let none: &[SocketAddr] = &[];
+        let error = connect_tcp(none).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// A socket that can't be made for one address, as an IPv6 one where the kernel has no IPv6,
+    /// counts as that address's failure: the next address is tried. (A seam for making the socket:
+    /// a kernel without IPv6 isn't at hand in the tests.)
+    #[tokio::test]
+    async fn an_address_without_a_socket_gives_way_to_the_next() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = listener.local_addr().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let without_ipv6 = async |addr: SocketAddr| match addr {
+            SocketAddr::V6(_) => Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+            SocketAddr::V4(_) => connect_marked(addr).await,
+        };
+        let conn = connect_each(&[v6, open], without_ipv6).await.unwrap();
+        assert_eq!(conn.peer_addr().unwrap(), open);
+        let error = connect_each(&[v6], without_ipv6).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
 
     fn response(len: usize) -> http::Response<Full<Bytes>> {
         http::Response::new(Full::new(Bytes::from(vec![b'x'; len])))

@@ -48,6 +48,7 @@ Crates that tie all the lower level components together, pass communications bet
 
 - [`ts_runtime`](crates/ts_runtime/src/lib.rs): with apologies to The Big Lebowski: "`ts_runtime` really ties the room together". For each API-level `Device`, the runtime uses an actor architecture to manage the lifecycle of the control client, data plane components, netstack, etc. A message bus passes updates and communications between these top-level actors.
 - [`ts_netcheck`](crates/net/underlay/ts_netcheck/src/lib.rs): checks network availability and reports latency to DERP servers in different regions.
+- [`ts_netns`](crates/net/underlay/ts_netns/src/lib.rs): the mark (Linux's `SO_MARK`) that the node's own sockets get, as Go's `netns` gives them, so that the host's routing can let them past a tunnel that takes its other traffic.
 
 #### Netstack (Userspace Network Stack)
 

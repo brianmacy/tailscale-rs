@@ -4,6 +4,7 @@
 //! write them in lower case. So this writes its requests itself.
 
 use std::{
+    io,
     net::{Ipv4Addr, SocketAddrV4},
     time::Duration,
 };
@@ -56,6 +57,14 @@ pub async fn post(url: &Url, own_ip: Ipv4Addr, action: &str, body: &str) -> Resu
     request(url, own_ip, "POST", &(rest + "\r\n" + body)).await
 }
 
+/// A socket for a request from `own_ip`, with the node's mark.
+fn socket(own_ip: Ipv4Addr) -> io::Result<TcpSocket> {
+    let socket = TcpSocket::new_v4()?;
+    ts_netns::prepare(&socket)?;
+    socket.bind(SocketAddrV4::new(own_ip, 0).into())?;
+    Ok(socket)
+}
+
 /// `rest` is the rest of the headers, and the body after an empty line.
 async fn request(url: &Url, own_ip: Ipv4Addr, method: &str, rest: &str) -> Result<Answer, Error> {
     let addr = address(url).ok_or(Error::BadAnswer("the url"))?;
@@ -65,8 +74,7 @@ async fn request(url: &Url, own_ip: Ipv4Addr, method: &str, rest: &str) -> Resul
         format!("{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{rest}");
 
     let exchange = async {
-        let socket = TcpSocket::new_v4()?;
-        socket.bind(SocketAddrV4::new(own_ip, 0).into())?;
+        let socket = socket(own_ip)?;
         let mut stream = socket.connect(addr.into()).await?;
         stream.write_all(request.as_bytes()).await?;
 
@@ -158,6 +166,16 @@ fn unchunk(mut data: &[u8]) -> Option<Option<Vec<u8>>> {
 mod tests {
     use proptest::prelude::*;
     use tokio::{net::TcpListener, task::JoinHandle};
+
+    /// The node's mark goes on the sockets for UPnP's requests.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN, in a process of its own (nextest)"]
+    fn requests_have_the_mark() {
+        ts_netns::set_mark(0x80000).unwrap();
+        let socket = super::socket(Ipv4Addr::LOCALHOST).unwrap();
+        assert_eq!(ts_netns::mark_of(&socket).unwrap(), Some(0x80000));
+    }
 
     use super::*;
 

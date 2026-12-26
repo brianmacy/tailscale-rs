@@ -148,6 +148,18 @@ pub use ts_control::{Node as NodeInfo, UserId, UserProfile};
 pub use ts_control::{NodeLastSeen, NodeStatus};
 #[doc(inline)]
 pub use ts_control::{RoutePrefs, StableNodeId};
+/// Marks the node's own sockets (Linux's `SO_MARK`) from now on, or none with 0: those that
+/// carry the tunnel and reach control, DERP, STUN servers and the router's port mapping. Then a
+/// host that routes its traffic into the tunnel, as one that uses an exit node, can let these
+/// out past it with a rule for the mark, as Go's Tailscale does with its `0x80000`. It is the
+/// process's, for every device, and is best set before the first one is made. Setting a mark
+/// takes `CAP_NET_ADMIN`, or a socket can't be made. Names are still looked up by the system's
+/// resolver, whose sockets are not marked.
+///
+/// # Errors
+///
+/// Only Linux has marks: elsewhere, a mark other than 0 is refused.
+pub use ts_netns::set_mark as set_socket_mark;
 use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
 /// A packet that can be sealed in place; see [`PacketSender::buffer`].
 pub use ts_packet::PacketMut;
