@@ -849,6 +849,15 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             let probe = self.tx_lookup.get(&pong.tx_id).map(|(ep, _)| ep);
             probe.or(best.filter(|_| heartbeat)) == Some(&msg.sender)
         });
+        if answered
+            && let (Some(addr), Some(peer)) = (msg.sender.as_udp(), self.disco_key)
+            && let Err(error) = self
+                .env
+                .publish_noretain(crate::direct::Answered { addr, peer })
+                .await
+        {
+            tracing::debug!(%error, "telling the direct transport of an answer");
+        }
         self.note_seen(msg.sender, answered);
 
         let Some(pong) = pong else {

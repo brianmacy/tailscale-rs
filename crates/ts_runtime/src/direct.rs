@@ -50,6 +50,7 @@ use tokio_util::sync::CancellationToken;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
 use ts_dataplane::async_tokio::{Arrivals, ToUnderlay};
+use ts_keys::DiscoPublicKey;
 use ts_netcheck::Report;
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
@@ -153,6 +154,24 @@ pub struct DirectActor {
     env: Env,
 }
 
+/// An address from which a peer answered a ping of ours, as a pong that its disco key sealed shows: it is not
+/// blocked. Anything else that comes from an address, which anyone can send from, says nothing of the kind.
+#[derive(Clone, Copy, Debug)]
+pub struct Answered {
+    /// Where the answer came from.
+    pub addr: SocketAddr,
+    /// The disco key of the peer that answered.
+    pub peer: DiscoPublicKey,
+}
+
+impl BusMessage for Answered {
+    const WAITING: Waiting = Waiting::Drop;
+
+    fn peer(&self) -> Option<DiscoPublicKey> {
+        Some(self.peer)
+    }
+}
+
 /// The port of the IPv4 socket.
 #[derive(Clone, Copy, Debug)]
 pub struct LocalPort(pub u16);
@@ -179,8 +198,6 @@ struct Paths {
     v6: Option<Path>,
     /// Addresses with a socket of their own, or that need one: the actor sends to them.
     repaired: HashSet<SocketAddr>,
-    /// Addresses from which the actor wants to hear: those that leave disco unanswered, or are on trial.
-    listen: HashSet<SocketAddr>,
 }
 
 impl Paths {
@@ -374,17 +391,6 @@ impl DirectActor {
                 .map(shared)
                 .filter(|_| ipv4 != Some(false)),
             repaired: self.repairs.keys().copied().collect(),
-            listen: self
-                .silent
-                .keys()
-                .copied()
-                .chain(
-                    self.repairs
-                        .iter()
-                        .filter(|(_, r)| r.trial)
-                        .map(|(&a, _)| a),
-                )
-                .collect(),
         };
         *self
             .receiving
@@ -733,6 +739,7 @@ impl kameo::Actor for DirectActor {
         env.subscribe::<Arc<Report>>(&slf).await?;
         env.subscribe::<Arc<netmon::State>>(&slf).await?;
         env.subscribe::<SendDisco>(&slf).await?;
+        env.subscribe::<Answered>(&slf).await?;
         env.subscribe::<PortMapped>(&slf).await?;
         env.publish(LocalPort(sock4.sock.local_addr().unwrap().port()))
             .await?;
@@ -894,26 +901,6 @@ async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, sh
                 continue;
             }
         };
-
-        let heard: Vec<_> = {
-            // Not kept while waiting: it holds the sockets, which the actor may be replacing.
-            let paths = current(&to.paths);
-            received
-                .keys()
-                .filter(|addr| paths.listen.contains(addr))
-                .copied()
-                .collect()
-        };
-        // Only for answers to disco, so rarely. The actor must hear of each: one missed opens a socket for
-        // an address that answered.
-        if !heard.is_empty() {
-            let Some(actor) = to.actor.upgrade() else {
-                return;
-            };
-            if actor.tell(HeardFrom(heard)).await.is_err() {
-                return;
-            }
-        }
 
         for (addr, pkts) in received {
             tracing::trace!(who = %addr, n_pkts = pkts.len(), "udp rx batch (by sender)");
@@ -1092,16 +1079,11 @@ impl Message<SendSlowly> for DirectActor {
     }
 }
 
-/// Addresses from which something came, of those that [`Paths::listen`] names.
-struct HeardFrom(Vec<SocketAddr>);
-
-impl Message<HeardFrom> for DirectActor {
+impl Message<Answered> for DirectActor {
     type Reply = ();
 
-    async fn handle(&mut self, msg: HeardFrom, _: &mut Context<Self, Self::Reply>) {
-        for addr in msg.0 {
-            self.heard_from(addr);
-        }
+    async fn handle(&mut self, msg: Answered, _: &mut Context<Self, Self::Reply>) {
+        self.heard_from(msg.addr);
         self.publish_paths();
     }
 }
@@ -1498,9 +1480,23 @@ mod tests {
                 }
                 false
             };
-            tokio::time::timeout(ARRIVAL, this_one)
+            let came = tokio::time::timeout(ARRIVAL, this_one)
                 .await
-                .unwrap_or(false)
+                .unwrap_or(false);
+            // What a peer's path discoverer says once a pong shows that it was an answer.
+            if came {
+                self.answered(peer.local_addr().unwrap()).await;
+            }
+            came
+        }
+
+        /// As a peer's path discoverer does with a pong from `from` that answered a ping.
+        async fn answered(&self, from: SocketAddr) {
+            let peer = ts_keys::DiscoKeyPair::random().public;
+            self.direct
+                .ask(Answered { addr: from, peer })
+                .await
+                .unwrap();
         }
     }
 
@@ -2021,6 +2017,27 @@ mod tests {
                 assert_eq!(repaired(&setup).await, [addr(&peer)]);
                 assert_eq!(setup.send_to(&peer).await, Some(port));
             }
+        }
+
+        /// Anyone can send from a peer's address, so what comes from one on trial ends no trial: only an answer
+        /// that its peer sealed does.
+        #[tokio::test]
+        async fn what_comes_from_a_silent_address_is_no_answer() {
+            let setup = Setup::new().await;
+            let peer = local_peer().await;
+            let port = setup.send_to(&peer).await.unwrap();
+            assert_eq!(setup.send_to(&peer).await, Some(port));
+            later(SILENT_TIME).await;
+            assert_eq!(setup.send_to(&peer).await, Some(port));
+            assert_eq!(repaired(&setup).await, [addr(&peer)]);
+
+            let us = SocketAddr::new(addr(&peer).ip(), port);
+            peer.send_to(b"not an answer", us).await.unwrap();
+            tokio::time::sleep(WAIT).await;
+            assert_eq!(setup.direct.ask(Silenced).await.unwrap(), 1);
+
+            setup.answered(addr(&peer)).await;
+            assert_eq!(setup.direct.ask(Silenced).await.unwrap(), 0);
         }
 
         /// Nobody answers an answer.

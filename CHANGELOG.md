@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed, security (`ts_runtime`): anything that came from an address that left disco unanswered, which anyone can send
+  with a forged source, counted as its answer and ended its trial, so that on macOS the address went back to the
+  shared socket that the system may block. Only a pong that the peer sealed and that answers one of our pings counts
+  now: the path discoverer tells the direct transport of it (`direct::Answered`). (#54)
 - Fixed (`ts_runtime`): after a network change, the ping that asks a DERP server for a sign of life waited for the
   write that was going on, which went on only while the ping was not awaited: with a slow relay, nothing more was
   sent for up to 10 s, and then the connection was given up. The ping now waits beside the write. (#54)
