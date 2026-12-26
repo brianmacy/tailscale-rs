@@ -22,6 +22,9 @@ Put changes for the upcoming release here!
   nothing is reported removed, where before every route or interface after it was. One that comes on the routing
   socket no longer ends the event stream: both tables are dumped again. A message length of 0 or 1 is no longer taken
   for a message of no bytes, read again and again. (#56)
+- Changed (`tailscale`, `ts_netstack_smoltcp`): a TCP connection of the netstack that may send much at once, as after a
+  pause or a lost ACK, sends a small burst and spreads the rest over the round trip: up to 10 segments, or 1 ms worth
+  up to 64 KiB. With large buffers it could send thousands at once, which overflows routers with short queues. (#51)
 - Fixed, security (`ts_dataplane`): a UDP flow that a peer opened to this node's own service, idle for 5 minutes and
   then taken up again by the service first, became the node's own and outlasted later rule changes. It stays the
   peer's, and the rules are asked again; only a new TCP connection that the node opens is its own. (#28, #54)

@@ -208,6 +208,9 @@ fn late_segments_do_not_count_as_lost() {
     let Some((_, lost_at)) = s.late else {
         panic!("it waits")
     };
+    for time in 121..lost_at.total_millis() {
+        assert!(!sent_whole(&mut s, time).contains(&8));
+    }
     assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Time(lost_at));
     assert!(lost_at <= Instant::from_millis(150));
     assert_eq!(sent_whole(&mut s, lost_at.total_millis())[0], 8);
@@ -354,7 +357,8 @@ fn a_late_answer_to_the_handshake_is_no_loss() {
         assert_eq!(control_sent(&mut s, time), 10, "connects: {connects}");
         assert_eq!(s.congestion_controller.inner().window(), 10 * MSS);
         ack_from(&mut s, time + 1100, first, 10);
-        assert_eq!(control_sent(&mut s, time + 1100), 20, "slow start goes on");
+        let sent: usize = (1100..1800).map(|ms| control_sent(&mut s, time + ms)).sum();
+        assert_eq!(sent, 20, "slow start goes on");
     }
 }
 
@@ -507,7 +511,8 @@ fn the_transmit_buffer_grows_with_the_congestion_window() {
     assert_eq!(s.send_slice(&data).unwrap(), 0);
     let mut acked = 0;
     for round in 1..12 {
-        let segments: Vec<_> = sent_whole(&mut s, round * 100);
+        let times = round * 100..round * 100 + 99;
+        let segments: Vec<_> = times.flat_map(|time| sent_whole(&mut s, time)).collect();
         acked += segments.len();
         for next in segments {
             ack(&mut s, round * 100 + 99, next + 1, &[]);
@@ -740,4 +745,37 @@ fn a_new_handshake_begins_a_new_window() {
         send(&mut s, Instant::from_millis(1), &rst);
         assert_eq!(s.state, State::Listen);
     }
+}
+
+/// An ACK that opens much of a large window lets a small burst go. The rest follows within the round trip.
+#[test]
+fn one_ack_does_not_let_a_whole_window_go() {
+    const WINDOW: usize = 500;
+    let mut s = sending(3 * WINDOW * MSS);
+    s.set_congestion_control(CongestionControl::Cubic);
+    let controller = s.congestion_controller.inner_mut();
+    controller.set_mss(MSS);
+    controller.set_remote_window(WINDOW * MSS);
+    let rtt = RttEstimator::default();
+    controller.on_ack(Instant::ZERO, (WINDOW - 10) * MSS, WINDOW * MSS, &rtt);
+    assert_eq!(controller.window(), WINDOW * MSS);
+    s.remote_win_len = 2 * WINDOW * MSS;
+
+    let mut count = 0;
+    let mut time = 0;
+    while time < 100 {
+        let burst = sent_whole(&mut s, time).len();
+        assert!(burst <= 10, "{burst} segments at {time} ms");
+        count += burst;
+        time += 1;
+    }
+    assert_eq!(count, WINDOW, "a round trip is enough for all");
+
+    // It says when it goes on.
+    ack(&mut s, 100, WINDOW, &[]);
+    sent(&mut s, 100);
+    let PollAt::Time(at) = s.socket.poll_at(&mut s.cx) else {
+        panic!("it waits for a time")
+    };
+    assert!(Instant::from_millis(100) < at && at < Instant::from_millis(103), "{at}");
 }

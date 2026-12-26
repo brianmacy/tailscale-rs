@@ -100,10 +100,12 @@ impl Display for RecvError {
 impl core::error::Error for RecvError {}
 
 mod buffers;
+mod pacer;
 mod resends;
 
 use buffers::Buffers;
 pub use buffers::BufferMemory;
+use pacer::{Pace, Pacer};
 use resends::Resends;
 
 /// A TCP socket ring buffer.
@@ -614,6 +616,9 @@ pub struct Socket<'a> {
     /// The congestion control algorithm.
     congestion_controller: congestion::AnyController,
 
+    /// Spreads what the congestion window allows over the round trip.
+    pacer: Pacer,
+
     /// tsval generator - if some, tcp timestamp is enabled
     tsval_generator: Option<TcpTimestampGenerator>,
 
@@ -704,6 +709,7 @@ impl<'a> Socket<'a> {
             tsval_generator: None,
             last_remote_tsval: 0,
             congestion_controller: congestion::AnyController::new(),
+            pacer: Pacer::default(),
 
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
@@ -1097,6 +1103,7 @@ impl<'a> Socket<'a> {
         self.recovery = None;
         self.reorders = false;
         self.late = None;
+        self.pacer = Pacer::default();
         self.rx_fin_received = false;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
@@ -1630,6 +1637,22 @@ impl<'a> Socket<'a> {
             .saturating_sub(self.pipe())
     }
 
+    /// How fast data may go, or none if there is no limit.
+    fn pace(&self) -> Option<Pace> {
+        let window = self.congestion_controller.inner().window();
+        Pace::new(window, self.rtte.last_rtt(), self.remote_mss)
+    }
+
+    /// Until when no more data may go, so that it is spread over the round trip.
+    fn paced_until(&self, now: Instant) -> Option<Instant> {
+        self.pacer.waits_until(now, self.pace()?)
+    }
+
+    /// Whether there is something that may go but for the pace.
+    fn waits_for_pace(&self) -> bool {
+        (self.unsent_len() > 0 && self.new_data_limit(1) > 0) || self.resend_limit().is_some()
+    }
+
     /// How much of the data in the transmit buffer hasn't been sent yet.
     fn unsent_len(&self) -> usize {
         self.tx_buffer.len().saturating_sub(self.flight_size())
@@ -1735,7 +1758,15 @@ impl<'a> Socket<'a> {
     }
 
     /// The offset and length of the data to send again next, if there is any, and the congestion window allows it.
-    fn data_to_resend(&self) -> Option<(usize, usize)> {
+    fn data_to_resend(&self, now: Instant) -> Option<(usize, usize)> {
+        let due = self.recovery.as_ref()?.first_due;
+        (due || self.paced_until(now).is_none())
+            .then(|| self.resend_limit())
+            .flatten()
+    }
+
+    /// As [`Self::data_to_resend`], but also what waits for the pace.
+    fn resend_limit(&self) -> Option<(usize, usize)> {
         let recovery = self.recovery.as_ref()?;
         let from = |resent_to: usize| {
             self.missing().find_map(|(start, _, lost_to)| {
@@ -1832,6 +1863,11 @@ impl<'a> Socket<'a> {
 
         // What is ACKed now may have been received long before.
         let delivered = (ack_len + self.sacked_after(0)).saturating_sub(sacked_before);
+        if delivered > 0
+            && let Some(pace) = self.pace()
+        {
+            self.pacer.on_ack(now, delivered, pace);
+        }
 
         // An ACK for the segment that was sent again takes a round trip. If it's here much sooner, the segment was only
         // late, and there's no reason to send slower.
@@ -2646,6 +2682,11 @@ impl<'a> Socket<'a> {
                     self.local_rx_last_ack = Some(ack_number);
 
                     // Notify of fresh ACK
+                    if ack_len > 0
+                        && let Some(pace) = self.pace()
+                    {
+                        self.pacer.on_ack(cx.now(), ack_len, pace);
+                    }
                     self.rtte.on_ack(cx.now(), ack_number);
                     let new_flight_size = self.flight_size().saturating_sub(ack_len);
                     self.congestion_controller.inner_mut().on_ack(
@@ -2819,7 +2860,7 @@ impl<'a> Socket<'a> {
         if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
             return true;
         }
-        if self.data_to_resend().is_some() {
+        if self.data_to_resend(cx.now()).is_some() {
             return true;
         }
 
@@ -2852,6 +2893,7 @@ impl<'a> Socket<'a> {
         // Most connections have nothing to send, and each is asked whenever one has something to do.
         let max_send = match self.unsent_len() {
             0 => 0,
+            _ if self.paced_until(cx.now()).is_some() => 0,
             unsent => unsent.min(self.new_data_limit(effective_mss)),
         };
 
@@ -3182,7 +3224,7 @@ impl<'a> Socket<'a> {
                     self.pending_fast_retransmit = false;
 
                     0
-                } else if let Some((offset, len)) = self.data_to_resend() {
+                } else if let Some((offset, len)) = self.data_to_resend(cx.now()) {
                     repr.seq_number = self.local_seq_no + offset;
                     repr.payload = self.tx_buffer.get_allocated(offset, len.min(effective_mss));
                     resent = Some((offset, repr.seq_number + repr.payload.len()));
@@ -3250,6 +3292,8 @@ impl<'a> Socket<'a> {
                         // zero length would stall the connection if a window update from
                         // the remote got lost.
                         win_limit.min(device_limit)
+                    } else if self.paced_until(cx.now()).is_some() {
+                        0
                     } else {
                         win_limit
                             .min(device_limit)
@@ -3386,6 +3430,9 @@ impl<'a> Socket<'a> {
         Self::move_window_end(&mut self.window_end, self.remote_last_ack, window);
 
         if repr.segment_len() > 0 {
+            if let Some(pace) = self.pace() {
+                self.pacer.on_send(cx.now(), repr.payload.len(), pace);
+            }
             self.rtte
                 .on_send(cx.now(), repr.seq_number + repr.segment_len());
             if let Some(recovery) = &mut self.recovery {
@@ -3481,8 +3528,14 @@ impl<'a> Socket<'a> {
                 None => PollAt::Ingress,
             };
 
+            let pace_poll_at = match self.paced_until(cx.now()) {
+                Some(at) if self.waits_for_pace() => PollAt::Time(at),
+                _ => PollAt::Ingress,
+            };
+
             // We wait for the earliest of our timers to fire.
             *[
+                pace_poll_at,
                 memory_poll_at,
                 self.timer.poll_at(),
                 timeout_poll_at,
