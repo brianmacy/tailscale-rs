@@ -187,6 +187,8 @@ struct RttEstimator {
     timestamp: Option<(Instant, TcpSeqNumber)>,
     max_seq_sent: Option<TcpSeqNumber>,
     rto_count: u8,
+    /// How long the timer waited before it was doubled, since the last measurement.
+    before_backoff: Option<u32>,
     /// When the round trip was last measured.
     measured_at: Option<Instant>,
 }
@@ -201,6 +203,7 @@ impl Default for RttEstimator {
             timestamp: None,
             max_seq_sent: None,
             rto_count: 0,
+            before_backoff: None,
             measured_at: None,
         }
     }
@@ -240,6 +243,7 @@ impl RttEstimator {
         self.rto = (self.srtt + margin).clamp(RTTE_MIN_RTO, RTTE_MAX_RTO);
 
         self.rto_count = 0;
+        self.before_backoff = None;
 
         tcp_trace!(
             "rtte: sample={:?} srtt={:?} rttvar={:?} rto={:?}",
@@ -278,6 +282,7 @@ impl RttEstimator {
         // RFC 6298 (5.5) The host MUST set RTO <- RTO * 2 ("back off the timer").  The
         // maximum value discussed in (2.5) above may be used to provide
         // an upper bound to this doubling operation.
+        self.before_backoff.get_or_insert(self.rto);
         self.rto = (self.rto * 2).min(RTTE_MAX_RTO);
         tcp_trace!("rtte: doubling rto to {:?}", self.rto);
 
@@ -291,6 +296,18 @@ impl RttEstimator {
             self.rto_count = 0;
             self.have_measurement = false;
             tcp_trace!("rtte: too many retransmissions, clearing srtt, rttvar.");
+        }
+    }
+
+    /// If the timer has been doubled, and nothing was heard for longer than it waited at first, it begins again.
+    fn on_heard_after(&mut self, silence: Duration) -> bool {
+        match self.before_backoff {
+            Some(rto) if silence >= Duration::from_millis(rto as _) => {
+                self.rto = rto;
+                self.before_backoff = None;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1619,6 +1636,7 @@ impl<'a> Socket<'a> {
         let timeouts = self.rtte.handshake_timeouts();
         if timeouts > 0 {
             self.rtte.rto = self.rtte.rto.max(RTTE_LATE_HANDSHAKE_RTO);
+            self.rtte.before_backoff = None;
         }
         if timeouts > 1 {
             self.congestion_controller.inner_mut().on_handshake_loss();
@@ -1835,6 +1853,23 @@ impl<'a> Socket<'a> {
         });
         // The time until an ACK says little about the round trip now.
         self.rtte.on_retransmit();
+    }
+
+    /// Begins to send again all that the remote hasn't reported, as after a timeout.
+    fn resend_all(&mut self) {
+        if self.is_selective() && self.sent_len() > 0 {
+            // The remote must keep what it reported, but if it says it has what it waits
+            // for, it doesn't (RFC 2018 section 8).
+            if self.remote_sacked.peek_front() > 0 {
+                self.remote_sacked.clear();
+            }
+            self.recover(true);
+        } else {
+            // Rewind "last sequence number sent", as if we never
+            // had sent them. This will cause all data in the queue
+            // to be sent again.
+            self.remote_last_seq = self.local_seq_no;
+        }
     }
 
     /// Learns from an ACK what the remote has received.
@@ -2596,6 +2631,7 @@ impl<'a> Socket<'a> {
         }
 
         // Update remote state.
+        let silence = self.remote_last_ts.map(|last| cx.now() - last);
         self.remote_last_ts = Some(cx.now());
 
         // RFC 1323: The window field (SEG.WND) in the header of every incoming segment, with the
@@ -2727,6 +2763,14 @@ impl<'a> Socket<'a> {
                     // (5.3) ACK of new data in ESTABLISHED state restart the retransmit timer.
                     let rto = self.rtte.retransmission_timeout();
                     self.timer.set_for_retransmit(cx.now(), rto);
+                } else if !in_handshake
+                    && silence.is_some_and(|silence| self.rtte.on_heard_after(silence))
+                {
+                    // The remote was away, and the timer may wait for up to a minute by now. The path works again, so
+                    // what the remote missed goes at once.
+                    net_debug!("the remote is back, sending again what it missed");
+                    self.resend_all();
+                    self.timer.set_for_idle(cx.now(), self.keep_alive);
                 }
             }
             Timer::Idle { .. } => {
@@ -3053,19 +3097,7 @@ impl<'a> Socket<'a> {
                         .on_rto(cx.now(), in_flight);
                 }
 
-                if self.is_selective() && self.sent_len() > 0 {
-                    // The remote must keep what it reported, but if it says it has what it waits
-                    // for, it doesn't (RFC 2018 section 8).
-                    if self.remote_sacked.peek_front() > 0 {
-                        self.remote_sacked.clear();
-                    }
-                    self.recover(true);
-                } else {
-                    // Rewind "last sequence number sent", as if we never
-                    // had sent them. This will cause all data in the queue
-                    // to be sent again.
-                    self.remote_last_seq = self.local_seq_no;
-                }
+                self.resend_all();
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();

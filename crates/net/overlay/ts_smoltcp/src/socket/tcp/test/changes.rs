@@ -371,6 +371,15 @@ fn after_a_late_answer_the_first_data_has_more_time() {
     assert_eq!(control_sent(&mut s, time + 3000), 1);
 }
 
+/// The answer to the handshake's second packet says nothing about the data, so that isn't sent again for it.
+#[test]
+fn a_second_answer_to_the_handshake_does_not_draw_resends() {
+    let (mut s, time) = established_after(1, true);
+    assert_eq!(control_sent(&mut s, time), 10);
+    heard_from(&mut s, time + 1000, b"");
+    assert_eq!(control_sent(&mut s, time + 1000), 0);
+}
+
 /// If it is lost more than once, the path may be full. The connection begins with one segment, in slow start.
 #[test]
 fn a_handshake_that_is_lost_twice_makes_it_careful() {
@@ -778,4 +787,56 @@ fn one_ack_does_not_let_a_whole_window_go() {
         panic!("it waits for a time")
     };
     assert!(Instant::from_millis(100) < at && at < Instant::from_millis(103), "{at}");
+}
+
+/// Has the remote send a segment with data of its own, which ACKs nothing new.
+fn heard_from(s: &mut TestSocket, time: i64, data: &'static [u8]) {
+    let repr = TcpRepr {
+        seq_number: s.remote_seq_no + s.rx_buffer.len(),
+        ack_number: Some(s.local_seq_no),
+        window_len: 60_000,
+        payload: data,
+        ..SEND_TEMPL
+    };
+    send(s, Instant::from_millis(time), &repr);
+}
+
+/// While the remote is away, the timer waits longer and longer, up to a minute. When the remote is heard from again,
+/// what is outstanding goes at once, also what is written then.
+#[test]
+fn a_remote_that_comes_back_gets_at_once_what_it_missed() {
+    for selective in [true, false] {
+        for away in (60..=300).step_by(15) {
+            let mut s = sending(20 * MSS);
+            s.remote_has_sack = selective;
+            s.set_congestion_control(CongestionControl::Cubic);
+            s.congestion_controller.inner_mut().set_mss(MSS);
+            assert_eq!(sent_whole(&mut s, 0), (0..10).collect::<Vec<_>>());
+            let back = away * 1000;
+            for time in (0..back).step_by(100) {
+                sent(&mut s, time);
+            }
+
+            heard_from(&mut s, back, b"x");
+            assert_eq!(sent_whole(&mut s, back), [0], "selective: {selective}, away for {away} s");
+            // If that is lost as well, it doesn't take long to send it again.
+            assert_eq!(sent(&mut s, back + 100), []);
+            assert_eq!(sent_whole(&mut s, back + 1000), [0]);
+        }
+    }
+}
+
+/// A remote that goes on sending while it ACKs nothing doesn't get the same again and again.
+#[test]
+fn a_remote_that_only_sends_does_not_draw_resends() {
+    let mut s = sending(5 * MSS);
+    s.set_congestion_control(CongestionControl::Cubic);
+    s.congestion_controller.inner_mut().set_mss(MSS);
+    assert_eq!(sent_whole(&mut s, 0), (0..5).collect::<Vec<_>>());
+    let mut count = 0;
+    for time in (10..10_000).step_by(10) {
+        count += sent(&mut s, time).iter().filter(|it| it.1 > 0.0).count();
+        heard_from(&mut s, time, b"");
+    }
+    assert!(count <= 6, "{count} resends in 10 s");
 }

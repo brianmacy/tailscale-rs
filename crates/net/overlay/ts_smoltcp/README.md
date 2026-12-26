@@ -30,6 +30,8 @@ of its own):
   would go out between the full ones.
 - One ACK that opens much of the window lets a burst of 10 segments go, or what goes in 1 ms up to 64 KiB. The rest
   follows at twice the window per round trip (`src/socket/tcp/pacer.rs`).
+- When a remote is heard from again after a silence longer than the retransmission timer first waited, what it hasn't
+  acknowledged goes again at once, and the timer isn't doubled any more.
 - With `set_buffer_growth`, the buffers grow with what the application reads in a round trip and with the congestion
   window, up to a limit for each connection. Their memory comes from a `BufferMemory` that all sockets share, is taken
   only when data comes, and goes back when a connection is idle or has ended. The window that the remote was offered is
