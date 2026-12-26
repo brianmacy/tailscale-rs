@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed, security (`ts_dataplane`): on a subnet router or an exit node, hosts beyond it, as on its LAN, could push the
+  node's own flows out of what it remembers by opening many of their own, so that replies to the node were left to
+  the rules. What the node forwards is now remembered apart, in as many flows again. (#54)
 - Changed, security (key file, Unix): a key file of root's that any user can read or change, such as one with mode
   0644, is no longer loaded: the node does not start. One that its group can change is still loaded, with a warning.
   Mode 0640 or less stays fine. (#54)

@@ -31,7 +31,8 @@ use std::{
 
 use crate::header::{Header, Icmp, Quoted, Transport};
 
-/// How many flows are remembered of those that peers opened, and as many others; the least recently used is forgotten.
+/// How many flows are remembered of those that peers opened, as many of this node's own, and as many that it forwards
+/// from beyond; the least recently used is forgotten.
 /// Go remembers 512 UDP flows (`lruMax`), but here TCP connections count too.
 const KEPT: usize = 16384;
 
@@ -238,8 +239,11 @@ pub struct Flows {
     own: Vec<IpAddr>,
     /// Goes up when the rules change.
     rules: u64,
-    /// No flow is in both. Peers can't push out what isn't theirs.
+    /// No flow is in more than one of these. Peers can't push out what isn't theirs, nor hosts beyond, as on a subnet
+    /// router's LAN, what this node sent itself.
     ours: Lru<Flow, Ours>,
+    /// Like `ours`, but forwarded from beyond.
+    forwarded: Lru<Flow, Ours>,
     peers: Lru<Flow, Peers>,
     /// To which addresses, or any, and by which protocol a peer's flow may still be going on that was pushed out of
     /// `peers`, and until when.
@@ -259,6 +263,7 @@ impl Flows {
             own: Vec::new(),
             rules: 0,
             ours: Lru::new(kept),
+            forwarded: Lru::new(kept),
             peers: Lru::new(kept),
             lost: HashMap::new(),
             fragments: Lru::new(FRAGMENTS_KEPT),
@@ -317,13 +322,13 @@ impl Flows {
             }
             self.peers.remove(&flow);
         }
-        if let Some(known) = self.ours.touch(&flow) {
+        if let Some(known) = self.touch_ours(&flow) {
             if !idle(&flow, known.last, now) {
                 known.last = now;
                 known.certain |= opens;
                 return;
             }
-            self.ours.remove(&flow);
+            self.remove_ours(&flow);
         }
 
         let own = self.own.contains(&packet.src);
@@ -341,13 +346,14 @@ impl Flows {
             );
             return;
         }
-        self.ours.insert(
-            flow,
-            Ours {
-                last: now,
-                certain: opens || own && !under_way,
-            },
-        );
+        let ours = Ours {
+            last: now,
+            certain: opens || own && !under_way,
+        };
+        match own {
+            true => self.ours.insert(flow, ours),
+            false => self.forwarded.insert(flow, ours),
+        };
     }
 
     /// Whether a packet that arrived is let in for what was sent or let in before.
@@ -375,7 +381,7 @@ impl Flows {
                         false => Known::No,
                     };
                 }
-                match self.ours.get(&flow) {
+                match self.ours.get(&flow).or_else(|| self.forwarded.get(&flow)) {
                     Some(known) if !idle(&flow, known.last, now) => Known::LetIn(Grounds::Reply),
                     _ => Known::No,
                 }
@@ -408,11 +414,11 @@ impl Flows {
             known.last = now;
             return Known::LetIn(Grounds::Flow);
         }
-        let Some(known) = self.ours.touch(flow) else {
+        let Some(known) = self.touch_ours(flow) else {
             return Known::No;
         };
         if idle(flow, known.last, now) {
-            self.ours.remove(flow);
+            self.remove_ours(flow);
             return Known::No;
         }
         known.last = now;
@@ -450,8 +456,21 @@ impl Flows {
         if goes_nowhere(packet.src) {
             return;
         }
-        self.ours.remove(&flow);
+        self.remove_ours(&flow);
         self.insert_peers(flow, Peers { last: now, rules }, now);
+    }
+
+    /// What is known of a flow of this node's own or that it forwards, which makes it the most recently used.
+    fn touch_ours(&mut self, flow: &Flow) -> Option<&mut Ours> {
+        match self.ours.get(flow) {
+            Some(_) => self.ours.touch(flow),
+            None => self.forwarded.touch(flow),
+        }
+    }
+
+    fn remove_ours(&mut self, flow: &Flow) {
+        self.ours.remove(flow);
+        self.forwarded.remove(flow);
     }
 
     /// Remembers a peer's flow. If that pushes out one that may still be going on, this is noted.
@@ -832,6 +851,22 @@ mod tests {
         let reply = Known::LetIn(Grounds::Reply);
         assert_eq!(flows.known(&udp(FAR, ME, 53, 40000), now), reply);
         assert_eq!(flows.peers.len(), 4);
+    }
+
+    /// What a host beyond opens, as on a subnet router's LAN, doesn't push out what this node sent itself.
+    #[test]
+    fn flows_from_beyond_leave_ours_alone() {
+        let now = Instant::now();
+        let mut flows = keeping(4);
+        flows.sent(&udp(ME, FAR, 40000, 53), now);
+        for port in 0..10 {
+            flows.sent(&udp([192, 168, 1, 7], PEER, port, 53), now);
+        }
+        let reply = Known::LetIn(Grounds::Reply);
+        assert_eq!(flows.known(&udp(FAR, ME, 53, 40000), now), reply);
+        assert_eq!(flows.forwarded.len(), 4);
+        let from_peer = udp(PEER, [192, 168, 1, 7], 53, 9);
+        assert_eq!(flows.known(&from_peer, now), Known::Unsure);
     }
 
     /// With all the flows there can be: looking at each of them this often would take minutes.
