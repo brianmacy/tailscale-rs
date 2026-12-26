@@ -19,7 +19,7 @@ use smoltcp::{
     wire::{Ipv4Packet, TcpPacket},
 };
 use ts_netstack_smoltcp::{
-    netcore::{Config, HasChannel, Netstack, Pipe, PipeDev},
+    netcore::{Config, HasChannel, Netstack, NetstackControl, Pipe, PipeDev},
     netsock::{CreateSocket, TcpStream},
 };
 
@@ -419,6 +419,11 @@ fn unread_connections_share_the_memory() {
         let memory = end.stack.tcp_memory();
         assert!(memory.used > memory.limit / 2, "{memory:?}");
     }
+    let client = simulation.client.stack.command_channel();
+    let read = simulation.run(Box::pin(async move { client.tcp_memory().await }));
+    let read = read.unwrap();
+    assert_eq!(read, simulation.client.stack.tcp_memory());
+    assert!(read.dropped > 0, "{read:?}");
 
     let client = simulation.client.stack.command_channel();
     let listener = simulation.run(Box::pin(async move {

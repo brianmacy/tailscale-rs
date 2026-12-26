@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::net::IpAddr;
 
-use crate::netcore::command;
+use crate::netcore::{TcpMemory, command};
 
 /// Mutate the network stack's configuration.
 #[derive(Debug)]
@@ -23,6 +23,9 @@ pub enum Command {
 
     /// Count the sockets.
     CountSockets,
+
+    /// Read how much memory the buffers of the TCP sockets have.
+    ReadTcpMemory,
 }
 
 /// Responses to stack control [`Command`]s.
@@ -30,6 +33,9 @@ pub enum Command {
 pub enum Response {
     /// How many sockets there are. See [`Netstack::socket_count`](crate::netcore::Netstack::socket_count).
     Sockets(usize),
+
+    /// How much memory the buffers have. See [`Netstack::tcp_memory`](crate::netcore::Netstack::tcp_memory).
+    TcpMemory(TcpMemory),
 }
 
 impl From<Response> for command::Response {

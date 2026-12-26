@@ -148,7 +148,10 @@ pub use ts_control::{Node as NodeInfo, UserId, UserProfile};
 pub use ts_control::{NodeLastSeen, NodeStatus};
 #[doc(inline)]
 pub use ts_control::{RoutePrefs, StableNodeId};
-use ts_netstack_smoltcp::{CreateSocket, netcore::Channel};
+use ts_netstack_smoltcp::{
+    CreateSocket,
+    netcore::{Channel, NetstackControl},
+};
 /// A packet that can be sealed in place; see [`PacketSender::buffer`].
 pub use ts_packet::PacketMut;
 /// Whether the classical WireGuard handshake was left out, as it is unless the `classical-fallback`
@@ -696,6 +699,7 @@ impl Device {
             .ask(ts_runtime::DroppedPackets)
             .await
             .map_err(ts_runtime::Error::from)?;
+        let tcp_memory = self.channel()?.tcp_memory().await?;
 
         Ok(DroppedPackets {
             to_underlay: dropped.to_underlay,
@@ -704,6 +708,7 @@ impl Device {
             disco: dropped.disco,
             stun: dropped.stun,
             without_session: dropped.without_session,
+            tcp_memory: tcp_memory.dropped as u64,
         })
     }
 
@@ -817,6 +822,9 @@ pub struct DroppedPackets {
     /// Packets for peers that had no WireGuard session yet: beyond the few that wait for its handshake, and those when
     /// the handshake failed.
     pub without_session: u64,
+    /// TCP segments of peers for the netstack, for which its connections' buffers had no memory left, see
+    /// [`netstack::TcpOptions::buffer_memory`]. The peers send them again.
+    pub tcp_memory: u64,
 }
 
 /// The effect of trying to shut down.

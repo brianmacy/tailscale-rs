@@ -48,9 +48,10 @@ async fn packets_for_a_peer_that_does_not_answer_are_counted() {
         .expect("control has sent the address")
         .unwrap();
     let socket = device.udp_bind((ip, 1000).into()).await.unwrap();
+    let dropped = device.dropped_packets().await.unwrap();
     assert_eq!(
-        device.dropped_packets().await.unwrap().without_session,
-        0,
+        (dropped.without_session, dropped.tcp_memory),
+        (0, 0),
         "nothing was sent"
     );
 
