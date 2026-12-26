@@ -51,6 +51,8 @@ pub struct PfRouteMon;
 enum UpdateKind {
     Interface,
     Route,
+    /// A message that can't be read: anything may have changed.
+    Unknown,
 }
 
 /// Aggregated network state we've seen so far.
@@ -85,6 +87,7 @@ impl Netmon for PfRouteMon {
                 match x {
                     Ok(UpdateKind::Interface) => *iface = true,
                     Ok(UpdateKind::Route) => *rt = true,
+                    Ok(UpdateKind::Unknown) => (*iface, *rt) = (true, true),
                     Err(e) => *acc = Some(Err(e)),
                 }
             },
@@ -124,10 +127,21 @@ impl Netmon for PfRouteMon {
 /// kind of update this represents ([`UpdateKind::Route`] or [`UpdateKind::Interface`]).
 /// The relevant kind of update will eventually trigger a [`net_table::dump`] to update the
 /// [`State`].
+///
+/// A message that can't be read ends neither the stream nor the updates: it is logged, and both
+/// tables are dumped again.
 async fn process_raw_socket_msg(msg: bytes::BytesMut) -> std::io::Result<Option<UpdateKind>> {
-    let (_rest, msg) = Message::parse(msg.as_ref())
-        .map_err(|e| e.to_string())
-        .map_err(std::io::Error::other)?;
+    Ok(socket_msg_kind(msg.as_ref()))
+}
+
+fn socket_msg_kind(msg: &[u8]) -> Option<UpdateKind> {
+    let msg = match Message::parse(msg) {
+        Ok((_rest, msg)) => msg,
+        Err(error) => {
+            tracing::warn!(%error, len = msg.len(), "a PF_ROUTE message that can't be read");
+            return Some(UpdateKind::Unknown);
+        }
+    };
 
     // Reject don't-care message types (RTM_MISS, RTM_LOCK, RTM_RESOLVE, RTM_REDIRECT), etc.
     if !matches!(
@@ -141,7 +155,7 @@ async fn process_raw_socket_msg(msg: bytes::BytesMut) -> std::io::Result<Option<
             | MessageType::Get2
     ) {
         tracing::trace!(ty = ?msg.header.header().ty, "irrelevant message type");
-        return Ok(None);
+        return None;
     }
 
     if msg.ignored_interface_name() {
@@ -150,7 +164,7 @@ async fn process_raw_socket_msg(msg: bytes::BytesMut) -> std::io::Result<Option<
             "ignored interface"
         );
 
-        return Ok(None);
+        return None;
     }
 
     let dst = msg.dest_addr();
@@ -161,7 +175,7 @@ async fn process_raw_socket_msg(msg: bytes::BytesMut) -> std::io::Result<Option<
         && is_unicast_link_local(dst.addr())
     {
         tracing::trace!("ignore unicast link local");
-        return Ok(None);
+        return None;
     }
 
     // Explicitly reject multicast address updates. Following the Go, IfInfo
@@ -172,14 +186,39 @@ async fn process_raw_socket_msg(msg: bytes::BytesMut) -> std::io::Result<Option<
         | MessageHeader::Interface(..)
         | MessageHeader::Interface2(..) => {
             tracing::trace!("ignore socket msg type");
-            Ok(None)
+            None
         }
-        MessageHeader::InterfaceAddr(_) => Ok(Some(UpdateKind::Interface)),
-        MessageHeader::Route(_) | MessageHeader::Route2(_) => Ok(Some(UpdateKind::Route)),
+        MessageHeader::InterfaceAddr(_) => Some(UpdateKind::Interface),
+        MessageHeader::Route(_) | MessageHeader::Route2(_) => Some(UpdateKind::Route),
     }
 }
 
 type OptDump = Option<Vec<u8>>;
+
+/// The messages of a dump, each split off by its own length. One that can't be read is skipped and
+/// logged. The second value says whether all were read: if not, what the dump left out is unknown.
+fn read_dump(mut input: &[u8]) -> (Vec<Message<'_>>, bool) {
+    let mut messages = vec![];
+    let mut complete = true;
+    while !input.is_empty() {
+        let Some((chunk, rest)) = net_table::split_msg(input) else {
+            tracing::warn!(
+                left = input.len(),
+                "the rest of a routing dump can't be read"
+            );
+            return (messages, false);
+        };
+        input = rest;
+        match Message::parse.parse_complete(chunk) {
+            Ok((_, msg)) => messages.push(msg),
+            Err(error) => {
+                tracing::warn!(%error, len = chunk.len(), "skipping a routing message that can't be read");
+                complete = false;
+            }
+        }
+    }
+    (messages, complete)
+}
 
 /// Process [`net_table::dump`]s, updating the current [`State`] and producing [`Event`]s
 /// based on the delta.
@@ -206,12 +245,17 @@ fn update_state(
 }
 
 /// Reconcile the route state with a new route dump, adding any deltas to the event vec.
-fn update_rt(state: &mut State, mut input: &[u8], events: &mut Vec<std::io::Result<Event>>) {
+///
+/// If a message of the dump can't be read, no route is taken for removed: it may have been in that
+/// one.
+fn update_rt(state: &mut State, input: &[u8], events: &mut Vec<std::io::Result<Event>>) {
     let mut routes_maybe_deleted = state.routes.keys().cloned().collect::<HashSet<_>>();
 
-    while let Ok((rest, msg)) = Message::parse.parse_complete(input) {
-        input = rest;
-
+    let (messages, complete) = read_dump(input);
+    if !complete {
+        routes_maybe_deleted.clear();
+    }
+    for msg in messages {
         tracing::trace!(?msg);
 
         let Some(evt) = msg.as_event() else {
@@ -238,7 +282,7 @@ fn update_rt(state: &mut State, mut input: &[u8], events: &mut Vec<std::io::Resu
                 state.routes.insert(key.clone(), rt);
             }
 
-            _ => unreachable!(),
+            other => tracing::warn!(?other, "not a route, in a route dump"),
         }
     }
 
@@ -257,13 +301,15 @@ fn update_rt(state: &mut State, mut input: &[u8], events: &mut Vec<std::io::Resu
 }
 
 /// Reconcile the interface state with a new interface dump, adding any deltas to the event vec.
-fn update_iface(state: &mut State, mut input: &[u8], events: &mut Vec<std::io::Result<Event>>) {
+///
+/// If a message of the dump can't be read, no interface or address is taken for removed: it may
+/// have been in that one.
+fn update_iface(state: &mut State, input: &[u8], events: &mut Vec<std::io::Result<Event>>) {
     let mut new_interface_state =
         HashMap::<InterfaceId, (Option<Interface>, HashSet<IpNet>)>::default();
 
-    while let Ok((rest, msg)) = Message::parse.parse_complete(input) {
-        input = rest;
-
+    let (messages, complete) = read_dump(input);
+    for msg in messages {
         tracing::trace!(?msg);
 
         let Some(evt) = msg.as_event() else {
@@ -289,7 +335,7 @@ fn update_iface(state: &mut State, mut input: &[u8], events: &mut Vec<std::io::R
                 addrs.insert(inet);
             }
 
-            _ => unreachable!(),
+            other => tracing::warn!(?other, "not an interface, in an interface dump"),
         }
     }
 
@@ -305,21 +351,29 @@ fn update_iface(state: &mut State, mut input: &[u8], events: &mut Vec<std::io::R
         .cloned()
         .collect::<HashSet<InterfaceId>>();
 
-    for deleted in old_iids.difference(&new_iids) {
-        events.push(Ok(Event::InterfaceRemoved(deleted.clone())));
-        state.interfaces.remove(deleted);
+    if complete {
+        for deleted in old_iids.difference(&new_iids) {
+            events.push(Ok(Event::InterfaceRemoved(deleted.clone())));
+            state.interfaces.remove(deleted);
+        }
     }
 
-    for added in new_iids {
-        let (iface, addrs) = new_interface_state.remove(&added).unwrap();
-        let iface = iface.unwrap();
+    for (added, (iface, mut addrs)) in new_interface_state {
+        // Kept by the retain above.
+        let Some(iface) = iface else {
+            continue;
+        };
 
         match state.interfaces.get_mut(&added) {
             Some((old_iface, old_addrs)) => {
                 // Reconcile addrs
                 {
-                    for &deleted in old_addrs.difference(&addrs) {
-                        events.push(Ok(Event::AddrRemoved(iface.id.clone(), deleted)));
+                    if complete {
+                        for &deleted in old_addrs.difference(&addrs) {
+                            events.push(Ok(Event::AddrRemoved(iface.id.clone(), deleted)));
+                        }
+                    } else {
+                        addrs.extend(old_addrs.iter().copied());
                     }
 
                     for &added in addrs.difference(old_addrs) {
@@ -334,13 +388,14 @@ fn update_iface(state: &mut State, mut input: &[u8], events: &mut Vec<std::io::R
                     *old_iface = iface;
                 }
             }
-            // New addr
+            // New interface: kept, so that the next dump compares with it.
             None => {
-                for addr in addrs {
+                for &addr in &addrs {
                     events.push(Ok(Event::AddrUpsert(iface.id.clone(), addr)));
                 }
 
                 events.push(Ok(Event::InterfaceUpsert(iface.clone())));
+                state.interfaces.insert(added, (iface, addrs));
             }
         }
     }
@@ -364,5 +419,128 @@ fn is_unicast_link_local(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    const ROUTES: &[u8] = include_bytes!("../../tests/macos_rt2_san.dat");
+    const INTERFACES: &[u8] = include_bytes!("../../tests/macos_if2_san.dat");
+
+    /// The start of each message of a dump.
+    fn starts(mut dump: &[u8]) -> Vec<usize> {
+        let mut at = vec![];
+        let len = dump.len();
+        while let Some((msg, rest)) = net_table::split_msg(dump) {
+            at.push(len - dump.len());
+            assert!(!msg.is_empty());
+            dump = rest;
+        }
+        at
+    }
+
+    fn removed(events: &[std::io::Result<Event>]) -> usize {
+        let removed = |e: &&std::io::Result<Event>| {
+            matches!(
+                e,
+                Ok(Event::RouteRemoved(..) | Event::InterfaceRemoved(..) | Event::AddrRemoved(..))
+            )
+        };
+        events.iter().filter(removed).count()
+    }
+
+    /// Of a dump with a message that can't be read in the middle, the others still count, and
+    /// nothing is taken for removed, as it may have been in that one.
+    #[test]
+    fn a_bad_message_in_a_dump_removes_nothing() {
+        type Update = fn(&mut State, &[u8], &mut Vec<std::io::Result<Event>>);
+        let samples: [(&str, &[u8], Update); 2] = [
+            ("routes", ROUTES, update_rt),
+            ("interfaces", INTERFACES, update_iface),
+        ];
+        for (name, dump, update) in samples {
+            let mut state = State::default();
+            let mut events = vec![];
+            update(&mut state, dump, &mut events);
+            let known = state.routes.len() + state.interfaces.len();
+            assert!(known > 0, "{name}");
+
+            let starts = starts(dump);
+            let middle = starts[starts.len() / 2];
+            // An unknown message type, and a length that ends the dump.
+            for (offset, value) in [(3, 0xee), (0, 0), (0, 1)] {
+                let mut bad = dump.to_vec();
+                bad[middle + offset] = value;
+                let mut events = vec![];
+                update(&mut state, &bad, &mut events);
+                assert_eq!(removed(&events), 0, "{name}: byte {offset} = {value}");
+                assert_eq!(
+                    state.routes.len() + state.interfaces.len(),
+                    known,
+                    "{name}: byte {offset} = {value}"
+                );
+            }
+
+            // Read in full again, nothing has changed.
+            let mut events = vec![];
+            update(&mut state, dump, &mut events);
+            assert!(events.is_empty(), "{name}: {events:?}");
+        }
+    }
+
+    /// A message on the socket that can't be read has both tables dumped again.
+    #[test]
+    fn an_unreadable_socket_message_dumps_both() {
+        for msg in [
+            &[][..],
+            &[0, 0, 5, 1],
+            &[8, 0, 5, 0xee, 0, 0, 0, 0],
+            &[200, 0, 5, 1],
+        ] {
+            assert!(matches!(socket_msg_kind(msg), Some(UpdateKind::Unknown)));
+        }
+    }
+
+    /// Nothing the kernel could send panics: arbitrary bytes, and each byte of each message of the
+    /// samples set to a few values.
+    #[test]
+    fn no_bytes_panic() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 300) as usize;
+            let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if len >= 4 {
+                bytes[..2].copy_from_slice(&(len as u16).to_ne_bytes());
+                bytes[2] = 5;
+                bytes[3] = (next() % 20) as u8;
+            }
+            std::hint::black_box(socket_msg_kind(&bytes));
+            std::hint::black_box(read_dump(&bytes));
+        }
+
+        for dump in [ROUTES, INTERFACES] {
+            let starts = starts(dump);
+            for (i, &start) in starts.iter().enumerate() {
+                let end = starts.get(i + 1).copied().unwrap_or(dump.len());
+                let mut msg = dump[start..end].to_vec();
+                for at in 0..msg.len() {
+                    let was = msg[at];
+                    for value in [0, 1, 2, 0x1e, 0x80, 0xff] {
+                        msg[at] = value;
+                        std::hint::black_box(socket_msg_kind(&msg));
+                        std::hint::black_box(read_dump(&msg));
+                    }
+                    msg[at] = was;
+                }
+            }
+        }
     }
 }

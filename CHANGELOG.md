@@ -16,6 +16,12 @@ Put changes for the upcoming release here!
   where it can't, instead of an error about an unknown path. (#55)
 - Changed (`ts_control`): `Config` has the new fields `app_info` and `host`, and the registration has the SSH host keys,
   as the map requests do. (#55)
+- Fixed (`ts_netmon`, macOS): a routing message with an address of `sa_len` 0 that has a family, or of `sa_len` 1,
+  panicked the network monitor. Such an address is now that family's zero address, as Go reads it, and takes 4 bytes.
+  A message of a dump that can't be read is skipped by its own length and logged; until a dump is read in full,
+  nothing is reported removed, where before every route or interface after it was. One that comes on the routing
+  socket no longer ends the event stream: both tables are dumped again. A message length of 0 or 1 is no longer taken
+  for a message of no bytes, read again and again. (#56)
 - Fixed, security (`ts_dataplane`): a UDP flow that a peer opened to this node's own service, idle for 5 minutes and
   then taken up again by the service first, became the node's own and outlasted later rule changes. It stays the
   peer's, and the rules are asked again; only a new TCP connection that the node opens is its own. (#28, #54)

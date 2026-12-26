@@ -114,6 +114,19 @@ where
     nom::multi::length_data(peek(nom::number::u16(Endianness::Native)))
 }
 
+/// Splits the first message off `input` by its own length: `(message, rest)`.
+///
+/// `None` if no message can be told apart there: its length is shorter than the length field (as 0
+/// is, which would never advance) or longer than what is left. What follows is then unknown.
+pub fn split_msg(input: &[u8]) -> Option<(&[u8], &[u8])> {
+    const LEN: usize = size_of::<u16>();
+    let len = u16::from_ne_bytes(input.get(..LEN)?.try_into().ok()?) as usize;
+    if len < LEN || len > input.len() {
+        return None;
+    }
+    Some(input.split_at(len))
+}
+
 /// `PF_ROUTE` message header.
 #[derive(
     Debug,

@@ -72,34 +72,45 @@ impl Address {
     /// The `None` return means specifically that the address was of an unsupported `sockaddr`
     /// type; all failures are returned as errors, and situations implying the unspecified address
     /// return [`Address::Unspecified`].
+    ///
+    /// Nothing in the input panics. A `sockaddr` truncated to less than its family's fixed fields,
+    /// down to `sa_len` 0 with the family set, is that family's zero address, as Go's
+    /// `golang.org/x/net/route` reads it (golang/go#70528); each entry takes at least `ALIGN`
+    /// bytes, so the next one is found.
     pub fn parse<I, E>() -> impl Parser<I, Output = Option<Self>, Error = E>
     where
         I: nom::Input<Item = u8> + AsBytes + Copy + for<'a> Compare<&'a [u8]>,
         E: ParseError<I> + FromExternalError<I, ()>,
     {
         sa_hdr().flat_map(|(sa_len, af)| {
-            let (addr_len, read_len) = if af == Af::Unspec && sa_len == 0 {
-                // Special case: normally, sa_len refers to the whole length of the sockaddr structure.
-                // If the af and sa_len are nulled out, the kernel is telling us this is an empty address
-                // entry, so don't interpret sa_len.
-                (0, ALIGN - HEADER_LEN)
-            } else if sa_len == 0 {
-                panic!("sa_len = 0 but af = {af:?} (expected {:?})", Af::Unspec)
-            } else {
-                // We need to pad based on the length of the full address chunk (including sa_{len,family}).
-                // sa_len gives us that full length directly.
-                let padded_len = net_table::round_up(sa_len as usize, ALIGN as _);
+            // sa_len is the length of the whole sockaddr, sa_{len,family} included, and the entry is
+            // padded up to ALIGN. An sa_len of 0, or one shorter than sa_{len,family}, still takes
+            // ALIGN bytes: XNU nulls out an address that way, with or without its family.
+            let padded_len = net_table::round_up((sa_len as usize).max(1), ALIGN as _);
 
-                // But the amount to read _from here_ excludes the len/family:
-                let read_len = (padded_len - HEADER_LEN as usize) as u8;
-
-                (sa_len - HEADER_LEN, read_len)
-            };
-
+            // But the amount to read _from here_ excludes the len/family:
+            let read_len = (padded_len - HEADER_LEN as usize) as u8;
+            let addr_len = sa_len.saturating_sub(HEADER_LEN);
             let padding_len = read_len - addr_len;
+
+            // Truncated to less than the family's fixed fields: all that is left out is zeroes.
+            let zero = match af {
+                Af::Inet if addr_len < 2 => Some(Address::Ipv4(Ipv4Addr::UNSPECIFIED)),
+                Af::Inet6 if addr_len < 6 => Some(Address::Ipv6 {
+                    addr: Ipv6Addr::UNSPECIFIED,
+                    scope: 0,
+                }),
+                Af::Link if addr_len < 6 => Some(Address::Unspecified),
+                Af::Other(0xff) if addr_len == 0 => Some(Address::PrefixLen(PrefixLen {
+                    v4: Some(0),
+                    v6: Some(0),
+                })),
+                _ => None,
+            };
 
             terminated(take(addr_len), take(padding_len)).and_then({
                 alt((
+                    cond_fail(zero.is_some(), success(zero.clone())),
                     cond_fail(af == Af::Link, sockaddr_dl_body()).map(|dl| Some(Address::Link(dl))),
                     cond_fail(af == Af::Inet, partial_sockaddr_in_body())
                         .map(|addr| Some(Address::Ipv4(addr))),
@@ -433,12 +444,9 @@ where
                     let name = String::from_utf8_lossy(name.as_bytes());
                     let addr = addr.as_bytes().to_vec();
 
-                    let sel = selector.as_bytes();
-                    if !sel.is_empty() {
+                    if !selector.as_bytes().is_empty() {
                         tracing::debug!("dropping nonempty link selector");
                     }
-
-                    debug_assert!(sel.len() < ALIGN as _);
 
                     LinkAddr {
                         name: name.into_owned(),
@@ -514,6 +522,47 @@ mod test {
         let (rest, addr) = parser.parse(sample).unwrap();
         assert_eq!(addr, expected);
         assert!(rest.is_empty());
+    }
+
+    /// An address truncated to `sa_len` 0 or 1, of any family, is its zero address (golang/go#70528)
+    /// and takes 4 bytes: the next one is read from after them.
+    #[test]
+    fn short_sockaddrs_are_zero() {
+        let next = [16u8, 2, 0, 0, 10, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cases = [
+            (libc::AF_UNSPEC, Some(Address::Unspecified)),
+            (libc::AF_INET, Some(Address::Ipv4(Ipv4Addr::UNSPECIFIED))),
+            (
+                libc::AF_INET6,
+                Some(Address::Ipv6 {
+                    addr: Ipv6Addr::UNSPECIFIED,
+                    scope: 0,
+                }),
+            ),
+            (libc::AF_LINK, Some(Address::Unspecified)),
+            (
+                0xff,
+                Some(Address::PrefixLen(PrefixLen {
+                    v4: Some(0),
+                    v6: Some(0),
+                })),
+            ),
+            (libc::AF_UNIX, None),
+            (99, None),
+        ];
+        for sa_len in [0, 1] {
+            for (af, expected) in &cases {
+                let sample = [&[sa_len, *af as u8, 0, 0][..], &next].concat();
+                assert_parse(
+                    &sample,
+                    count(Address::parse(), 2),
+                    vec![
+                        expected.clone(),
+                        Some(Address::Ipv4(Ipv4Addr::new(10, 0, 0, 1))),
+                    ],
+                );
+            }
+        }
     }
 
     #[test]

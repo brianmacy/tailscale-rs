@@ -7,7 +7,6 @@ use std::{io::Read, os::fd::AsRawFd};
 
 use futures_util::Stream;
 use libc::{PF_ROUTE, SO_USELOOPBACK, SOL_SOCKET};
-use nom::Parser;
 use socket2::{Domain, Socket, Type};
 use tokio::io::{Interest, unix::AsyncFd};
 use zerocopy::IntoBytes;
@@ -102,27 +101,16 @@ where
 
         loop {
             while !slf.buf.is_empty() {
-                let msg_len = match net_table::msg_chunk().parse_complete(slf.buf.as_bytes()) {
-                    Ok((rest, _msg)) => {
-                        let full_msg_len = slf.buf.len() - rest.len();
-                        debug_assert_eq!(_msg.len(), full_msg_len);
-
-                        tracing::trace!(rest_len = rest.len(), full_msg_len, msg_len = _msg.len());
-
-                        Some(full_msg_len)
+                // A length that is too short (0 would never advance) or too long for what was read
+                // leaves the rest of the read unknown: it is dropped.
+                let msg_len = match net_table::split_msg(slf.buf.as_bytes()) {
+                    Some((msg, rest)) => {
+                        tracing::trace!(rest_len = rest.len(), msg_len = msg.len());
+                        Some(msg.len())
                     }
-
-                    // Fine to bail here, the error condition here is that the message didn't start
-                    // with a valid length u16, i.e. the rest of the input wasn't long enough.
-                    Err(nom::Err::Failure(e) | nom::Err::Error(e)) => {
-                        tracing::error!(error = ?e, "malformed PF_ROUTE message");
+                    None => {
+                        tracing::error!(len = slf.buf.len(), "malformed PF_ROUTE message");
                         None
-                    }
-
-                    // Chunk was truncated in the input. Not possible because we're calling
-                    // `parse_complete` above, so incompletes get converted to errors.
-                    Err(nom::Err::Incomplete(_n)) => {
-                        unreachable!("incomplete PF_ROUTE message");
                     }
                 };
 
@@ -231,6 +219,24 @@ mod test {
             &[&34u16.to_ne_bytes()[..], &[0xab; 32][..]].concat(),
         )
         .await?;
+
+        Ok(())
+    }
+
+    /// A read whose length says 0 is dropped, and the next one comes through: the length is never
+    /// taken for a message of no bytes, read again and again.
+    #[tracing_test::traced_test]
+    #[tokio::test]
+    async fn a_length_of_zero_is_dropped() -> Result<(), Box<dyn std::error::Error>> {
+        let (sock_tx, rtsock) = mock_socket()?;
+        let mut stream = rtsock.raw_msg_stream();
+
+        sock_tx.send(&[0, 0, 5, 1]).await?;
+        let next = [&6u16.to_ne_bytes()[..], &[5, 1, 0xab, 0xcd]].concat();
+        sock_tx.send(&next).await?;
+
+        let got = tokio::time::timeout(core::time::Duration::from_secs(5), stream.next()).await?;
+        assert_eq!(got.ok_or("no message")??.as_bytes(), &next[..]);
 
         Ok(())
     }
