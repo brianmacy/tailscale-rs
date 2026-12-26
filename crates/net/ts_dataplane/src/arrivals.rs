@@ -19,7 +19,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc, Mutex, PoisonError, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -89,6 +89,8 @@ pub(crate) struct Shared {
     room: tokio::sync::Notify,
     /// How many receiving tasks wait for room in a lane.
     room_waiters: AtomicUsize,
+    /// What the system dropped in the receiving sockets' buffers, as the underlays count it.
+    in_socket: AtomicU64,
 }
 
 /// A session that may receive, and its peer's lane.
@@ -220,6 +222,7 @@ impl Shared {
             waiting: Default::default(),
             room: Default::default(),
             room_waiters: Default::default(),
+            in_socket: Default::default(),
         })
     }
 
@@ -430,6 +433,19 @@ pub struct Arrivals {
 }
 
 impl Arrivals {
+    /// Counts datagrams that the system dropped in a socket's receive buffer before they were read, as an
+    /// underlay learns of them: see [`DroppedPackets::in_socket`][crate::async_tokio::DroppedPackets].
+    pub fn dropped_in_socket(&self, datagrams: u64) {
+        self.shared
+            .in_socket
+            .fetch_add(datagrams, Ordering::Relaxed);
+    }
+
+    /// What [`Self::dropped_in_socket`] counted so far.
+    pub(crate) fn in_socket(&self) -> u64 {
+        self.shared.in_socket.load(Ordering::Relaxed)
+    }
+
     /// Hands over a batch of packets received from an address. It never waits: what there is no room for is
     /// dropped and [counted][crate::async_tokio::DataPlane::dropped]. Fails only once the dataplane is gone.
     pub fn receive(&self, batch: FromUnderlay) -> Result<(), Closed> {

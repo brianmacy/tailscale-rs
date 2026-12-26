@@ -151,6 +151,10 @@ pub struct DroppedPackets {
     /// Packets for peers that had no WireGuard session yet: beyond the few that wait for its handshake,
     /// and those when the handshake failed.
     pub without_session: u64,
+    /// Datagrams that the system dropped in a direct UDP socket's receive buffer, before they were read: as
+    /// when the dataplane was behind and the socket's reader waited for it. Only Linux tells: elsewhere this
+    /// stays 0. A datagram that the system had joined with others (GRO) counts as one.
+    pub in_socket: u64,
 }
 
 struct CoreState {
@@ -1023,6 +1027,7 @@ impl DataPlane {
             disco: core.disco_out.dropped(),
             stun: core.stun_out.dropped(),
             without_session: core.sync.wireguard.dropped_without_session(),
+            in_socket: self.arrivals.in_socket(),
         }
     }
 

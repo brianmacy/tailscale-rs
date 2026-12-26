@@ -126,6 +126,71 @@ pub fn is_defunct(_: &UdpSocket) -> bool {
     true
 }
 
+/// How many datagrams the system has dropped in the socket's receive buffer since it was made, as it was full:
+/// the "drops" of `/proc/net/udp`. A count that wraps around at `u32::MAX`. `None` where the system doesn't
+/// tell, as on macOS.
+#[cfg(target_os = "linux")]
+pub fn dropped_in_buffer(sock: &UdpSocket) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+
+    // As the kernel orders them; the drops come last.
+    let mut info = [0u32; libc::SK_MEMINFO_DROPS as usize + 1];
+    let mut len = size_of_val(&info) as libc::socklen_t;
+    // SAFETY: the descriptor stays open while `sock` is borrowed, and both pointers are to local variables. The
+    // call writes at most `len` bytes, the size of `info`.
+    let result = unsafe {
+        libc::getsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MEMINFO,
+            info.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    let enough = len as usize >= size_of_val(&info);
+    (result == 0 && enough).then_some(info[libc::SK_MEMINFO_DROPS as usize])
+}
+
+/// Other systems don't tell.
+#[cfg(not(target_os = "linux"))]
+pub fn dropped_in_buffer(_: &UdpSocket) -> Option<u32> {
+    None
+}
+
+/// What the system dropped in one socket's receive buffer, read now and then: see [`dropped_in_buffer`].
+pub struct BufferDrops {
+    last: Option<u32>,
+    read: tokio::time::Instant,
+}
+
+impl BufferDrops {
+    /// How often it is read at most, unless the reader waited.
+    pub const EVERY: std::time::Duration = std::time::Duration::from_millis(100);
+
+    /// From what the socket has dropped so far, which is counted as before.
+    pub fn of(sock: &UdpSocket) -> Self {
+        Self {
+            last: dropped_in_buffer(sock),
+            read: tokio::time::Instant::now(),
+        }
+    }
+
+    /// What the socket dropped since the last read: read now if the reader `waited`, which is when the buffer
+    /// may have filled, and otherwise if it was last read [`Self::EVERY`] ago.
+    pub fn since(&mut self, sock: &UdpSocket, waited: bool) -> u64 {
+        if !waited && self.read.elapsed() < Self::EVERY {
+            return 0;
+        }
+        self.read = tokio::time::Instant::now();
+        let Some(now) = dropped_in_buffer(sock) else {
+            return 0;
+        };
+        let since = self.last.map_or(0, |last| now.wrapping_sub(last));
+        self.last = Some(now);
+        since.into()
+    }
+}
+
 /// How often [`connect_from`] tries to connect while the system says that the address is in use.
 #[cfg(target_os = "macos")]
 const CONNECT_TRIES: u32 = 8;
@@ -841,6 +906,69 @@ mod linux {
 mod tests {
     use super::*;
     use crate::test_util::arrives;
+
+    /// A socket with a buffer far smaller than ours, so that it fills soon.
+    fn small_socket() -> UdpSocket {
+        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+        sock.set_nonblocking(true).unwrap();
+        sock.set_recv_buffer_size(4096).unwrap();
+        sock.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        UdpSocket::from_std(sock.into()).unwrap()
+    }
+
+    /// Reads all that waits in a socket, and says how many datagrams.
+    fn read_all(sock: &UdpSocket) -> usize {
+        let mut buf = [0; 2048];
+        core::iter::from_fn(|| sock.try_recv(&mut buf).ok()).count()
+    }
+
+    /// Sent more than its buffer holds while it isn't read, a socket counts what the system dropped: with what
+    /// was read, all that was sent. Counted once, and from where it was when the count began.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn what_a_full_buffer_drops_is_counted() {
+        const SENT: usize = 200;
+        let sock = small_socket();
+        send_each(&sock, &[&[1; 1000]]).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut drops = BufferDrops::of(&sock);
+        assert_eq!(read_all(&sock), 1);
+
+        send_each(&sock, &[&[1u8; 1000][..]; SENT]).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let read = read_all(&sock);
+        let dropped = drops.since(&sock, true);
+        assert!(dropped > 0, "{read} read");
+        assert_eq!(read as u64 + dropped, SENT as u64);
+        assert_eq!(drops.since(&sock, true), 0, "counted again");
+    }
+
+    /// A socket that is read as fast as it is sent to drops nothing, and until [`BufferDrops::EVERY`] has
+    /// passed, it isn't asked unless the reader waited.
+    #[tokio::test]
+    async fn a_socket_that_is_read_drops_nothing() {
+        let sock = small_socket();
+        let mut drops = BufferDrops::of(&sock);
+        for _ in 0..200 {
+            send_each(&sock, &[&[1; 1000]]).await;
+            sock.readable().await.unwrap();
+            assert_eq!(read_all(&sock), 1);
+        }
+        assert_eq!(drops.since(&sock, true), 0);
+
+        // Filled, but not asked so soon.
+        send_each(&sock, &[&[1u8; 1000][..]; 200]).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(drops.since(&sock, false), 0);
+        tokio::time::sleep(BufferDrops::EVERY).await;
+        let late = drops.since(&sock, false);
+        if cfg!(target_os = "linux") {
+            assert!(late > 0, "asked once its time came");
+        } else {
+            assert_eq!(late, 0, "nothing tells");
+        }
+    }
 
     /// Sends `packets` from a new socket to `receiver`, one datagram each.
     async fn send_each(receiver: &UdpSocket, packets: &[&[u8]]) {

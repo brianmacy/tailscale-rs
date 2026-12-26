@@ -876,6 +876,9 @@ async fn receive_batch(
     Ok(received.into_iter().into_group_map())
 }
 
+/// A hand-over that took this long waited for room: then the socket's buffer may have filled meanwhile.
+const WAITED: Duration = Duration::from_millis(1);
+
 /// Receives from a socket and passes what comes on to the dataplane, until the socket is replaced. A socket of
 /// one address's own stops at the first error, as the shared one serves the address then.
 async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, shared: bool) {
@@ -883,6 +886,7 @@ async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, sh
     // anything smaller may drop data with a large MTU or a large fragmented packet.
     let mut buf = batch.buffer();
     let mut left = vec![];
+    let mut drops = udp::BufferDrops::of(&sock);
     loop {
         let received = match receive_batch(&sock, &batch, &mut buf, &mut left).await {
             Ok(received) => received,
@@ -900,6 +904,7 @@ async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, sh
             }
         };
 
+        let started = Instant::now();
         for (addr, pkts) in received {
             tracing::trace!(who = %addr, n_pkts = pkts.len(), "udp rx batch (by sender)");
             // While the peer's lane is full, as when the cores that open packets or a packet tunnel are behind,
@@ -915,6 +920,12 @@ async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, sh
                 }
                 return;
             }
+        }
+        // What came while it waited may not have fitted in the socket's buffer.
+        let waited = started.elapsed() >= WAITED;
+        let dropped = drops.since(&sock, waited);
+        if dropped > 0 {
+            to.tx.dropped_in_socket(dropped);
         }
         // Handing over never waits, and under a flood the socket is never empty, so this is where the task
         // lets the others on its thread run.
