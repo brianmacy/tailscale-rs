@@ -473,6 +473,113 @@ async fn handshakes_and_sending_go_on_while_a_tunnel_is_behind() {
     reader.abort();
 }
 
+/// B and C both flood A, whose tunnel is read slowly but never passed over. B's lane came first, and the tunnel's
+/// queue is nearly full all the time: the room that the reader frees each round must not all go to the lane at the
+/// front, which C's lane would otherwise only get what B leaves of, less than a chunk of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_at_the_front_takes_not_all_the_room() {
+    let (mut a, a_sent) = node("100.64.0.1/32").await;
+    let (id, up, mut rxs) =
+        a.dp.new_overlay_queues(NonZeroUsize::MIN, Backpressure::Wait)
+            .await;
+    a.overlay_id = id;
+    a.up = up;
+    let (b, b_sent) = node("100.64.0.2/32").await;
+    let (c, c_sent) = node("100.64.0.3/32").await;
+    configure(&a, &[(PeerId(1), &b), (PeerId(2), &c)]).await;
+    configure(&b, &[(PeerId(1), &a)]).await;
+    configure(&c, &[(PeerId(1), &a)]).await;
+    forward(
+        a_sent,
+        a.key.public,
+        vec![
+            (b.key.public, b.arrivals.clone(), b.underlay),
+            (c.key.public, c.arrivals.clone(), c.underlay),
+        ],
+        Default::default(),
+        Default::default(),
+    );
+    // Each through a socket of its own, so that only the lanes are shared.
+    for (sent, key) in [(b_sent, b.key.public), (c_sent, c.key.public)] {
+        forward_waiting(
+            sent,
+            key,
+            a.arrivals.clone(),
+            a.underlay,
+            Default::default(),
+        );
+    }
+    tokio::spawn(a.dp.clone().run());
+    tokio::spawn(b.dp.clone().run());
+    tokio::spawn(c.dp.clone().run());
+
+    let mut tunnel = rxs.pop().unwrap();
+    for (from, port) in [(&b, 1), (&c, 3)] {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                from.up
+                    .send((from.overlay_id, vec![flow_packet(from, &a, port, 0)]))
+                    .await
+                    .unwrap();
+                if let Ok(Some(batch)) =
+                    tokio::time::timeout(Duration::from_millis(100), tunnel.recv()).await
+                    && batch.iter().any(|packet| flow_of(packet).0 == port)
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the session comes up");
+    }
+    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(50), tunnel.recv()).await {}
+
+    // From now on read slowly, a batch every 5 ms, counting B's and C's packets by their ports.
+    let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let reader = {
+        let counts = counts.clone();
+        tokio::spawn(async move {
+            while let Some(batch) = tunnel.recv().await {
+                for packet in batch.iter() {
+                    match flow_of(packet).0 {
+                        2 => counts[0].fetch_add(1, Ordering::Relaxed),
+                        9 => counts[1].fetch_add(1, Ordering::Relaxed),
+                        _ => 0,
+                    };
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let flood = |from: &Node, port: u16| {
+        let (up, id) = (from.up.clone(), from.overlay_id);
+        let batch: Vec<PacketMut> = (0..64).map(|j| flow_packet(from, &a, port, j)).collect();
+        tokio::spawn(async move {
+            loop {
+                up.send((id, batch.clone())).await.unwrap();
+            }
+        })
+    };
+    let b_flood = flood(&b, 2);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let c_flood = flood(&c, 9);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let before = [0, 1].map(|i| counts[i].load(Ordering::Relaxed));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let [to_b, to_c] = [0, 1].map(|i| counts[i].load(Ordering::Relaxed) - before[i]);
+    assert!(!b_flood.is_finished() && !c_flood.is_finished());
+    eprintln!("in 1 s: B {to_b}, C {to_c}");
+    assert!(to_b > 0, "B got nothing");
+    assert!(
+        to_c * 3 >= to_b,
+        "C got {to_c} packets through in 1 s, B {to_b}: less than a third as many"
+    );
+    b_flood.abort();
+    c_flood.abort();
+    reader.abort();
+}
+
 /// A tunnel whose reader frees room gets packets again at once, not when the inbound task next looks: a TUN
 /// device's writer takes a 1 MiB queue's last 768 KiB in under a millisecond at 10 Gbit/s, and would run dry
 /// meanwhile. On a paused clock, which goes on only while every task waits: once B's flood holds the inbound

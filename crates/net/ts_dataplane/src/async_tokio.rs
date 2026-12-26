@@ -899,11 +899,17 @@ impl DataPlane {
         // What a lane counts is a little more than what it opens to.
         let mut taken = 0;
         let held = in_state.held.is_some();
+        // Where the room ran out: the first lane that got none of it goes first next round, and those before it
+        // go last, so that a lane at the front that is always full can't take all of it every round.
+        let mut kept = 0;
+        let mut first_without_room = None;
         in_state.busy.retain(|lane| {
             if held {
                 return true;
             }
-            for _ in 0..CHUNKS_PER_ROUND {
+            let here = kept;
+            kept += 1;
+            for round in 0..CHUNKS_PER_ROUND {
                 // The first of all always, so that a chunk larger than the room can't hold up the lanes for good.
                 let left = if taken == 0 {
                     usize::MAX
@@ -924,8 +930,14 @@ impl DataPlane {
                         }
                     }
                     Taken::Wait => return true,
-                    Taken::Empty => return false,
+                    Taken::Empty => {
+                        kept -= 1;
+                        return false;
+                    }
                     Taken::NoRoom => {
+                        if round == 0 {
+                            first_without_room.get_or_insert(here);
+                        }
                         more = true;
                         return true;
                     }
@@ -934,6 +946,9 @@ impl DataPlane {
             more = true;
             true
         });
+        if let Some(first) = first_without_room {
+            in_state.busy.rotate_left(first);
+        }
 
         if !opened.is_empty() {
             let mut core = self.core_state.lock().await;

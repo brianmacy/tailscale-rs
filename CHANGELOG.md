@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_dataplane`): while a packet tunnel that is waited for was behind, the peer whose lane came first took
+  nearly all the room each round, as long as it had data: another peer that sent as much got about a twelfth as far.
+  A round now ends where the room ran out, and the next one starts with the first lane that got none. (#54)
 - Fixed, security (`ts_netstack_smoltcp`, `ts_runtime`): what the netstack sent while the dataplane had no room for
   it waited without limit, so a peer that drew answers faster than the node could send them, such as with pings,
   could fill its memory. The netstack's pipe now holds 1024 packets each way (`PIPE_LIMIT`). While what the stack sent
