@@ -1030,3 +1030,85 @@ fn a_recovery_that_waited_does_not_begin_with_a_burst() {
     }
     assert_eq!(sent_whole(&mut s, 126), [0]);
 }
+
+/// A segment with the last data and a FIN that finds no memory changes nothing but what its ACK tells. When it comes
+/// again, the data is there and the connection ends.
+#[test]
+fn a_fin_whose_data_finds_no_memory_comes_again() {
+    // The state, whether the segment acknowledges a FIN, and the states after it and after its repeat.
+    for (state, acks_fin, dropped, taken) in [
+        (State::SynReceived, false, State::Established, State::CloseWait),
+        (State::Established, false, State::Established, State::CloseWait),
+        (State::FinWait1, false, State::FinWait1, State::Closing),
+        (State::FinWait1, true, State::FinWait2, State::TimeWait),
+        (State::FinWait2, false, State::FinWait2, State::TimeWait),
+    ] {
+        let memory = BufferMemory::new(8192);
+        let mut s = growing(4096, 4096, &memory);
+        let mut ack_number = LOCAL_SEQ + 1;
+        s.state = state;
+        match state {
+            State::SynReceived => {
+                s.local_seq_no = LOCAL_SEQ;
+                s.remote_last_seq = LOCAL_SEQ + 1;
+            }
+            State::Established | State::FinWait1 => {
+                s.state = State::Established;
+                s.send_slice(&[0; MSS]).unwrap();
+                if state == State::FinWait1 {
+                    s.close();
+                }
+                assert_eq!(control_sent(&mut s, 0), 1);
+                ack_number = ack_number + MSS + usize::from(acks_fin);
+            }
+            _ => {}
+        }
+        assert_eq!(s.state, state);
+        let mut others: Vec<_> = (0..2).map(|_| growing(4096, 4096, &memory)).collect();
+        for other in &mut others {
+            other.send_slice(&[0; 4096]).unwrap();
+        }
+
+        let last = TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(ack_number),
+            payload: &[7; 1000],
+            ..SEND_TEMPL
+        };
+        send(&mut s, Instant::from_millis(1), &last);
+        assert_eq!((s.state, memory.dropped()), (dropped, 1), "{state}");
+        assert_eq!(s.send_queue(), 0, "{state}: the ACK counts");
+        control_sent(&mut s, 50);
+        assert_eq!(s.remote_last_ack, Some(REMOTE_SEQ + 1), "{state}");
+
+        drop(others);
+        send(&mut s, Instant::from_millis(300), &last);
+        assert_eq!((s.state, memory.dropped()), (taken, 1), "{state}");
+        assert_eq!(s.recv_queue(), 1000, "{state}");
+        control_sent(&mut s, 350);
+        assert_eq!(s.remote_last_ack, Some(REMOTE_SEQ + 1 + 1001), "{state}");
+        assert_eq!(s.recv(|data| (1000, data.len())), Ok(1000), "{state}");
+        assert_eq!(s.recv(|_| (0, ())), Err(RecvError::Finished), "{state}");
+    }
+}
+
+/// Nor does a FIN count if the window ends before it, as the data between isn't taken.
+#[test]
+fn a_fin_beyond_the_window_comes_again() {
+    let memory = BufferMemory::new(1 << 20);
+    let mut s = growing(4096, 4096, &memory);
+    let data = [7; 5000];
+    let last = |start: usize| TcpRepr {
+        control: TcpControl::Fin,
+        seq_number: REMOTE_SEQ + 1 + start,
+        ack_number: Some(LOCAL_SEQ + 1),
+        payload: &data[start..],
+        ..SEND_TEMPL
+    };
+    send(&mut s, Instant::from_millis(0), &last(0));
+    assert_eq!((s.state, read_all(&mut s)), (State::Established, 4096));
+    sent(&mut s, 50);
+    send(&mut s, Instant::from_millis(100), &last(4096));
+    assert_eq!((s.state, read_all(&mut s)), (State::CloseWait, 904));
+}

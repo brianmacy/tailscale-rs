@@ -100,6 +100,9 @@ Put changes for the upcoming release here!
   `Netstack::tcp_memory` tells what is used, and how many segments found none and were dropped). When the application
   reads nothing for 10 to 20 s, a connection's limit goes back to 64 KiB. `Config::tcp_buffer_size` of the netstack
   is 64 KiB by default rather than 16. See docs/adr/0007-tcp-buffers.md. (#32)
+- Fixed (`tailscale`, `ts_netstack_smoltcp`): when the last data of a TCP connection of the netstack and its end came in
+  one packet, but the data went beyond the window, the end was taken without the data, and the application read a clean
+  end with bytes missing. Now the end counts only once all data before it is there.
 - Changed (`ts_packet`, `ts_runtime`): `Slabs` has at most as many slabs as it keeps, and gives a packet a buffer of
   its own while every slab is in use (`Slabs::missed`). The direct UDP path then copies each datagram it receives
   (`udp::RECEIVED_COPIED`), so packets that a slow reader holds keep at most 8 MiB of slabs per socket, and a receive

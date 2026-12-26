@@ -479,6 +479,64 @@ fn unread_connections_share_the_memory() {
     }
 }
 
+/// Connections that end right after their last data, while the receiver has far too little memory for them. All of it
+/// arrives, also if the segment that ends a connection finds none.
+#[test]
+fn nothing_is_missing_at_the_end_when_memory_is_scarce() {
+    const COUNT: u16 = 50;
+    let link = Link {
+        rate: 100_000_000,
+        rtt: Duration::from_millis(10),
+        queue: 1_280_000,
+        loss: 0.0,
+        seed: 0,
+    };
+    let mut simulation = Simulation::new(link, &Config::default());
+    let mut config = Config::default();
+    config.tcp.buffer_memory = 128 * 1024;
+    simulation.server = End::new("100.64.0.1", link, config);
+    // Packets for many connections come at once, before any of them is read.
+    simulation.machine.receives_every = Duration::from_millis(5);
+    let client = simulation.client.stack.command_channel();
+    let server = simulation.server.stack.command_channel();
+    let streams = simulation.run(Box::pin(async move {
+        let listener = server.tcp_listen(TO).await.unwrap();
+        let mut streams = vec![];
+        for i in 0..COUNT {
+            let from = SocketAddr::new(FROM.ip(), FROM.port() + i);
+            let (to, from) = futures_util::join!(listener.accept(), client.tcp_connect(from, TO));
+            streams.push((to.unwrap(), from.unwrap()));
+        }
+        streams
+    }));
+    let transfers = streams.into_iter().map(async |(to, from)| {
+        // The first ten segments and part of another, which goes with the end.
+        let size = 10 * 1220 + 600;
+        let send = async {
+            let data: Vec<u8> = (0..size).map(at).collect();
+            assert_eq!(from.send(&data).await.unwrap(), size);
+            from.shutdown().await.unwrap();
+        };
+        let receive = async {
+            let mut received = vec![];
+            loop {
+                let data = to.recv_bytes().await.unwrap();
+                if data.is_empty() {
+                    break;
+                }
+                received.extend_from_slice(&data);
+            }
+            assert!(received.iter().enumerate().all(|(i, b)| *b == at(i)));
+            size - received.len()
+        };
+        futures_util::join!(send, receive).1
+    });
+    let missing = simulation.run(Box::pin(join_all(transfers)));
+    let memory = simulation.server.stack.tcp_memory();
+    assert!(memory.dropped > 0, "{memory:?}");
+    assert_eq!(missing, [0; COUNT as usize]);
+}
+
 /// Connections that had grown and that nobody reads from now don't keep another from being fast.
 #[test]
 fn stalled_connections_leave_memory_for_a_new_one() {

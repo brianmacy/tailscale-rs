@@ -834,6 +834,17 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Makes room in the receive buffer for `len` octets that begin `offset` octets after what has arrived in order.
+    /// Returns whether there is memory for them.
+    fn reserve_rx(&mut self, offset: usize, len: usize) -> bool {
+        let used = self.rx_used();
+        let needed = self.rx_buffer.len() + offset + len;
+        match &mut self.buffers {
+            Some(buffers) if len > 0 => buffers.reserve_rx(&mut self.rx_buffer, used, needed.max(used)),
+            _ => true,
+        }
+    }
+
     /// Makes room in the transmit buffer for up to `size` more octets, as far as there is memory.
     fn reserve_tx(&mut self, size: usize) {
         let len = self.tx_buffer.len();
@@ -2528,6 +2539,14 @@ impl<'a> Socket<'a> {
             control = TcpControl::None;
         }
 
+        // A segment whose data isn't taken in full comes again, and its FIN with it. Taken now, the FIN would hide that
+        // something is missing. So this is decided before the state changes. The ACK counts all the same.
+        let has_room = control == TcpControl::Rst || self.reserve_rx(payload_offset, payload.len());
+        if control == TcpControl::Fin && (!has_room || segment_end > window_end) {
+            tcp_trace!("ignoring FIN because not all data before it is taken");
+            control = TcpControl::None;
+        }
+
         let in_handshake = self.in_handshake();
 
         // Validate and update the state.
@@ -2897,15 +2916,9 @@ impl<'a> Socket<'a> {
             return None;
         }
 
-        if self.buffers.is_some() {
-            let used = self.rx_used();
-            let needed = self.rx_buffer.len() + payload_offset + payload_len;
-            if let Some(buffers) = &mut self.buffers
-                && !buffers.reserve_rx(&mut self.rx_buffer, used, needed.max(used))
-            {
-                net_debug!("no memory for {} octets", payload_len);
-                return None;
-            }
+        if !has_room {
+            net_debug!("no memory for {} octets", payload_len);
+            return None;
         }
 
         let assembler_was_empty = self.assembler.is_empty();

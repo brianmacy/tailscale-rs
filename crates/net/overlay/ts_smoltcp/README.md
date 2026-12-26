@@ -32,6 +32,7 @@ of its own):
   follows at twice the window per round trip, in bursts of at most 64 KiB. What ACKs let go within that 1 ms doesn't
   wait for a timer, as on a fast network many are taken at a time and timers are no more exact than that
   (`src/socket/tcp/pacer.rs`).
+- A FIN counts only if all data before it is taken. The original takes it although the window cut off the data before it.
 - When a remote is heard from again after a silence longer than the retransmission timer first waited, what it hasn't
   acknowledged goes again at once, and the timer isn't doubled any more.
 - If nothing answers for two round trips, the last segment is sent again as a probe, and a segment that is missing before
