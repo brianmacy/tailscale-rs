@@ -181,8 +181,10 @@ pub(super) struct Buffers {
     rx: Usage,
     tx: Usage,
     arrival: Option<Arrival>,
-    /// Whether a buffer was used since the last review, and when the next one is.
+    /// Whether a buffer was used since the last review, up to where the application had read then, and when the next
+    /// one is.
     used: bool,
+    read: Option<TcpSeqNumber>,
     review_at: Option<Instant>,
 }
 
@@ -198,6 +200,7 @@ impl Buffers {
             tx: Usage::default(),
             arrival: None,
             used: false,
+            read: None,
             review_at: None,
         }
     }
@@ -322,10 +325,13 @@ impl Buffers {
         self.rx_limit = limit;
     }
 
-    /// Gives back memory that isn't needed anymore, now and then, or at once if it's scarce. `rx_used` octets of the receive buffer are in use.
+    /// Gives back memory that isn't needed anymore, now and then, or at once if it's scarce. So does the limit go back
+    /// if the application reads nothing, whatever arrives. It reads at `next`, and `rx_used` octets of the receive buffer
+    /// are in use.
     pub(super) fn review(
         &mut self,
         now: Instant,
+        next: TcpSeqNumber,
         rx_buffer: &mut SocketBuffer<'_>,
         rx_used: usize,
         tx_buffer: &mut SocketBuffer<'_>,
@@ -341,14 +347,15 @@ impl Buffers {
         match self.review_at {
             None if self.used => self.review_at = Some(now + REVIEW),
             Some(at) if now >= at => {
-                if !self.used {
+                let has_read = self.read.replace(next) != Some(next);
+                if !has_read {
                     self.rx_limit = self.first_limit;
                     self.arrival = None;
                 }
                 self.rx.review(&self.memory, rx_buffer, rx_used);
                 self.tx.review(&self.memory, tx_buffer, tx_buffer.len());
                 // The one after the last use sees what is left of it.
-                self.review_at = self.used.then_some(now + REVIEW);
+                self.review_at = (self.used || has_read).then_some(now + REVIEW);
                 self.used = false;
             }
             _ => {}
@@ -376,6 +383,7 @@ impl Buffers {
         self.rx_limit = self.first_limit;
         self.arrival = None;
         self.used = false;
+        self.read = None;
         self.review_at = None;
     }
 }

@@ -727,6 +727,33 @@ fn a_window_is_filled_to_its_first_end() {
     assert_eq!(s.remote_last_win, 0);
 }
 
+/// The limit of a connection that nobody reads from goes back to its first one, also while something still arrives.
+#[test]
+fn an_unread_connection_does_not_keep_its_limit() {
+    const FIRST: usize = 10_000;
+    let memory = BufferMemory::new(1 << 24);
+    let mut s = growing(FIRST, 100_000, &memory);
+    let mut at = 0;
+    for round in 1..=5 {
+        let end = offered(&mut s, round * 100);
+        while at < end {
+            let len = (end - at).min(1000);
+            arrive(&mut s, round * 100, at, len);
+            at += len;
+            read_all(&mut s);
+        }
+    }
+    assert!(s.recv_capacity() > 5 * FIRST);
+    sent(&mut s, 600);
+
+    for time in (1..=30).map(|second| second * 1000) {
+        arrive(&mut s, time, at, 1);
+        at += 1;
+        sent(&mut s, time);
+    }
+    assert_eq!((s.recv_capacity(), s.recv_queue()), (FIRST, 30));
+}
+
 /// A listener's window for the next connection has nothing to do with that of a failed one.
 #[test]
 fn a_new_handshake_begins_a_new_window() {

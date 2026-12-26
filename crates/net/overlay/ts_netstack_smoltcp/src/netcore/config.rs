@@ -40,17 +40,17 @@ impl Default for TcpOptions {
     /// minutes, and given up after 15 minutes of silence. That is about as long as Linux sends data again, so
     /// connections outlive the same outages. Go's netstack only asks after 2 hours.
     ///
-    /// Buffers grow up to 8 MiB for receiving and 6 MiB for sending, as in Go, but all of them only to 64 MiB together,
-    /// where Go has no limit.
+    /// Each buffer grows up to 4 MiB, which carries 670 Mbit/s at a round trip of 50 ms, and all of them to 32 MiB
+    /// together. Go lets one grow to 8 MiB for receiving and 6 MiB for sending, without a limit for all.
     fn default() -> Self {
         Self {
             nagle: false,
             connect_timeout: Some(Duration::from_secs(30)),
             keep_alive: Some(Duration::from_secs(2 * 60)),
             silence_timeout: Duration::from_secs(15 * 60),
-            receive_buffer_max: 8 * 1024 * 1024,
-            send_buffer_max: 6 * 1024 * 1024,
-            buffer_memory: 64 * 1024 * 1024,
+            receive_buffer_max: 4 * 1024 * 1024,
+            send_buffer_max: 4 * 1024 * 1024,
+            buffer_memory: 32 * 1024 * 1024,
         }
     }
 }
@@ -98,7 +98,7 @@ impl Default for Config {
             udp_buffer_size: 1024 * 4,
             udp_message_count: 32,
 
-            tcp_buffer_size: 1024 * 16,
+            tcp_buffer_size: 1024 * 64,
             tcp: TcpOptions::default(),
 
             raw_buffer_size: 1024 * 4,

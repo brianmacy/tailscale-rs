@@ -479,6 +479,63 @@ fn unread_connections_share_the_memory() {
     }
 }
 
+/// Connections that had grown and that nobody reads from now don't keep another from being fast.
+#[test]
+fn stalled_connections_leave_memory_for_a_new_one() {
+    const COUNT: u16 = 31;
+    let link = Link {
+        rate: 100_000_000,
+        rtt: Duration::from_millis(50),
+        queue: 1_280_000,
+        loss: 0.0,
+        seed: 0,
+    };
+    // An eighth of the defaults, so that less has to be sent.
+    let mut config = Config::default();
+    config.tcp.receive_buffer_max /= 8;
+    config.tcp.send_buffer_max /= 8;
+    config.tcp.buffer_memory /= 8;
+    let mut simulation = Simulation::new(link, &config);
+    let client = simulation.client.stack.command_channel();
+    let server = simulation.server.stack.command_channel();
+    let (listener, accepted, connected) = simulation.run(Box::pin(async move {
+        let listener = server.tcp_listen(TO).await.unwrap();
+        let (mut accepted, mut connected) = (vec![], vec![]);
+        for i in 1..=COUNT {
+            let from = SocketAddr::new(FROM.ip(), FROM.port() + i);
+            let (to, from) = futures_util::join!(listener.accept(), client.tcp_connect(from, TO));
+            let (to, from) = (to.unwrap(), from.unwrap());
+            stream(&from, &to, 2_000_000).await;
+            accepted.push(to);
+            connected.push(from);
+        }
+        (listener, accepted, connected)
+    }));
+    let writers = connected.into_iter().map(async |stream| {
+        loop {
+            stream.send(&[1; 16 * 1024]).await.unwrap();
+        }
+    });
+    let mut writers: Task<Vec<()>> = Box::pin(join_all(writers));
+    let stalled = simulation.run_for(Duration::from_secs(30), &mut writers);
+    assert!(stalled.is_none());
+    let memory = simulation.server.stack.tcp_memory();
+    assert!(memory.used > memory.limit / 2, "{memory:?}");
+
+    let client = simulation.client.stack.command_channel();
+    let start = simulation.now;
+    let streams = simulation.run(Box::pin(async move {
+        let (to, from) = futures_util::join!(listener.accept(), client.tcp_connect(FROM, TO));
+        let (to, from) = (to.unwrap(), from.unwrap());
+        stream(&from, &to, 1_000_000).await;
+        (listener, to, from)
+    }));
+    let mbits = 8e6 / (simulation.now - start).total_micros() as f64;
+    // 2.5 here, and 18 with the defaults. It would be 0.6 if it only got the 4 KiB that are always left.
+    assert!(mbits > 2.0, "{mbits} Mbit/s, {memory:?}");
+    drop((streams, accepted, writers));
+}
+
 /// A connection that was busy and is idle now keeps no memory.
 #[test]
 fn an_idle_connection_keeps_no_memory() {

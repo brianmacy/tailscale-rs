@@ -19,13 +19,18 @@ way, which costs either packets or ping.
 - **Receiving:** the limit is twice what the application read in the last round trip and 16 segments, and more while
   it reads faster and faster. An application that doesn't read, or a remote that sends little, doesn't raise it.
 - **Sending:** the limit is twice the congestion window.
-- **All connections of a netstack share `TcpOptions::buffer_memory`,** 64 MiB. A buffer only gets a new size if as
+- **It starts at 64 KiB (`Config::tcp_buffer_size`) and ends at 4 MiB for one buffer** (`TcpOptions::receive_buffer_max`
+  and `send_buffer_max`), a window that carries 670 Mbit/s at 50 ms. Go lets one grow to 8 MiB for receiving and 6 MiB
+  for sending, but without a limit for all. With 4 MiB, a few connections can have it at the same time.
+- **All connections of a netstack share `TcpOptions::buffer_memory`,** 32 MiB. A buffer only gets a new size if as
   much again and an eighth of all memory stay free. So the more is taken, the less one connection gets, and there are
   4 KiB for a new one after others have taken what they can. Data that finds no memory is dropped and counted
   (`Netstack::tcp_memory`), and comes again.
 - **Memory goes back** at once when a connection ends, every 10 s as far as it wasn't needed, and as soon as a buffer
   is empty if less than a quarter is free. Without the last, finished connections kept the memory from the others: a
   thousand that carried 100 KB one after another took 20.7 s instead of 2.9 s.
+- **The limit for receiving goes back to its start** when the application has read nothing for 10 to 20 s, also if
+  something still arrives. What has arrived and was acknowledged stays, as the remote won't send it again.
 - **An offered window is never taken back.** What the remote was offered is accepted, also after the limit has gone
   down. The header holds the window in steps of 256 octets, so an ACK can name an end up to 255 octets before
   that of an earlier one; the higher one counts.
@@ -50,10 +55,26 @@ over the same link. Mbit/s, before and after:
 | 10 Mbit/s, queues of 10 to 50 KB | 40 ms | 6.5 to 9.6 | 8.5 to 9.6 | 8.2 to 9.4 |
 | 10 Mbit/s, no loss | 2 s | 0.23 | 0.52 | 0.53 |
 
+One connection at a round trip of 50 ms, as a transfer of 100 MB (10 MB before; 400 MB at 1 Gbit/s), and beside it one
+question of 64 bytes after the other on another connection, as a ping. "Before" is 0.8.0+brianmacy.36:
+
+| Link | Queue | Mbit/s before | After | Ping before | After: median | After: slowest 1 % |
+|---|---|---|---|---|---|---|
+| 100 Mbit/s | 625 KB (50 ms) | 10.4 | 94.2 | 50 ms | 95 ms | 100 ms |
+| 100 Mbit/s | 2,500 KB (200 ms) | 10.4 | 94.2 | 50 ms | 97 ms | 114 ms |
+| 100 Mbit/s, 0.01 % loss | 625 KB | 10.3 | 36.0 | 50 ms | 50 ms | 50 ms |
+| 1 Gbit/s | 6,250 KB (50 ms) | 10.4 | 620 | 50 ms | 50 ms | 50 ms |
+
+A connection that fills a link also fills part of its queue, which is what the ping shows. At 1 Gbit/s the 4 MiB are the
+limit; with 8 MiB it was 877 Mbit/s.
+
+Connections that were busy and that nobody reads from now, on a link of 100 Mbit/s and 50 ms, and what a new one gets
+that sends 5 MB, with the time to connect: 53 Mbit/s beside none, 4 or 8 of them, 43 beside 16, and 18 beside 31.
+
 From a round trip of 1 s on it is 1 to 2 % behind Go: the first retransmission timeout is 1 s, so the handshake is
 repeated, and the round trip can't be measured by it.
 
-Memory of both ends together, in MiB, for connections that carried 100 KB each:
+Memory of both ends together, in MiB, for connections that carried 100 KB each, measured with 64 MiB for each end:
 
 | Connections | Before, always | After: open | After: 100 KB carried | After: idle for 25 s |
 |---|---|---|---|---|

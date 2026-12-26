@@ -3152,7 +3152,7 @@ impl<'a> Socket<'a> {
         if self.buffers.is_some() {
             let used = self.rx_used();
             if let Some(buffers) = &mut self.buffers {
-                buffers.review(cx.now(), &mut self.rx_buffer, used, &mut self.tx_buffer);
+                buffers.review(cx.now(), self.remote_seq_no, &mut self.rx_buffer, used, &mut self.tx_buffer);
             }
             self.retry_at = if mem::take(&mut self.wants_memory) {
                 Some(cx.now() + buffers::RETRY)

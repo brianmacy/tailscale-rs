@@ -198,7 +198,6 @@ impl kameo::Actor for Runtime {
             (
                 env.clone(),
                 netstack::netcore::Config {
-                    tcp_buffer_size: 64 * 1024,
                     tcp: config.tcp,
                     udp_buffer_size: config.udp_buffer_size,
                     udp_message_count: config.udp_message_count,
