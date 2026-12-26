@@ -850,10 +850,10 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             probe.or(best.filter(|_| heartbeat)) == Some(&msg.sender)
         });
         if answered
-            && let (Some(addr), Some(peer)) = (msg.sender.as_udp(), self.disco_key)
+            && let Some(addr) = msg.sender.as_udp()
             && let Err(error) = self
                 .env
-                .publish_noretain(crate::direct::Answered { addr, peer })
+                .publish_noretain(crate::direct::Answered(addr))
                 .await
         {
             tracing::debug!(%error, "telling the direct transport of an answer");

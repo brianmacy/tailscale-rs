@@ -50,7 +50,6 @@ use tokio_util::sync::CancellationToken;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
 use ts_dataplane::async_tokio::{Arrivals, ToUnderlay};
-use ts_keys::DiscoPublicKey;
 use ts_netcheck::Report;
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
@@ -156,19 +155,18 @@ pub struct DirectActor {
 
 /// An address from which a peer answered a ping of ours, as a pong that its disco key sealed shows: it is not
 /// blocked. Anything else that comes from an address, which anyone can send from, says nothing of the kind.
+///
+/// The actor must hear of each: one lost leaves an address that answered on trial, on a socket of its own. So none is
+/// dropped, and one waits per address at most. These come only from pongs to our own pings, so there are no more of
+/// those than the addresses that this node pings.
 #[derive(Clone, Copy, Debug)]
-pub struct Answered {
-    /// Where the answer came from.
-    pub addr: SocketAddr,
-    /// The disco key of the peer that answered.
-    pub peer: DiscoPublicKey,
-}
+pub struct Answered(pub SocketAddr);
 
 impl BusMessage for Answered {
-    const WAITING: Waiting = Waiting::Drop;
+    const WAITING: Waiting = Waiting::Merge;
 
-    fn peer(&self) -> Option<DiscoPublicKey> {
-        Some(self.peer)
+    fn can_merge(&self, newer: &Self) -> bool {
+        self.0 == newer.0
     }
 }
 
@@ -1083,7 +1081,7 @@ impl Message<Answered> for DirectActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: Answered, _: &mut Context<Self, Self::Reply>) {
-        self.heard_from(msg.addr);
+        self.heard_from(msg.0);
         self.publish_paths();
     }
 }
@@ -1492,11 +1490,7 @@ mod tests {
 
         /// As a peer's path discoverer does with a pong from `from` that answered a ping.
         async fn answered(&self, from: SocketAddr) {
-            let peer = ts_keys::DiscoKeyPair::random().public;
-            self.direct
-                .ask(Answered { addr: from, peer })
-                .await
-                .unwrap();
+            self.direct.ask(Answered(from)).await.unwrap();
         }
     }
 
@@ -1944,6 +1938,17 @@ mod tests {
             sock.local_addr().unwrap()
         }
 
+        /// Keeps the actor busy until the sender is dropped.
+        struct Stall(tokio::sync::oneshot::Receiver<()>);
+
+        impl Message<Stall> for DirectActor {
+            type Reply = ();
+
+            async fn handle(&mut self, msg: Stall, _: &mut Context<Self, Self::Reply>) {
+                drop(msg.0.await);
+            }
+        }
+
         /// How many addresses are kept track of because they have not answered.
         struct Silenced;
 
@@ -2038,6 +2043,38 @@ mod tests {
 
             setup.answered(addr(&peer)).await;
             assert_eq!(setup.direct.ask(Silenced).await.unwrap(), 0);
+        }
+
+        /// Each answer counts, even while many wait for the actor: one that was lost would leave an address that
+        /// answered on trial, on a socket of its own.
+        #[tokio::test]
+        async fn no_answer_is_lost_while_many_wait() {
+            let setup = Setup::new().await;
+            let silent = addr(&local_peer().await);
+            ping(&setup, silent).await;
+            assert_eq!(setup.direct.ask(Silenced).await.unwrap(), 1);
+
+            let (release, stalled) = tokio::sync::oneshot::channel();
+            setup.direct.tell(Stall(stalled)).await.unwrap();
+            let answered = Answered;
+            // Behind what fills the mailbox, among more than can wait.
+            for port in 1..=500 {
+                let other = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), port));
+                setup.env.publish_noretain(answered(other)).await.unwrap();
+                if port == 100 {
+                    setup.env.publish_noretain(answered(silent)).await.unwrap();
+                }
+            }
+            tokio::time::sleep(WAIT).await;
+            drop(release);
+            let heard = async {
+                while setup.direct.ask(Silenced).await.unwrap() != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(ARRIVAL, heard)
+                .await
+                .expect("the answer was lost");
         }
 
         /// Nobody answers an answer.
