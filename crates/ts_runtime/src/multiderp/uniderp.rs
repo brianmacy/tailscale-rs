@@ -272,6 +272,11 @@ impl Runner {
     /// How long the server may take to answer after a change of the network, as in Go.
     const PING_TIMEOUT: Duration = Duration::from_secs(3);
 
+    /// How long the connection still reads, once [`Self::PING_TIMEOUT`] is due, before it is given up for no
+    /// answer: after a stall of the process, the timer and the answer are both there, and the answer must be
+    /// read first.
+    const ANSWER_GRACE: Duration = Duration::from_millis(100);
+
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
     async fn run(&mut self, network: &mut NetworkChanges) -> Result<Infallible, ts_derp::Error> {
         loop {
@@ -333,6 +338,8 @@ impl Runner {
         let last_frame = transport.last_frame();
         // When the server was asked for a sign of life.
         let mut pinged: Option<Instant> = None;
+        // When the answer to that was due, and the server was asked; then it still reads for a moment.
+        let mut overdue: Option<(Instant, Instant)> = None;
         let mut queue = self.queue.lock().await;
         queue.set_connected(true);
 
@@ -434,7 +441,13 @@ impl Runner {
                 },
 
                 _ = option_timeout(pinged.map(|at| at + Self::PING_TIMEOUT)) => {
-                    if pinged.take().is_some_and(|at| *last_frame.borrow() < at) {
+                    if let Some(at) = pinged.take() {
+                        overdue = Some((Instant::now() + Self::ANSWER_GRACE, at));
+                    }
+                },
+
+                _ = option_timeout(overdue.map(|(by, _)| by)) => {
+                    if overdue.take().is_some_and(|(_, at)| *last_frame.borrow() < at) {
                         tracing::info!(
                             parent: &span,
                             "no answer since the network has changed, reconnecting"
@@ -577,6 +590,28 @@ mod tests {
         }
         tokio::time::sleep(Runner::PING_TIMEOUT + Duration::from_secs(1)).await;
         assert!(!connected.ends.is_finished());
+        connected.ends.abort();
+    }
+
+    /// A stall of the process longer than the wait for an answer, with the answer already there: both are
+    /// due when the task goes on, and the answer must count. In real time, as the answer comes over TCP, and
+    /// three times, as which of the two it took first was chance: without reading on, nine in ten failed.
+    #[tokio::test]
+    async fn an_answer_that_came_during_a_stall_counts() {
+        let mut connected = Connected::start(&["127.0.0.1/8"]).await;
+        for third in 0..3 {
+            let other = format!("192.0.2.{third}/32");
+            connected.change(test_util::network(&["127.0.0.1/8", &other]));
+            let ping = connected.asked_for_a_sign_of_life().await;
+            connected.server.send(&Pong::from(ping), &[]).await;
+            // Nothing else on this runtime's one thread runs until the answer is overdue.
+            std::thread::sleep(Runner::PING_TIMEOUT + Duration::from_millis(200));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(
+                !connected.ends.is_finished(),
+                "given up after stall {third}"
+            );
+        }
         connected.ends.abort();
     }
 

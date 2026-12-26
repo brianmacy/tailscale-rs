@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_runtime`): after a network change, a stall of the process longer than the 3 s wait for the DERP
+  server's answer could end a connection that had already answered: the timer and the answer were both there, and
+  whichever came first decided. The connection now reads on for 100 ms once the wait is over, and is given up only
+  if the answer still isn't there. (#43)
+
 - Added (`tailscale`, `ts_control`): control hears what the device is and runs, in the registration and in the map
   requests: operating system and version, Linux distribution, machine type and model, each read from the system and
   left out if it can't be. `Config::app_info` and `Device::set_app_info` add what only the application knows: its own
