@@ -29,7 +29,7 @@ const BATCH: usize = 64;
 const MEASURE: Duration = Duration::from_secs(5);
 
 /// An IPv4 UDP packet of [`PACKET`] bytes, with a valid header checksum and no UDP checksum.
-fn packet(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+pub(crate) fn packet(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
     let mut p = vec![0u8; PACKET];
     p[0] = 0x45;
     p[2..4].copy_from_slice(&(PACKET as u16).to_be_bytes());

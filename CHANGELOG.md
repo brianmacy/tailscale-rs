@@ -14,6 +14,12 @@ Put changes for the upcoming release here!
   direct UDP socket's receive buffer before they were read, as when the dataplane was behind and the reader waited for
   it. Read on Linux with `SO_MEMINFO`, after a batch that waited and otherwise at most every 100 ms; other systems
   don't tell, and it stays 0 there. (#46)
+- Fixed (`ts_runtime`): a peer that flooded a node faster than it took the packets could have the system drop the
+  others' handshakes and path probes in the node's full socket, as the reader waited for the dataplane meanwhile.
+  It now waits only while the socket's buffer is less than half full, read on Linux with `SO_MEMINFO` and on macOS
+  with `FIONREAD`; beyond that, the data that has no room is dropped and counted, and handshakes, disco and STUN go
+  on as always first. During such a flood, pings of another peer were answered in about 70 ms instead of 150 to
+  195 ms, and none was lost. (#45)
 - Changed (`ts_dataplane`): pings and the acknowledgements of other flows no longer wait behind bulk data in the
   dataplane's queues. The queue from the overlays and those to the underlays have a small express side, which is
   taken from first. From the overlays, ICMP and TCP without data go there (not FIN or RST, so none overtakes its own

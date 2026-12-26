@@ -28,7 +28,7 @@ const WAIT: Duration = Duration::from_millis(200);
 
 /// One flood at a time. Each takes whole cores, and on a small machine such as a CI runner two of them leave
 /// nothing for the node, nor for the other tests.
-static ONE_FLOOD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static ONE_FLOOD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// How many threads flood: two, but no more than half the cores.
 fn flooders() -> usize {
@@ -36,14 +36,20 @@ fn flooders() -> usize {
     (cores / 2).clamp(1, 2)
 }
 
-fn ping(from: &DiscoKeyPair, to: &DiscoPublicKey) -> Bytes {
+/// A disco ping from `from` to `to`.
+pub(crate) fn ping(from: &DiscoKeyPair, to: &DiscoPublicKey) -> Bytes {
     Disco::mk_pkt::<Ping>(Ping::size_with_padding(0), from, to, |ping| {
         ping.tx_id = rand::random()
     })
 }
 
-/// Whether a ping is answered.
-async fn answers(sock: &UdpSocket, node: SocketAddr, peer: &DiscoKeyPair, us: &NodeState) -> bool {
+/// Whether the node at `node` answers a ping of `peer`, sent from `sock`, within 200 ms.
+pub(crate) async fn answers(
+    sock: &UdpSocket,
+    node: SocketAddr,
+    peer: &DiscoKeyPair,
+    us: &NodeState,
+) -> bool {
     let ping = ping(peer, &us.disco_keys.public);
     sock.send_to(&ping, node).await.unwrap();
     let pong = async {
