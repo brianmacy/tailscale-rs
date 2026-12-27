@@ -1195,6 +1195,119 @@ mod tests {
             .collect()
     }
 
+    /// A train too long for the path, on a loopback of 1280 bytes in a network namespace of the test's own, loses
+    /// no more than the same datagrams sent one at a time, as a socket of a peer's own sent them before it sent in
+    /// batches, and the batch goes on. Here the system sends a datagram that is too long in fragments, but refuses
+    /// a train of them for GSO. Linux only; the test runs itself again under `unshare -rn`, which needs no
+    /// privileges.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_train_too_long_for_the_path_loses_no_more_than_alone() {
+        const NAME: &str = "udp::tests::a_train_too_long_for_the_path_loses_no_more_than_alone";
+        if std::env::var_os("TS_UDP_OWN_NETNS").is_none() {
+            let run = std::process::Command::new("unshare")
+                .arg("-rn")
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env("TS_UDP_OWN_NETNS", "1")
+                .output()
+                .expect("unshare runs");
+            let out = String::from_utf8_lossy(&run.stdout).into_owned()
+                + &String::from_utf8_lossy(&run.stderr);
+            assert!(
+                run.status.success() && out.contains("1 passed"),
+                "in a namespace of its own:\n{out}"
+            );
+            return;
+        }
+        loopback_with_mtu(1280);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let localhost = IpAddr::from([127, 0, 0, 1]);
+            // 8 that fit, 8 that are too long for 1280 bytes with the headers, and 8 that fit.
+            let packets = (0..24u16)
+                .map(|i| {
+                    i.to_be_bytes()
+                        .repeat(if (8..16).contains(&i) { 700 } else { 600 })
+                })
+                .collect::<Vec<_>>();
+            let mut results = vec![];
+            for (name, make) in ways() {
+                let (sender, receiver) = (bind(localhost, 0).unwrap(), bind(localhost, 0).unwrap());
+                sender
+                    .connect(receiver.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let out = make(&sender);
+                let told = Default::default();
+                let dropped = out.send_connected(&sender, &packets, &told).await;
+                let dropped = dropped.map_err(|(at, e)| (at, e.to_string()));
+                assert_eq!(told.into_inner(), packets.len(), "{name}");
+                // What arrives, whole, by number.
+                let mut arrived = vec![];
+                let mut buf = [0; 2000];
+                let wait = std::time::Duration::from_millis(200);
+                while let Ok(got) = tokio::time::timeout(wait, receiver.recv(&mut buf)).await {
+                    let n = got.unwrap();
+                    let i = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+                    assert_eq!(&buf[..n], &packets[i][..], "{name}: datagram {i}");
+                    arrived.push(i);
+                }
+                eprintln!("{name}: {dropped:?}, arrived {arrived:?}");
+                results.push((name, dropped, arrived));
+            }
+            let (_, alone_dropped, alone) = results
+                .last()
+                .cloned()
+                .expect("one at a time is the last way");
+            assert!(
+                (0..8).chain(16..24).all(|i| alone.contains(&i)),
+                "one at a time: those that fit arrive: {alone:?}"
+            );
+            for (name, dropped, arrived) in results {
+                assert_eq!(
+                    (&dropped, &arrived),
+                    (&alone_dropped, &alone),
+                    "{name}, as one at a time"
+                );
+            }
+        });
+    }
+
+    /// Brings this namespace's loopback up with `mtu`, as `ip link set lo mtu ... up` does.
+    #[cfg(target_os = "linux")]
+    fn loopback_with_mtu(mtu: i32) {
+        // SAFETY: a socket for the ioctls, closed when `fd` drops.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: `fd` is a socket that nothing else owns.
+        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        // SAFETY: an all-zero `ifreq` is valid: no name, no value.
+        let mut req: libc::ifreq = unsafe { core::mem::zeroed() };
+        for (to, from) in req.ifr_name.iter_mut().zip(b"lo") {
+            *to = *from as libc::c_char;
+        }
+        req.ifr_ifru.ifru_mtu = mtu;
+        // SAFETY: `req` names an interface and holds an MTU, as SIOCSIFMTU reads.
+        let set =
+            unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&fd), libc::SIOCSIFMTU, &req) };
+        assert_eq!(set, 0, "the MTU: {}", io::Error::last_os_error());
+        req.ifr_ifru.ifru_flags =
+            (libc::IFF_UP | libc::IFF_LOOPBACK | libc::IFF_RUNNING) as libc::c_short;
+        // SAFETY: `req` names an interface and holds its flags, as SIOCSIFFLAGS reads.
+        let set = unsafe {
+            libc::ioctl(
+                std::os::fd::AsRawFd::as_raw_fd(&fd),
+                libc::SIOCSIFFLAGS,
+                &req,
+            )
+        };
+        assert_eq!(set, 0, "up: {}", io::Error::last_os_error());
+    }
+
     /// A datagram too long for the path is dropped, and the socket goes on with the rest: no other socket could
     /// send it either. Before, any error closed a busy address's socket of its own (#41).
     #[tokio::test]
