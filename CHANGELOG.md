@@ -13,8 +13,8 @@ Put changes for the upcoming release here!
   gets a UDP socket of its own, connected to it, on the shared port (at most 16), which the system handles with
   less work. The sending task sends from it, and from a repaired address's own socket, in batches, where the actor
   sent the repaired ones a packet at a time. What a busy peer sends us then fills its own socket's buffer, not the
-  shared one, where everyone else's packets come. It is closed when idle, on any error, and when the network or the
-  shared socket changes. Through the tunnel on one Mac, TCP is 1.4 to 1.8 times as fast and a UDP flood 1.8 to 2.2
+  shared one, where everyone else's packets come. It is closed when idle, on a send error other than those below,
+  and when the network or the shared socket changes. Through the tunnel on one Mac, TCP is 1.4 to 1.8 times as fast and a UDP flood 1.8 to 2.2
   times, with less CPU per byte and nothing lost. `recvmsg_x` on these sockets was no faster, and isn't used.
   Received bytes are counted for at most 256 addresses a second, and an address that we send much to gets a socket
   before one that only sends to us. Receiving counts as use, so a peer that only sends to us keeps its socket. A
