@@ -167,6 +167,8 @@ impl kameo::Actor for Uniderp {
         _: WeakActorRef<Self>,
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
+        // A link doesn't end it when the supervisor stops this.
+        self.task.kill();
         self.env
             .tell::<Multiderp, _>(
                 None,

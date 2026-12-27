@@ -105,6 +105,12 @@ impl Env {
         self.notifier.store()
     }
 
+    /// Stops the store's notifications, once the actors that get them have stopped. Supervisors keep their
+    /// children's arguments, which hold an `Env`, so the store may outlive the runtime.
+    pub fn stop_notifications(&self) {
+        self.notifier.stop();
+    }
+
     pub fn subscribe_store<D: ts_kv_store_kameo::TableBound<kv::KvStore>>(
         &self,
         actor: &ActorRef<impl ts_kv_store_kameo::MessageBound<kv::Notification>>,

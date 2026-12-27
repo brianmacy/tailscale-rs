@@ -8,7 +8,8 @@ use std::{
 
 use futures_util::{Stream, StreamExt};
 use kameo::{
-    actor::{ActorRef, Spawn},
+    actor::{ActorRef, WeakActorRef},
+    error::ActorStopReason,
     message::{Context, Message, StreamMessage},
 };
 use ts_dataplane::async_tokio::{
@@ -35,6 +36,8 @@ use crate::{
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
 
 pub struct DataplaneActor {
+    /// The packet path, which ends with this actor.
+    run: crate::task::OwnedTask,
     dataplane: Arc<ts_dataplane::async_tokio::DataPlane>,
     env: Env,
     /// The disco keys that WireGuard's peers had last.
@@ -299,7 +302,7 @@ impl kameo::Actor for DataplaneActor {
 
         let task_dataplane = dataplane.clone();
 
-        Task::spawn_link(&slf, async move {
+        let run = Task::spawn_owned(&slf, async move {
             task_dataplane.run().await;
         })
         .await;
@@ -308,6 +311,7 @@ impl kameo::Actor for DataplaneActor {
         env.register(None, &slf).await?;
 
         Ok(Self {
+            run,
             dataplane,
             env,
             disco_keys: HashMap::new(),
@@ -316,6 +320,15 @@ impl kameo::Actor for DataplaneActor {
             self_addresses: Vec::new(),
             challenges: Vec::new(),
         })
+    }
+
+    async fn on_stop(
+        &mut self,
+        _: WeakActorRef<Self>,
+        _: ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        self.run.end();
+        Ok(())
     }
 }
 
@@ -696,6 +709,8 @@ mod tests {
     use ts_disco_protocol::Header;
     use ts_keys::{DiscoKeyPair, Export, NodeKeyPair, NodeState};
 
+    use kameo::actor::Spawn;
+
     use super::*;
     use crate::disco::Disco;
 
@@ -801,6 +816,7 @@ mod tests {
         let (dataplane, ..) = ts_dataplane::async_tokio::DataPlane::new(env.keys.node_keys.clone());
         let dataplane = Arc::new(dataplane);
         let mut actor = DataplaneActor {
+            run: crate::task::OwnedTask::none(),
             dataplane: dataplane.clone(),
             env: env.clone(),
             disco_keys: HashMap::new(),
@@ -851,6 +867,7 @@ mod tests {
         let env = Env::new(NodeState::generate());
         let (dataplane, ..) = ts_dataplane::async_tokio::DataPlane::new(env.keys.node_keys.clone());
         let actor = DataplaneActor {
+            run: crate::task::OwnedTask::none(),
             dataplane: Arc::new(dataplane),
             env: env.clone(),
             disco_keys: HashMap::new(),

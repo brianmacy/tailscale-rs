@@ -57,6 +57,11 @@ impl<Store: GeneratedStore> Notifier<Store> {
         self.notifier.store()
     }
 
+    /// Stops sending notifications: see [`TokioNotifier::stop`].
+    pub fn stop(&self) {
+        self.notifier.stop();
+    }
+
     /// Subscribe to changes in the kv store and deliver them as Kameo messages.
     ///
     /// Subscribes `actor` to the whole table described by `D`. This replaces an earlier subscription of

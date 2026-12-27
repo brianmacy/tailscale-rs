@@ -28,6 +28,12 @@ Put changes for the upcoming release here!
   dataplane's queues and actors, which on a busy node could make a near region seem far. It ends when the
   answer is read from the socket, and begins when the request has gone. `StunBatch` and `Response` carry that
   time. (#36)
+- Fixed (`ts_runtime`, `tailscale`): `Device::shutdown` left tasks running, so an application that stops one
+  device and starts another kept the old one's: the runtime's bus, scheduler and registry, which a link doesn't
+  stop when the runtime stops normally; the netstack's and the dataplane's tasks, which kameo doesn't tell when
+  their owner's supervisor stops it (`Task::spawn_owned` and `OwnedTask` end them with their owner); and the
+  store's notifier. After 20 devices, 380 tasks were left; now none. The shared environment's memory may still
+  stay, as kameo's supervisors keep their children's arguments. (#39)
 - Fixed (`ts_dataplane`, `ts_runtime`): a slow link was taken for a stuck one. The dataplane waits for a
   direct path without room as long as it takes packets, but counted only whole batches, and passed it over
   after 50 ms without one: a batch can take longer than that at a few Mbit/s, and what was sealed meanwhile

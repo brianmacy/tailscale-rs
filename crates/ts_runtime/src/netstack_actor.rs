@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use kameo::{
-    actor::{ActorRef, Spawn},
+    actor::{ActorRef, WeakActorRef},
+    error::ActorStopReason,
     message::{Context, Message},
 };
 use netstack::{
@@ -13,7 +14,11 @@ use ts_dataplane::async_tokio::{FromOverlay, Rx, ToOverlay, Tx};
 use ts_packet::PacketMut;
 use ts_transport::OverlayTransportId;
 
-use crate::{Error, env::Env, task::Task};
+use crate::{
+    Error,
+    env::Env,
+    task::{OwnedTask, Task},
+};
 
 /// The most packets from the netstack in one batch for the dataplane.
 const MAX_BATCH: usize = 64;
@@ -23,6 +28,8 @@ const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub struct NetstackActor {
     channel: Channel,
+    /// They end with this actor.
+    tasks: [OwnedTask; 3],
 }
 
 impl kameo::Actor for NetstackActor {
@@ -50,12 +57,12 @@ impl kameo::Actor for NetstackActor {
         ) = netstack::piped(config);
         let channel = netstack.command_channel();
 
-        Task::spawn_link(&slf, async move {
+        let run = Task::spawn_owned(&slf, async move {
             netstack.run_tokio().await;
         })
         .await;
 
-        Task::spawn_link(&slf, async move {
+        let down = Task::spawn_owned(&slf, async move {
             while let Some(first) = netstack_down_rx.recv_async().await {
                 let batch = take_batch(first, &mut netstack_down_rx);
                 // The netstack waits for the dataplane rather than have its packets dropped, which TCP
@@ -73,7 +80,7 @@ impl kameo::Actor for NetstackActor {
         })
         .await;
 
-        Task::spawn_link(&slf, async move {
+        let up = Task::spawn_owned(&slf, async move {
             // NetstackActor is supervised, so the same netstack down channel may be handed to
             // another actor instance if this one panics. We hold this mutex open indefinitely,
             // relying on the Drop of this future to clean it up when the owning joinset drops.
@@ -91,7 +98,19 @@ impl kameo::Actor for NetstackActor {
 
         env.register(None, &slf).await?;
 
-        Ok(Self { channel })
+        Ok(Self {
+            channel,
+            tasks: [run, down, up],
+        })
+    }
+
+    async fn on_stop(
+        &mut self,
+        _: WeakActorRef<Self>,
+        _: ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        self.tasks.iter().for_each(OwnedTask::end);
+        Ok(())
     }
 }
 

@@ -1,8 +1,8 @@
-use core::{marker::PhantomData, panic::AssertUnwindSafe, pin::Pin};
+use core::{marker::PhantomData, ops::ControlFlow, panic::AssertUnwindSafe, pin::Pin};
 
 use futures::FutureExt;
 use kameo::{
-    actor::{ActorRef, WeakActorRef},
+    actor::{ActorId, ActorRef, WeakActorRef},
     error::{ActorStopReason, Infallible},
     message::{Context, Message},
 };
@@ -91,6 +91,45 @@ where
     }
 }
 
+/// A [`Task`] that its owner holds: it ends when this is dropped, as with its owner's state.
+///
+/// A link alone doesn't end it when the owner is stopped by its supervisor, which kameo tells only the
+/// supervisor, not the actors linked to the owner; and the task keeps itself alive.
+pub struct OwnedTask(Box<dyn Fn() + Send + Sync>);
+
+impl OwnedTask {
+    /// One that owns no task, for actors that tests make by hand.
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self(Box::new(|| ()))
+    }
+}
+
+impl OwnedTask {
+    /// Ends the task. For the owner's `on_stop`: kameo may keep a stopped actor's state, so dropping it is
+    /// not enough.
+    pub fn end(&self) {
+        (self.0)();
+    }
+}
+
+impl Drop for OwnedTask {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+impl<Fut> Task<Fut>
+where
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    /// Spawns a task linked to `owner`, which is to hold the result as long as the task is to run.
+    pub async fn spawn_owned<A: kameo::Actor>(owner: &ActorRef<A>, fut: Fut) -> OwnedTask {
+        let task = <Self as kameo::actor::Spawn>::spawn_link(owner, fut).await;
+        OwnedTask(Box::new(move || task.kill()))
+    }
+}
+
 impl<Fut> kameo::Actor for Task<Fut>
 where
     Fut: Future<Output = ()> + Send + 'static,
@@ -103,6 +142,17 @@ where
             Some(AbortOnDropHandle::new(tokio::spawn(run_fut(fut, slf)))),
             PhantomData,
         ))
+    }
+
+    /// Stops with the actor that it is linked to, also when that one stops normally, which a link alone doesn't
+    /// do: the future keeps this alive, and would go on after its owner is gone.
+    async fn on_link_died(
+        &mut self,
+        _: WeakActorRef<Self>,
+        _: ActorId,
+        _: ActorStopReason,
+    ) -> Result<ControlFlow<ActorStopReason>, Self::Error> {
+        Ok(ControlFlow::Break(ActorStopReason::Normal))
     }
 
     // In case there's a condition where the actor is retained in memory for a while after it's
@@ -234,6 +284,87 @@ mod test {
 
         let result = task.get_shutdown_result().unwrap();
         assert!(result.is_ok());
+    }
+
+    /// An actor that does nothing, to own a task.
+    struct Owner;
+
+    impl kameo::Actor for Owner {
+        type Args = ();
+        type Error = core::convert::Infallible;
+
+        async fn on_start(_: (), _: ActorRef<Self>) -> Result<Self, Self::Error> {
+            Ok(Self)
+        }
+    }
+
+    /// A task stops with the actor that owns it, also when that one stops normally.
+    #[tokio::test]
+    async fn a_task_stops_with_its_owner() {
+        let owner = Owner::spawn(());
+        let task = Task::spawn_link(&owner, std::future::pending::<()>()).await;
+        assert!(task.is_alive());
+
+        owner.stop_gracefully().await.unwrap();
+        owner.wait_for_shutdown().await;
+        tokio::time::timeout(Duration::from_secs(1), task.wait_for_shutdown())
+            .await
+            .expect("the task goes on without its owner");
+        assert!(!task.is_alive());
+    }
+
+    /// Holds a task whose future holds a token, which it tells of in `alive`.
+    struct Holder {
+        task: OwnedTask,
+    }
+
+    type Token = Arc<std::sync::Mutex<std::sync::Weak<()>>>;
+
+    impl kameo::Actor for Holder {
+        // Not the token itself: the supervisor keeps the arguments.
+        type Args = Token;
+        type Error = core::convert::Infallible;
+
+        async fn on_start(alive: Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+            let token = Arc::new(());
+            *alive.lock().unwrap() = Arc::downgrade(&token);
+            let task = Task::spawn_owned(&slf, async move {
+                let _token = token;
+                std::future::pending::<()>().await;
+            });
+            Ok(Self { task: task.await })
+        }
+
+        async fn on_stop(
+            &mut self,
+            _: WeakActorRef<Self>,
+            _: ActorStopReason,
+        ) -> Result<(), Self::Error> {
+            self.task.end();
+            Ok(())
+        }
+    }
+
+    /// A task that its owner holds ends with it, also when the owner's supervisor stops it, which a link alone
+    /// doesn't do.
+    #[tokio::test]
+    async fn an_owned_task_ends_when_its_supervisor_stops_the_owner() {
+        let alive = Token::default();
+        let supervisor = Owner::spawn(());
+        let holder = Holder::supervise(&supervisor, alive.clone()).spawn().await;
+        holder.wait_for_startup().await;
+        assert!(alive.lock().unwrap().upgrade().is_some());
+
+        supervisor.stop_gracefully().await.unwrap();
+        supervisor.wait_for_shutdown().await;
+        let ended = async {
+            while alive.lock().unwrap().upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(1), ended)
+            .await
+            .expect("the task goes on without its owner");
     }
 
     #[tokio::test]

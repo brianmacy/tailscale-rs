@@ -103,6 +103,12 @@ impl<Store: GeneratedStore> TokioNotifier<Store> {
         &self.store
     }
 
+    /// Stops sending notifications, as when everybody who gets them has stopped. Otherwise the task runs until
+    /// the notifier is dropped, which an owner that is kept for longer may delay.
+    pub fn stop(&self) {
+        self.task.abort();
+    }
+
     /// Create a new subscriber to this notifier.
     pub fn create_subscriber(self: &Arc<Self>, owner: Owner) -> TokioSubscriber<Store> {
         let id = self.store.register_subscriber(owner);

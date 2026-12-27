@@ -252,8 +252,22 @@ impl kameo::Actor for Runtime {
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
         self.mappings.ended().await;
+        // They are linked, not supervised, and a link doesn't stop them when this stops normally. The other
+        // actors have stopped by now, so nobody needs them any more.
+        stop_and_wait(&self.env.bus).await;
+        stop_and_wait(&self.env.scheduler).await;
+        stop_and_wait(&self.env.registry).await;
+        self.env.stop_notifications();
         Ok(())
     }
+}
+
+/// Stops an actor and waits until it has.
+async fn stop_and_wait<A: kameo::Actor>(actor: &ActorRef<A>) {
+    if let Err(error) = actor.stop_gracefully().await {
+        tracing::debug!(%error, "already stopped");
+    }
+    actor.wait_for_shutdown().await;
 }
 
 impl Runtime {
