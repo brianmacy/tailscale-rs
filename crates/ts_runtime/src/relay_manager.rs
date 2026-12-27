@@ -14,7 +14,16 @@
 //!
 //! Go's limits: at most [`MAX_PINGS`] pings in a handshake, which lasts at most [`HANDSHAKE_LIFETIME`]; an
 //! allocation is asked again once after [`ALLOCATION_RETRY`] and given up after [`ALLOCATION_TIMEOUT`]; a peer's
-//! paths are looked for at most every [`DISCOVERY_INTERVAL`]. Offers are taken only from known peers, over DERP.
+//! paths are looked for at most every [`DISCOVERY_INTERVAL`]. Offers are taken only from known peers, over DERP,
+//! and a server's answer only to an allocation of ours that is under way at it, once.
+//!
+//! Ours, as Go has none: a peer's offers start at most [`MAX_OFFERED_HANDSHAKES`] handshakes at once, so that one
+//! that makes up servers can't have us send for each; of an endpoint's addresses, those that can't be a server's
+//! (unspecified, multicast, broadcast, port 0) and repeated ones are skipped, and at most [`MAX_ADDRESSES`] of the
+//! rest get a bind.
+//!
+//! Nothing runs on a timer while nothing is under way: the manager wakes at the next allocation retry or timeout,
+//! or the end of a handshake.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -24,11 +33,11 @@ use std::{
 };
 
 use kameo::{
-    actor::ActorRef,
+    actor::{ActorRef, WeakActorRef},
     message::{Context, Message},
 };
-use kameo_actors::scheduler::SetInterval;
-use tokio::time::{Instant, MissedTickBehavior};
+use kameo_actors::scheduler::SetTimeout;
+use tokio::{task::AbortHandle, time::Instant};
 use ts_capabilityversion::CapabilityVersion;
 use ts_control::Node;
 use ts_dataplane::GeneveHeader;
@@ -74,8 +83,13 @@ pub const ALLOCATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// The shortest time between two searches for a peer's relay paths (Go's `discoverUDPRelayPathsInterval`).
 pub const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
 
-/// How often the manager looks at what has run out.
-const TICK: Duration = Duration::from_millis(500);
+/// How many handshakes a peer's offers may have under way at once. Ours: Go starts one for each offer of a server
+/// that it has none with. A peer can have an endpoint on each relay server, and few tailnets have more.
+pub const MAX_OFFERED_HANDSHAKES: usize = 8;
+
+/// How many of an endpoint's addresses get a bind. Ours: Go sends one to each. Go's server offers its static
+/// addresses, those of its interfaces and the one seen from outside.
+pub const MAX_ADDRESSES: usize = 32;
 
 /// Asks for paths to `peer` through relay servers, from its path discoverer, which has no trusted direct path.
 #[derive(Clone, Debug)]
@@ -143,6 +157,8 @@ struct Handshake {
     pings: HashMap<[u8; 12], Instant>,
     /// When it is given up.
     until: Instant,
+    /// Whether the peer offered it.
+    offered: bool,
 }
 
 /// See the [module](self).
@@ -162,8 +178,13 @@ pub struct RelayManager {
     generation: u32,
     /// What the dataplane was last told.
     published: Option<HashSet<DiscoPublicKey>>,
+    /// Itself, to wake at the next deadline.
+    slf: WeakActorRef<Self>,
+    /// When it wakes next, if anything is under way.
+    wake: Option<(Instant, AbortHandle)>,
 }
 
+/// The next deadline has come.
 #[derive(Clone, Copy)]
 struct Tick;
 
@@ -175,13 +196,6 @@ impl kameo::Actor for RelayManager {
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
         env.subscribe::<IncomingDiscoMsg>(&slf).await?;
         env.subscribe::<FindRelayPath>(&slf).await?;
-        env.scheduler
-            .ask(
-                SetInterval::new(slf.downgrade(), TICK, Tick)
-                    .set_missed_tick_behaviour(MissedTickBehavior::Skip),
-            )
-            .send()
-            .await?;
         env.register(None, &slf).await?;
         Ok(Self {
             env,
@@ -192,6 +206,8 @@ impl kameo::Actor for RelayManager {
             searched: HashMap::new(),
             generation: 0,
             published: None,
+            slf: slf.downgrade(),
+            wake: None,
         })
     }
 }
@@ -259,6 +275,8 @@ impl RelayManager {
     /// Asks every server for an endpoint between us and `peer`.
     async fn find(&mut self, peer: PeerId) {
         let now = Instant::now();
+        self.searched
+            .retain(|_, &mut at| now < at + DISCOVERY_INTERVAL);
         if self
             .searched
             .get(&peer)
@@ -353,7 +371,7 @@ impl RelayManager {
             self.send(DynEndpoint::derp(node_key), offer, allocation.peer_disco)
                 .await;
         }
-        self.bind(allocation.peer, allocation.peer_disco, endpoint)
+        self.bind(allocation.peer, allocation.peer_disco, endpoint, false)
             .await;
     }
 
@@ -370,14 +388,26 @@ impl RelayManager {
             tracing::debug!("an offered relay endpoint is for others");
             return;
         }
-        self.bind(peer, from, endpoint).await;
+        self.bind(peer, from, endpoint, true).await;
     }
 
     /// Starts the handshake with an endpoint on a server, unless one with it, or a newer one with the server, is
-    /// under way (Go's `handleNewServerEndpointRunLoop`).
-    async fn bind(&mut self, peer: PeerId, peer_disco: DiscoPublicKey, endpoint: RelayEndpoint) {
+    /// under way (Go's `handleNewServerEndpointRunLoop`). One that the peer `offered` waits its turn if its offers
+    /// have [`MAX_OFFERED_HANDSHAKES`] under way.
+    async fn bind(
+        &mut self,
+        peer: PeerId,
+        peer_disco: DiscoPublicKey,
+        mut endpoint: RelayEndpoint,
+        offered: bool,
+    ) {
         // A relay server always has a disco key: a zero one would come from a malformed offer.
         if *endpoint.server_disco.as_bytes() == [0; 32] {
+            return;
+        }
+        endpoint.addresses = usable(&endpoint.addresses);
+        if endpoint.addresses.is_empty() {
+            tracing::debug!(?peer, "a relay endpoint without a usable address");
             return;
         }
         let key = (endpoint.server_disco, endpoint.vni);
@@ -397,6 +427,17 @@ impl RelayManager {
                 return;
             }
             self.handshakes.remove(&older);
+        } else if offered
+            && !self.handshakes.contains_key(&key)
+            && self
+                .handshakes
+                .values()
+                .filter(|known| known.peer == peer && known.offered)
+                .count()
+                >= MAX_OFFERED_HANDSHAKES
+        {
+            tracing::debug!(?peer, "too many relay endpoints offered at once");
+            return;
         }
         let generation = self.next_generation();
         let until = Instant::now() + endpoint.bind_lifetime.min(HANDSHAKE_LIFETIME);
@@ -408,6 +449,7 @@ impl RelayManager {
             answered: false,
             pings: HashMap::new(),
             until,
+            offered,
         };
         // Its answers come through the relay only, from a key that is no peer's.
         self.handshakes.insert(key, handshake);
@@ -546,6 +588,26 @@ impl RelayManager {
         }
     }
 
+    /// Wakes at the next deadline, and not at all while nothing is under way.
+    async fn rearm(&mut self) {
+        let next = next_deadline(self.allocations.values(), self.handshakes.values());
+        if self.wake.as_ref().map(|(at, _)| *at) == next {
+            return;
+        }
+        if let Some((_, timer)) = self.wake.take() {
+            timer.abort();
+        }
+        let Some(next) = next else {
+            return;
+        };
+        let wait = next.saturating_duration_since(Instant::now());
+        let timer = SetTimeout::new(self.slf.clone(), wait, Tick);
+        match self.env.scheduler.ask(timer).await {
+            Ok(timer) => self.wake = Some((next, timer)),
+            Err(error) => tracing::error!(%error, "scheduling the relay manager's next deadline"),
+        }
+    }
+
     /// Tells the dataplane whose messages to take, if that has changed.
     async fn publish_keys(&mut self) {
         let keys: HashSet<_> = self.handshakes.keys().map(|(server, _)| *server).collect();
@@ -559,8 +621,45 @@ impl RelayManager {
     }
 }
 
+/// The addresses that may be a server's, each once, at most [`MAX_ADDRESSES`], in the order given.
+fn usable(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut usable = Vec::new();
+    for &addr in addresses {
+        let ip = addr.ip();
+        let broadcast = matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast());
+        if addr.port() == 0 || ip.is_unspecified() || ip.is_multicast() || broadcast {
+            continue;
+        }
+        if !usable.contains(&addr) {
+            usable.push(addr);
+        }
+        if usable.len() == MAX_ADDRESSES {
+            break;
+        }
+    }
+    usable
+}
+
+/// When an allocation is asked again or given up, or a handshake ends, whichever comes first; none while nothing is
+/// under way.
+fn next_deadline<'a>(
+    allocations: impl Iterator<Item = &'a Allocation>,
+    handshakes: impl Iterator<Item = &'a Handshake>,
+) -> Option<Instant> {
+    let allocations = allocations.map(|allocation| {
+        if allocation.asked_again {
+            allocation.asked + ALLOCATION_TIMEOUT
+        } else {
+            allocation.asked + ALLOCATION_RETRY
+        }
+    });
+    allocations
+        .chain(handshakes.map(|handshake| handshake.until))
+        .min()
+}
+
 /// The two disco keys in Go's order (`key.NewSortedPairOfDiscoPublic`).
-fn sorted(a: DiscoPublicKey, b: DiscoPublicKey) -> [DiscoPublicKey; 2] {
+pub(crate) fn sorted(a: DiscoPublicKey, b: DiscoPublicKey) -> [DiscoPublicKey; 2] {
     if a.as_bytes() <= b.as_bytes() {
         [a, b]
     } else {
@@ -628,6 +727,7 @@ impl Message<FindRelayPath> for RelayManager {
 
     async fn handle(&mut self, msg: FindRelayPath, _: &mut Context<Self, Self::Reply>) {
         self.find(msg.peer).await;
+        self.rearm().await;
     }
 }
 
@@ -643,9 +743,23 @@ impl Message<IncomingDiscoMsg> for RelayManager {
             } else if let Some(via) = pkt.as_msg::<CallMeMaybeVia>() {
                 self.offered(from, via).await;
             }
-            return;
+        } else {
+            self.relayed(&msg).await;
         }
-        self.relayed(&msg).await;
+        self.rearm().await;
+    }
+}
+
+/// When the manager wakes next, if at all: for tests.
+#[cfg(test)]
+pub(crate) struct NextWake;
+
+#[cfg(test)]
+impl Message<NextWake> for RelayManager {
+    type Reply = Option<Instant>;
+
+    async fn handle(&mut self, _: NextWake, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        self.wake.as_ref().map(|(at, _)| *at)
     }
 }
 
@@ -654,6 +768,10 @@ impl Message<Tick> for RelayManager {
 
     async fn handle(&mut self, _: Tick, _: &mut Context<Self, Self::Reply>) {
         let now = Instant::now();
+        // The timer that went off, unless this came from one aborted after it did.
+        if self.wake.as_ref().is_some_and(|(at, _)| *at <= now) {
+            self.wake = None;
+        }
         self.allocations
             .retain(|_, allocation| now < allocation.asked + ALLOCATION_TIMEOUT);
         let again: Vec<_> = self
@@ -675,7 +793,53 @@ impl Message<Tick> for RelayManager {
         if self.handshakes.len() != before {
             self.publish_keys().await;
         }
-        self.searched
-            .retain(|_, &mut at| now < at + DISCOVERY_INTERVAL);
+        self.rearm().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_addresses_that_can_be_a_servers_get_a_bind() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let mut given = vec![
+            addr("0.0.0.0:7000"),
+            addr("[::]:7000"),
+            addr("224.0.0.1:7000"),
+            addr("[ff02::1]:7000"),
+            addr("255.255.255.255:7000"),
+            addr("127.0.0.1:0"),
+            addr("127.0.0.1:7000"),
+            addr("127.0.0.1:7000"),
+            addr("[::1]:7000"),
+        ];
+        given.extend((7001..7100).map(|port| SocketAddr::from(([127, 0, 0, 1], port))));
+        let usable = usable(&given);
+        assert_eq!(usable.len(), MAX_ADDRESSES);
+        assert_eq!(&usable[..2], [addr("127.0.0.1:7000"), addr("[::1]:7000")]);
+        assert_eq!(usable[2], addr("127.0.0.1:7001"), "in the order given");
+    }
+
+    #[test]
+    fn nothing_under_way_needs_no_wake() {
+        assert_eq!(next_deadline([].iter(), [].iter()), None);
+        let keys = ts_keys::NodeState::generate();
+        let asked = Instant::now();
+        let mut allocation = Allocation {
+            peer: PeerId(1),
+            peer_disco: keys.disco_keys.public,
+            server: Server {
+                node_key: keys.node_keys.public,
+                disco_key: keys.disco_keys.public,
+            },
+            asked,
+            asked_again: false,
+        };
+        let next = |allocation: &Allocation| next_deadline([allocation].into_iter(), [].iter());
+        assert_eq!(next(&allocation), Some(asked + ALLOCATION_RETRY));
+        allocation.asked_again = true;
+        assert_eq!(next(&allocation), Some(asked + ALLOCATION_TIMEOUT));
     }
 }

@@ -40,7 +40,9 @@ Put changes for the upcoming release here!
   answered it is used, unless a direct path comes, which always wins. Data and disco go in a Geneve header written
   into the packet's headroom and stripped by advancing past it, so nothing is copied. Go's limits hold: 10 pings and
   30 s per handshake, one retry of an allocation after 3 s, given up after 10 s; offers only from known peers, over
-  DERP. Tested against Tailscale's own relay server (`tools/go-relay`, which needs Go). Being a relay is not
+  DERP. Ours, as Go has none: a peer's offers have at most 8 handshakes under way at once, and of an endpoint's
+  addresses, unspecified, multicast, broadcast, port 0 and repeated ones are skipped and at most 32 get a bind. It
+  wakes at the next retry, timeout or end of a handshake, and not at all while nothing is under way. Tested against Tailscale's own relay server (`tools/go-relay`, which needs Go). Being a relay is not
   supported. See ADR 0007. (#38)
 
 - Fixed (`ts_runtime`): after a network change, a stall of the process longer than the 3 s wait for the DERP
