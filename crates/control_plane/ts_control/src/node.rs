@@ -385,22 +385,55 @@ fn if_expires(expiry: Timestamp) -> Option<Timestamp> {
     (expiry != GO_ZERO_TIME).then_some(expiry)
 }
 
-/// Addresses for a node within a tailnet.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Addresses for a node within a tailnet. Usually one of each family, but control may send fewer, or none, such as
+/// for a node whose OS changed since its last connection (brianmacy/tailscale-rs#59). A node without them carries no
+/// traffic until control sends them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct TailnetAddress {
-    /// The IPv4 address of the node in the tailnet.
-    pub ipv4: ipnet::Ipv4Net,
-    /// The IPv6 address of the node in the tailnet.
-    pub ipv6: ipnet::Ipv6Net,
+    /// The IPv4 address of the node in the tailnet, if it has one.
+    pub ipv4: Option<ipnet::Ipv4Net>,
+    /// The IPv6 address of the node in the tailnet, if it has one.
+    pub ipv6: Option<ipnet::Ipv6Net>,
 }
 
 impl TailnetAddress {
+    /// The first address of each family in `addresses`, as control sends them. Go keeps the whole list, but uses no
+    /// more than one of each family for a node's own addresses.
+    pub fn from_list(addresses: &[ipnet::IpNet]) -> Self {
+        let mut ours = Self::default();
+        for address in addresses {
+            match address {
+                ipnet::IpNet::V4(v4) => {
+                    ours.ipv4.get_or_insert(*v4);
+                }
+                ipnet::IpNet::V6(v6) => {
+                    ours.ipv6.get_or_insert(*v6);
+                }
+            }
+        }
+        ours
+    }
+
     /// Report whether `addr` matches either address in this [`TailnetAddress`].
     pub fn contains(&self, addr: IpAddr) -> bool {
-        match addr {
-            IpAddr::V4(a) => self.ipv4.addr() == a,
-            IpAddr::V6(a) => self.ipv6.addr() == a,
-        }
+        self.addrs().any(|ours| ours == addr)
+    }
+
+    /// The addresses, IPv4 first.
+    pub fn addrs(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.nets().map(|net| net.addr())
+    }
+
+    /// The addresses with their prefixes, IPv4 first.
+    pub fn nets(&self) -> impl Iterator<Item = ipnet::IpNet> + '_ {
+        let v4 = self.ipv4.map(ipnet::IpNet::from);
+        let v6 = self.ipv6.map(ipnet::IpNet::from);
+        v4.into_iter().chain(v6)
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.ipv4.is_none() && self.ipv6.is_none()
     }
 }
 
@@ -438,10 +471,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             os_version: value.host_info.os_version.to_string(),
             app: value.host_info.app.to_string(),
 
-            tailnet_address: TailnetAddress {
-                ipv4: value.addresses.0,
-                ipv6: value.addresses.1,
-            },
+            tailnet_address: TailnetAddress::from_list(&value.addresses),
             node_key: value.key,
             node_key_expiry: value.key_expiry.and_then(if_expires),
             expired: value.expired,
@@ -452,7 +482,7 @@ impl From<&ts_control_serde::Node<'_>> for Node {
             accepted_routes: value
                 .allowed_ips
                 .clone()
-                .unwrap_or_else(|| vec![value.addresses.0.into(), value.addresses.1.into()]),
+                .unwrap_or_else(|| value.addresses.clone()),
             underlay_addresses: value.endpoints.clone(),
 
             // legacy_derp_string is still in practical use as of 3/2026
@@ -612,9 +642,7 @@ impl Node {
 /// address always counts as its own, such as that of a Tailscale Service it hosts.
 fn is_subnet_route(own: &TailnetAddress, route: &ipnet::IpNet) -> bool {
     let single = route.prefix_len() == route.max_prefix_len();
-    let is_own = single && is_tailnet_address(route.addr())
-        || *route == own.ipv4.into()
-        || *route == own.ipv6.into();
+    let is_own = single && is_tailnet_address(route.addr()) || own.nets().any(|own| own == *route);
     route.prefix_len() != 0 && !is_own
 }
 
@@ -737,8 +765,8 @@ mod route_tests {
             node_capabilities: Default::default(),
             tags: vec![],
             tailnet_address: TailnetAddress {
-                ipv4: ipv4.parse().unwrap(),
-                ipv6: ipv6.parse().unwrap(),
+                ipv4: Some(ipv4.parse().unwrap()),
+                ipv6: Some(ipv6.parse().unwrap()),
             },
             node_key: ts_keys::NodePublicKey::from_bytes([last_octet; 32]),
             node_key_expiry: None,

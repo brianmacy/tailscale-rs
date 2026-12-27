@@ -162,8 +162,8 @@ pub fn node(id: u8) -> Node {
         node_capabilities: Default::default(),
         tags: vec![],
         tailnet_address: TailnetAddress {
-            ipv4: format!("100.64.0.{id}/32").parse().unwrap(),
-            ipv6: format!("fd7a:115c:a1e0::{id}/128").parse().unwrap(),
+            ipv4: Some(format!("100.64.0.{id}/32").parse().unwrap()),
+            ipv6: Some(format!("fd7a:115c:a1e0::{id}/128").parse().unwrap()),
         },
         node_key: ts_keys::NodeKeyPair::random().public,
         node_key_expiry: None,

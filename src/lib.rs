@@ -139,11 +139,13 @@ pub use config::{AppInfo, Config};
 #[doc(inline)]
 pub use error::{Error, InternalErrorKind};
 pub use packet_tunnel::{PacketReceiver, PacketSender, PacketTunnel, PacketTunnelQueues};
+#[doc(inline)]
+pub use ts_control::{
+    DisplayMessage, DisplayMessageAction, Node as NodeInfo, TailnetAddress, UserId, UserProfile,
+};
 pub use ts_control::{
     DnsConfig, DnsRecord, DnsResolver, DnsResolverAddr, SshAction, SshPolicy, SshPrincipal, SshRule,
 };
-#[doc(inline)]
-pub use ts_control::{Node as NodeInfo, UserId, UserProfile};
 #[doc(inline)]
 pub use ts_control::{NodeLastSeen, NodeStatus};
 #[doc(inline)]
@@ -590,6 +592,25 @@ impl Device {
         Ok(self
             .runtime
             .ask(ts_runtime::peer_tracker::PeerChanges)
+            .await
+            .map_err(ts_runtime::Error::from)?)
+    }
+
+    /// What control says is wrong with this device, to show the user: such as that it sent the device without
+    /// addresses because its OS changed since its last connection, and what to do about it. By an ID for each kind
+    /// of problem; empty while there are none. Wait for it to change instead of polling.
+    ///
+    /// A device without addresses stays connected to control and carries no traffic until control sends them;
+    /// [`Device::ipv4_addr`] and [`Device::ipv6_addr`] wait until then.
+    pub async fn control_messages(
+        &self,
+    ) -> Result<
+        tokio::sync::watch::Receiver<Arc<std::collections::BTreeMap<String, DisplayMessage>>>,
+        Error,
+    > {
+        Ok(self
+            .runtime()?
+            .ask(ts_runtime::ControlMessages)
             .await
             .map_err(ts_runtime::Error::from)?)
     }

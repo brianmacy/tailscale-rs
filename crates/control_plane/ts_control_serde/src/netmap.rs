@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, collections::BTreeMap, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, string::String, vec::Vec};
 use core::net::SocketAddr;
 
 use jiff::Timestamp;
@@ -384,34 +384,15 @@ pub struct MapResponse<'a> {
     pub user_profiles: Vec<UserProfile<'a>>,
 
     // --------------------------------------------------------------------------------------------
-    // Health, if non-nil, sets the health state of the node from the control
-    // plane's perspective. A nil value means no change from the previous
-    // MapResponse. A non-nil 0-length slice restores the health to good (no
-    // known problems). A non-zero length slice are the list of problems that
-    // the control plane sees.
-    //
-    // Either this will be set, or DisplayMessages will be set, but not both.
-    //
-    // Note that this package's type, due its use of a slice and omitempty, is
-    // unable to marshal a zero-length non-nil slice. The control server needs
-    // to marshal this type using a separate type. See MapResponse docs.
-    //Health []string `json:",omitempty"`
+    /// Problems that control sees with this node, such as why it has no addresses. `None` means no change since the
+    /// previous response; an empty list, that there are none any more. Either this or
+    /// [`MapResponse::display_messages`] is set, not both.
+    pub health: Option<Vec<String>>,
 
-    // DisplayMessages sets the health state of the node from the control
-    // plane's perspective.
-    //
-    // Either this will be set, or Health will be set, but not both.
-    //
-    // The map keys are IDs that uniquely identify the type of health issue. The
-    // map values are the messages. If the server sends down a map with entries,
-    // the client treats it as a patch: new entries are added, keys with a value
-    // of nil are deleted, existing entries with new values are updated. A nil
-    // map and an empty map both mean no change has occurred since the last
-    // update.
-    //
-    // As a special case, the map key "*" with a value of nil means to clear all
-    // prior display messages before processing the other map entries.
-    //DisplayMessages map[DisplayMessageID]*DisplayMessage `json:",omitempty"`
+    /// Problems that control sees with this node, by an ID for each kind. A patch: an entry adds or updates one, an
+    /// entry of `None` removes one, and the key `*` with `None` first clears all. `None`, or an empty map, means no
+    /// change. Either this or [`MapResponse::health`] is set, not both.
+    pub display_messages: Option<BTreeMap<String, Option<DisplayMessage>>>,
 
     // --------------------------------------------------------------------------------------------
     /// If populated, the new rules for incoming SSH connections.
@@ -459,6 +440,33 @@ pub struct MapResponse<'a> {
     /// control; the auto-update setting doesn't change if the tailnet admin flips the default
     /// after the node registered.
     pub default_auto_update: Option<bool>,
+}
+
+/// A problem that control sees with this node, to show to the user (`tailcfg.DisplayMessage` in Go).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct DisplayMessage {
+    /// A short summary, such as for a notification.
+    pub title: String,
+    /// What it is about, in full.
+    pub text: String,
+    /// How much it matters: `high`, `medium` or `low`.
+    pub severity: String,
+    /// Whether it affects this node's connections.
+    pub impacts_connectivity: bool,
+    /// What the user can do about it, if anything.
+    pub primary_action: Option<DisplayMessageAction>,
+}
+
+/// What a user can do about a [`DisplayMessage`]: a link to open.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct DisplayMessageAction {
+    /// Where the link goes.
+    #[serde(rename = "URL")]
+    pub url: String,
+    /// The link's text, such as "Sign in" or "Learn more".
+    pub label: String,
 }
 
 /// An update to a node.
@@ -509,6 +517,56 @@ pub struct PeerChange<'a> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// As control sends a node whose OS changed since its last connection, and a peer like it
+    /// (brianmacy/tailscale-rs#59).
+    #[test]
+    fn nodes_without_addresses_and_why() {
+        let json = r#"{
+            "Node": {"ID": 1, "Addresses": null},
+            "Peers": [
+                {"ID": 2, "Addresses": null},
+                {"ID": 3, "Addresses": []},
+                {"ID": 4, "Addresses": ["100.64.0.4/32"]},
+                {"ID": 5}
+            ],
+            "Health": ["node OS changed since last connection"]
+        }"#;
+        let resp = serde_json::from_str::<MapResponse>(json).unwrap();
+        assert!(resp.node.unwrap().addresses.is_empty());
+        let peers = resp.peers.unwrap();
+        let addresses = peers.iter().map(|p| p.addresses.len()).collect::<Vec<_>>();
+        assert_eq!(addresses, [0, 0, 1, 0]);
+        assert_eq!(
+            resp.health.as_deref(),
+            Some(&["node OS changed since last connection".into()][..])
+        );
+
+        // An empty list says that the problems are gone; none, that nothing changed.
+        let resp = serde_json::from_str::<MapResponse>(r#"{"Health": []}"#).unwrap();
+        assert_eq!(resp.health, Some(Vec::new()));
+        let resp = serde_json::from_str::<MapResponse>("{}").unwrap();
+        assert_eq!(resp.health, None);
+    }
+
+    #[test]
+    fn display_messages_are_a_patch() {
+        let json = r#"{"DisplayMessages": {
+            "*": null,
+            "os-changed": {"Title": "Reinstall", "Text": "OS changed", "Severity": "high",
+                           "ImpactsConnectivity": true,
+                           "PrimaryAction": {"URL": "https://example.com/", "Label": "Learn more"}},
+            "old": null
+        }}"#;
+        let resp = serde_json::from_str::<MapResponse>(json).unwrap();
+        let messages = resp.display_messages.unwrap();
+        assert_eq!(messages["*"], None);
+        assert_eq!(messages["old"], None);
+        let message = messages["os-changed"].as_ref().unwrap();
+        assert_eq!(message.severity, "high");
+        assert!(message.impacts_connectivity);
+        assert_eq!(message.primary_action.as_ref().unwrap().label, "Learn more");
+    }
 
     #[test]
     fn endpoint() {

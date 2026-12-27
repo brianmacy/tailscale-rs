@@ -274,7 +274,8 @@ pub extern "C" fn ts_ipv6_addr(dev: &device, dst: &mut in6_addr_t) -> ffi::c_int
 /// hostname (`$HOST`). The first match is returned: shared-in nodes may cause ambiguity
 /// when unqualified hostnames are used.
 ///
-/// Returns a negative number if there was an error, zero if no match was found, and a
+/// Returns a negative number if there was an error, zero if no match was found or the peer has no
+/// such address (control may send a node without addresses), and a
 /// positive number if `addr` has been populated with the address for the requested peer.
 ///
 /// # Safety
@@ -290,7 +291,11 @@ pub unsafe extern "C" fn ts_peer_ipv4_addr(
     // SAFETY: ensured by function precondition
     unsafe {
         _peer_by_addr(dev, peer_name, |n| {
-            *addr = n.tailnet_address.ipv4.addr().into();
+            let Some(ipv4) = n.tailnet_address.ipv4 else {
+                return false;
+            };
+            *addr = ipv4.addr().into();
+            true
         })
     }
 }
@@ -301,7 +306,8 @@ pub unsafe extern "C" fn ts_peer_ipv4_addr(
 /// hostname (`$HOST`). The first match is returned: shared-in nodes may cause ambiguity
 /// when unqualified hostnames are used.
 ///
-/// Returns a negative number if there was an error, zero if no match was found, and a
+/// Returns a negative number if there was an error, zero if no match was found or the peer has no
+/// such address (control may send a node without addresses), and a
 /// positive number if `addr` has been populated with the address for the requested peer.
 ///
 /// # Safety
@@ -317,7 +323,11 @@ pub unsafe extern "C" fn ts_peer_ipv6_addr(
     // SAFETY: ensured by function precondition
     unsafe {
         _peer_by_addr(dev, peer_name, |n| {
-            *addr = n.tailnet_address.ipv6.addr().into();
+            let Some(ipv6) = n.tailnet_address.ipv6 else {
+                return false;
+            };
+            *addr = ipv6.addr().into();
+            true
         })
     }
 }
@@ -329,7 +339,7 @@ pub unsafe extern "C" fn ts_peer_ipv6_addr(
 unsafe fn _peer_by_addr(
     dev: &device,
     peer_name: *const c_char,
-    on_node_info: impl FnOnce(&tailscale::NodeInfo),
+    on_node_info: impl FnOnce(&tailscale::NodeInfo) -> bool,
 ) -> ffi::c_int {
     // SAFETY: ensured by function precondition
     let name = unsafe { CStr::from_ptr(peer_name) };
@@ -340,10 +350,10 @@ unsafe fn _peer_by_addr(
     };
 
     match TOKIO_RUNTIME.block_on(dev.0.peer_by_name(name)) {
-        Ok(Some(node)) => {
-            on_node_info(&node);
-            1
-        }
+        Ok(Some(node)) => match on_node_info(&node) {
+            true => 1,
+            false => 0,
+        },
 
         Ok(None) => 0,
 

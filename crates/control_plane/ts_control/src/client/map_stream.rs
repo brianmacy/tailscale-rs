@@ -121,6 +121,9 @@ pub struct StateUpdate {
     /// Update to the peer capabilities that the packet filter grants: what `packetfilter` leaves
     /// out. Apply it to a [`CapGrants`](crate::CapGrants). `None` means they have not changed.
     pub cap_grants: Option<CapGrantsUpdate>,
+    /// Update to what control says is wrong with this node (`Health` and `DisplayMessages`). Apply it to the
+    /// [`ControlMessages`](crate::ControlMessages) of this map session. `None` means no change.
+    pub control_messages: Option<crate::ControlMessagesUpdate>,
     /// This URL should be displayed to the user or opened in their browser automatically.
     pub pop_browser_url: Option<Url>,
     /// New dial plan sent by control.
@@ -202,6 +205,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
 
         let packetfilter = packet_filter(&map_response);
         let cap_grants = CapGrantsUpdate::from_map_response(&map_response);
+        let control_messages = crate::ControlMessagesUpdate::from_map_response(&map_response);
 
         fn nonempty<T>(x: &Option<Vec<T>>) -> bool {
             x.as_ref().is_some_and(|x| !x.is_empty())
@@ -280,6 +284,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                 ping: map_response.ping_request,
                 packetfilter,
                 cap_grants,
+                control_messages,
                 pop_browser_url: map_response.pop_browser_url.and_then(|u| {
                     u.parse()
                         .inspect_err(|e| tracing::error!(error = %e, "invalid pop browser url"))

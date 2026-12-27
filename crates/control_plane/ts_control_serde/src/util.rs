@@ -63,6 +63,15 @@ pub mod base64_bytes {
     }
 }
 
+/// Deserialize a field that may be `null` on the wire, as Go marshals a nil slice or map, as its default.
+pub fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Deserialize a comma-delimited string field as `Vec<T>`.
 pub fn deserialize_string_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where

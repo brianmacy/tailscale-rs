@@ -16,7 +16,7 @@ use kameo::{
     supervision::RestartPolicy,
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     time::Instant,
 };
 use tokio_util::task::AbortOnDropHandle;
@@ -107,7 +107,17 @@ struct Kept {
     connected: Option<bool>,
     /// The delays between connections that don't bring an update.
     backoff: Backoff,
+    /// What control says is wrong with this node in this map session, as Go keeps it per session: a new
+    /// connection starts without, and control sends what still holds.
+    control_messages: ts_control::ControlMessages,
+    /// Whether the next update is the first of a new connection.
+    new_session: bool,
+    /// The messages to show for [`ControlMessages`], which the application can wait on.
+    shown: watch::Sender<Arc<ShownMessages>>,
 }
+
+/// Control's messages about this node to show the user, by ID.
+pub type ShownMessages = std::collections::BTreeMap<String, ts_control::DisplayMessage>;
 
 impl Kept {
     /// A first map that says nothing means that Tailnet Lock is off. After a reconnect one that was on stays on, until
@@ -692,8 +702,10 @@ impl ControlRunner {
         &mut self,
         ctx: &mut Context<Self, DelegatedReply<Option<Ipv4Addr>>>,
     ) -> DelegatedReply<Option<Ipv4Addr>> {
-        if let Some(node) = &self.params.kept().self_node {
-            return ctx.reply(Some(node.tailnet_address.ipv4.addr()));
+        if let Some(node) = &self.params.kept().self_node
+            && let Some(ipv4) = node.tailnet_address.ipv4
+        {
+            return ctx.reply(Some(ipv4.addr()));
         }
 
         let (deleg, replier) = ctx.reply_sender();
@@ -713,8 +725,10 @@ impl ControlRunner {
         &mut self,
         ctx: &mut Context<Self, DelegatedReply<Option<Ipv6Addr>>>,
     ) -> DelegatedReply<Option<Ipv6Addr>> {
-        if let Some(node) = &self.params.kept().self_node {
-            return ctx.reply(Some(node.tailnet_address.ipv6.addr()));
+        if let Some(node) = &self.params.kept().self_node
+            && let Some(ipv6) = node.tailnet_address.ipv6
+        {
+            return ctx.reply(Some(ipv6.addr()));
         }
 
         let (deleg, replier) = ctx.reply_sender();
@@ -747,6 +761,13 @@ impl ControlRunner {
         }
 
         deleg
+    }
+
+    /// What control says is wrong with this node, to show the user, such as why it has no addresses
+    /// (brianmacy/tailscale-rs#59): it changes as control sends updates, so wait on it rather than ask again.
+    #[message]
+    pub fn control_messages(&mut self) -> watch::Receiver<Arc<ShownMessages>> {
+        self.params.kept().shown.subscribe()
     }
 
     /// The tailnet's DNS configuration, if control has sent one yet.
@@ -1121,6 +1142,7 @@ impl Message<RegisterResult> for ControlRunner {
         self.lost = Some(reconnect_when(lost, ctx));
 
         let stream = map_stream(reader).map(Arc::new);
+        self.params.kept().new_session = true;
 
         let id = UpdatesId(rand::random());
         let forwarder = ctx.actor_ref().attach_stream(stream.boxed(), (), id);
@@ -1206,8 +1228,19 @@ impl Message<UpdateMessage> for ControlRunner {
         let locked = self.params.kept().note_tailnet_lock(msg.tailnet_lock);
 
         if let Some(node) = msg.node.as_ref() {
-            self.params.kept().self_node = Some(node.clone());
+            let mut kept = self.params.kept();
+            let had = kept
+                .self_node
+                .as_ref()
+                .map(|node| node.tailnet_address.clone());
+            if node.tailnet_address.is_empty() && had.as_ref() != Some(&node.tailnet_address) {
+                tracing::warn!(
+                    "control sent this node without addresses: it carries no traffic until it does"
+                );
+            }
+            kept.self_node = Some(node.clone());
         }
+        self.note_control_messages(&msg);
 
         let mut msg = msg;
         self.apply_tailnet_lock(&mut msg, locked, ctx).await;
@@ -1227,24 +1260,57 @@ impl Message<UpdateMessage> for ControlRunner {
 
         let kept = &mut *self.params.kept();
         if let Some(node) = &kept.self_node {
+            // A request for an address that the node doesn't have yet waits for it.
+            let address = &node.tailnet_address;
+            let mut waiting = vec![];
             for req in kept.pending_node_requests.drain(..) {
                 match req {
-                    PendingNodeRequest::Ipv4(sender) => {
-                        sender.send(Some(node.tailnet_address.ipv4.addr()));
-                    }
-                    PendingNodeRequest::Ipv6(sender) => {
-                        sender.send(Some(node.tailnet_address.ipv6.addr()));
-                    }
+                    PendingNodeRequest::Ipv4(sender) => match address.ipv4 {
+                        Some(ipv4) => sender.send(Some(ipv4.addr())),
+                        None => waiting.push(PendingNodeRequest::Ipv4(sender)),
+                    },
+                    PendingNodeRequest::Ipv6(sender) => match address.ipv6 {
+                        Some(ipv6) => sender.send(Some(ipv6.addr())),
+                        None => waiting.push(PendingNodeRequest::Ipv6(sender)),
+                    },
                     PendingNodeRequest::SelfNode(sender) => {
                         sender.send(Some(node.clone()));
                     }
                 }
             }
+            kept.pending_node_requests = waiting;
         }
     }
 }
 
 impl ControlRunner {
+    /// Takes in what control says is wrong with this node, and passes on what changes for the user.
+    fn note_control_messages(&mut self, msg: &StateUpdate) {
+        let kept = &mut *self.params.kept();
+        if std::mem::take(&mut kept.new_session) {
+            kept.control_messages = Default::default();
+        }
+        if let Some(update) = &msg.control_messages {
+            kept.control_messages.apply(update);
+        }
+        let shown = kept.control_messages.messages();
+        let changed = kept.shown.send_if_modified(|last| {
+            let changed = **last != shown;
+            if changed {
+                *last = Arc::new(shown.clone());
+            }
+            changed
+        });
+        if changed {
+            for message in shown.values() {
+                tracing::warn!(title = %message.title, text = %message.text, "control reports a problem");
+            }
+            if shown.is_empty() {
+                tracing::info!("control reports no problems any more");
+            }
+        }
+    }
+
     /// Leave out of `msg` the peers that Tailnet Lock does not let in, and start bringing the chain
     /// in step with what `msg` says.
     async fn apply_tailnet_lock(
@@ -2883,5 +2949,98 @@ mod tests {
             )]
         );
         assert_eq!(details.initial, first);
+    }
+
+    /// Control may send this node without addresses and say why in `Health`, as it does when the node's OS changed
+    /// since its last connection (brianmacy/tailscale-rs#59). The node takes it, stays connected and passes the reason
+    /// on; it has no addresses until control sends them. A peer without addresses doesn't end the stream either.
+    #[tokio::test]
+    async fn a_node_without_addresses_stays_connected_and_hears_why() {
+        const WHY: &str = "node OS changed since last connection";
+        let (_node, env, control) = start().await;
+        let mut messages = env
+            .ask::<ControlRunner, _>(None, ControlMessages, true)
+            .await
+            .unwrap();
+        let node_json = |id: u8, key: String, addresses: serde_json::Value| {
+            serde_json::json!({
+                "ID": id,
+                "StableID": format!("n{id}"),
+                "Name": format!("node{id}.example.ts.net."),
+                "User": 1,
+                "Key": key,
+                "Addresses": addresses,
+            })
+        };
+        let us = serde_json::to_value(env.keys.node_keys.public).unwrap();
+        let us = us.as_str().unwrap().to_owned();
+        let peer = |id: u8| format!("nodekey:{}", format!("{id:02x}").repeat(32));
+        control.send(&serde_json::json!({
+            "Node": node_json(1, us.clone(), serde_json::Value::Null),
+            "Peers": [
+                node_json(2, peer(2), serde_json::Value::Null),
+                node_json(3, peer(3), serde_json::json!(["100.64.0.3/32"])),
+                node_json(4, peer(4), serde_json::json!(["100.64.0.4/32", "fd7a:115c:a1e0::4/128"])),
+            ],
+            "Health": [WHY],
+        }));
+
+        let heard = tokio::time::timeout(
+            Duration::from_secs(10),
+            messages.wait_for(|messages| !messages.is_empty()),
+        );
+        let heard = heard.await.expect("control's reason").unwrap().clone();
+        let texts = heard.values().map(|m| m.text.as_str()).collect::<Vec<_>>();
+        assert!(texts.iter().any(|text| text.contains(WHY)), "{texts:?}");
+
+        // Connected, with no address yet.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(control.requests().streams, 1);
+        let ipv4 = env.ask::<ControlRunner, _>(None, Ipv4, true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), ipv4)
+                .await
+                .is_err(),
+            "no address yet"
+        );
+
+        // Once control sends them, the node has them, and the reason is gone.
+        let addresses = serde_json::json!(["100.64.0.1/32", "fd7a:115c:a1e0::1/128"]);
+        control.send(&serde_json::json!({"Node": node_json(1, us, addresses), "Health": []}));
+        let ipv4 = env.ask::<ControlRunner, _>(None, Ipv4, true);
+        let ipv4 = tokio::time::timeout(Duration::from_secs(10), ipv4).await;
+        assert_eq!(ipv4.unwrap().unwrap(), Some(Ipv4Addr::new(100, 64, 0, 1)));
+        let cleared = tokio::time::timeout(
+            Duration::from_secs(10),
+            messages.wait_for(|messages| messages.is_empty()),
+        );
+        cleared.await.expect("the reason cleared").unwrap();
+        assert_eq!(control.requests().streams, 1);
+    }
+
+    /// As in Go, control's messages belong to a map session: after a reconnect, those that control doesn't send
+    /// again are gone.
+    #[tokio::test]
+    async fn control_messages_end_with_the_session() {
+        let (_node, env, control) = start().await;
+        let mut messages = env
+            .ask::<ControlRunner, _>(None, ControlMessages, true)
+            .await
+            .unwrap();
+        control.send(&serde_json::json!({"Health": ["something is wrong"]}));
+        let heard = messages.wait_for(|messages| !messages.is_empty());
+        tokio::time::timeout(Duration::from_secs(10), heard)
+            .await
+            .expect("control's message")
+            .unwrap();
+
+        control.end_stream();
+        control.wait_for(|requests| requests.streams == 2).await;
+        control.send(&serde_json::json!({}));
+        let cleared = messages.wait_for(|messages| messages.is_empty());
+        tokio::time::timeout(Duration::from_secs(10), cleared)
+            .await
+            .expect("the message gone with the session")
+            .unwrap();
     }
 }

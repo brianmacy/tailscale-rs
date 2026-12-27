@@ -80,9 +80,7 @@ impl SourceFilterUpdater {
         // Their addresses stay theirs. Left out, they would belong to an exit node or a subnet router whose route
         // has them, which could then pass for the peer.
         for (id, node) in peers.iter().filter(|(_, node)| node.expired) {
-            let address = &node.tailnet_address;
-            entries.push((address.ipv4.into(), *id));
-            entries.push((address.ipv6.into(), *id));
+            entries.extend(node.tailnet_address.nets().map(|net| (net, *id)));
         }
         entries
     }
@@ -156,9 +154,9 @@ mod tests {
         let filter = table(&updater.entries());
         let owner = |ip: std::net::IpAddr| filter.lookup(ip).copied();
         assert_eq!(owner("192.0.2.1".parse().unwrap()), Some(PeerId(1)));
-        let address = &expired.tailnet_address;
-        assert_eq!(owner(address.ipv4.addr().into()), Some(PeerId(2)));
-        assert_eq!(owner(address.ipv6.addr().into()), Some(PeerId(2)));
+        for addr in expired.tailnet_address.addrs() {
+            assert_eq!(owner(addr), Some(PeerId(2)));
+        }
     }
 
     /// A filter that couldn't be published is tried again, not taken as sent.

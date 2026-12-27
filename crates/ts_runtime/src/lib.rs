@@ -331,6 +331,7 @@ forward!(
     control_runner::TailnetLockStatus,
     control_runner::ControlConnection,
     control_runner::Logout,
+    control_runner::ControlMessages,
 );
 forward!(packetfilter::PacketfilterUpdater, packetfilter::AllowsTcp);
 forward!(exit_dns::ExitDnsFilter, exit_dns::ExitNodeDnsAllows);

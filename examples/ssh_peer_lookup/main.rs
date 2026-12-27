@@ -145,11 +145,21 @@ fn render_node<'a>(query: &'a str, node: Option<&'a Node>) -> Text<'a> {
         ]),
         Line::from_iter([
             "ipv4: ".into(),
-            node.tailnet_address.ipv4.to_span().light_cyan(),
+            Span::from(
+                node.tailnet_address
+                    .ipv4
+                    .map_or("none".to_string(), |ipv4| ipv4.to_string()),
+            )
+            .light_cyan(),
         ]),
         Line::from_iter([
             "ipv6: ".into(),
-            node.tailnet_address.ipv6.to_span().light_cyan(),
+            Span::from(
+                node.tailnet_address
+                    .ipv6
+                    .map_or("none".to_string(), |ipv6| ipv6.to_string()),
+            )
+            .light_cyan(),
         ]),
         Line::from_iter([
             "node key: ".into(),

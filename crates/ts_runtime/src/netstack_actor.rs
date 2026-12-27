@@ -159,14 +159,10 @@ impl Message<Arc<ts_control::StateUpdate>> for NetstackActor {
 
         tracing::debug!(new_tailnet_ips = ?self_node.tailnet_address);
 
-        if let Err(e) = self
-            .channel
-            .set_ips([
-                self_node.tailnet_address.ipv4.addr().into(),
-                self_node.tailnet_address.ipv6.addr().into(),
-            ])
-            .await
-        {
+        // Without addresses, as control may send this node (brianmacy/tailscale-rs#59), it has none until control
+        // sends them.
+        let ips = self_node.tailnet_address.addrs().collect::<Vec<_>>();
+        if let Err(e) = self.channel.set_ips(ips).await {
             tracing::error!(error = %e, "setting netstack ips");
         }
     }

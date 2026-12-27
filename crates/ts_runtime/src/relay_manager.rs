@@ -209,20 +209,13 @@ impl RelayManager {
         let Some(node) = &self.node else {
             return vec![];
         };
-        let ours = [
-            node.tailnet_address.ipv4.addr().into(),
-            node.tailnet_address.ipv6.addr().into(),
-        ];
+        let ours = node.tailnet_address.addrs().collect::<Vec<_>>();
         let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
         peers
             .iter()
             .filter(|(_, peer)| !peer.expired && peer.capability_version >= RELAY_CAPABLE)
             .filter_map(|(_, peer)| {
-                let theirs = [
-                    peer.tailnet_address.ipv4.addr().into(),
-                    peer.tailnet_address.ipv6.addr().into(),
-                ];
-                let granted = theirs.iter().any(|&src| {
+                let granted = peer.tailnet_address.addrs().any(|src| {
                     ours.iter()
                         .any(|&dst| self.grants.grants(src, dst, RELAY_TARGET))
                 });

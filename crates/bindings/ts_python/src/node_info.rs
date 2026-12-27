@@ -41,10 +41,7 @@ impl From<&tailscale::NodeInfo> for NodeInfo {
 
             hostname: value.hostname.clone(),
             tailnet: value.tailnet.clone(),
-            tailnet_addresses: vec![
-                value.tailnet_address.ipv4.addr().into(),
-                value.tailnet_address.ipv6.addr().into(),
-            ],
+            tailnet_addresses: value.tailnet_address.addrs().collect(),
             derp_region: value.derp_region.map(|x| x.0.get()),
 
             machine_key: value.machine_key.as_ref().map(|x| x.as_bytes().to_vec()),

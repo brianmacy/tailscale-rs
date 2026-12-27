@@ -15,6 +15,7 @@ mod cap_grants;
 pub mod client;
 mod config;
 mod control_dialer;
+mod control_messages;
 mod derp;
 mod dial_plan;
 mod dns;
@@ -33,6 +34,9 @@ pub use client::{
 #[doc(inline)]
 pub use config::{AppInfo, Config, DEFAULT_CONTROL_SERVER};
 pub use control_dialer::{ControlDialer, TcpDialer, complete_connection};
+pub use control_messages::{
+    ControlMessages, ControlMessagesUpdate, DisplayMessage, DisplayMessageAction,
+};
 pub use derp::{Map as DerpMap, Region as DerpRegion, convert_derp_map};
 pub use dial_plan::{DialCandidate, DialMode, DialPlan};
 pub use dns::{DnsConfig, DnsRecord, DnsResolver, DnsResolverAddr};

@@ -20,6 +20,15 @@ Put changes for the upcoming release here!
   before one that only sends to us. Receiving counts as use, so a peer that only sends to us keeps its socket. A
   datagram too long (`EMSGSIZE`) or a full interface queue (`ENOBUFS`) drops datagrams but keeps the socket. Measured
   on the loopback only; a real network interface hasn't been. See ADR 0006. (#41)
+- Fixed (`ts_control_serde`, `ts_control`, `ts_runtime`, `tailscale`): control may send this node without addresses
+  and say why in `Health`, as it does when the node's OS changed since its last connection; a node or peer that
+  didn't have exactly one IPv4 and one IPv6 address ended the map stream, which reconnected without end, and the
+  reason was lost. Now a node's addresses are a list, as in Go: `TailnetAddress` has an optional address of each
+  family (a breaking change, with `addrs()` and `nets()` for the ones there are). Without addresses, this node stays
+  connected, carries no traffic and logs it, `Device::ipv4_addr` and `ipv6_addr` wait for them, and it takes them up
+  once control sends them. `Health` and `DisplayMessages` are kept per map session as Go keeps them, logged, and
+  passed on by `Device::control_messages`, to wait on; Go's text and title are used for `Health`. The C binding's
+  peer address lookups return 0 for a peer without such an address. (#59)
 - Added (`ts_control`, `ts_disco_protocol`, `ts_transport`, `ts_dataplane`, `ts_runtime`): paths through peer
   relays, the client side of Tailscale's UDP relay servers, ported from Go. While a peer has no trusted direct path,
   the nodes that the packet filter lets relay for us (`tailscale.com/cap/relay-target`) are asked over DERP for an

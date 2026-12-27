@@ -25,10 +25,7 @@ impl From<tailscale::NodeInfo> for NodeInfo {
             hostname: value.hostname,
             tailnet: value.tailnet,
             tags: value.tags,
-            tailnet_addresses: vec![
-                ErlIp::from(value.tailnet_address.ipv4.addr()),
-                ErlIp::from(value.tailnet_address.ipv6.addr()),
-            ],
+            tailnet_addresses: value.tailnet_address.addrs().map(ErlIp::from).collect(),
             derp_region: value.derp_region.map(|x| x.0.get()),
             node_key: value.node_key.to_string(),
             disco_key: value.disco_key.as_ref().map(ToString::to_string),

@@ -76,10 +76,11 @@ pub struct Node<'a> {
     /// If populated, the public key of the Tailscale node's [`DiscoKeyPair`][ts_keys::DiscoKeyPair].
     pub disco_key: Option<DiscoPublicKey>,
 
-    /// The IP addresses of the Tailscale node in the Tailnet. There are exactly 2 addresses, and
-    /// they are always in the same order: the first is the IPv4 address, the second is the IPv6
-    /// address.
-    pub addresses: (ipnet::Ipv4Net, ipnet::Ipv6Net),
+    /// The IP addresses of the Tailscale node in the Tailnet: usually an IPv4 and an IPv6 address, but control may
+    /// send fewer, or none (`null`), such as for a node whose OS changed since its last connection, and say why in
+    /// [`MapResponse::health`](crate::MapResponse::health). As in Go, a list.
+    #[serde(deserialize_with = "crate::util::null_as_default")]
+    pub addresses: Vec<ipnet::IpNet>,
     /// IP ranges to route to this node.
     ///
     /// As of [`CapabilityVersion::V112`], this may be null/undefined on the wire to indicate the

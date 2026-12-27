@@ -379,8 +379,7 @@ impl Message<Arc<ts_control::StateUpdate>> for DataplaneActor {
         let Some(node) = msg.node.as_ref() else {
             return;
         };
-        let address = &node.tailnet_address;
-        let self_addresses = vec![address.ipv4.addr().into(), address.ipv6.addr().into()];
+        let self_addresses = node.tailnet_address.addrs().collect::<Vec<_>>();
         if self.self_addresses != self_addresses {
             self.dataplane
                 .inner()
@@ -742,9 +741,10 @@ mod tests {
         let actor = DataplaneActor::spawn(env);
         actor.wait_for_startup().await;
         let node = crate::test_util::node(1);
-        let address = &node.tailnet_address;
-        let own: Vec<core::net::IpAddr> =
-            vec![address.ipv4.addr().into(), address.ipv6.addr().into()];
+        let own = node
+            .tailnet_address
+            .addrs()
+            .collect::<Vec<core::net::IpAddr>>();
         assert!(actor.ask(OwnAddresses).await.unwrap().is_empty());
         actor
             .ask(Arc::new(ts_control::StateUpdate {
@@ -755,6 +755,7 @@ mod tests {
                 ping: None,
                 packetfilter: None,
                 cap_grants: None,
+                control_messages: None,
                 pop_browser_url: None,
                 dial_plan: None,
                 control_time: None,

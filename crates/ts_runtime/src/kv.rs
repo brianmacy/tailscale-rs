@@ -26,7 +26,7 @@ ts_kv_store::store! {
             index(fqdn: String = |node: &Node| node.fqdn_opt(false); replace);
             index(disco_key: DiscoPublicKey = |node: &Node| node.disco_key; multi);
             index(
-                tailnet_ip: IpNet = |node: &Node| [node.tailnet_address.ipv4.into(), node.tailnet_address.ipv6.into()];
+                tailnet_ip: IpNet = |node: &Node| node.tailnet_address.nets().collect::<Vec<_>>();
                 custom(BartIpIndex)
             );
             index(route: IpNet = |node: &Node| node.accepted_routes.clone(); custom_multi(BartRouteIndex));
