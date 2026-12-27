@@ -22,9 +22,16 @@ const MAX_BATCH: usize = 64;
 /// takes in this time. More makes nothing faster and only a longer queue, which is ping: with the 4 MiB that the dataplane
 /// takes, four connections filled the queue to the socket for 20 ms on macOS. What is beyond it waits in the buffers of
 /// the connections, in nobody else's way. Measured in docs/adr/0008-little-waits-in-the-node.md.
-const UNSENT: Unsent = Unsent {
-    time: std::time::Duration::from_micros(500),
-    bytes: (64 << 10, 1 << 20),
+const UNSENT: Unsent = {
+    let (micros, least) = if cfg!(target_os = "linux") {
+        (250, 32 << 10)
+    } else {
+        (500, 64 << 10)
+    };
+    Unsent {
+        time: std::time::Duration::from_micros(micros),
+        bytes: (least, 1 << 20),
+    }
 };
 
 /// The longest that a batch from the netstack waits for the dataplane to have room, before it is dropped.

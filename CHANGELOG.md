@@ -45,6 +45,13 @@ Put changes for the upcoming release here!
   send it again, or asked for room with empty packets, which nobody has to answer. (#62)
 - Changed (`tailscale`, `ts_netstack_smoltcp`): a read from a TCP connection of the netstack gives all that has arrived.
   Before, it stopped at the end of the ring buffer, and the rest took another request. (#32)
+- Changed (`tailscale`, `ts_dataplane`, `ts_netstack_smoltcp`): what the netstack sends counts until the socket has it,
+  and only as much as is sent in 250 µs on Linux, or 500 µs elsewhere, may be on its way through the node. The rest waits
+  in the buffers of the TCP connections, where it is in nobody else's way. Against 0.8.0+brianmacy.36, and together with
+  the growing buffers, TCP between two near nodes is 14 % faster on average on Linux, but the slowest 1 % of the pings
+  meanwhile took 6 to 16 % longer. On macOS it is 7 % faster, and they took from 34 % less to 6 % longer. The pipe out of
+  the netstack holds `PIPE_OUT_LIMIT` packets, and `WakingPipe::bounded_each` makes one with a limit for each way. See
+  docs/adr/0008-little-waits-in-the-node.md. (#32)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when a peer was away, as in sleep, for a minute or more while a TCP
   connection of the netstack had something to send to it, the connection stood still for up to another minute after the
   peer was back, until the retransmission timer expired. It now goes on as soon as the peer is heard from. (#48)
