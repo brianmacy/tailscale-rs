@@ -19,6 +19,9 @@ Put changes for the upcoming release here!
   dataplane; WireGuard's peers are compared, and read from the store before the lock is taken; a look through
   `DataPlane::inner()` no longer makes the packet path's tables again, only a change does
   (`DataPlane::tables_made` counts that). (#36)
+- Changed (`ts_runtime`): over a direct path that takes 5 ms or less, only heartbeats go, as in Go: every
+  address is probed only while there is no trusted path, or once a minute if the best one is slower. Disco
+  messages go to their peer's actor only, instead of to those of all active peers. (#36)
 - Fixed (`ts_dataplane`, `ts_runtime`): a slow link was taken for a stuck one. The dataplane waits for a
   direct path without room as long as it takes packets, but counted only whole batches, and passed it over
   after 50 ms without one: a batch can take longer than that at a few Mbit/s, and what was sealed meanwhile
