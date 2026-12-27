@@ -24,6 +24,13 @@ protocol of our own.
   is answered, and the peer pinged through the server, at most 10 times. The handshake lasts the server's bind
   lifetime, 30 s at most. Per server endpoint, and per peer and server, the newest Lamport ID wins. The dataplane
   takes disco messages from a server's key only through that server, while a handshake with it lasts.
+- **Limits of our own.** Go limits neither how many handshakes a peer's offers start nor how many addresses get a
+  bind, so a peer that makes up server keys could have us send a bind to each address of each offer. Here a peer's
+  offers have at most 8 handshakes under way (an endpoint on each of its relay servers); unspecified, multicast,
+  broadcast and port-0 addresses and repeated ones get no bind, and at most 32 others do, in the order given. Our
+  own allocations aren't counted: there is one per server and search.
+- **Timers.** The manager wakes at the next deadline (an allocation's retry or timeout, a handshake's end), and not
+  at all while nothing is under way.
 - **Choice.** Once a ping through it is answered, the path goes to the peer's path discoverer, which keeps it with
   heartbeats like any other. A direct path always beats one through a relay, however slow (Go's `betterAddr`);
   a relay path beats DERP.

@@ -57,6 +57,8 @@ mod port_mapper;
 mod registry;
 mod relay_manager;
 #[cfg(test)]
+mod relay_offer_test;
+#[cfg(test)]
 mod relay_test;
 #[cfg(test)]
 mod restart_test;

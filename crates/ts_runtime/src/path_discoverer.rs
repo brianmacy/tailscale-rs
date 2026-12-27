@@ -80,23 +80,41 @@ pub enum PeerPath {
     /// Through the DERP server of this region (its code, such as `nyc`, or its number); empty if the
     /// peer has no home region.
     Relay(String),
+    /// Through a peer relay: the relay server's address and the endpoint's VNI, as Go's `PeerStatus.PeerRelay`.
+    PeerRelay {
+        /// The relay server's address.
+        server: std::net::SocketAddr,
+        /// The endpoint's Virtual Network Identifier at the server.
+        vni: u32,
+    },
 }
 
 impl PeerPath {
-    /// The path to a peer at `direct`, or else through its home region.
+    /// The path that a UDP endpoint is: direct, or through a peer relay. `None` for DERP, whose path names the
+    /// region, which the endpoint doesn't know.
+    pub fn from_endpoint(ep: &DynEndpoint) -> Option<Self> {
+        if let Some(relay) = ep.as_udp_relay() {
+            return Some(Self::PeerRelay {
+                server: relay.server(),
+                vni: relay.vni(),
+            });
+        }
+        ep.as_udp().map(Self::Direct)
+    }
+
+    /// The path to a peer at `endpoint`: as [`Self::from_endpoint`], or else through DERP in its home region.
     pub(crate) fn new(
         store: &crate::kv::KvStore,
-        direct: Option<std::net::SocketAddr>,
+        endpoint: Option<&DynEndpoint>,
         region: Option<ts_derp::RegionId>,
     ) -> Self {
-        match direct {
-            Some(address) => Self::Direct(address),
-            None => Self::Relay(
+        endpoint.and_then(Self::from_endpoint).unwrap_or_else(|| {
+            Self::Relay(
                 region
                     .map(|id| region_code(store, KV_OWNER_LOG, id))
                     .unwrap_or_default(),
-            ),
-        }
+            )
+        })
     }
 }
 
@@ -231,8 +249,8 @@ impl Message<PeerPaths> for PathDiscoverer {
                 let (key, region) = store
                     .Peers
                     .with(KV_OWNER_LOG, peer, |node| (node.node_key, node.derp_region))?;
-                let direct = self.best_paths.get(peer).and_then(|(_, ep)| ep.as_udp());
-                Some((key, PeerPath::new(store, direct, region)))
+                let best = self.best_paths.get(peer).map(|(_, ep)| ep);
+                Some((key, PeerPath::new(store, best, region)))
             })
             .collect()
     }
@@ -383,9 +401,13 @@ fn is_better(a: (&DynEndpoint, Duration), b: (&DynEndpoint, Duration)) -> bool {
     a_points > b_points && (a_points > 1 || b_points > 0)
 }
 
-/// Prefers networks that cost nothing and are likely to be near, and IPv6 as the more robust one.
+/// Prefers networks that cost nothing and are likely to be near, and IPv6 as the more robust one. Through a peer
+/// relay, by the server's address, as in Go.
 fn address_points(ep: &DynEndpoint) -> u128 {
-    let Some(ip) = ep.as_udp().map(|addr| addr.ip().to_canonical()) else {
+    let addr = ep
+        .as_udp()
+        .or_else(|| ep.as_udp_relay().map(|relay| relay.server()));
+    let Some(ip) = addr.map(|addr| addr.ip().to_canonical()) else {
         return 0;
     };
     let (link_local, private) = match ip {
@@ -1357,6 +1379,26 @@ mod tests {
         assert!(!is_better((&relayed, ms(1)), (&public, ms(200))));
         assert!(is_better((&relayed, ms(10)), (&other_relay, ms(20))));
         assert!(!is_better((&relayed, ms(10)), (&other_relay, ms(10))));
+        // Between two relay paths, the server's address counts as a direct path's does, as in Go.
+        let near_relay = DynEndpoint::udp_relay("192.168.1.9:7777".parse().unwrap(), 7);
+        assert!(is_better((&near_relay, ms(11)), (&relayed, ms(10))));
+        assert!(!is_better((&relayed, ms(10)), (&near_relay, ms(11))));
+    }
+
+    #[test]
+    fn a_path_through_a_peer_relay_is_its_own_kind() {
+        let server: SocketAddr = "203.0.113.9:7777".parse().unwrap();
+        let relayed = DynEndpoint::udp_relay(server, 7);
+        assert_eq!(
+            PeerPath::from_endpoint(&relayed),
+            Some(PeerPath::PeerRelay { server, vni: 7 })
+        );
+        assert_eq!(
+            PeerPath::from_endpoint(&udp("203.0.113.1:1")),
+            Some(PeerPath::Direct("203.0.113.1:1".parse().unwrap()))
+        );
+        let derp = DynEndpoint::derp(ts_keys::NodeState::generate().node_keys.public);
+        assert_eq!(PeerPath::from_endpoint(&derp), None);
     }
 
     #[tokio::test(start_paused = true)]

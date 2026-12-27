@@ -128,16 +128,16 @@ impl DataplaneActor {
                 .peer_health(Instant::now())
                 .map(|(id, key, health)| {
                     let id = PeerId(id.0);
-                    let way = dp.ur_out.table.get(&id).map(|(_, ep)| ep.as_udp());
+                    let way = dp.ur_out.table.get(&id).map(|(_, ep)| ep.clone());
                     (id, key, health, way)
                 })
                 .collect()
         };
         let store = self.env.kv_store();
         let health = known.into_iter().map(|(id, key, health, way)| {
-            let path = way.map(|direct| {
+            let path = way.map(|endpoint| {
                 let region = store.Peers.with(KV_OWNER, &id, |node| node.derp_region);
-                PeerPath::new(store, direct, region.flatten())
+                PeerPath::new(store, Some(&endpoint), region.flatten())
             });
             let health = PeerHealth {
                 last_received: health.last_received,

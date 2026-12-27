@@ -20,6 +20,10 @@ Put changes for the upcoming release here!
   before one that only sends to us. Receiving counts as use, so a peer that only sends to us keeps its socket. A
   datagram too long (`EMSGSIZE`) or a full interface queue (`ENOBUFS`) drops datagrams but keeps the socket. Measured
   on the loopback only; a real network interface hasn't been. See ADR 0006. (#41)
+- Documented (`ts_dataplane`): where this node starts an exchange of its own on the same fixed UDP ports as a flow
+  that a peer once opened, the replies are left to the rules, and are dropped if those no longer let the peer in.
+  Nothing that the node sees tells that from its service answering the peer late, which #28 closed, so it's accepted
+  and tested. Go lets both in. An exchange from a port of its own is unaffected. (#61)
 - Fixed (`ts_control_serde`, `ts_control`, `ts_runtime`, `tailscale`): control may send this node without addresses
   and say why in `Health`, as it does when the node's OS changed since its last connection; a node or peer that
   didn't have exactly one IPv4 and one IPv6 address ended the map stream, which reconnected without end, and the
@@ -29,6 +33,10 @@ Put changes for the upcoming release here!
   once control sends them. `Health` and `DisplayMessages` are kept per map session as Go keeps them, logged, and
   passed on by `Device::control_messages`, to wait on; Go's text and title are used for `Health`. The C binding's
   peer address lookups return 0 for a peer without such an address. (#59)
+- Changed, breaking (`ts_runtime`, `tailscale`): `PeerPath` has a case of its own for a path through a peer relay,
+  `PeerRelay { server, vni }`, as Go's `PeerStatus.PeerRelay`, where `Device::peer_paths` reported such a path as
+  DERP; a `match` that names every case needs one more. `PeerPath::from_endpoint` makes one from an endpoint. Between
+  two relay paths, the server's address counts as a direct path's does, as in Go. (#38)
 - Added (`ts_control`, `ts_disco_protocol`, `ts_transport`, `ts_dataplane`, `ts_runtime`): paths through peer
   relays, the client side of Tailscale's UDP relay servers, ported from Go. While a peer has no trusted direct path,
   the nodes that the packet filter lets relay for us (`tailscale.com/cap/relay-target`) are asked over DERP for an
@@ -36,7 +44,9 @@ Put changes for the upcoming release here!
   answered it is used, unless a direct path comes, which always wins. Data and disco go in a Geneve header written
   into the packet's headroom and stripped by advancing past it, so nothing is copied. Go's limits hold: 10 pings and
   30 s per handshake, one retry of an allocation after 3 s, given up after 10 s; offers only from known peers, over
-  DERP. Tested against Tailscale's own relay server (`tools/go-relay`, which needs Go). Being a relay is not
+  DERP. Ours, as Go has none: a peer's offers have at most 8 handshakes under way at once, and of an endpoint's
+  addresses, unspecified, multicast, broadcast, port 0 and repeated ones are skipped and at most 32 get a bind. It
+  wakes at the next retry, timeout or end of a handshake, and not at all while nothing is under way. Tested against Tailscale's own relay server (`tools/go-relay`, which needs Go). Being a relay is not
   supported. See ADR 0007. (#38)
 
 - Fixed (`ts_runtime`): after a network change, a stall of the process longer than the 3 s wait for the DERP
