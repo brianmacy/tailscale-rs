@@ -9,6 +9,14 @@ Put changes for the upcoming release here!
 - Speed: these changes were measured against 0.8.0+brianmacy.36 on an exit node, with 1 and 4 clients sending,
   receiving and both, 4 rounds of each in turn: throughput is 1 % lower on average and 2.2 % at most, and ping's
   99th percentile is level or lower. It holds its speed; it isn't faster.
+- Changed (`ts_runtime`): on macOS, a peer address that we send 1 MiB within a second, or that sends us as much,
+  gets a UDP socket of its own, connected to it, on the shared port (at most 16), which the system handles with
+  less work. The sending task sends from it, and from a repaired address's own socket, in batches, where the actor
+  sent the repaired ones a packet at a time. What a busy peer sends us then fills its own socket's buffer, not the
+  shared one, where everyone else's packets come. It is closed when idle, on any error, and when the network or the
+  shared socket changes. Through the tunnel on one Mac, TCP is 1.4 to 1.8 times as fast and a UDP flood 1.8 to 2.2
+  times, with less CPU per byte and nothing lost. `recvmsg_x` on these sockets was no faster, and isn't used. See
+  ADR 0006. (#41)
 
 - Fixed (`ts_runtime`): after a network change, a stall of the process longer than the 3 s wait for the DERP
   server's answer could end a connection that had already answered: the timer and the answer were both there, and

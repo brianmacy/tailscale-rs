@@ -467,8 +467,57 @@ impl Batch {
         to: SocketAddr,
         sent: &core::sync::atomic::AtomicUsize,
     ) -> Result<(), (usize, io::Error)> {
-        apple::send(sock, packets, to, sent).await
+        apple::send(sock, packets, Some(to), 0, sent).await
     }
+
+    /// Sends `packets` from a socket that is connected to their address: with the `apple-private-batching`
+    /// feature on macOS, up to [`apple::MOST`] per call, which the system then sends as one list; elsewhere one per
+    /// call. An error that a connected socket reports about an earlier datagram, that nobody listened, ends nothing.
+    /// On another error, it says how many it sent before. `sent` tells how many have gone so far.
+    pub async fn send_connected(
+        &self,
+        sock: &UdpSocket,
+        packets: &[impl AsRef<[u8]>],
+        sent: &core::sync::atomic::AtomicUsize,
+    ) -> Result<(), (usize, io::Error)> {
+        let mut start = 0;
+        while start < packets.len() {
+            #[cfg(all(target_os = "macos", feature = "apple-private-batching"))]
+            let result = apple::send(sock, packets, None, start, sent).await;
+            #[cfg(not(all(target_os = "macos", feature = "apple-private-batching")))]
+            let result = send_each(sock, packets, start, sent).await;
+            match result {
+                Ok(()) => return Ok(()),
+                // About a datagram that went before: the one that it stopped at is sent again, once.
+                Err((at, error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    match sock.send(packets[at].as_ref()).await {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
+                        Err(error) => return Err((at, error)),
+                    }
+                    start = at + 1;
+                    sent.store(start, core::sync::atomic::Ordering::Relaxed);
+                }
+                Err(failed) => return Err(failed),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One datagram per call from a connected socket, from `start` on. On an error, it says which datagram failed.
+#[cfg(not(all(target_os = "macos", feature = "apple-private-batching")))]
+async fn send_each(
+    sock: &UdpSocket,
+    packets: &[impl AsRef<[u8]>],
+    start: usize,
+    sent: &core::sync::atomic::AtomicUsize,
+) -> Result<(), (usize, io::Error)> {
+    for (i, packet) in packets.iter().enumerate().skip(start) {
+        sock.send(packet.as_ref()).await.map_err(|e| (i, e))?;
+        sent.store(i + 1, core::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// How large a slab is: room for one call of `recvmmsg` with GRO, 32 times 64 KiB.
@@ -548,7 +597,8 @@ pub static GSO_REFUSED: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 /// Sending with `sendmsg_x`, which macOS has had since 10.11 but doesn't document: what XNU's
 /// `sys/socket.h` declares for it, outside the SDK. `quinn-udp` has it too, but
 /// takes a call that sent only some of the datagrams as a success. Receiving stays one datagram per call:
-/// `recvmsg_x` made TCP through the tunnel slower (docs/adr/0003-macos-batched-sends.md).
+/// `recvmsg_x` made TCP through the tunnel slower (docs/adr/0003-macos-batched-sends.md), and on a socket of a
+/// peer's own it was no faster (docs/adr/0006-macos-connected-sockets.md).
 #[cfg(all(target_os = "macos", feature = "apple-private-batching"))]
 mod apple {
     use std::{
@@ -585,15 +635,16 @@ mod apple {
         ) -> libc::ssize_t;
     }
 
-    /// Sends `packets` to `to`, as many at once as the system takes, once the socket can. On an error,
-    /// it says how many it sent before. `sent` tells how many have gone so far, after each call.
+    /// Sends `packets` from `start` on to `to`, or to where a connected socket is connected if `None`, as many at
+    /// once as the system takes, once the socket can. On an error, it says how many it sent before, counted from
+    /// the first. `sent` tells how many have gone so far, after each call.
     pub async fn send(
         sock: &UdpSocket,
         packets: &[impl AsRef<[u8]>],
-        to: SocketAddr,
+        to: Option<SocketAddr>,
+        mut start: usize,
         sent: &core::sync::atomic::AtomicUsize,
     ) -> Result<(), (usize, io::Error)> {
-        let mut start = 0;
         while start < packets.len() {
             let end = packets.len().min(start + MOST);
             let went = sock.try_io(Interest::WRITABLE, || {
@@ -617,9 +668,13 @@ mod apple {
     pub fn try_send(
         sock: &UdpSocket,
         packets: &[impl AsRef<[u8]>],
-        to: SocketAddr,
+        to: Option<SocketAddr>,
     ) -> io::Result<usize> {
-        let addr = socket2::SockAddr::from(to);
+        let addr = to.map(socket2::SockAddr::from);
+        // A connected socket takes no address: XNU then sends the whole list at once.
+        let (name, namelen) = addr.as_ref().map_or((core::ptr::null_mut(), 0), |addr| {
+            (addr.as_ptr().cast_mut().cast(), addr.len())
+        });
         let mut iovs = packets
             .iter()
             .map(|p| IoSlice::new(p.as_ref()))
@@ -627,8 +682,8 @@ mod apple {
         let hdrs = iovs
             .iter_mut()
             .map(|iov| MsghdrX {
-                msg_name: addr.as_ptr().cast_mut().cast(),
-                msg_namelen: addr.len(),
+                msg_name: name,
+                msg_namelen: namelen,
                 // An `IoSlice` is an `iovec` on Unix.
                 msg_iov: (&raw mut *iov).cast(),
                 msg_iovlen: 1,
@@ -956,6 +1011,47 @@ mod linux {
 mod tests {
     use super::*;
     use crate::test_util::arrives;
+
+    /// A connected socket sends a batch whole, in order; that nobody listened at its address, which the system
+    /// reports about an earlier datagram, ends nothing.
+    #[tokio::test]
+    async fn a_connected_socket_sends_its_batch() {
+        let localhost = IpAddr::from([127, 0, 0, 1]);
+        let (sender, receiver) = (bind(localhost, 0).unwrap(), bind(localhost, 0).unwrap());
+        sender
+            .connect(receiver.local_addr().unwrap())
+            .await
+            .unwrap();
+        let packets: Vec<_> = (0..100u8).map(|i| vec![i; 1000]).collect();
+        let told = Default::default();
+        let batch = Batch::new(&sender);
+        batch
+            .send_connected(&sender, &packets, &told)
+            .await
+            .unwrap();
+        assert_eq!(told.into_inner(), packets.len());
+        let mut buf = [0; 2000];
+        for packet in &packets {
+            let n = arrives(&receiver, receiver.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], &packet[..]);
+        }
+
+        let nobody = bind(localhost, 0).unwrap();
+        sender.connect(nobody.local_addr().unwrap()).await.unwrap();
+        drop(nobody);
+        for _ in 0..3 {
+            let told = Default::default();
+            batch
+                .send_connected(&sender, &packets[..10], &told)
+                .await
+                .unwrap();
+            assert_eq!(told.into_inner(), 10);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
 
     /// A socket with a buffer far smaller than ours, so that it fills soon.
     fn small_socket() -> UdpSocket {
@@ -1375,7 +1471,7 @@ mod tests {
             vec![4; 1000],
         ];
 
-        assert_eq!(apple::try_send(&sender, &packets, to).unwrap(), 2);
+        assert_eq!(apple::try_send(&sender, &packets, Some(to)).unwrap(), 2);
         let told = Default::default();
         let (sent, error) = Batch::new(&sender)
             .send(&sender, &packets, to, &told)

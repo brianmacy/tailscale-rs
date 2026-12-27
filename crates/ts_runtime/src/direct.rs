@@ -30,7 +30,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -96,6 +96,18 @@ const MAX_BATCH_BYTES: usize = 256 << 10;
 /// How often we look for such sockets.
 const REPAIR_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
+/// An address that we send this many bytes within [`BUSY_WINDOW`], or that sends us as many, gets a socket of its
+/// own on macOS: the system sends from a connected socket with less work, and takes a whole batch from `sendmsg_x`
+/// at once (#41). What it sends us then fills that socket's buffer, not the shared one, which everyone else's
+/// packets come to.
+const BUSY_BYTES: usize = 1 << 20;
+
+/// See [`BUSY_BYTES`].
+const BUSY_WINDOW: Duration = Duration::from_secs(1);
+
+/// How many busy addresses can have a socket of their own. The rest share the shared one.
+const MAX_BUSY: usize = 16;
+
 /// How long an address must have left our disco messages unanswered before it gets a socket of its own
 /// on trial. A pong takes far less; the next ping to the address, 5 s after the first, is usually the one
 /// that opens it.
@@ -130,6 +142,9 @@ pub struct DirectActor {
     rebound: [Option<Instant>; 2],
     /// Addresses that the system has blocked for the sockets above.
     repairs: HashMap<SocketAddr, Repair>,
+    /// Busy addresses with a socket of their own, or none if that could not be opened or failed: then none until
+    /// the next look at idle ones. At most [`MAX_BUSY`].
+    busy: HashMap<SocketAddr, Option<Socket>>,
     /// Addresses that have not answered our disco messages; at most [`MAX_SILENT`].
     silent: HashMap<SocketAddr, Silent>,
     /// Tells whether the system has closed a socket. A field because tests can't make it do so.
@@ -200,7 +215,9 @@ type Receiver = JoinHandle<()>;
 struct Paths {
     v4: Option<Path>,
     v6: Option<Path>,
-    /// Addresses with a socket of their own, or that need one: the actor sends to them.
+    /// The open sockets of addresses with one of their own, busy or repaired: the sending task sends from them.
+    own: HashMap<SocketAddr, Path>,
+    /// Addresses that need a socket of their own: unless it is open, the actor sends to them.
     repaired: HashSet<SocketAddr>,
 }
 
@@ -214,14 +231,16 @@ impl Paths {
     }
 }
 
-/// A shared socket, as the tasks that send and receive have it.
+/// A socket, as the tasks that send and receive have it.
 #[derive(Clone)]
 struct Path {
     sock: Arc<UdpSocket>,
     batch: Arc<udp::Batch>,
-    /// Cancelled when the actor replaces the socket: whoever sends from it then lets go of it at once, so that
-    /// its port is free for the new one.
+    /// Cancelled when the actor replaces or closes the socket: whoever sends from it then lets go of it at once, so
+    /// that its port is free for the new one.
     replaced: CancellationToken,
+    /// Set by whoever sends from it, cleared by the actor's look at idle sockets.
+    used: Arc<AtomicBool>,
 }
 
 type SharedPaths = Arc<std::sync::RwLock<Arc<Paths>>>;
@@ -244,8 +263,10 @@ struct Socket {
     sock: Arc<UdpSocket>,
     batch: Arc<udp::Batch>,
     receiver: Receiver,
-    /// Cancelled when it is replaced.
+    /// Cancelled when it is replaced or stopped.
     replaced: CancellationToken,
+    /// See [`Path::used`].
+    used: Arc<AtomicBool>,
 }
 
 /// A socket with what it needs to receive several datagrams at once.
@@ -265,6 +286,7 @@ impl Socket {
             batch,
             receiver,
             replaced: CancellationToken::new(),
+            used: Default::default(),
         })
     }
 
@@ -288,6 +310,7 @@ impl Socket {
             batch,
             receiver,
             replaced: CancellationToken::new(),
+            used: Default::default(),
         })
     }
 
@@ -300,8 +323,9 @@ impl Socket {
         tokio::spawn(receive(sock.clone(), batch, receiving.clone(), shared))
     }
 
-    /// Stops receiving. The system closes the socket once nobody has it any more.
+    /// Stops receiving, and sending from it. The system closes the socket once nobody has it any more.
     async fn stop(&mut self) {
+        self.replaced.cancel();
         self.receiver.abort();
         if let Err(error) = (&mut self.receiver).await
             && !error.is_cancelled()
@@ -353,8 +377,12 @@ struct Repair {
 impl Repair {
     /// The socket, if it still receives.
     fn socket(&self) -> Option<&UdpSocket> {
+        self.open().map(|socket| &*socket.sock)
+    }
+
+    fn open(&self) -> Option<&Socket> {
         let socket = self.socket.as_ref()?;
-        (!socket.receiver.is_finished()).then_some(&*socket.sock)
+        (!socket.receiver.is_finished()).then_some(socket)
     }
 }
 
@@ -386,7 +414,21 @@ impl DirectActor {
             sock: socket.sock.clone(),
             batch: socket.batch.clone(),
             replaced: socket.replaced.clone(),
+            used: socket.used.clone(),
         };
+        let repaired = self
+            .repairs
+            .iter()
+            .filter_map(|(&addr, repair)| Some((addr, repair.open()?)));
+        let busy = self
+            .busy
+            .iter()
+            .filter_map(|(&addr, socket)| Some((addr, socket.as_ref()?)));
+        let own = repaired
+            .chain(busy)
+            .filter(|(addr, _)| ipv4 != Some(addr.is_ipv4()))
+            .map(|(addr, socket)| (addr, shared(socket)))
+            .collect();
         let paths = Paths {
             v4: (ipv4 != Some(true)).then(|| shared(&self.sock4)),
             v6: self
@@ -394,6 +436,7 @@ impl DirectActor {
                 .as_ref()
                 .map(shared)
                 .filter(|_| ipv4 != Some(false)),
+            own,
             repaired: self.repairs.keys().copied().collect(),
         };
         *self
@@ -508,6 +551,7 @@ impl DirectActor {
     async fn open_repair(&mut self, addr: SocketAddr, trial: bool) -> io::Result<()> {
         // Two sockets on the same port can't be connected to the same address.
         self.close_repair(addr).await;
+        self.close_busy(|busy, _| busy == addr).await;
         // Those on trial go first, then the one that was unused for longest.
         if self.repairs.len() >= MAX_REPAIRS
             && let Some((&oldest, _)) = self
@@ -624,6 +668,64 @@ impl DirectActor {
         self.publish_paths();
     }
 
+    /// Closes the sockets of busy addresses that `which` picks.
+    async fn close_busy(&mut self, which: impl Fn(SocketAddr, Option<&Socket>) -> bool) {
+        let addrs: Vec<_> = self
+            .busy
+            .iter()
+            .filter(|&(&addr, socket)| which(addr, socket.as_ref()))
+            .map(|(&addr, _)| addr)
+            .collect();
+        if addrs.is_empty() {
+            return;
+        }
+        for addr in addrs {
+            if let Some(Some(mut socket)) = self.busy.remove(&addr) {
+                socket.stop().await;
+            }
+        }
+        self.publish_paths();
+    }
+
+    /// Gives a busy address a socket of its own. Only on macOS, where that helps: elsewhere the shared socket sends
+    /// whole batches too, and the system shares a port between sockets in another way.
+    async fn open_busy(&mut self, addr: SocketAddr) {
+        if !cfg!(target_os = "macos")
+            || self.busy.contains_key(&addr)
+            || self.repairs.contains_key(&addr)
+            || self.busy.len() >= MAX_BUSY
+        {
+            return;
+        }
+        let Some(shared) = self.socket(addr.is_ipv4()) else {
+            return;
+        };
+        let socket = shared
+            .connect(addr, &self.receiving)
+            .inspect_err(|error| {
+                tracing::debug!(%addr, %error, "no udp socket of its own for a busy address");
+            })
+            .ok();
+        if let Some(socket) = &socket {
+            tracing::debug!(%addr, "a udp socket of its own for a busy address");
+            // Not closed as idle before anything could go.
+            socket.used.store(true, Relaxed);
+        }
+        self.busy.insert(addr, socket);
+        self.publish_paths();
+    }
+
+    /// Closes a busy address's socket, which failed, and gives it none until the next look at idle ones.
+    async fn busy_failed(&mut self, addr: SocketAddr) {
+        if let Some(entry) = self.busy.get_mut(&addr)
+            && let Some(mut socket) = entry.take()
+        {
+            tracing::debug!(%addr, "the udp socket of a busy address failed, closing it");
+            socket.stop().await;
+            self.publish_paths();
+        }
+    }
+
     async fn close_repairs(&mut self, which: impl Fn(SocketAddr, &Repair) -> bool) {
         let addrs: Vec<_> = self
             .repairs
@@ -658,6 +760,7 @@ impl DirectActor {
         self.rebound[usize::from(ipv4)] = Some(Instant::now());
         // They have the port that the new one needs.
         self.close_repairs(|addr, _| addr.is_ipv4() == ipv4).await;
+        self.close_busy(|addr, _| addr.is_ipv4() == ipv4).await;
         // The new one is blocked for nobody.
         self.silent.retain(|addr, _| addr.is_ipv4() != ipv4);
         // Only this actor may have the old one, so that its port is free when it is closed: a send from it that
@@ -766,6 +869,7 @@ impl kameo::Actor for DirectActor {
             sock6,
             rebound: [None; 2],
             repairs: HashMap::new(),
+            busy: HashMap::new(),
             silent: HashMap::new(),
             is_defunct: udp::is_defunct,
             #[cfg(test)]
@@ -800,6 +904,7 @@ impl kameo::Actor for DirectActor {
             tracing::error!(%error, "sending on the udp sockets");
         }
         self.close_repairs(|_, _| true).await;
+        self.close_busy(|_, _| true).await;
         self.sock4.stop().await;
         if let Some(sock6) = &mut self.sock6 {
             sock6.stop().await;
@@ -896,6 +1001,8 @@ async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, sh
     let mut drops = udp::BufferDrops::of(&sock);
     // Whether the socket's buffer was half full when last looked at, and when that was.
     let (mut crowded, mut looked) = (false, Instant::now());
+    // On a shared socket, to find who sends much: see BUSY_BYTES.
+    let mut recent = (shared && cfg!(target_os = "macos")).then(Recent::new);
     loop {
         let received = match receive_batch(&sock, &batch, &mut buf, &mut left).await {
             Ok(received) => received,
@@ -916,6 +1023,14 @@ async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, sh
         let started = Instant::now();
         for (addr, pkts) in received {
             tracing::trace!(who = %addr, n_pkts = pkts.len(), "udp rx batch (by sender)");
+            if let Some(recent) = &mut recent
+                && recent.add(addr, pkts.iter().map(|p| p.len()).sum())
+                && let Some(actor) = to.actor.upgrade()
+                && let Err(error) = actor.tell(BusyAddress(addr)).try_send()
+            {
+                // It is asked again after as much more.
+                tracing::debug!(%addr, %error, "the actor can't take a busy address now");
+            }
             // While the peer's lane is full, as when the cores that open packets or a packet tunnel are behind,
             // it waits, as long as room is freed now and then: so the system's socket buffer holds what comes
             // meanwhile, rather than what was read being dropped. Only a dataplane that frees none for 50 ms
@@ -956,9 +1071,37 @@ async fn receive(sock: Arc<UdpSocket>, batch: Arc<udp::Batch>, to: Receiving, sh
     }
 }
 
-/// Sends what the dataplane has for this transport, from the shared sockets. What goes to an address with a
-/// socket of its own, and what the system refuses in a way that a new socket may mend, goes through the
-/// actor.
+/// What a task sent to each address lately, or received from it, to find the busy ones.
+struct Recent {
+    since: Instant,
+    bytes: HashMap<SocketAddr, usize>,
+}
+
+impl Recent {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            bytes: HashMap::new(),
+        }
+    }
+
+    /// Counts a batch for `addr`, and says whether that makes it busy: [`BUSY_BYTES`] within [`BUSY_WINDOW`].
+    fn add(&mut self, addr: SocketAddr, bytes: usize) -> bool {
+        if self.since.elapsed() >= BUSY_WINDOW {
+            self.bytes.clear();
+            self.since = Instant::now();
+        }
+        let sum = self.bytes.entry(addr).or_default();
+        let before = *sum;
+        *sum += bytes;
+        before < BUSY_BYTES && *sum >= BUSY_BYTES
+    }
+}
+
+/// Sends what the dataplane has for this transport: from an address's own socket if it has one open, otherwise
+/// from the shared sockets. What goes to an address that needs a socket of its own and has none open, and what
+/// the system refuses in a way that a new socket may mend, goes through the actor. On macOS, a busy address is
+/// given a socket of its own.
 async fn send(
     rx: ts_dataplane::async_tokio::Rx<ToUnderlay>,
     shared: SharedPaths,
@@ -966,6 +1109,7 @@ async fn send(
     unsent: Arc<ts_dataplane::queue::Dropped>,
 ) {
     let progress = rx.progress();
+    let mut recent = Recent::new();
     let mut batches = core::pin::pin!(dataplane::stream(rx));
     // The batch counts in the dataplane's queue until it has gone.
     while let Some(((ep, mut pkts), _space)) = batches.next().await {
@@ -977,28 +1121,54 @@ async fn send(
             continue;
         };
         // Only the socket that it sends from, and only until it is replaced.
-        let (path, repaired) = {
+        let (own, path, repaired) = {
             let paths = current(&shared);
+            let own = paths.own.get(&addr).cloned();
             let repaired = paths.repaired.contains(&addr);
-            (paths.shared(addr.is_ipv4()).cloned(), repaired)
+            (
+                own.is_some(),
+                own.or_else(|| paths.shared(addr.is_ipv4()).cloned()),
+                repaired,
+            )
         };
         let Some(Path {
             sock,
             batch: _batch,
             replaced,
+            used,
         }) = path
         else {
             tracing::debug!("trying to send ipv6 traffic without ipv6 connectivity");
             continue;
         };
-        tracing::trace!(%addr, n_pkts = pkts.len(), "udp tx batch");
+        tracing::trace!(%addr, n_pkts = pkts.len(), own, "udp tx batch");
+        if own {
+            used.store(true, Relaxed);
+        } else if cfg!(target_os = "macos")
+            && !repaired
+            && recent.add(addr, pkts.iter().map(|p| p.len()).sum())
+            && let Some(actor) = actor.upgrade()
+            && let Err(error) = actor.tell(BusyAddress(addr)).try_send()
+        {
+            // It is asked again after as much more.
+            tracing::debug!(%addr, %error, "the actor can't take a busy address now");
+        }
 
-        let mut by_actor = repaired.then_some(0);
+        let mut by_actor = (repaired && !own).then_some(0);
         // How many went, or were given up on. It is known only after a batch call returns, so if the socket is
         // replaced during one, what it sent before is counted as unsent too.
         let done = AtomicUsize::new(0);
         let sending = async {
             if by_actor.is_some() {
+                return;
+            }
+            // Connected to the address, and in batches on any system. On an error, the rest goes through the
+            // actor, which closes it and sends from the shared socket.
+            if own {
+                if let Err((sent, error)) = _batch.send_connected(&sock, &pkts, &done).await {
+                    tracing::debug!(%addr, %error, sent, "sending from a udp socket of its own");
+                    by_actor = Some(sent);
+                }
                 return;
             }
             let rest = &pkts[..];
@@ -1051,7 +1221,7 @@ async fn send(
             () = sent_or_stuck => {}
         }
         // The actor may replace the socket, which it can't free while this has it.
-        drop((sock, _batch));
+        drop((sock, _batch, used));
 
         if let Some(from) = by_actor {
             let mut pkts = pkts.split_off(from);
@@ -1085,6 +1255,17 @@ async fn send(
     }
 }
 
+/// An address to which the sending task sends much: see [`BUSY_BYTES`].
+struct BusyAddress(SocketAddr);
+
+impl Message<BusyAddress> for DirectActor {
+    type Reply = ();
+
+    async fn handle(&mut self, BusyAddress(addr): BusyAddress, _: &mut Context<Self, Self::Reply>) {
+        self.open_busy(addr).await;
+    }
+}
+
 /// Packets that the actor sends one at a time, as they may need a new socket. It tells the dataplane of each, and
 /// gives back those that it didn't get to within SEND_TIMEOUT: it has other work.
 struct SendSlowly {
@@ -1106,6 +1287,8 @@ impl Message<SendSlowly> for DirectActor {
             mut pkts,
             progress,
         } = msg;
+        // Its own socket failed, if it has one: these go from the shared one.
+        self.busy_failed(addr).await;
         let until = tokio::time::Instant::now() + SEND_TIMEOUT;
         let mut done = 0;
         for pkt in &pkts {
@@ -1233,6 +1416,7 @@ impl Message<Arc<netmon::State>> for DirectActor {
             self.network = network;
             // A connected socket keeps the address from which it sends.
             self.close_repairs(|_, _| true).await;
+            self.close_busy(|_, _| true).await;
             // What did not answer may do so from here.
             self.silent.clear();
         }
@@ -1333,6 +1517,24 @@ impl Message<CloseIdle> for DirectActor {
     type Reply = ();
 
     async fn handle(&mut self, _: CloseIdle, _: &mut Context<Self, Self::Reply>) {
+        // The sending task sends to them, not this.
+        let now = Instant::now();
+        for repair in self.repairs.values_mut() {
+            if repair
+                .socket
+                .as_ref()
+                .is_some_and(|socket| socket.used.swap(false, Relaxed))
+            {
+                repair.used = now;
+            }
+        }
+        // Unused since the last look, or failed; or none could be had, which may change.
+        self.close_busy(|_, socket| {
+            socket.is_none_or(|socket| {
+                !socket.used.swap(false, Relaxed) || socket.receiver.is_finished()
+            })
+        })
+        .await;
         self.close_repairs(|_, repair| {
             repair.used.elapsed() >= REPAIR_TIMEOUT
                 || (repair.trial && repair.opened.elapsed() >= TRIAL_TIMEOUT)
@@ -2141,6 +2343,272 @@ mod tests {
             let mut repaired = setup.direct.ask(Repaired).await.unwrap();
             repaired.sort();
             repaired
+        }
+
+        /// What the sending task has: tests start one of their own with it, fed by a queue of theirs.
+        struct Sending;
+
+        impl Message<Sending> for DirectActor {
+            type Reply = SharedPaths;
+
+            async fn handle(
+                &mut self,
+                _: Sending,
+                _: &mut Context<Self, Self::Reply>,
+            ) -> SharedPaths {
+                self.receiving.paths.clone()
+            }
+        }
+
+        /// The busy addresses with a socket of their own.
+        struct BusyOpen;
+
+        impl Message<BusyOpen> for DirectActor {
+            type Reply = Vec<SocketAddr>;
+
+            async fn handle(
+                &mut self,
+                _: BusyOpen,
+                _: &mut Context<Self, Self::Reply>,
+            ) -> Self::Reply {
+                let mut open: Vec<_> = self
+                    .busy
+                    .iter()
+                    .filter(|(_, socket)| socket.is_some())
+                    .map(|(&addr, _)| addr)
+                    .collect();
+                open.sort();
+                open
+            }
+        }
+
+        /// Makes sends from a busy address's own socket fail.
+        struct BreakBusy(SocketAddr);
+
+        impl Message<BreakBusy> for DirectActor {
+            type Reply = ();
+
+            async fn handle(&mut self, msg: BreakBusy, _: &mut Context<Self, Self::Reply>) {
+                let socket = self.busy[&msg.0].as_ref().unwrap();
+                let fd = socket.sock.as_fd().try_clone_to_owned().unwrap();
+                TcpStream::from(fd).shutdown(Shutdown::Write).unwrap();
+            }
+        }
+
+        /// A sending task of the actor's, fed by the queue returned.
+        async fn sender(setup: &Setup) -> ts_dataplane::queue::Tx<ToUnderlay> {
+            let (tx, rx) = ts_dataplane::queue::channel::<ToUnderlay>("test", 16 << 20);
+            let paths = setup.direct.ask(Sending).await.unwrap();
+            let unsent = rx.dropped();
+            tokio::spawn(send(rx, paths, setup.direct.downgrade(), unsent));
+            tx
+        }
+
+        const DATAGRAM: usize = 1000;
+
+        /// Sends `count` datagrams to `peer` in batches of 64, and returns the port from which they all arrived.
+        async fn flood(
+            tx: &ts_dataplane::queue::Tx<ToUnderlay>,
+            peer: &UdpSocket,
+            count: usize,
+        ) -> u16 {
+            let to = DynEndpoint::udp(addr(peer));
+            let reading = async {
+                let mut buf = [0; 2 * DATAGRAM];
+                let mut ports = HashSet::new();
+                for _ in 0..count {
+                    let (_, from) = peer.recv_from(&mut buf).await.unwrap();
+                    ports.insert(from.port());
+                }
+                ports
+            };
+            let sending = async {
+                for start in (0..count).step_by(64) {
+                    let n = 64.min(count - start);
+                    let pkts = (0..n)
+                        .map(|_| PacketMut::from(&[7; DATAGRAM][..]))
+                        .collect();
+                    tx.send((to.clone(), pkts)).await.unwrap();
+                }
+            };
+            let (ports, ()) =
+                tokio::time::timeout(ARRIVAL, async { tokio::join!(reading, sending) })
+                    .await
+                    .expect("all arrive");
+            assert_eq!(ports.len(), 1, "{ports:?}");
+            ports.into_iter().next().unwrap()
+        }
+
+        /// Waits until the busy addresses with a socket of their own are these.
+        async fn busy_are(setup: &Setup, expected: &[SocketAddr]) {
+            let wait = async {
+                while setup.direct.ask(BusyOpen).await.unwrap() != expected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(ARRIVAL, wait)
+                .await
+                .expect("not the busy addresses expected");
+        }
+
+        /// An address that we send much gets a socket of its own, on the same port, from which its packets go and
+        /// to which its packets come.
+        #[tokio::test]
+        async fn a_busy_address_gets_a_socket_of_its_own() {
+            let mut setup = Setup::new().await;
+            let tx = sender(&setup).await;
+            let peer = local_peer().await;
+            let port = flood(&tx, &peer, 100).await;
+            assert!(
+                setup.direct.ask(BusyOpen).await.unwrap().is_empty(),
+                "not busy yet"
+            );
+
+            flood(&tx, &peer, BUSY_BYTES.div_ceil(DATAGRAM)).await;
+            busy_are(&setup, &[addr(&peer)]).await;
+            assert_eq!(flood(&tx, &peer, 1000).await, port);
+            let us = SocketAddr::new(addr(&peer).ip(), port);
+            assert!(setup.receives_from(&peer, us).await);
+            let paths = current(&setup.direct.ask(Sending).await.unwrap());
+            assert!(
+                paths.own.contains_key(&addr(&peer)),
+                "the sending task has it"
+            );
+        }
+
+        /// An address that sends us much gets a socket of its own as well, so that its flood fills that socket's
+        /// buffer and not the shared one, where everyone else's packets come. Before, a peer whose busy socket sent
+        /// us faster filled the shared socket, and the system dropped the others' pings there.
+        #[tokio::test]
+        async fn an_address_that_sends_much_gets_a_socket_of_its_own() {
+            let mut setup = Setup::new().await;
+            let peer = local_peer().await;
+            let port = setup.send_to(&peer).await.unwrap();
+            let us = SocketAddr::new(addr(&peer).ip(), port);
+            let direct = setup.direct.clone();
+            let draining = async { while setup.received.recv().await.is_some() {} };
+            let flooding = async {
+                for _ in 0..BUSY_BYTES.div_ceil(DATAGRAM) {
+                    peer.send_to(&[7; DATAGRAM], us).await.unwrap();
+                }
+                let busy = async {
+                    while direct.ask(BusyOpen).await.unwrap() != [addr(&peer)] {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                };
+                tokio::time::timeout(ARRIVAL, busy)
+                    .await
+                    .expect("no socket of its own");
+            };
+            tokio::select! {
+                () = flooding => {}
+                () = draining => panic!("the receiving task stopped"),
+            }
+        }
+
+        /// The sending task sends to an address with a socket of its own, a repaired one too, without the
+        /// actor. Before, a repaired address's packets went through the actor one at a time, here 300 ms each.
+        #[tokio::test]
+        async fn an_own_socket_is_sent_from_without_the_actor() {
+            let setup = Setup::new().await;
+            let peer = local_peer().await;
+            let port = setup.send_to(&peer).await.unwrap();
+            assert_eq!(setup.send_to(&peer).await, Some(port));
+            later(SILENT_TIME).await;
+            assert_eq!(setup.send_to(&peer).await, Some(port));
+            assert_eq!(repaired(&setup).await, [addr(&peer)]);
+
+            let tx = sender(&setup).await;
+            setup
+                .direct
+                .ask(Crawl(Duration::from_millis(300)))
+                .await
+                .unwrap();
+            assert_eq!(flood(&tx, &peer, 640).await, port);
+        }
+
+        /// A socket of its own that is no longer used is closed, and what comes after goes from the shared one.
+        #[tokio::test]
+        async fn an_idle_busy_socket_is_closed() {
+            let setup = Setup::new().await;
+            let tx = sender(&setup).await;
+            let peer = local_peer().await;
+            let port = flood(&tx, &peer, BUSY_BYTES.div_ceil(DATAGRAM)).await;
+            busy_are(&setup, &[addr(&peer)]).await;
+
+            // Used since the last look, which the actor also takes every REPAIR_CHECK_INTERVAL; then not.
+            assert_eq!(flood(&tx, &peer, 100).await, port);
+            setup.direct.ask(CloseIdle).await.unwrap();
+            assert_eq!(setup.direct.ask(BusyOpen).await.unwrap(), [addr(&peer)]);
+            setup.direct.ask(CloseIdle).await.unwrap();
+            assert!(setup.direct.ask(BusyOpen).await.unwrap().is_empty());
+            assert_eq!(flood(&tx, &peer, 100).await, port);
+        }
+
+        /// No more than MAX_BUSY addresses have one.
+        #[tokio::test]
+        async fn busy_sockets_have_a_limit() {
+            let setup = Setup::new().await;
+            let mut peers = vec![];
+            for _ in 0..=MAX_BUSY {
+                let peer = local_peer().await;
+                setup.direct.ask(BusyAddress(addr(&peer))).await.unwrap();
+                peers.push(peer);
+            }
+            assert_eq!(setup.direct.ask(BusyOpen).await.unwrap().len(), MAX_BUSY);
+        }
+
+        /// When its own socket fails, what goes to the address goes from the shared one, and the socket is closed.
+        #[tokio::test]
+        async fn a_failed_busy_socket_falls_back_to_the_shared_one() {
+            let setup = Setup::new().await;
+            let tx = sender(&setup).await;
+            let peer = local_peer().await;
+            let port = flood(&tx, &peer, BUSY_BYTES.div_ceil(DATAGRAM)).await;
+            busy_are(&setup, &[addr(&peer)]).await;
+
+            setup.direct.ask(BreakBusy(addr(&peer))).await.unwrap();
+            assert_eq!(flood(&tx, &peer, 100).await, port);
+            assert!(setup.direct.ask(BusyOpen).await.unwrap().is_empty());
+        }
+
+        /// What a peer sends while its packets move to the new socket is not lost: some come from the shared
+        /// one, the rest from its own.
+        #[tokio::test]
+        async fn nothing_is_lost_while_a_peer_moves_to_its_own_socket() {
+            let mut setup = Setup::new().await;
+            let peer = local_peer().await;
+            let port = setup.send_to(&peer).await.unwrap();
+            let us = SocketAddr::new(addr(&peer).ip(), port);
+            const COUNT: usize = 2000;
+            let messages: Vec<_> = (0..COUNT)
+                .map(|_| ts_netcheck::stun::new_txn().1.to_vec())
+                .collect();
+            let sent: HashSet<_> = messages.iter().cloned().collect();
+            let sending = async {
+                for (i, msg) in messages.iter().enumerate() {
+                    peer.send_to(msg, us).await.unwrap();
+                    if i == COUNT / 2 {
+                        setup.direct.ask(BusyAddress(addr(&peer))).await.unwrap();
+                    }
+                    if i % 50 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            };
+            sending.await;
+            assert_eq!(setup.direct.ask(BusyOpen).await.unwrap(), [addr(&peer)]);
+            let mut seen = HashSet::new();
+            let counting = async {
+                while seen.len() < COUNT {
+                    let msg = setup.received.recv().await.unwrap();
+                    if sent.contains(&msg.pkt[..]) {
+                        seen.insert(msg.pkt.to_vec());
+                    }
+                }
+            };
+            let all = tokio::time::timeout(ARRIVAL, counting).await;
+            assert!(all.is_ok(), "{} of {COUNT} arrived", seen.len());
         }
 
         /// macOS can drop what we send to an address that it blocks without any error. All that shows

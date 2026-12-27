@@ -57,4 +57,5 @@ batches (see CHANGELOG), the whole branch measured, 5 rounds each, taking turns,
 | With it | 1.75 (1.72–1.80), +16 % | 1.03 (1.01–1.03), +20 % |
 
 `recvmsg_x` was rejected on the old TCP test; it should be measured again on this one.
+It was, on the connected sockets of ADR 0006, and was no faster there either.
 
