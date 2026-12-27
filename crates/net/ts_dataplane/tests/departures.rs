@@ -7,6 +7,8 @@ mod common;
 use std::time::Duration;
 
 use common::nodes::*;
+use ts_dataplane::async_tokio::{Backpressure, Unsent};
+use ts_transport::{DynEndpoint, PeerId};
 
 /// A peer's packets arrive in the order they were sent when batches go now without the lock, now with it,
 /// while others are still being sealed.
@@ -66,4 +68,47 @@ async fn a_removed_peer_gets_nothing_more() {
         before,
         "nothing was sealed for it"
     );
+}
+
+/// What an overlay with a limit until sent has under way stays within it while the underlay takes nothing, wherever it
+/// waits, and goes on as soon as some of it is sent. An underlay that isn't waited for doesn't hold it up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overlay_can_have_a_limit_until_sent() {
+    const LIMIT: u32 = 128 << 10;
+    for backpressure in [Backpressure::Wait, Backpressure::Drop] {
+        let Star { a, peers, .. } = star(1).await;
+        let b = &peers[0];
+        let (underlay, mut sent, _arrivals) = a.dp.new_underlay_transport(backpressure).await;
+        a.dp.inner()
+            .await
+            .ur_out
+            .table
+            .insert(PeerId(1), (underlay, DynEndpoint::derp(b.key.public)));
+
+        let up = a.up.clone().until_sent(Unsent {
+            time: Duration::from_millis(1),
+            bytes: (LIMIT, LIMIT),
+        });
+        let mut batches = 0;
+        let send = async |n: u16| {
+            let batch = batch(&a, b, b'o', n * 16, 16);
+            tokio::time::timeout(Duration::from_millis(500), up.send(batch)).await
+        };
+        while batches < 50 && send(batches).await.is_ok() {
+            batches += 1;
+        }
+        match backpressure {
+            // 16 packets of 1228 bytes, and what each takes besides.
+            Backpressure::Wait => assert_eq!(batches, 6),
+            Backpressure::Drop => assert_eq!(batches, 50),
+        }
+
+        let first = sent
+            .recv_with_space()
+            .await
+            .expect("the dataplane is there");
+        assert_eq!(first.0.1.len() % 16, 0);
+        drop(first);
+        assert!(send(batches).await.is_ok());
+    }
 }

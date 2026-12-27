@@ -37,7 +37,7 @@ use crate::{
 };
 pub use crate::{
     arrivals::Arrivals,
-    queue::{Rx, Space, Tx},
+    queue::{Rx, Space, Tx, Unsent},
 };
 
 /// How many bytes of packets can wait in each queue with traffic. For comparison, 1024 packets can wait in
@@ -319,6 +319,8 @@ struct Sealing {
     /// isn't sent.
     key: Option<ts_tunnel::NodePublicKey>,
     work: Work<Vec<PacketMut>>,
+    /// The space that its packets have in their overlay's queue, if that is to be free only once they are sent.
+    from: Option<Arc<Space>>,
 }
 
 /// Work in flight, in the order that it must be passed on for each peer, and the bytes that it weighs in
@@ -706,12 +708,17 @@ impl DataPlane {
                 }
                 tokio::time::sleep(RECHECK).await;
             }
-            from_overlay.recv().await
+            from_overlay.recv_with_space().await
         };
 
+        // The space of the packets taken, if it is to be free only once they are sent.
+        let mut from = None;
         let woken = tokio::select! {
             packets = overlay_down => {
-                let (_overlay_id, packets) = packets.expect("the dataplane holds a sender");
+                let ((_overlay_id, packets), space) = packets.expect("the dataplane holds a sender");
+                if space.is_until_sent() {
+                    from = Some(Arc::new(space));
+                }
                 tracing::trace!(n_overlay_pkts = packets.len());
                 Woken::Packets(packets)
             }
@@ -811,7 +818,17 @@ impl DataPlane {
                 .into_iter()
                 .map(|((peer, to, job), key)| ((peer, to, key), job));
             for ((peer, to, key), work, bytes) in work::start(jobs, weigh, done) {
-                sealing.push(peer, Sealing { to, key, work }, bytes);
+                let from = from.clone();
+                sealing.push(
+                    peer,
+                    Sealing {
+                        to,
+                        key,
+                        work,
+                        from,
+                    },
+                    bytes,
+                );
             }
         }
 
@@ -819,6 +836,7 @@ impl DataPlane {
         // to an underlay is one GSO train. Only for a peer that the latest snapshot has with the same key.
         let latest = self.departures.load();
         let mut sealed: underlay_router::outbound::Result = HashMap::new();
+        let mut spaces: HashMap<UnderlayTransportId, Vec<Arc<Space>>> = HashMap::new();
         for (peer, sealing) in out_state.sealing.pop_done(|s| s.work.is_done()) {
             let Some(packets) = sealing.work.take() else {
                 continue;
@@ -831,6 +849,19 @@ impl DataPlane {
                 );
                 continue;
             }
+            // Only an underlay that is waited for: others, such as a slow relay, mustn't hold up what goes elsewhere.
+            if let Some(space) = sealing.from
+                && latest
+                    .routes
+                    .waited_for
+                    .iter()
+                    .any(|(id, _)| *id == sealing.to.0)
+            {
+                let spaces = spaces.entry(sealing.to.0).or_default();
+                if !spaces.last().is_some_and(|last| Arc::ptr_eq(last, &space)) {
+                    spaces.push(space);
+                }
+            }
             match sealed.entry(sealing.to) {
                 Entry::Vacant(entry) => {
                     entry.insert(packets);
@@ -839,7 +870,7 @@ impl DataPlane {
             }
         }
         if !sealed.is_empty() {
-            write_to_underlay(&latest.routes.transports, sealed).await;
+            write_to_underlay_with(&latest.routes.transports, sealed, &spaces).await;
         }
     }
 
@@ -1245,11 +1276,25 @@ async fn write_to_underlay(
     transports: &HashMap<UnderlayTransportId, Tx<ToUnderlay>>,
     packets: underlay_router::outbound::Result,
 ) {
+    write_to_underlay_with(transports, packets, &HashMap::new()).await;
+}
+
+/// As [`write_to_underlay`], and what goes to an underlay keeps its `spaces` in earlier queues until it is sent.
+async fn write_to_underlay_with(
+    transports: &HashMap<UnderlayTransportId, Tx<ToUnderlay>>,
+    packets: underlay_router::outbound::Result,
+    spaces: &HashMap<UnderlayTransportId, Vec<Arc<Space>>>,
+) {
     for ((tid, endpoint), packets) in packets {
         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
 
         if let Some(queue) = transports.get(&tid)
-            && queue.send_or_drop((endpoint, packets)).is_err()
+            && queue
+                .send_or_drop_with(
+                    (endpoint, packets),
+                    spaces.get(&tid).cloned().unwrap_or_default(),
+                )
+                .is_err()
         {
             tracing::debug!(underlay_id = ?tid, "underlay transport is gone, packets dropped");
         }

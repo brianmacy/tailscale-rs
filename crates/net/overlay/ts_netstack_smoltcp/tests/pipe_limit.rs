@@ -5,7 +5,7 @@
 use core::{net::Ipv4Addr, time::Duration};
 
 use smoltcp::wire::{Icmpv4Packet, Icmpv4Repr, IpProtocol, Ipv4Packet, Ipv4Repr};
-use ts_netstack_smoltcp::{PIPE_LIMIT, netcore::NetstackControl, piped};
+use ts_netstack_smoltcp::{PIPE_LIMIT, PIPE_OUT_LIMIT, netcore::NetstackControl, piped};
 
 const ME: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 1);
 const THEM: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 2);
@@ -35,7 +35,7 @@ fn ping(seq_no: u16) -> Vec<u8> {
 }
 
 /// A flood of pings, while whoever reads from the pipe waits for room elsewhere and reads nothing: the answers
-/// that wait stay within [`PIPE_LIMIT`], what the stack can't take yet waits for the sender, which drops it, and
+/// that wait stay within [`PIPE_OUT_LIMIT`], what the stack can't take yet waits for the sender, which drops it, and
 /// the stack answers again once the reader goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answers_wait_within_the_limit_while_nobody_reads() {
@@ -62,7 +62,7 @@ async fn answers_wait_within_the_limit_while_nobody_reads() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let answers = far.rx.len();
-    assert!(answers <= PIPE_LIMIT, "{answers} answers waited");
+    assert!(answers <= PIPE_OUT_LIMIT, "{answers} answers waited");
     assert!(answers > 0);
     assert!(dropped > 0, "the stack took every ping");
 
