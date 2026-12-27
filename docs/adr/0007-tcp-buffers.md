@@ -82,6 +82,9 @@ question of 64 bytes after the other on another connection, as a ping. "Before" 
 A connection that fills a link also fills part of its queue, which is what the ping shows. At 1 Gbit/s the 4 MiB are the
 limit; with 8 MiB it was 877 Mbit/s.
 
+Between two real nodes on one machine (macOS, release build), whose datagrams are held back so that a round trip takes 50 ms,
+64 MiB take 1.3 s, 50 MB/s. The window reaches 4 MB after 12 to 13 round trips.
+
 Connections that were busy and that nobody reads from now, on a link of 100 Mbit/s and 50 ms, and what a new one of the
 same peer gets that sends 5 MB, with the time to connect: 53 Mbit/s beside none or 4 of them, 34 beside 8, 18 beside 16,
 and 10 beside 31. Without the bound for a peer it was 53 beside 8, 43 beside 16 and 18 beside 31, but another peer could

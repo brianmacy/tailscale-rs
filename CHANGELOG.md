@@ -48,8 +48,8 @@ Put changes for the upcoming release here!
 - Changed (`tailscale`, `ts_dataplane`, `ts_netstack_smoltcp`): what the netstack sends counts until the socket has it,
   and only as much as is sent in 250 µs on Linux, or 500 µs elsewhere, may be on its way through the node. The rest waits
   in the buffers of the TCP connections, where it is in nobody else's way. Against 0.8.0+brianmacy.36, and together with
-  the growing buffers, TCP between two near nodes is 14 % faster on average on Linux, but the slowest 1 % of the pings
-  meanwhile took 6 to 16 % longer. On macOS it is 7 % faster, and they took from 34 % less to 6 % longer. The pipe out of
+  the growing buffers, TCP between two near nodes is 18 % faster on average on Linux, but the slowest 1 % of the pings
+  meanwhile took 5 to 12 % longer. On macOS it is 6 % faster, and they took from 33 % less to 3 % longer. The pipe out of
   the netstack holds `PIPE_OUT_LIMIT` packets, and `WakingPipe::bounded_each` makes one with a limit for each way. See
   docs/adr/0008-little-waits-in-the-node.md. (#32)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): the netstack handled packets with the time from before it waited for them,
