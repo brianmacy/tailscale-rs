@@ -55,6 +55,17 @@ close to what 10 rounds can tell apart. The aim stays as it is.
 How far the changes of p99 with 80 KiB and 250 µs may be off, as the range that 90 % of random draws from the rounds
 gave: −15 to +27 % for 1 one way, −3 to +15 % for 1 both ways, +4 to +21 % for 4 one way, −48 to +39 % for 4 both ways.
 
+**The longer ping doesn't come from the higher speed alone.** 4 connections in both directions, held to the same speed, 10
+rounds of 2 s; p50 / p99 in ms:
+
+| Speed | .36 | 80 KiB, 250 µs (chosen) | 64 KiB, 250 µs |
+|---|---|---|---|
+| 2.5 Gbit/s | 0.80 / 4.67 | 0.71 / 3.92 | 0.61 / 1.74 |
+| 4.5 Gbit/s | 0.73 / 1.71 | 0.84 / 2.06 | 0.76 / 2.32 |
+
+Close to full speed the median is 15 % longer than before with 80 KiB (10 to 16 % in 90 % of random draws) and 4 % with
+64 KiB, so what is left waits because of the larger windows. Where, isn't measured. p99 varied too much to tell.
+
 80 KiB with 500 µs was as fast, but p99 was 40 % longer with one connection each way (12, 16 and 10 % in the others).
 
 What the limit does alone, both with 64 KiB, in 4 rounds of 1 s of an earlier run: nothing that could be told from
