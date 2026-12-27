@@ -121,10 +121,6 @@ const MAX_TRIALS: usize = 4;
 const MAX_SILENT: usize = 64;
 
 pub struct DirectActor {
-    /// The dataplane's count of packets for underlays that were dropped, for those that this one took and
-    /// couldn't send in time.
-    unsent: Arc<ts_dataplane::queue::Dropped>,
-
     /// The port to use if it is free, or 0 for any.
     port: u16,
 
@@ -138,6 +134,9 @@ pub struct DirectActor {
     silent: HashMap<SocketAddr, Silent>,
     /// Tells whether the system has closed a socket. A field because tests can't make it do so.
     is_defunct: fn(&UdpSocket) -> bool,
+    /// How long each send through the actor takes in a test: a path at a crawl.
+    #[cfg(test)]
+    crawl: Duration,
     network: Network,
 
     /// What the tasks that receive need, the copy of our state included.
@@ -438,6 +437,8 @@ impl DirectActor {
 
     /// Sends a packet, if necessary from a new socket.
     async fn send(&mut self, buf: &[u8], addr: SocketAddr) -> io::Result<()> {
+        #[cfg(test)]
+        tokio::time::sleep(self.crawl).await;
         let error = match self.try_send(buf, addr).await {
             Ok(()) => return Ok(()),
             Err(error) => error,
@@ -758,14 +759,8 @@ impl kameo::Actor for DirectActor {
 
         env.register(None, &slf).await?;
 
-        let sender = tokio::spawn(send(
-            rx,
-            receiving.paths.clone(),
-            slf.downgrade(),
-            unsent.clone(),
-        ));
+        let sender = tokio::spawn(send(rx, receiving.paths.clone(), slf.downgrade(), unsent));
         let slf = Self {
-            unsent,
             port,
             sock4,
             sock6,
@@ -773,6 +768,8 @@ impl kameo::Actor for DirectActor {
             repairs: HashMap::new(),
             silent: HashMap::new(),
             is_defunct: udp::is_defunct,
+            #[cfg(test)]
+            crawl: Duration::ZERO,
             network: Network::default(),
             env,
             outside: vec![],
@@ -1057,20 +1054,28 @@ async fn send(
         drop((sock, _batch));
 
         if let Some(from) = by_actor {
-            let pkts = pkts.split_off(from);
+            let mut pkts = pkts.split_off(from);
             let Some(actor) = actor.upgrade() else {
                 return;
             };
-            if actor
-                .ask(SendSlowly {
+            // In pieces of at most SEND_TIMEOUT each, so that the actor gets to its other messages between them;
+            // given up only when one gets nothing at all sent.
+            while !pkts.is_empty() {
+                let before = pkts.len();
+                let ask = actor.ask(SendSlowly {
                     addr,
                     pkts,
                     progress: progress.clone(),
-                })
-                .await
-                .is_err()
-            {
-                return;
+                });
+                let Ok(rest) = ask.await else {
+                    return;
+                };
+                if rest.len() == before {
+                    tracing::warn!(%addr, packets = before, "udp socket takes nothing, dropping packets");
+                    unsent.add(before);
+                    break;
+                }
+                pkts = rest;
             }
         }
     }
@@ -1080,7 +1085,8 @@ async fn send(
     }
 }
 
-/// Packets that the actor sends one at a time, as they may need a new socket. It tells the dataplane of each.
+/// Packets that the actor sends one at a time, as they may need a new socket. It tells the dataplane of each, and
+/// gives back those that it didn't get to within SEND_TIMEOUT: it has other work.
 struct SendSlowly {
     addr: SocketAddr,
     pkts: Vec<PacketMut>,
@@ -1088,25 +1094,31 @@ struct SendSlowly {
 }
 
 impl Message<SendSlowly> for DirectActor {
-    type Reply = ();
+    type Reply = Vec<PacketMut>;
 
-    async fn handle(&mut self, msg: SendSlowly, _: &mut Context<Self, Self::Reply>) {
+    async fn handle(
+        &mut self,
+        msg: SendSlowly,
+        _: &mut Context<Self, Self::Reply>,
+    ) -> Vec<PacketMut> {
         let SendSlowly {
             addr,
-            pkts,
+            mut pkts,
             progress,
         } = msg;
-        for (i, pkt) in pkts.iter().enumerate() {
-            let Ok(sent) = tokio::time::timeout(SEND_TIMEOUT, self.send(pkt, addr)).await else {
-                tracing::warn!(%addr, packets = pkts.len() - i, "udp socket takes nothing, dropping packets");
-                self.unsent.add(pkts.len() - i);
-                return;
+        let until = tokio::time::Instant::now() + SEND_TIMEOUT;
+        let mut done = 0;
+        for pkt in &pkts {
+            let Ok(sent) = tokio::time::timeout_at(until, self.send(pkt, addr)).await else {
+                break;
             };
             if let Err(e) = sent {
                 tracing::error!(error = %e, "sending packet");
             }
+            done += 1;
             progress.made();
         }
+        pkts.split_off(done)
     }
 }
 
@@ -1428,6 +1440,50 @@ mod tests {
                 Some((UdpRx(received), (sock, batch, buf, left, failed)))
             },
         )
+    }
+
+    /// Makes each send through the actor take this long.
+    struct Crawl(Duration);
+
+    impl Message<Crawl> for DirectActor {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: Crawl, _: &mut Context<Self, Self::Reply>) {
+            self.crawl = msg.0;
+        }
+    }
+
+    /// A path at a crawl holds the actor for no more than SEND_TIMEOUT per message, and gives back what it
+    /// didn't get to, so that the actor answers its other messages in between. Before, it held it until all
+    /// was sent: here 6 s.
+    #[tokio::test]
+    async fn a_crawling_send_lets_the_actor_get_on() {
+        let setup = Setup::new().await;
+        let crawl = Duration::from_millis(300);
+        setup.direct.ask(Crawl(crawl)).await.unwrap();
+        let (_tx, rx) = ts_dataplane::queue::channel::<ToUnderlay>("test", 1 << 20);
+        let addr = setup.peer.local_addr().unwrap();
+        let pkts: Vec<_> = (0..20).map(|_| PacketMut::from(&[0; 100][..])).collect();
+
+        let start = tokio::time::Instant::now();
+        let rest = setup
+            .direct
+            .ask(SendSlowly {
+                addr,
+                pkts,
+                progress: rx.progress(),
+            })
+            .await
+            .unwrap();
+        let took = start.elapsed();
+        assert!(took <= SEND_TIMEOUT + crawl / 2, "{took:?}");
+        let sent = 20 - rest.len();
+        let most = usize::try_from(SEND_TIMEOUT.as_millis() / crawl.as_millis()).unwrap();
+        assert!((1..=most).contains(&sent), "{sent} sent");
+
+        // Meanwhile, others get answers.
+        let answered = tokio::time::timeout(crawl, setup.direct.ask(Crawl(Duration::ZERO))).await;
+        answered.expect("the actor answers").unwrap();
     }
 
     /// Makes all sends from the IPv4 socket fail, as if the system had closed it, or only blocked the addresses.

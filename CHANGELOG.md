@@ -19,7 +19,9 @@ Put changes for the upcoming release here!
   after 50 ms without one: a batch can take longer than that at a few Mbit/s, and what was sealed meanwhile
   was dropped. The direct sender now tells it after each system call that sent some
   (`queue::Rx::progress`), and gives a batch up only once nothing of it has gone for 1 s, instead of after 1 s
-  in all, which at 1 Mbit/s was about 90 full packets. (#44)
+  in all, which at 1 Mbit/s was about 90 full packets. Packets that go through the direct actor, as to a repaired
+  address, go in pieces of at most 1 s each, so that the actor gets to its disco answers, rebinding and repairs
+  between them. (#44)
 - Fixed (`ts_runtime`): a peer that flooded a node faster than it took the packets could have the system drop the
   others' handshakes and path probes in the node's full socket, as the reader waited for the dataplane meanwhile.
   It now waits only while the socket's buffer is less than half full, read on Linux with `SO_MEMINFO` and on macOS
