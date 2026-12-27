@@ -14,6 +14,7 @@ use zerocopy::{IntoBytes, TryFromBytes};
 use crate::{
     config::{PeerConfig, PeerId},
     handshake::{HANDSHAKE_RETRY_TIMEOUT, Handshake, ReceivedHandshake, TimeoutError},
+    health::Health,
     ids::IdMap,
     load::{LoadDetector, RateLimiter, Source},
     macs::MACReceiver,
@@ -82,8 +83,11 @@ struct Peer {
     send_another_keepalive: bool,
     /// Runs since the first data that we have sent after the peer's last packet.
     no_answer: Option<Handle<Event>>,
-    /// When the peer's last packet came, for data sent without the endpoint: see [`Endpoint::sent_later`].
-    answered_at: Option<Instant>,
+    /// What is noted for [`Endpoint::peer_health`]; the pending handshake is only in `handshake`. The time of the
+    /// peer's last packet is also for data sent without the endpoint: see [`Endpoint::sent_later`].
+    health: Health,
+    /// Whether [`NO_ANSWER_TIMEOUT`] has passed without an answer, and none has come since.
+    silent: bool,
     handshake_on_next_send: bool,
     /// Until when the peer can have a session that we don't: one from before we restarted, or the
     /// last one we agreed on, which we drop if the peer is removed.
@@ -117,7 +121,8 @@ impl From<PeerConfig> for Peer {
             queue: Default::default(),
             send_another_keepalive: false,
             no_answer: None,
-            answered_at: None,
+            health: Health::default(),
+            silent: false,
             handshake_on_next_send: false,
             unknown_sessions_until: Instant::now() + SESSION_LIFETIME,
             unknown_session_handshake: None,
@@ -151,8 +156,38 @@ impl Peer {
         self.keepalive = Some(scheduler.add(tr, Event::MaybeSendKeepalive(self.config.id)));
     }
 
+    /// Note that something authentic came from the peer: it is there.
+    fn answered(&mut self, endpoint: &EndpointState) {
+        self.no_answer = None;
+        self.health.unanswered_since = None;
+        if core::mem::take(&mut self.silent) {
+            endpoint.health_changes.add();
+        }
+    }
+
+    /// Note that a handshake with the peer completed.
+    fn handshake_done(&mut self, endpoint: &EndpointState, now: Instant) {
+        self.answered(endpoint);
+        self.health.last_handshake = Some(now);
+        self.health.handshake_failed = None;
+        endpoint.health_changes.add();
+    }
+
+    /// How the tunnel to the peer is doing, if it has a session or a handshake, or the last handshake failed.
+    fn health(&self, now: Instant) -> Option<Health> {
+        let is_known = self.session.is_active(now)
+            || self.handshake.is_active()
+            || self.health.handshake_failed.is_some();
+        is_known.then(|| Health {
+            handshake_pending: self.handshake.pending(),
+            ..self.health
+        })
+    }
+
     /// Note that data was sent, which the peer has to answer, at least with a keepalive.
     fn data_sent(&mut self, scheduler: &mut Scheduler<Event>, now: Instant) {
+        self.health.last_sent = self.health.last_sent.max(Some(now));
+        self.health.unanswered_since.get_or_insert(now);
         if self.no_answer.is_none() {
             let tr = TimeRange::new(
                 now + NO_ANSWER_TIMEOUT,
@@ -190,7 +225,8 @@ impl Peer {
         out: &mut SendResult,
     ) {
         // It waits for an answer from the first sent after the last answer: none, if that came after all.
-        match self.answered_at {
+        self.health.last_sent = self.health.last_sent.max(Some(last));
+        match self.health.last_received {
             Some(answered) if answered >= last => {}
             Some(answered) if answered >= first => self.data_sent(&mut endpoint.scheduler, last),
             _ => self.data_sent(&mut endpoint.scheduler, first),
@@ -257,8 +293,8 @@ impl Peer {
         out: &mut RecvResult,
     ) {
         if !packets.is_empty() {
-            self.no_answer = None;
-            self.answered_at = Some(now);
+            self.answered(endpoint);
+            self.health.last_received = Some(now);
             self.keepalive_after(&packets, &mut endpoint.scheduler, now);
             out.queue_to_local(self.config.id, packets);
             self.maybe_start_handshake(endpoint, now, out);
@@ -325,7 +361,7 @@ impl Peer {
             return;
         };
 
-        self.no_answer = None;
+        self.handshake_done(endpoint, now);
         self.unknown_sessions_until = now + SESSION_LIFETIME;
         self.session
             .activate(endpoint, self.config.id, session, now);
@@ -380,7 +416,8 @@ impl Peer {
             return;
         };
 
-        self.no_answer = None;
+        self.handshake_done(endpoint, now);
+        self.health.last_received = Some(now);
         self.keepalive_after(&packets, &mut endpoint.scheduler, now);
         out.queue_to_local(self.config.id, packets);
 
@@ -464,7 +501,7 @@ impl Peer {
             .handshake
             .respond(handshake, endpoint, &self.config, now);
         if let Some(packet) = packet {
-            self.no_answer = None;
+            self.answered(endpoint);
             self.unknown_sessions_until = now + SESSION_LIFETIME;
             out.queue_to_peer(self.config.id, [packet]);
         }
@@ -482,12 +519,15 @@ impl Peer {
         match self.handshake.timeout(endpoint, &self.config, now) {
             Ok(packet) => {
                 self.no_handshake_on_next_send(endpoint);
+                endpoint.health_changes.add();
                 out.queue_to_peer(self.config.id, [packet]);
             }
             Err(TimeoutError::WrongHandshakeState) => {}
             Err(TimeoutError::HandshakeTimeout) => {
                 tracing::warn!("timeout while waiting for handshake response");
                 self.queue.clear();
+                self.health.handshake_failed = Some(now);
+                endpoint.health_changes.add();
             }
         }
     }
@@ -597,6 +637,7 @@ impl Peer {
         self.answer_at_source = true;
         self.no_handshake_on_next_send(endpoint);
         let packet = self.handshake.initiate(endpoint, &self.config, now);
+        endpoint.health_changes.add();
         out.to_source.push(packet);
     }
 
@@ -621,6 +662,7 @@ impl Peer {
         self.no_handshake_on_next_send(endpoint);
         self.answer_at_source = false;
         let packet = self.handshake.initiate(endpoint, &self.config, now);
+        endpoint.health_changes.add();
         out.queue_to_peer(self.config.id, [packet]);
     }
 
@@ -678,6 +720,8 @@ pub struct EndpointState {
     pub scheduler: Scheduler<Event>,
     /// How often sessions began or ended, or peers went; see [`Endpoint::sessions_version`].
     pub sessions_changes: Changes,
+    /// How often a peer's health changed; see [`Endpoint::health_version`].
+    pub health_changes: Changes,
 }
 
 impl From<NodeKeyPair> for EndpointState {
@@ -692,6 +736,7 @@ impl From<NodeKeyPair> for EndpointState {
             timestamps: TAI64NClock::default(),
             scheduler: Scheduler::default(),
             sessions_changes: Changes::default(),
+            health_changes: Changes::default(),
         }
     }
 }
@@ -807,6 +852,9 @@ impl Endpoint {
 
     fn take_peer(&mut self, id: PeerId) -> Option<PeerConfig> {
         let mut peer = self.peers.remove(&id)?;
+        if peer.health(Instant::now()).is_some() {
+            self.state.health_changes.add();
+        }
         peer.shutdown();
         self.state.sessions_changes.add();
         peer.queue.clear();
@@ -1137,6 +1185,9 @@ impl Endpoint {
                     };
                     tracing::debug!(?peer_id, "no answer, starting a new handshake");
                     peer.no_answer = None;
+                    if !core::mem::replace(&mut peer.silent, true) {
+                        self.state.health_changes.add();
+                    }
                     peer.restart_handshake(&mut self.state, now, &mut out);
                 }
                 Event::ExpireSession(peer_id) => {
@@ -1166,6 +1217,25 @@ impl Endpoint {
     /// else but for time passing. Cheap: to tell whether they must be asked again.
     pub fn sessions_version(&self) -> u64 {
         self.state.sessions_changes.count()
+    }
+
+    /// How the tunnel to each peer is doing that has a session or a handshake under way, or whose last handshake
+    /// failed. Nothing is said about the others.
+    pub fn peer_health(
+        &self,
+        now: Instant,
+    ) -> impl Iterator<Item = (PeerId, NodePublicKey, Health)> + '_ {
+        self.peers.iter().filter_map(move |(id, peer)| {
+            peer.health(now)
+                .map(|health| (*id, peer.config.key, health))
+        })
+    }
+
+    /// A number that goes up when what [`Self::peer_health`] tells of a peer changes in a way that matters: a handshake
+    /// starts, is repeated, completes or is given up; nothing has come back for 15 s, or something does again after
+    /// that; or the peer goes. It doesn't with each packet, nor when a session ends with its time. Cheap to ask.
+    pub fn health_version(&self) -> u64 {
+        self.state.health_changes.count()
     }
 
     /// Each peer's key.
@@ -2671,6 +2741,117 @@ mod tests {
         p.send_from_b(t.at(27), [packet(3)]);
         p.recv_at_a(t.at(27));
         p.assert_received_at_a([packet(3)]);
+    }
+
+    /// What A knows of B.
+    fn health_at_a(p: &EndpointPair, now: Instant) -> Option<Health> {
+        p.a.peer_health(now).next().map(|(_, _, health)| health)
+    }
+
+    #[test]
+    fn health_tells_nothing_before_there_is_a_handshake() {
+        let (p, t) = (EndpointPair::new(), TestClock::new());
+        assert_eq!(health_at_a(&p, t.at(0)), None);
+        assert_eq!(p.a.health_version(), 0);
+    }
+
+    /// The first initiation counts, not the last; a failure stays until a handshake completes.
+    #[test]
+    fn health_tells_of_handshakes() {
+        let (mut p, t) = (EndpointPair::new(), TestClock::new());
+        let failed_by = 5 + HANDSHAKE_FAILURE_TIMEOUT.as_secs() + 6;
+        p.send_from_a(t.at(5), [packet(1)]);
+        let mut version = p.a.health_version();
+        let mut last = 1;
+        for at in 6..=failed_by {
+            p.event_a(t.at(at));
+            let health = health_at_a(&p, t.at(at)).unwrap();
+            assert_eq!(health.last_sent, None, "it waits for a session");
+            let is_news = match health.handshake_pending {
+                Some(pending) => {
+                    assert_eq!(pending.since, t.at(5));
+                    core::mem::replace(&mut last, pending.initiations) != pending.initiations
+                }
+                None => core::mem::replace(&mut last, 0) != 0,
+            };
+            let new = p.a.health_version();
+            assert_eq!(new != version, is_news, "at {at}");
+            version = new;
+        }
+        p.drop_a_to_b();
+        let health = health_at_a(&p, t.at(failed_by)).unwrap();
+        assert!(health.handshake_failed.unwrap() >= t.at(5) + HANDSHAKE_FAILURE_TIMEOUT);
+
+        // It tries again, and the failure stays till that completes.
+        let again = failed_by + 10;
+        p.send_from_a(t.at(again), [packet(2)]);
+        let health = health_at_a(&p, t.at(again)).unwrap();
+        assert_eq!(health.handshake_pending.unwrap().since, t.at(again));
+        assert!(health.handshake_failed.is_some());
+        version = p.a.health_version();
+        p.recv_at_b(t.at(again));
+        p.recv_at_a(t.at(again + 1));
+        let expected = Health {
+            last_sent: Some(t.at(again + 1)),
+            unanswered_since: Some(t.at(again + 1)),
+            last_handshake: Some(t.at(again + 1)),
+            ..Default::default()
+        };
+        assert_eq!(health_at_a(&p, t.at(again + 1)), Some(expected));
+        assert_ne!(p.a.health_version(), version);
+    }
+
+    /// Whether sent by the endpoint or without it, what isn't answered counts from the first. Only a long silence and
+    /// its end are news, not each packet.
+    #[test]
+    fn health_tells_of_silence() {
+        let (mut p, t) = connected();
+        p.send_from_b(t.at(4), [packet(2)]);
+        p.recv_at_a(t.at(4));
+        let version = p.a.health_version();
+        let health = health_at_a(&p, t.at(4)).unwrap();
+        assert_eq!(health.last_received, Some(t.at(4)));
+        assert_eq!(health.unanswered_since, None);
+
+        p.a.sent_later(PeerId(1), (t.at(5), t.at(6)), t.at(6));
+        p.send_from_a(t.at(7), [packet(3)]);
+        p.drop_a_to_b();
+        p.event_a(t.at(19));
+        let health = health_at_a(&p, t.at(19)).unwrap();
+        assert_eq!(health.last_received, Some(t.at(4)));
+        assert_eq!(health.last_sent, Some(t.at(7)));
+        assert_eq!(health.unanswered_since, Some(t.at(5)));
+        assert_eq!(p.a.health_version(), version, "no news yet");
+
+        p.event_a(t.at(21));
+        p.drop_a_to_b();
+        assert_ne!(p.a.health_version(), version);
+        p.send_from_a(t.at(22), [packet(4)]);
+        let health = health_at_a(&p, t.at(22)).unwrap();
+        assert_eq!(health.unanswered_since, Some(t.at(5)), "still the first");
+        assert_eq!(health.handshake_pending.unwrap().since, t.at(21));
+
+        // B is heard again, before any handshake.
+        let version = p.a.health_version();
+        p.drop_a_to_b();
+        p.drop_b_to_a();
+        p.send_from_b(t.at(23), [packet(5)]);
+        p.recv_at_a(t.at(23));
+        let health = health_at_a(&p, t.at(23)).unwrap();
+        assert_eq!(health.last_received, Some(t.at(23)));
+        assert_eq!(health.unanswered_since, None);
+        assert_ne!(p.a.health_version(), version);
+    }
+
+    #[test]
+    fn health_ends_with_the_session_or_the_peer() {
+        let (mut p, t) = connected();
+        assert!(health_at_a(&p, t.at(100)).is_some());
+        assert_eq!(health_at_a(&p, t.at(300)), None);
+        let version = p.a.health_version();
+        p.a.remove_peer(PeerId(1));
+        assert_eq!(health_at_a(&p, t.at(4)), None);
+        assert_ne!(p.a.health_version(), version);
     }
 
     #[test]

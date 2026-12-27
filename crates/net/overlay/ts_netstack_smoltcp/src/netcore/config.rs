@@ -20,18 +20,38 @@ pub struct TcpOptions {
     /// After how long without a packet from a peer that should have answered the connection is reset, whether data or
     /// a [`keep_alive`](Self::keep_alive) got no answer. It has no effect while `keep_alive` is `None`.
     pub silence_timeout: Duration,
+
+    /// How large the buffer for received data can get. It begins with [`Config::tcp_buffer_size`] and grows with what
+    /// the application reads in a round trip.
+    pub receive_buffer_max: usize,
+
+    /// How large the buffer for data to send can get. It begins likewise and grows with the congestion window.
+    pub send_buffer_max: usize,
+
+    /// How much memory the buffers of all connections may take together. One grows only while as much as it has then
+    /// stays free, so there is some left for new connections. All connections with one remote address together get at
+    /// most as much as they leave free, so half of it. What finds none waits: data to send with the
+    /// application, received data with the remote, which sends it again
+    /// ([`TcpMemory::dropped`](super::TcpMemory::dropped)).
+    pub buffer_memory: usize,
 }
 
 impl Default for TcpOptions {
     /// Connecting takes up to 30 s, which leaves time to find a path to the peer. An idle peer is asked every 2
     /// minutes, and given up after 15 minutes of silence. That is about as long as Linux sends data again, so
     /// connections outlive the same outages. Go's netstack only asks after 2 hours.
+    ///
+    /// Each buffer grows up to 4 MiB, which carries 670 Mbit/s at a round trip of 50 ms, and all of them to 32 MiB
+    /// together. Go lets one grow to 8 MiB for receiving and 6 MiB for sending, without a limit for all.
     fn default() -> Self {
         Self {
             nagle: false,
             connect_timeout: Some(Duration::from_secs(30)),
             keep_alive: Some(Duration::from_secs(2 * 60)),
             silence_timeout: Duration::from_secs(15 * 60),
+            receive_buffer_max: 4 * 1024 * 1024,
+            send_buffer_max: 4 * 1024 * 1024,
+            buffer_memory: 32 * 1024 * 1024,
         }
     }
 }
@@ -55,7 +75,8 @@ pub struct Config {
     /// The default number of pending messages supported for each UDP socket created.
     pub udp_message_count: usize,
 
-    /// The default size of buffer allocated for each TCP socket created.
+    /// How much each buffer of a new TCP connection may hold, before it grows (see [`TcpOptions`]). It takes memory only
+    /// for what is in it.
     pub tcp_buffer_size: usize,
     /// How TCP connections behave.
     pub tcp: TcpOptions,
@@ -78,7 +99,7 @@ impl Default for Config {
             udp_buffer_size: 1024 * 4,
             udp_message_count: 32,
 
-            tcp_buffer_size: 1024 * 16,
+            tcp_buffer_size: 1024 * 64,
             tcp: TcpOptions::default(),
 
             raw_buffer_size: 1024 * 4,

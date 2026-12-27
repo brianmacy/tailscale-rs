@@ -17,6 +17,7 @@ members = [
     "crates/kv_store/ts_kv_store_kameo",
     "crates/net/overlay/ts_bart_packetfilter",
     "crates/net/overlay/ts_netstack_smoltcp",
+    "crates/net/overlay/ts_smoltcp",
     "crates/net/overlay/ts_packetfilter",
     "crates/net/overlay/ts_packetfilter_serde",
     "crates/net/overlay/ts_packetfilter_state",
@@ -100,8 +101,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_with = "3"
 smallvec = "1.15"
+spin = { version = "0.9", default-features = false }
 static_assertions = "1.1"
-smoltcp = { version = "0.14", default-features = false }
 thiserror = { version = "2", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }
 tokio-util = { version = "0.7", default-features = false }
@@ -149,6 +150,7 @@ ts_noise = { path = "crates/net/protocol/ts_noise", version = "0.8.0" }
 ts_packetfilter = { path = "crates/net/overlay/ts_packetfilter", version = "0.8.0" }
 ts_packetfilter_serde = { path = "crates/net/overlay/ts_packetfilter_serde", version = "0.8.0" }
 ts_packetfilter_state = { path = "crates/net/overlay/ts_packetfilter_state", version = "0.8.0" }
+ts_smoltcp = { path = "crates/net/overlay/ts_smoltcp", version = "0.8.0" }
 ts_transport = { path = "crates/net/ts_transport", version = "0.8.0" }
 ts_tunnel = { path = "crates/net/protocol/ts_tunnel", version = "0.8.0" }
 

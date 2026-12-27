@@ -82,6 +82,24 @@ pub enum PeerPath {
     Relay(String),
 }
 
+impl PeerPath {
+    /// The path to a peer at `direct`, or else through its home region.
+    pub(crate) fn new(
+        store: &crate::kv::KvStore,
+        direct: Option<std::net::SocketAddr>,
+        region: Option<ts_derp::RegionId>,
+    ) -> Self {
+        match direct {
+            Some(address) => Self::Direct(address),
+            None => Self::Relay(
+                region
+                    .map(|id| region_code(store, KV_OWNER_LOG, id))
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+}
+
 /// Asks how each peer with recent traffic is reached. Idle peers have no path and are left out, as Go
 /// shows none for them.
 #[derive(Debug, Clone, Copy)]
@@ -214,15 +232,7 @@ impl Message<PeerPaths> for PathDiscoverer {
                     .Peers
                     .with(KV_OWNER_LOG, peer, |node| (node.node_key, node.derp_region))?;
                 let direct = self.best_paths.get(peer).and_then(|(_, ep)| ep.as_udp());
-                let path = match direct {
-                    Some(address) => PeerPath::Direct(address),
-                    None => PeerPath::Relay(
-                        region
-                            .map(|id| crate::home_region::region_code(store, KV_OWNER_LOG, id))
-                            .unwrap_or_default(),
-                    ),
-                };
-                Some((key, path))
+                Some((key, PeerPath::new(store, direct, region)))
             })
             .collect()
     }

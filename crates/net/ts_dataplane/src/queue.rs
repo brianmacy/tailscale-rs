@@ -83,6 +83,10 @@ pub struct Space {
     behind: Option<(Arc<AtomicUsize>, usize)>,
     /// Whether the batch went on the express side.
     ahead: bool,
+    /// The limit that the batch counts in until it is sent, and since when; see [`Tx::until_sent`].
+    until_sent: Option<(Arc<UntilSent>, Instant)>,
+    /// The space that the batch, or what it was made of, still has in earlier queues.
+    _earlier: Vec<Arc<Space>>,
 }
 
 impl Space {
@@ -90,14 +94,97 @@ impl Space {
     pub fn went_ahead(&self) -> bool {
         self.ahead
     }
+
+    /// Whether the batch counts until it has been sent, see [`Tx::until_sent`].
+    pub(crate) fn is_until_sent(&self) -> bool {
+        self.until_sent.is_some()
+    }
 }
 
 impl Drop for Space {
     fn drop(&mut self) {
+        if let Some((limit, since)) = &self.until_sent
+            && let Some(permit) = self.permit.take()
+        {
+            limit.sent(permit, since.elapsed());
+        }
         drop(self.permit.take());
         if let Some(wake) = &self.wake {
             wake.freed();
         }
+    }
+}
+
+/// How much a sender may have on its way until it is sent: what is sent in a given time. So the limit follows what the
+/// way out takes, which is a matter of the machine and of what else it does.
+#[derive(Debug, Clone, Copy)]
+pub struct Unsent {
+    /// How long a batch may take until it is sent.
+    pub time: Duration,
+    /// The least and the most bytes that the limit can be. It begins with the least, and no batch counts for more.
+    pub bytes: (u32, u32),
+}
+
+/// The limit of a sender made by [`Tx::until_sent`].
+#[derive(Debug)]
+struct UntilSent {
+    space: Arc<Semaphore>,
+    may: Unsent,
+    state: Mutex<UntilSentState>,
+}
+
+#[derive(Debug)]
+struct UntilSentState {
+    limit: usize,
+    /// By how much the limit was lowered while that much wasn't free: it goes as batches are sent.
+    owed: usize,
+    /// The batches sent since the limit was last looked at, how long they took in all, and whether the sender had used
+    /// up the limit.
+    batches: u32,
+    took: Duration,
+    was_full: bool,
+}
+
+impl UntilSent {
+    /// How many batches are sent before the limit is looked at again.
+    const LOOK: u32 = 16;
+
+    /// A batch was sent, `took` after the sender had space for it.
+    fn sent(&self, mut permit: OwnedSemaphorePermit, took: Duration) {
+        // Nobody panics while holding it.
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.batches += 1;
+        state.took += took;
+        state.was_full |= self.space.available_permits() < self.may.bytes.0 as usize / 2;
+        if state.batches == Self::LOOK {
+            self.look(&mut state);
+        }
+        let gone = state.owed.min(permit.num_permits());
+        if let Some(gone) = permit.split(gone) {
+            state.owed -= gone.num_permits();
+            gone.forget();
+        }
+    }
+
+    fn look(&self, state: &mut UntilSentState) {
+        let took = (state.took / state.batches).max(Duration::from_micros(1));
+        let fitting = state.limit as f64 * self.may.time.as_secs_f64() / took.as_secs_f64();
+        // In steps, as one look may see an exception.
+        let (least, most) = (self.may.bytes.0 as usize, self.may.bytes.1 as usize);
+        let new = (fitting as usize)
+            .clamp(state.limit / 2, state.limit + state.limit / 4)
+            .clamp(least, most);
+        if new < state.limit {
+            state.owed += state.limit - new;
+            state.limit = new;
+        } else if state.was_full {
+            let more = new - state.limit;
+            let owed = state.owed.min(more);
+            state.owed -= owed;
+            self.space.add_permits(more - owed);
+            state.limit = new;
+        }
+        (state.batches, state.took, state.was_full) = (0, Duration::ZERO, false);
     }
 }
 
@@ -185,6 +272,7 @@ fn channel_with<T: Batch>(
         taken: taken.clone(),
         wake,
         express: None,
+        until_sent: None,
     };
     let rx = Rx {
         rx,
@@ -290,6 +378,8 @@ pub struct Tx<T> {
     taken: Arc<AtomicU64>,
     wake: Option<Arc<RoomFreed>>,
     express: Option<Arc<Express<T>>>,
+    /// See [`Tx::until_sent`].
+    until_sent: Option<Arc<UntilSent>>,
 }
 
 impl<T> Clone for Tx<T> {
@@ -302,23 +392,53 @@ impl<T> Clone for Tx<T> {
             taken: self.taken.clone(),
             wake: self.wake.clone(),
             express: self.express.clone(),
+            until_sent: self.until_sent.clone(),
         }
     }
 }
 
 impl<T: Batch> Tx<T> {
+    /// A sender to the same queue that has a limit of its own, for all that it sent and that hasn't left the node: a
+    /// batch counts until an underlay that is waited for has sent it, not only until the dataplane has taken it.
+    ///
+    /// For a sender that has better places to keep what waits, such as the netstack: what is beyond that waits in the
+    /// buffer of its connection, where it is in nobody else's way.
+    pub fn until_sent(self, may: Unsent) -> Self {
+        let least = may.bytes.0;
+        let space = Arc::new(Semaphore::new(least as usize));
+        let state = UntilSentState {
+            limit: least as usize,
+            owed: 0,
+            batches: 0,
+            took: Duration::ZERO,
+            was_full: false,
+        };
+        Self {
+            space: space.clone(),
+            limit: least,
+            until_sent: Some(Arc::new(UntilSent {
+                space,
+                may,
+                state: Mutex::new(state),
+            })),
+            ..self
+        }
+    }
+
     fn size(&self, batch: &T) -> u32 {
         let sizes = batch.packets().iter().map(|p| p.len() + PACKET_OVERHEAD);
         let size = sizes.sum::<usize>();
         u32::try_from(size).unwrap_or(u32::MAX).min(self.limit)
     }
 
-    fn space(&self, permit: OwnedSemaphorePermit) -> Space {
+    fn space(&self, permit: OwnedSemaphorePermit, earlier: Vec<Arc<Space>>) -> Space {
         Space {
             permit: Some(permit),
             wake: self.wake.clone(),
             behind: None,
             ahead: false,
+            until_sent: self.until_sent.clone().map(|limit| (limit, Instant::now())),
+            _earlier: earlier,
         }
     }
 
@@ -331,7 +451,7 @@ impl<T: Batch> Tx<T> {
         }
         let size = u32::try_from(bytes).unwrap_or(u32::MAX);
         let permit = express.tx.space.clone().try_acquire_many_owned(size).ok()?;
-        let mut space = express.tx.space(permit);
+        let mut space = express.tx.space(permit, Vec::new());
         space.ahead = true;
         Some((&express.tx, space))
     }
@@ -390,7 +510,7 @@ impl<T: Batch> Tx<T> {
         let size = self.size(&batch);
         let space = self.space.clone().acquire_many_owned(size);
         // The space of what still waits is free when the receiver is gone, so this ends then, too.
-        let space = self.space(space.await.map_err(|_| Closed)?);
+        let space = self.space(space.await.map_err(|_| Closed)?, Vec::new());
         self.send_with(batch, space)
     }
 
@@ -405,7 +525,7 @@ impl<T: Batch> Tx<T> {
         let space = self.space.clone().acquire_many_owned(size);
         match tokio::time::timeout(wait, space).await {
             Ok(permit) => {
-                let space = self.space(permit.map_err(|_| Closed)?);
+                let space = self.space(permit.map_err(|_| Closed)?, Vec::new());
                 self.send_with(batch, space)
             }
             Err(_) => {
@@ -443,6 +563,15 @@ impl<T: Batch> Tx<T> {
 
     /// Sends a batch, or drops it if there is no space. The log and [`Self::dropped`] have a count of these.
     pub fn send_or_drop(&self, batch: T) -> Result<(), Closed> {
+        self.send_or_drop_with(batch, Vec::new())
+    }
+
+    /// As [`Self::send_or_drop`], and the batch keeps its space in `earlier` queues until its space here is free.
+    pub(crate) fn send_or_drop_with(
+        &self,
+        batch: T,
+        earlier: Vec<Arc<Space>>,
+    ) -> Result<(), Closed> {
         if self.tx.is_closed() {
             return Err(Closed);
         }
@@ -452,7 +581,7 @@ impl<T: Batch> Tx<T> {
         let size = self.size(&batch);
         match self.space.clone().try_acquire_many_owned(size) {
             Ok(permit) => {
-                let space = self.space(permit);
+                let space = self.space(permit, earlier);
                 self.send_with(batch, space)
             }
             Err(_) => {
@@ -782,6 +911,82 @@ mod tests {
         tokio::time::sleep(SOON / 2).await;
         let tx = sender.await.unwrap();
         assert_eq!((tx.dropped(), count(&mut rx)), (3, 1));
+    }
+
+    /// The limit until sent follows how long that takes: it grows while batches are sent in less than the time given and
+    /// the sender has used it up, and falls while they take longer, in both cases to what is sent in that time.
+    #[tokio::test]
+    async fn the_limit_until_sent_follows_the_time() {
+        const TIME: Duration = Duration::from_millis(10);
+        let (tx, _rx) = channel::<Vec<PacketMut>>("test", 1);
+        let tx = tx.until_sent(Unsent {
+            time: TIME,
+            bytes: (4000, 100_000),
+        });
+        let limit = tx.until_sent.clone().unwrap();
+        // Bytes sent per millisecond, by a sender that has as much under way as it may, or only a little.
+        let run = |rate: usize, is_busy: bool| {
+            for _ in 0..1000 {
+                let mut permits = vec![];
+                while let Ok(permit) = tx.space.clone().try_acquire_many_owned(1000) {
+                    permits.push(permit);
+                    if !is_busy {
+                        break;
+                    }
+                }
+                let under_way = permits.len() * 1000;
+                let took = Duration::from_micros((under_way * 1000 / rate) as u64);
+                let last = permits.pop().unwrap();
+                limit.sent(last, took);
+                drop(permits);
+            }
+            let state = limit.state.lock().unwrap();
+            assert_eq!(tx.space.available_permits(), state.limit - state.owed);
+            state.limit
+        };
+        let near = |limit: usize, want: usize| {
+            assert!(
+                (want * 8 / 10..=want * 12 / 10).contains(&limit),
+                "{limit} for {want}"
+            );
+        };
+        assert_eq!(run(2000, false), 4000, "not used up");
+        near(run(2000, true), 20_000);
+        near(run(5000, true), 50_000);
+        near(run(1000, true), 10_000);
+        assert_eq!(run(100, true), 4000);
+        assert_eq!(run(100_000, true), 100_000);
+    }
+
+    /// A sender's own limit holds until what became of its batches has left the last queue. It takes no room from the
+    /// queue's other senders, nor they from it.
+    #[tokio::test]
+    async fn a_batch_can_count_until_it_is_sent() {
+        let (other, mut first) = channel("first", 10_000);
+        let tx = other.clone().until_sent(Unsent {
+            time: Duration::from_secs(60),
+            bytes: (3000, 3000),
+        });
+        let (second_tx, mut second) = channel("second", 10_000);
+        tx.send_or_drop(batch(2, 1000)).unwrap();
+        assert!(other.has_room(10_000) && !tx.has_room(2000));
+
+        let (packets, space) = first.recv_with_space().await.unwrap();
+        assert!(space.is_until_sent());
+        let space = Arc::new(space);
+        second_tx
+            .send_or_drop_with(packets, vec![space.clone()])
+            .unwrap();
+        drop(space);
+        assert!(!tx.has_room(2000));
+        let (_, sending) = second.recv_with_space().await.unwrap();
+        assert!(!tx.has_room(2000));
+        drop(sending);
+        assert!(tx.has_room(3000));
+
+        other.send_or_drop(batch(10, 1000)).unwrap();
+        assert!(tx.has_room(3000));
+        assert!(!first.recv_with_space().await.unwrap().1.is_until_sent());
     }
 
     #[tokio::test]

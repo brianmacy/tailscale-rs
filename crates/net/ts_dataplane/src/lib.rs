@@ -79,6 +79,9 @@ pub struct DataPlane {
     /// whatever the rules say, as in Go's `tstun`: the API decides itself who may use what.
     pub peer_api: Vec<SocketAddr>,
 
+    /// How often the path of a peer with a session changed, for [`DataPlane::health_version`].
+    path_changes: u64,
+
     /// Per-peer timestamps of last outgoing data packets.
     ///
     /// Used to determine whether we should be running path discovery for this peer.
@@ -107,6 +110,7 @@ impl DataPlane {
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
             flows: Default::default(),
             peer_api: Vec::new(),
+            path_changes: 0,
             active_peers: Default::default(),
             wg_next: None,
             peer_gc_next: None,
@@ -162,6 +166,25 @@ impl DataPlane {
     /// This node's own addresses, from [`Self::set_own_addresses`].
     pub fn own_addresses(&self) -> Vec<IpAddr> {
         self.flows().own().to_vec()
+    }
+
+    /// Sets the way to each peer.
+    pub fn set_underlay_routes(
+        &mut self,
+        routes: HashMap<PeerId, (ts_transport::UnderlayTransportId, DynEndpoint)>,
+    ) {
+        let is_news = self.wireguard.peer_health(Instant::now()).any(|(id, ..)| {
+            let id = PeerId(id.0);
+            self.ur_out.table.get(&id) != routes.get(&id)
+        });
+        self.path_changes += u64::from(is_news);
+        self.ur_out.table = routes;
+    }
+
+    /// A number that goes up when [`ts_tunnel::Endpoint::health_version`] does, or when the way changes to a peer that
+    /// has a session or a handshake.
+    pub fn health_version(&self) -> u64 {
+        self.wireguard.health_version() + self.path_changes
     }
 
     fn flows(&self) -> MutexGuard<'_, flows::Flows> {

@@ -57,6 +57,7 @@ Implements the TCP, UDP, and raw socket abstractions for the overlay network (ta
 - [`ts_netstack_smoltcp`](crates/net/overlay/ts_netstack_smoltcp/src/lib.rs): a `smoltcp`-based network stack that processes Layer 3+ packets to/from the overlay network. It contains two main modules:
   - [`netcore`](crates/net/overlay/ts_netstack_smoltcp/src/netcore/mod.rs): channel-based abstractions that wrap [`smoltcp`](https://docs.rs/smoltcp/latest/smoltcp/) and provide features such as `async` integration and polling/accept loops.
   - [`netsock`](crates/net/overlay/ts_netstack_smoltcp/src/netsock/mod.rs): BSD sockets-style blocking and `async` interfaces built on top of the command channels and features in `netcore`.
+- [`ts_smoltcp`](crates/net/overlay/ts_smoltcp/README.md): the copy of `smoltcp` that `ts_netstack_smoltcp` uses, with changes to its TCP.
 
 ### Control Plane
 

@@ -1,0 +1,66 @@
+[package]
+name = "ts_smoltcp"
+description = "smoltcp 0.14.0 with changes to its TCP for ts_netstack_smoltcp"
+categories = ["network-programming"]
+keywords = ["ip", "tcp", "udp", "network", "netstack"]
+readme = "README.md"
+# As the original.
+license = "0BSD"
+
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "smoltcp"
+
+[dependencies]
+bitflags = { version = "1.0", default-features = false }
+byteorder = { version = "1.0", default-features = false }
+cfg-if = "1.0"
+heapless.workspace = true
+managed = { version = "0.8", default-features = false, features = ["alloc", "map"] }
+# A lock without std, as in flume, which the netstack uses.
+spin = { workspace = true, features = ["spin_mutex"] }
+
+[dev-dependencies]
+rand.workspace = true
+rstest = "0.17"
+
+# The original's features that the netstack uses. The code of the others is still there, so that the copy is easy to
+# compare, but it can't be turned on.
+[features]
+default = [
+    "alloc",
+    "auto-icmp-echo-reply",
+    "medium-ip",
+    "proto-ipv4",
+    "proto-ipv4-fragmentation",
+    "proto-ipv6",
+    "proto-ipv6-fragmentation",
+    "socket-icmp",
+    "socket-raw",
+    "socket-tcp",
+    # A sender slows down when packets are lost, as in Go's netstack. Without it, it floods a slow path.
+    "socket-tcp-cubic",
+    "socket-udp",
+]
+alloc = []
+auto-icmp-echo-reply = []
+medium-ip = ["socket"]
+proto-ipv4 = []
+proto-ipv4-fragmentation = ["proto-ipv4", "_proto-fragmentation"]
+proto-ipv6 = []
+proto-ipv6-fragmentation = ["proto-ipv6", "_proto-fragmentation"]
+socket = []
+socket-icmp = ["socket"]
+socket-raw = ["socket"]
+socket-tcp = ["socket"]
+socket-tcp-cubic = []
+socket-udp = ["socket"]
+_proto-fragmentation = []

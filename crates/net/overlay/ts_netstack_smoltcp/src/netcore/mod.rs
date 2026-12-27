@@ -50,6 +50,17 @@ pub use wake_device::AsyncWakeDevice;
 /// rapidly enough. Either is a problem; this value is a crude way of warning about it.
 pub(crate) const WARN_PENDING_CLOSES: usize = 10000;
 
+/// The memory that the buffers of a netstack's TCP connections have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpMemory {
+    /// How many bytes they have now.
+    pub used: usize,
+    /// How many they may have ([`TcpOptions::buffer_memory`]).
+    pub limit: usize,
+    /// How many segments were dropped because no memory was left for their data. Their senders send them again.
+    pub dropped: usize,
+}
+
 /// Internally i/o free userspace network stack built around `smoltcp`.
 pub struct Netstack {
     config: Config,
@@ -91,6 +102,9 @@ pub struct Netstack {
     ///
     /// A socket that makes no progress for a while is aborted (see [`socket_impl::tcp::ClosingSocket`]).
     pending_tcp_closes: Vec<socket_impl::tcp::ClosingSocket>,
+
+    /// What the buffers of TCP connections take their memory from.
+    tcp_memory: smoltcp::socket::tcp::BufferMemory,
 
     /// Sockets that are connecting for a caller, and until when they may.
     connecting: BTreeMap<smoltcp::iface::SocketHandle, socket_impl::tcp::Deadline>,
@@ -151,6 +165,7 @@ impl Netstack {
             returned,
             unread: Default::default(),
             reads: 0,
+            tcp_memory: smoltcp::socket::tcp::BufferMemory::new(ns_config.tcp.buffer_memory),
             config: ns_config,
             blocked_commands: Default::default(),
             pending_tcp_closes: Default::default(),
@@ -169,23 +184,46 @@ impl Netstack {
         self.socket_set.iter().count()
     }
 
+    /// Report how much memory the buffers of TCP connections have.
+    pub fn tcp_memory(&self) -> TcpMemory {
+        TcpMemory {
+            used: self.tcp_memory.used(),
+            limit: self.tcp_memory.limit(),
+            dropped: self.tcp_memory.dropped(),
+        }
+    }
+
     /// Report the next time the netstack should be polled.
     pub fn poll_at(&mut self, now: smoltcp::time::Instant) -> Option<smoltcp::time::Instant> {
         let sockets = self.iface.poll_at(now, &self.socket_set);
 
+        sockets.into_iter().chain(self.own_poll_at()).min()
+    }
+
+    /// When the netstack's own timers are due, which need no room in the device.
+    fn own_poll_at(&self) -> Option<smoltcp::time::Instant> {
         let own = [self.next_tcp_abort(), self.next_connect_timeout()];
-        sockets.into_iter().chain(own.into_iter().flatten()).min()
+        own.into_iter().flatten().min()
     }
 
     /// Report the amount of time until the netstack should next be polled.
     pub fn poll_delay(&mut self, now: smoltcp::time::Instant) -> Option<core::time::Duration> {
-        let at = self.poll_at(now)?;
+        Some(until(now, self.poll_at(now)?))
+    }
 
-        Some(if at > now {
-            (at - now).into()
-        } else {
-            core::time::Duration::ZERO
-        })
+    /// Report the amount of time until the netstack should next be polled with `dev`.
+    ///
+    /// That is [`Self::poll_delay`], except while `dev` has no room for a packet: what is due to be sent then waits for
+    /// room and not for a time, so that the netstack isn't polled again and again meanwhile.
+    pub fn poll_delay_on(
+        &mut self,
+        now: smoltcp::time::Instant,
+        dev: &mut impl smoltcp::phy::Device,
+    ) -> Option<core::time::Duration> {
+        let sockets = self.iface.poll_at(now, &self.socket_set);
+        let sockets = sockets.filter(|at| *at > now || dev.transmit(now).is_some());
+        let at = sockets.into_iter().chain(self.own_poll_at()).min()?;
+        Some(until(now, at))
     }
 
     /// Process all commands available in the command queue.
@@ -739,6 +777,15 @@ where
         } else {
             Poll::Pending
         }
+    }
+}
+
+/// How long it is from `now` until `at`, or zero if that has passed.
+fn until(now: smoltcp::time::Instant, at: smoltcp::time::Instant) -> core::time::Duration {
+    if at > now {
+        (at - now).into()
+    } else {
+        core::time::Duration::ZERO
     }
 }
 

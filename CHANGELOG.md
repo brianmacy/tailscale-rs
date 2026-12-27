@@ -119,12 +119,36 @@ Put changes for the upcoming release here!
   where it can't, instead of an error about an unknown path. (#55)
 - Changed (`ts_control`): `Config` has the new fields `app_info` and `host`, and the registration has the SSH host keys,
   as the map requests do. (#55)
+- Changed (Rust API): `RegionLatency`, which `Device::network_report` gives for each DERP region, has the new field
+  `id`, the region's number in the DERP map, so that a peer's `NodeInfo::derp_region` can be matched with it. Its type
+  is now public as `tailscale::RegionId`. Code that builds a `RegionLatency` itself has to set it.
+- Added (`tailscale`): `Device::peer_health` tells how the tunnel to each peer is doing: when it was last heard from and
+  sent to, since when it has left data or a handshake unanswered, when a handshake last completed or was given up, and
+  its path. `Device::peer_health_changes` changes when that does, though not with each packet, so nobody has to poll.
 - Fixed (`ts_netmon`, macOS): a routing message with an address of `sa_len` 0 that has a family, or of `sa_len` 1,
   panicked the network monitor. Such an address is now that family's zero address, as Go reads it, and takes 4 bytes.
   A message of a dump that can't be read is skipped by its own length and logged; until a dump is read in full,
   nothing is reported removed, where before every route or interface after it was. One that comes on the routing
   socket no longer ends the event stream: both tables are dumped again. A message length of 0 or 1 is no longer taken
   for a message of no bytes, read again and again. (#56)
+- Changed (`tailscale`, `ts_netstack_smoltcp`): a TCP connection of the netstack that may send much at once, as after a
+  pause or a lost ACK, sends a small burst and spreads the rest over the round trip: up to 10 segments, or 1 ms worth
+  up to 64 KiB, and right after ACKs up to 1 ms worth of any size. With large buffers it could send thousands at once,
+  which overflows routers with short queues. (#51)
+- Changed (`tailscale`, `ts_netstack_smoltcp`): when one of the last packets of a message is lost, a TCP connection of
+  the netstack sends it again after about two round trips, or a quarter of one if later ones arrive (RFC 8985). Before,
+  it waited 200 ms or more and began again with one packet at a time. (#51)
+- Added (`tailscale`): `DroppedPackets::tcp_memory` counts the TCP segments that the netstack dropped because its
+  buffers had no memory left. (#51)
+- Fixed (`tailscale`, `ts_netstack_smoltcp`): while the pipe between the netstack and the device was full, the netstack
+  woke about every millisecond, or in `run_blocking` without a pause, to send what there was no room for. It now waits
+  for room; commands and its own timers still wake it. (#60)
+- Fixed (`tailscale`, `ts_netstack_smoltcp`): a TCP connection of the netstack could stand still for good, until the peer
+  counted as gone, when data was lost just as the peer's receive buffer was full. The netstack then had no timer to
+  send it again, or asked for room with empty packets, which nobody has to answer. (#62)
+- Fixed (`tailscale`, `ts_netstack_smoltcp`): when a peer was away, as in sleep, for a minute or more while a TCP
+  connection of the netstack had something to send to it, the connection stood still for up to another minute after the
+  peer was back, until the retransmission timer expired. It now goes on as soon as the peer is heard from. (#48)
 - Fixed, security (`ts_dataplane`): a UDP flow that a peer opened to this node's own service, idle for 5 minutes and
   then taken up again by the service first, became the node's own and outlasted later rule changes. It stays the
   peer's, and the rules are asked again; only a new TCP connection that the node opens is its own. (#28, #54)
@@ -178,6 +202,23 @@ Put changes for the upcoming release here!
   for it is counted there too. Handshakes, disco and STUN go on meanwhile, and so does sending. A packet tunnel's
   queue holds 1 MiB rather than 4 MiB, and a peer's lane 512 KiB for the direct path rather than 4 MiB, as what
   waits there is ping. The netstack and DERP drop as before. See ADR 0005.
+- Changed (`tailscale`, `ts_netstack_smoltcp`): TCP connections of the netstack slow down when packets are lost (CUBIC,
+  RFC 9438), and send only those again (selective ACKs), as those of Go's netstack do. Before, a sender kept a full
+  window under way whatever got lost: over a link of 10 Mbit/s with a queue shorter than that, up to 74 % of its packets
+  were dropped and at most 0.12 Mbit/s arrived. Now 6.5 to 9.6 Mbit/s do, and about 1 % are dropped at most. If a few packets are
+  lost at random, not because a queue is full, a connection can be slower than before, as with other systems' CUBIC. This
+  takes a changed copy of smoltcp, `ts_smoltcp`.
+- Changed (`tailscale`, `ts_netstack_smoltcp`): the buffers of the netstack's TCP connections grow while a connection
+  needs it, from 64 KiB up to 4 MiB each. Before, 64 KiB for each round trip was the most: 25 Mbit/s at 20 ms and
+  10 Mbit/s at 50 ms, where a link of 100 Mbit/s now carries 92 and 94. They take memory only while there is data in
+  them, and all together 32 MiB at most (`Config::tcp`: `receive_buffer_max`, `send_buffer_max`, `buffer_memory`;
+  `Netstack::tcp_memory` tells what is used, and how many segments found none and were dropped). When the application
+  reads nothing for 10 to 20 s, a connection's limit goes back to 64 KiB. `Config::tcp_buffer_size` of the netstack
+  is 64 KiB by default rather than 16. The connections with one peer get half of the 32 MiB at most, so that it can't
+  keep the others from working. See docs/adr/0007-tcp-buffers.md. (#32)
+- Fixed (`tailscale`, `ts_netstack_smoltcp`): when the last data of a TCP connection of the netstack and its end came in
+  one packet, but the data went beyond the window, the end was taken without the data, and the application read a clean
+  end with bytes missing. Now the end counts only once all data before it is there.
 - Changed (`ts_packet`, `ts_runtime`): `Slabs` has at most as many slabs as it keeps, and gives a packet a buffer of
   its own while every slab is in use (`Slabs::missed`). The direct UDP path then copies each datagram it receives
   (`udp::RECEIVED_COPIED`), so packets that a slow reader holds keep at most 8 MiB of slabs per socket, and a receive

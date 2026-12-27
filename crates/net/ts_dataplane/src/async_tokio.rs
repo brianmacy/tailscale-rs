@@ -38,7 +38,7 @@ use crate::{
 };
 pub use crate::{
     arrivals::Arrivals,
-    queue::{Rx, Space, Tx},
+    queue::{Rx, Space, Tx, Unsent},
 };
 
 /// How many bytes of packets can wait in each queue with traffic. For comparison, 1024 packets can wait in
@@ -182,6 +182,8 @@ struct CoreState {
 
     /// Send handle for peer activity changes.
     peer_activity_out: watch::Sender<ActivePeers>,
+    /// [`crate::DataPlane::health_version`], for who waits for it to change.
+    health_out: watch::Sender<u64>,
 
     /// The timer event that the outbound task waits for, as it last read it.
     sleeping_until: Option<std::time::Instant>,
@@ -189,11 +191,13 @@ struct CoreState {
     /// The tunnel's sessions version that the receiving tasks' table and the outbound task's snapshot were last
     /// made from.
     published_sessions: Option<u64>,
+    /// The health version that `health_out` has.
+    published_health: u64,
 }
 
 impl CoreState {
-    /// Gives the receiving tasks the sessions that may receive, if they began or ended since the last time.
-    /// Cheap if they didn't: called after anything that may change them.
+    /// Gives the receiving tasks the sessions that may receive, if they began or ended since the last time, and tells
+    /// who waits for it that a peer's health changed. Cheap if nothing did: called after anything that may change them.
     fn publish(&mut self, arrivals: &Arrivals, departures: &Departures) {
         let version = self.sync.wireguard.sessions_version();
         let now = std::time::Instant::now();
@@ -203,6 +207,12 @@ impl CoreState {
             self.published_sessions = Some(version);
         }
         departures.publish_peers(&self.sync, now, changed);
+
+        let health = self.sync.health_version();
+        if self.published_health != health {
+            self.health_out.send_replace(health);
+            self.published_health = health;
+        }
     }
 
     /// Publishes the routes and the underlays to the outbound task anew.
@@ -322,6 +332,8 @@ struct Sealing {
     /// Whether it went ahead on the way here, and goes ahead to the underlay too.
     ahead: bool,
     work: Work<Vec<PacketMut>>,
+    /// The space that its packets have in their overlay's queue, if that is to be free only once they are sent.
+    from: Option<Arc<Space>>,
 }
 
 /// Work in flight, in the order that it must be passed on for each peer, and the bytes that it weighs in
@@ -459,6 +471,8 @@ impl DataPlane {
                 stun_out: stun_tx,
                 disco_out: disco_tx,
                 peer_activity_out: peer_tx,
+                health_out: watch::Sender::new(0),
+                published_health: 0,
                 sleeping_until: None,
                 published_sessions: None,
                 overlay_transports: Default::default(),
@@ -726,11 +740,17 @@ impl DataPlane {
             from_overlay.recv_with_space().await
         };
 
+        // The space of the packets taken, if it is to be free only once they are sent.
+        let mut from = None;
         let woken = tokio::select! {
             packets = overlay_down => {
                 let ((_overlay_id, packets), space) = packets.expect("the dataplane holds a sender");
+                let ahead = space.went_ahead();
+                if space.is_until_sent() {
+                    from = Some(Arc::new(space));
+                }
                 tracing::trace!(n_overlay_pkts = packets.len());
-                Woken::Packets(packets, space.went_ahead())
+                Woken::Packets(packets, ahead)
             }
             _ = done.notified(), if working => Woken::Done,
             _ = self.transports_changed.notified() => {
@@ -831,11 +851,13 @@ impl DataPlane {
                 .into_iter()
                 .map(|((peer, to, job), key, ahead)| ((peer, to, key, ahead), job));
             for ((peer, to, key, ahead), work, bytes) in work::start(jobs, weigh, done) {
+                let from = from.clone();
                 let sealing_job = Sealing {
                     to,
                     key,
                     ahead,
                     work,
+                    from,
                 };
                 sealing.push(peer, sealing_job, bytes);
             }
@@ -846,6 +868,7 @@ impl DataPlane {
         let latest = self.departures.load();
         let mut sealed: underlay_router::outbound::Result = HashMap::new();
         let mut sealed_ahead: underlay_router::outbound::Result = HashMap::new();
+        let mut spaces: HashMap<UnderlayTransportId, Vec<Arc<Space>>> = HashMap::new();
         for (peer, sealing) in out_state.sealing.pop_done(|s| s.work.is_done()) {
             let Some(packets) = sealing.work.take() else {
                 continue;
@@ -857,6 +880,19 @@ impl DataPlane {
                     "peer gone or rekeyed, dropping sealed data"
                 );
                 continue;
+            }
+            // Only an underlay that is waited for: others, such as a slow relay, mustn't hold up what goes elsewhere.
+            if let Some(space) = sealing.from
+                && latest
+                    .routes
+                    .waited_for
+                    .iter()
+                    .any(|(id, _)| *id == sealing.to.0)
+            {
+                let spaces = spaces.entry(sealing.to.0).or_default();
+                if !spaces.last().is_some_and(|last| Arc::ptr_eq(last, &space)) {
+                    spaces.push(space);
+                }
             }
             let sealed = if sealing.ahead {
                 &mut sealed_ahead
@@ -881,7 +917,7 @@ impl DataPlane {
             }
         }
         if !sealed.is_empty() {
-            write_to_underlay(&latest.routes.transports, sealed).await;
+            write_to_underlay_with(&latest.routes.transports, sealed, &spaces).await;
         }
     }
 
@@ -1087,6 +1123,11 @@ impl DataPlane {
         self.departures
             .peer_tables
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A number that changes with [`crate::DataPlane::health_version`].
+    pub async fn health_changes(&self) -> watch::Receiver<u64> {
+        self.core_state.lock().await.health_out.subscribe()
     }
 
     /// Get a mutable reference to the inner [`crate::DataPlane`].
@@ -1306,11 +1347,25 @@ async fn write_to_underlay(
     transports: &HashMap<UnderlayTransportId, Tx<ToUnderlay>>,
     packets: underlay_router::outbound::Result,
 ) {
+    write_to_underlay_with(transports, packets, &HashMap::new()).await;
+}
+
+/// As [`write_to_underlay`], and what goes to an underlay keeps its `spaces` in earlier queues until it is sent.
+async fn write_to_underlay_with(
+    transports: &HashMap<UnderlayTransportId, Tx<ToUnderlay>>,
+    packets: underlay_router::outbound::Result,
+    spaces: &HashMap<UnderlayTransportId, Vec<Arc<Space>>>,
+) {
     for ((tid, endpoint), packets) in packets {
         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
 
         if let Some(queue) = transports.get(&tid)
-            && queue.send_or_drop((endpoint, packets)).is_err()
+            && queue
+                .send_or_drop_with(
+                    (endpoint, packets),
+                    spaces.get(&tid).cloned().unwrap_or_default(),
+                )
+                .is_err()
         {
             tracing::debug!(underlay_id = ?tid, "underlay transport is gone, packets dropped");
         }

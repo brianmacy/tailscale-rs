@@ -1,7 +1,4 @@
-use std::{
-    ops::Add,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use ts_keys::{NodeKeyPair, NodePublicKey};
 #[cfg(feature = "classical-fallback")]
@@ -14,6 +11,7 @@ use zerocopy::IntoBytes;
 use crate::{
     PeerConfig, Psk,
     endpoint::{EndpointState, Event},
+    health::PendingHandshake,
     ids::SessionHandle,
     macs::MACSender,
     messages::*,
@@ -147,8 +145,9 @@ struct SentHandshake {
     // but is otherwise unused.
     #[allow(dead_code)]
     timeout: Handle<Event>,
-    // The final deadline for this handshake attempt, including all retries.
-    deadline: Instant,
+    // When the first initiation of this attempt was sent, and how many were.
+    since: Instant,
+    initiations: u32,
 }
 
 pub(crate) const HANDSHAKE_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -220,6 +219,14 @@ impl Handshake {
         self.initiated.is_some() || self.responded.is_some()
     }
 
+    /// The handshake that we began and that waits for the peer's answer.
+    pub fn pending(&self) -> Option<PendingHandshake> {
+        self.initiated.as_ref().map(|sent| PendingHandshake {
+            since: sent.since,
+            initiations: sent.initiations,
+        })
+    }
+
     /// Report whether a handshake in flight may still complete by itself.
     ///
     /// An initiation is repeated until it is answered. A response isn't: if the peer doesn't use its session
@@ -263,8 +270,7 @@ impl Handshake {
         peer: &PeerConfig,
         now: Instant,
     ) -> PacketMut {
-        let deadline = now.add(HANDSHAKE_FAILURE_TIMEOUT);
-        self.initiate_inner(endpoint, peer, now, deadline, false)
+        self.initiate_inner(endpoint, peer, now, now, 1)
     }
 
     /// Process a handshake initiation timeout.
@@ -283,11 +289,12 @@ impl Handshake {
             .take()
             .ok_or(TimeoutError::WrongHandshakeState)?;
 
-        if now >= handshake.deadline {
+        if now >= handshake.since + HANDSHAKE_FAILURE_TIMEOUT {
             return Err(TimeoutError::HandshakeTimeout);
         }
 
-        Ok(self.initiate_inner(endpoint, peer, now, handshake.deadline, true))
+        let initiations = handshake.initiations + 1;
+        Ok(self.initiate_inner(endpoint, peer, now, handshake.since, initiations))
     }
 
     fn initiate_inner(
@@ -295,8 +302,8 @@ impl Handshake {
         endpoint: &mut EndpointState,
         peer: &PeerConfig,
         now: Instant,
-        deadline: Instant,
-        is_retry: bool,
+        since: Instant,
+        initiations: u32,
     ) -> PacketMut {
         let session_handle = endpoint.ids.allocate_session(peer.id);
 
@@ -305,7 +312,7 @@ impl Handshake {
         let timestamp = endpoint.timestamps.now();
         let hybrid = || {
             let mut pkt = HybridInitiation {
-                flags: HandshakeFlags::new(is_retry),
+                flags: HandshakeFlags::new(initiations > 1),
                 sender_id: session_handle.id(),
                 ..Default::default()
             };
@@ -351,7 +358,8 @@ impl Handshake {
             responder_to_initiator_handle: session_handle,
             noise,
             timeout,
-            deadline,
+            since,
+            initiations,
         });
 
         pkt

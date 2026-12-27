@@ -2,7 +2,7 @@ use core::net::IpAddr;
 
 use crate::{
     netcore,
-    netcore::{Error, HasChannel, Netstack, Response, command::stack_control},
+    netcore::{Error, HasChannel, Netstack, Response, TcpMemory, command::stack_control},
 };
 
 /// Extension methods for control channels ([`HasChannel`]) supporting ergonomic operations
@@ -44,22 +44,42 @@ pub trait NetstackControl: HasChannel {
 
     /// Count the netstack's sockets. See [`Netstack::socket_count`].
     fn socket_count_blocking(&self) -> Result<usize, Error> {
-        let response = self.request_blocking(None, stack_control::Command::CountSockets)?;
-        let stack_control::Response::Sockets(count) = response.try_into()?;
-        Ok(count)
+        socket_count(self.request_blocking(None, stack_control::Command::CountSockets)?)
     }
 
     /// Count the netstack's sockets. See [`Netstack::socket_count`].
     fn socket_count(&self) -> impl Future<Output = Result<usize, Error>> + Send {
         let response = self.request(None, stack_control::Command::CountSockets);
-        async move {
-            let stack_control::Response::Sockets(count) = response.await?.try_into()?;
-            Ok(count)
-        }
+        async move { socket_count(response.await?) }
+    }
+
+    /// Read how much memory the TCP sockets' buffers have. See [`Netstack::tcp_memory`].
+    fn tcp_memory_blocking(&self) -> Result<TcpMemory, Error> {
+        tcp_memory(self.request_blocking(None, stack_control::Command::ReadTcpMemory)?)
+    }
+
+    /// Read how much memory the TCP sockets' buffers have. See [`Netstack::tcp_memory`].
+    fn tcp_memory(&self) -> impl Future<Output = Result<TcpMemory, Error>> + Send {
+        let response = self.request(None, stack_control::Command::ReadTcpMemory);
+        async move { tcp_memory(response.await?) }
     }
 }
 
 impl<T> NetstackControl for T where T: HasChannel {}
+
+fn socket_count(response: Response) -> Result<usize, Error> {
+    match response.try_into()? {
+        stack_control::Response::Sockets(count) => Ok(count),
+        stack_control::Response::TcpMemory(_) => Err(Error::wrong_type()),
+    }
+}
+
+fn tcp_memory(response: Response) -> Result<TcpMemory, Error> {
+    match response.try_into()? {
+        stack_control::Response::TcpMemory(memory) => Ok(memory),
+        stack_control::Response::Sockets(_) => Err(Error::wrong_type()),
+    }
+}
 
 impl Netstack {
     #[tracing::instrument(skip(self), level = "debug")]
@@ -79,6 +99,9 @@ impl Netstack {
             }
             stack_control::Command::CountSockets => {
                 stack_control::Response::Sockets(Netstack::socket_count(self)).into()
+            }
+            stack_control::Command::ReadTcpMemory => {
+                stack_control::Response::TcpMemory(Netstack::tcp_memory(self)).into()
             }
         }
     }

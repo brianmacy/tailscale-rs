@@ -89,8 +89,13 @@ impl WakingPipe {
 
     /// Construct a new pipe that can carry at most `limit` packets.
     pub fn bounded(limit: usize) -> (Self, Self) {
-        let (tx1, rx2) = flume::bounded(limit);
-        let (tx2, rx1) = flume::bounded(limit);
+        Self::bounded_each(limit, limit)
+    }
+
+    /// Construct a new pipe that can carry at most `there` packets from the first end, and `back` from the second.
+    pub fn bounded_each(there: usize, back: usize) -> (Self, Self) {
+        let (tx1, rx2) = flume::bounded(there);
+        let (tx2, rx1) = flume::bounded(back);
 
         Self::_new((tx1, rx1), (tx2, rx2))
     }
@@ -146,6 +151,17 @@ impl WakingPipe {
 }
 
 impl WakingPipeReceiver {
+    /// Wakes the remote end once half of the pipe is free, rather than for each packet of a batch.
+    fn wake_remote(&self) {
+        if self
+            .rx
+            .capacity()
+            .is_none_or(|limit| self.rx.len() <= limit / 2)
+        {
+            self.remote_waker.wake();
+        }
+    }
+
     /// Receive a packet.
     pub fn recv(&mut self) -> Option<PacketMut> {
         if let Some(buf) = self.buffered_rx.take() {
@@ -153,7 +169,7 @@ impl WakingPipeReceiver {
         }
 
         let ret = self.rx.recv().ok();
-        self.remote_waker.wake();
+        self.wake_remote();
 
         ret
     }
@@ -165,7 +181,7 @@ impl WakingPipeReceiver {
         }
 
         let ret = self.rx.recv_async().await.ok();
-        self.remote_waker.wake();
+        self.wake_remote();
 
         ret
     }
@@ -178,7 +194,7 @@ impl WakingPipeReceiver {
 
         let ret = self.rx.try_recv().ok();
         if ret.is_some() {
-            self.remote_waker.wake();
+            self.wake_remote();
         }
 
         ret
@@ -191,7 +207,7 @@ impl WakingPipeReceiver {
         }
 
         let ret = self.rx.recv().ok();
-        self.remote_waker.wake();
+        self.wake_remote();
 
         ret
     }
@@ -467,6 +483,39 @@ mod tests {
     use smoltcp::phy::{Device, RxToken as _, TxToken as _};
 
     use super::*;
+
+    /// A waker, and how often it was woken.
+    fn counting_waker() -> (core::task::Waker, Arc<core::sync::atomic::AtomicUsize>) {
+        struct Count(Arc<core::sync::atomic::AtomicUsize>);
+        impl alloc::task::Wake for Count {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let wakes = Arc::<core::sync::atomic::AtomicUsize>::default();
+        (Arc::new(Count(wakes.clone())).into(), wakes)
+    }
+
+    /// Who waits for room in a full pipe is woken once half of it is free, and not for each packet that leaves it.
+    #[test]
+    fn a_full_pipe_wakes_the_sender_at_half() {
+        use netcore::AsyncWakeDevice as _;
+
+        let (ours, mut theirs) = WakingPipe::bounded_each(8, 100);
+        let mut dev = WakingPipeDev::new(ours, Medium::Ip, 1280);
+        for _ in 0..8 {
+            dev.transmit(Instant::ZERO).unwrap().consume(100, |_| ());
+        }
+        let (waker, wakes) = counting_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut dev).poll_tx(&mut cx).is_pending());
+        for left in (0..8).rev() {
+            theirs.rx.recv_ready().unwrap();
+            let is_woken = wakes.load(core::sync::atomic::Ordering::Relaxed) > 0;
+            assert_eq!(is_woken, left <= 4, "{left} left");
+        }
+        assert!(Pin::new(&mut dev).poll_tx(&mut cx).is_ready());
+    }
 
     /// What the netstack sends is written into a packet cut from a slab, with room for WireGuard, and comes
     /// out of the pipe as it is: one after another in the slab, never copied.
