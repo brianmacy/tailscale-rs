@@ -2912,7 +2912,13 @@ impl<'a> Socket<'a> {
         }
         if self.remote_win_len != 0 && self.timer.is_zero_window_probe() {
             tcp_trace!("stopping zero-window-probe timer");
-            self.timer.set_for_idle(cx.now(), self.keep_alive);
+            if self.flight_size() > 0 {
+                // What came while the remote had no room for it is lost.
+                self.timer
+                    .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+            } else {
+                self.timer.set_for_idle(cx.now(), self.keep_alive);
+            }
         }
 
         if ack_len > 0 || !self.remote_sacked.is_empty() {
@@ -3244,6 +3250,10 @@ impl<'a> Socket<'a> {
             // infinite polling loop where `poll_at` returns `Now` but `dispatch`
             // can't actually do anything.
             self.timer.set_for_idle(cx.now(), self.keep_alive);
+            if self.remote_win_len == 0 && !self.tx_buffer.is_empty() {
+                let delay = self.rtte.retransmission_timeout();
+                self.timer.set_for_zero_window_probe(cx.now(), delay);
+            }
 
             // Inform RTTE, so that it can avoid bogus measurements.
             self.rtte.on_retransmit();
@@ -3466,7 +3476,13 @@ impl<'a> Socket<'a> {
                             .min(self.new_data_limit(effective_mss))
                     };
 
-                    let offset = self.flight_size();
+                    let offset = if is_zero_window_probe {
+                        // With what the remote waits for, so that it has to answer also if all was sent before.
+                        repr.seq_number = self.local_seq_no;
+                        0
+                    } else {
+                        self.flight_size()
+                    };
                     repr.payload = self.tx_buffer.get_allocated(offset, size);
 
                     #[cfg(feature = "segmentation-offload")]
@@ -3570,6 +3586,8 @@ impl<'a> Socket<'a> {
         // Leave the rest of the state intact if sending a zero-window probe.
         if is_zero_window_probe {
             self.timer.rewind_zero_window_probe(cx.now());
+            // An ACK can be for either copy.
+            self.rtte.on_retransmit();
             return Ok(());
         }
 

@@ -40,6 +40,9 @@ Put changes for the upcoming release here!
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): while the pipe between the netstack and the device was full, the netstack
   woke about every millisecond, or in `run_blocking` without a pause, to send what there was no room for. It now waits
   for room; commands and its own timers still wake it. (#60)
+- Fixed (`tailscale`, `ts_netstack_smoltcp`): a TCP connection of the netstack could stand still for good, until the peer
+  counted as gone, when data was lost just as the peer's receive buffer was full. The netstack then had no timer to
+  send it again, or asked for room with empty packets, which nobody has to answer. (#62)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when a peer was away, as in sleep, for a minute or more while a TCP
   connection of the netstack had something to send to it, the connection stood still for up to another minute after the
   peer was back, until the retransmission timer expired. It now goes on as soon as the peer is heard from. (#48)

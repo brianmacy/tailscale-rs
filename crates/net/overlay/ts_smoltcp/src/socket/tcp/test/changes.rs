@@ -1144,3 +1144,62 @@ fn a_fin_beyond_the_window_comes_again() {
     send(&mut s, Instant::from_millis(100), &last(4096));
     assert_eq!((s.state, read_all(&mut s)), (State::CloseWait, 904));
 }
+
+/// The remote has the first five of ten segments and no more room. The others are lost, as they are if they come while
+/// there is no room for them.
+fn with_a_full_remote(selective: bool) -> TestSocket {
+    let mut s = sending(10 * MSS);
+    s.remote_has_sack = selective;
+    assert_eq!(sent_whole(&mut s, 0), (0..10).collect::<Vec<_>>());
+    ack_with_window(&mut s, 100, 5, 0);
+    s
+}
+
+/// Has the remote tell that it has all segments before `next`, and room for `window` octets more.
+fn ack_with_window(s: &mut TestSocket, time: i64, next: usize, window: u16) {
+    let repr = TcpRepr {
+        seq_number: REMOTE_SEQ + 1,
+        ack_number: Some(LOCAL_SEQ + 1 + next * MSS),
+        window_len: window,
+        ..SEND_TEMPL
+    };
+    send(s, Instant::from_millis(time), &repr);
+}
+
+/// What is lost while the remote has no room is sent again once it has, also if there is nothing else to send.
+#[test]
+fn what_was_lost_at_a_full_remote_is_sent_again() {
+    for selective in [true, false] {
+        let mut s = with_a_full_remote(selective);
+        ack_with_window(&mut s, 200, 5, 60_000);
+        assert_ne!(s.socket.poll_at(&mut s.cx), PollAt::Ingress, "selective: {selective}, no timer");
+        let again: Vec<_> = (200..5_000).step_by(100).flat_map(|time| sent(&mut s, time)).collect();
+        assert!(again.contains(&(5, 1.0)), "selective: {selective}, {again:?}");
+    }
+}
+
+/// A remote without room is asked again and again with data, which it has to answer, also if all was sent before. So it
+/// doesn't matter if its word that it has room again is lost.
+#[test]
+fn a_full_remote_is_asked_with_data() {
+    for selective in [true, false] {
+        let mut s = with_a_full_remote(selective);
+        let asked: Vec<_> = (200..5_000).step_by(100).flat_map(|time| sent(&mut s, time)).collect();
+        assert!(asked.len() > 1, "selective: {selective}, {asked:?}");
+        assert!(asked.iter().all(|(_, len)| *len > 0.0), "selective: {selective}, {asked:?}");
+    }
+}
+
+/// As above, if the remote has no room for any of it, so that the retransmission timer expires first.
+#[test]
+fn a_full_remote_is_asked_after_a_timeout() {
+    for selective in [true, false] {
+        let mut s = sending(10 * MSS);
+        s.remote_has_sack = selective;
+        assert_eq!(sent_whole(&mut s, 0), (0..10).collect::<Vec<_>>());
+        ack_with_window(&mut s, 100, 0, 0);
+        let asked: Vec<_> = (200..10_000).step_by(100).flat_map(|time| sent(&mut s, time)).collect();
+        assert!(asked.len() > 2, "selective: {selective}, {asked:?}");
+        assert!(asked.iter().all(|(_, len)| *len > 0.0), "selective: {selective}, {asked:?}");
+    }
+}
