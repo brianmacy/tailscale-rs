@@ -293,7 +293,11 @@ impl PortMapper {
     }
 
     async fn socket(&self) -> io::Result<UdpSocket> {
-        UdpSocket::bind((self.own_ip, 0)).await
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+        ts_netns::prepare(&socket)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&SocketAddrV4::new(self.own_ip, 0).into())?;
+        UdpSocket::from_std(socket.into())
     }
 
     fn pxp_addr(&self) -> SocketAddrV4 {
@@ -479,6 +483,21 @@ mod tests {
 
     fn mapper(router: &TestRouter) -> PortMapper {
         router.mapper(PORT.try_into().unwrap())
+    }
+
+    /// The node's mark goes on the sockets for NAT-PMP and PCP, and for finding the router.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "needs CAP_NET_ADMIN, in a process of its own (nextest)"]
+    async fn requests_have_the_mark() {
+        ts_netns::set_mark(0x80000).unwrap();
+        let mapper = PortMapper::new(
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::LOCALHOST,
+            1.try_into().unwrap(),
+        );
+        let socket = mapper.socket().await.unwrap();
+        assert_eq!(ts_netns::mark_of(&socket).unwrap(), Some(0x80000));
     }
 
     #[tokio::test]

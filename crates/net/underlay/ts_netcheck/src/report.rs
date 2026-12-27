@@ -268,8 +268,8 @@ async fn stun_addr(server: &ServerConnInfo, ipv4: bool) -> Option<SocketAddr> {
         return Some((ip, port).into());
     }
 
-    match tokio::net::lookup_host((server.hostname.as_str(), port)).await {
-        Ok(mut addrs) => addrs.find(|addr| addr.is_ipv4() == ipv4),
+    match ts_netns::lookup(&server.hostname, port).await {
+        Ok(addrs) => addrs.into_iter().find(|addr| addr.is_ipv4() == ipv4),
         Err(error) => {
             tracing::debug!(server = server.hostname, %error, "looking up a stun server");
             None
@@ -306,6 +306,19 @@ enum Step {
     Gone(TransactionId, Instant),
     /// Nothing more to do but to wait for the answer.
     Sent,
+    /// It can't be sent: the server has no address of its family, or there is no way to it.
+    Unsent,
+}
+
+/// Whether a failed send means that the probe never left: no socket or no route for its family.
+/// Other errors, a full buffer among them, count as a datagram lost on the way, which is waited
+/// for as one that left.
+fn never_left(error: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        AddrNotAvailable | NetworkUnreachable | HostUnreachable | Unsupported | InvalidInput
+    )
 }
 
 type Steps<'a> =
@@ -329,9 +342,13 @@ where
     F: Future<Output = io::Result<()>> + Send,
 {
     let mut waiting = HashSet::new();
+    // Of each key, the probes that haven't been tried yet, and whether one of them left.
+    let mut untried = HashMap::new();
+    let mut left = HashSet::new();
     let mut steps = Steps::new();
     for (key, probes) in plan(map, has, last, home) {
         waiting.insert(key);
+        untried.insert(key, probes.len());
         for (server, delay) in probes {
             steps.push(sleep(delay).map(move |()| (key, server, Step::Due)).boxed());
         }
@@ -355,7 +372,7 @@ where
                     Step::Due => {
                         let server_info = &map[&region].servers[server];
                         steps.push(stun_addr(server_info, ipv4).map(move |addr| {
-                            (key, server, addr.map_or(Step::Sent, Step::Resolved))
+                            (key, server, addr.map_or(Step::Unsent, Step::Resolved))
                         }).boxed());
                     }
                     Step::Resolved(addr) => {
@@ -363,19 +380,36 @@ where
                         let now = Instant::now();
                         sent.insert(txn, (key, plain(addr), now, now));
                         steps.push(send(request, addr).map(move |result| {
-                            if let Err(error) = result {
-                                tracing::debug!(%addr, %error, "sending a stun request");
+                            match result {
+                                Ok(()) => (key, server, Step::Gone(txn, Instant::now())),
+                                Err(error) => {
+                                    tracing::debug!(%addr, %error, "sending a stun request");
+                                    let step = if never_left(&error) { Step::Unsent } else { Step::Sent };
+                                    (key, server, step)
+                                }
                             }
-                            (key, server, Step::Gone(txn, Instant::now()))
                         }).boxed());
                     }
-                    // The round trip begins once it has gone, not while it waited to be sent.
-                    Step::Gone(txn, at) => {
-                        if let Some((_, _, _, gone)) = sent.get_mut(&txn) {
+                    Step::Gone(..) | Step::Sent | Step::Unsent => {
+                        // The round trip begins once it has gone, not while it waited to be sent.
+                        if let Step::Gone(txn, at) = step
+                            && let Some((_, _, _, gone)) = sent.get_mut(&txn)
+                        {
                             *gone = at;
                         }
+                        if !matches!(step, Step::Unsent) {
+                            left.insert(key);
+                        }
+                        let untried = untried.entry(key).or_default();
+                        *untried = untried.saturating_sub(1);
+                        // Its last probe was due and none could be sent: no answer can come. Go
+                        // waits here as for a lost one (brianmacy/tailscale-rs#57), which with fewer
+                        // regions than ENOUGH_REGIONS, as a self-hosted DERP has, holds up every
+                        // report for the whole timeout.
+                        if *untried == 0 && !left.contains(&key) {
+                            waiting.remove(&key);
+                        }
                     }
-                    Step::Sent => {}
                 }
             }
             response = responses.recv() => {
@@ -821,6 +855,69 @@ mod tests {
         let took = start.elapsed();
         assert!(took >= TIMEOUT && took < TIMEOUT * 2, "{took:?}");
     }
+
+    /// Makes a report whose requests go through `send`, over a real socket, and says how long it
+    /// took.
+    async fn run_sending<F>(
+        regions: Vec<DerpRegion>,
+        send: impl Fn(BytesMut, SocketAddr) -> F,
+    ) -> (Report, Duration)
+    where
+        F: Future<Output = io::Result<()>> + Send,
+    {
+        let map: DerpMap = (1..).map(id).zip(regions).collect();
+        let (_responses_tx, mut responses) = mpsc::channel(16);
+        let start = Instant::now();
+        let report = report(&map, ONLY_V4, None, None, send, &mut responses).await;
+        (report, start.elapsed())
+    }
+
+    /// One region, as a self-hosted DERP has, whose probes can't be sent (#57): the report ends once
+    /// the last of them was due, not after the whole timeout as in Go.
+    #[tokio::test]
+    async fn probes_that_cannot_be_sent_are_not_waited_for() {
+        let (region, _) = serve(|_, _, _| vec![]).await;
+        let tried = Arc::new(AtomicUsize::new(0));
+        let count = tried.clone();
+        let send = move |_, _| {
+            count.fetch_add(1, Relaxed);
+            async { Err(io::ErrorKind::NetworkUnreachable.into()) }
+        };
+        let (report, took) = run_sending(vec![region], send).await;
+        assert_eq!(report, Report::default());
+        assert_eq!(tried.load(Relaxed), 3);
+        assert!(took < TIMEOUT / 2, "{took:?}");
+    }
+
+    /// One of the probes left: its answer may still come, so the wait stays, as in Go. So it does
+    /// for a send that failed as a datagram can be lost, with a full buffer.
+    #[tokio::test]
+    async fn one_probe_that_left_keeps_the_wait() {
+        let (region, _) = serve(|_, _, _| vec![]).await;
+        let tried = Arc::new(AtomicUsize::new(0));
+        let count = tried.clone();
+        let send = move |_, _| {
+            let n = count.fetch_add(1, Relaxed);
+            async move {
+                match n {
+                    1 => Ok(()),
+                    _ => Err(io::ErrorKind::NetworkUnreachable.into()),
+                }
+            }
+        };
+        let (_, took) = run_sending(vec![region], send).await;
+        assert!(took >= TIMEOUT, "{took:?}");
+        let (region, _) = serve(|_, _, _| vec![]).await;
+        let full = async |_, _| Err(io::Error::from_raw_os_error(NO_BUFFERS));
+        let (_, took) = run_sending(vec![region], full).await;
+        assert!(took >= TIMEOUT, "{took:?}");
+    }
+
+    /// ENOBUFS.
+    #[cfg(target_os = "linux")]
+    const NO_BUFFERS: i32 = 105;
+    #[cfg(not(target_os = "linux"))]
+    const NO_BUFFERS: i32 = 55;
 
     #[tokio::test]
     async fn silent_regions_are_not_waited_for() {

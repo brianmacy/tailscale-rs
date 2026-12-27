@@ -9,7 +9,7 @@ use tokio::{
     net::TcpStream,
     task::JoinSet,
 };
-use ts_http_util::{ConnAddrs, connect_tcp};
+use ts_http_util::{ConnAddrs, connect_tcp, connect_tcp_to};
 use ts_tls_util::ServerName;
 
 use crate::{IpUsage, ServerConnInfo, TlsValidationConfig, short_buffer::ShortBuffer};
@@ -235,9 +235,9 @@ async fn dial_by_ipusage(
         IpUsage::FixedAddr(ip) => {
             let ip = ip.into();
 
-            connect_tcp((ip, port)).await.map(Some)
+            connect_tcp_to(&[(ip, port).into()]).await.map(Some)
         }
-        IpUsage::UseDns => connect_tcp((hostname, port)).await.map(Some),
+        IpUsage::UseDns => connect_tcp(&hostname, port).await.map(Some),
     }
 }
 

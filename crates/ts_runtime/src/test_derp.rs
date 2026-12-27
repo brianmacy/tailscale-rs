@@ -68,8 +68,8 @@ pub async fn handshake<Io: AsyncRead + AsyncWrite>(
 /// A node's connection to a DERP server on the loopback, and the server's end of it.
 pub async fn connect(keys: &NodeKeyPair) -> (ts_derp::Client<TcpStream>, ServerEnd) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let conn = ts_http_util::connect_tcp(listener.local_addr().unwrap());
-    let conn = conn.await.unwrap();
+    let to = [listener.local_addr().unwrap()];
+    let conn = ts_http_util::connect_tcp_to(&to).await.unwrap();
     let addrs = ConnAddrs::of(&conn).unwrap();
     let (accepted, _) = listener.accept().await.unwrap();
     let (client, server) = handshake(keys, conn, accepted).await;

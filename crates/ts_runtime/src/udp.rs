@@ -32,6 +32,7 @@ const BUFFER_SIZE: usize = 7 << 20;
 fn new_socket(ipv6: bool) -> io::Result<Socket> {
     let domain = if ipv6 { Domain::IPV6 } else { Domain::IPV4 };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    ts_netns::prepare(&sock)?;
     sock.set_nonblocking(true)?;
     if ipv6 {
         sock.set_only_v6(true)?;
@@ -1212,6 +1213,27 @@ mod tests {
             assert!(late > 0, "asked once its time came");
         } else {
             assert_eq!(late, 0, "nothing tells");
+        }
+    }
+
+    /// The sockets of the tunnel and of STUN, and the one that finds the route that the node's
+    /// connections take, have the node's mark.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs CAP_NET_ADMIN, in a process of its own (nextest)"]
+    fn sockets_have_the_mark() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _inside = runtime.enter();
+        ts_netns::set_mark(0x80000).unwrap();
+        for ip in [
+            IpAddr::from([127, 0, 0, 1]),
+            IpAddr::from([0u16, 0, 0, 0, 0, 0, 0, 1]),
+        ] {
+            let sock = bind(ip, 0).unwrap();
+            assert_eq!(ts_netns::mark_of(&sock).unwrap(), Some(0x80000), "{ip}");
         }
     }
 

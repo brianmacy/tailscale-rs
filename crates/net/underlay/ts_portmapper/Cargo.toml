@@ -11,6 +11,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ts_netns.workspace = true
+
 httparse.workspace = true
 rand.workspace = true
 roxmltree = { version = "0.21", default-features = false, features = ["std"] }

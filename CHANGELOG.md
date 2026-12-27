@@ -96,6 +96,19 @@ Put changes for the upcoming release here!
   Tailscale's security updates. Posture rules that compare `node:tsVersion` with a number may decide differently now:
   see [docs/device-posture.md](docs/device-posture.md). (#58)
 - Fixed (`ts_derp`): it didn't compile by itself, as it didn't declare the `alloc` feature of `futures` that it uses.
+- Added (`tailscale`, `ts_netns`): `set_resolver` looks the node's own names up (control's, and DERP's and STUN's
+  where the DERP map gives no address) with a function of the embedder's, so that a host that routes its traffic
+  into the tunnel can send these queries past it too. `ts_http_util::connect_tcp` takes a host and a port now, and
+  `connect_tcp_to` takes addresses.
+- Added (`tailscale`, `ts_netns`): `set_socket_mark` marks the node's own sockets (Linux's `SO_MARK`): those of the
+  tunnel and STUN, of control, DERP and netcheck's HTTPS, of port mapping, and the one that looks up the route that
+  the node's connections take. A host that routes its traffic into the tunnel, as one that uses an exit node, can
+  let them out past it with a rule for the mark, as Go does with `0x80000`. It is the process's and needs
+  `CAP_NET_ADMIN`; Linux only. Names are still looked up by the system's resolver, without the mark.
+- Fixed (`ts_netcheck`): a report no longer waits out the whole timeout for a region whose probes all couldn't be
+  sent (no route or no address of their family), as with a single DERP region, self-hosted, and no IPv6: it ends once
+  the last of them was due. This differs from Go, which waits; a probe that left, or a send that failed as a datagram
+  can be lost, is still waited for. (#57)
 - Added (`tailscale`, `ts_control`): control hears what the device is and runs, in the registration and in the map
   requests: operating system and version, Linux distribution, machine type and model, each read from the system and
   left out if it can't be. `Config::app_info` and `Device::set_app_info` add what only the application knows: its own
