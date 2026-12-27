@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Speed: these changes were measured against 0.8.0+brianmacy.36 on an exit node, with 1 and 4 clients sending,
+  receiving and both, 4 rounds of each in turn: throughput is 1 % lower on average and 2.2 % at most, and ping's
+  99th percentile is level or lower. It holds its speed; it isn't faster.
+
 - Fixed (`ts_runtime`): after a network change, a stall of the process longer than the 3 s wait for the DERP
   server's answer could end a connection that had already answered: the timer and the answer were both there, and
   whichever came first decided. The connection now reads on for 100 ms once the wait is over, and is given up only
@@ -18,16 +22,18 @@ Put changes for the upcoming release here!
   A peer that only goes online or offline publishes no routes or source filter again, and takes no lock in the
   dataplane; WireGuard's peers are compared, and read from the store before the lock is taken; a look through
   `DataPlane::inner()` no longer makes the packet path's tables again, only a change does
-  (`DataPlane::tables_made` counts that). (#36)
+  (`DataPlane::tables_made` counts that). Tables count as published only once that worked, and a dataplane
+  that its supervisor restarts gets the current ones from the bus. (#36)
 - Changed (`ts_runtime`): over a direct path that takes 5 ms or less, only heartbeats go, as in Go: every
   address is probed only while there is no trusted path, or once a minute if the best one is slower. Disco
-  messages go to their peer's actor only, instead of to those of all active peers. (#36)
+  messages go to their peer's actor only, instead of to those of all active peers. When the best path loses the
+  trust, every address is probed at once, not with the next round 5 s later. (#36)
 - Fixed (`ts_derp`): the answer to a server's ping waited for a write in flight, and reading waited with it.
   The newest answer is now sent by whoever writes, and reading goes on. (#36)
 - Fixed (`ts_netcheck`, `ts_runtime`): a STUN round trip ended once the answer had been through the
   dataplane's queues and actors, which on a busy node could make a near region seem far. It ends when the
-  answer is read from the socket, and begins when the request has gone. `StunBatch` and `Response` carry that
-  time. (#36)
+  answer is read from the socket, and begins when the request has gone; if that is learned only after the
+  answer was read, it begins when the request was made. `StunBatch` and `Response` carry that time. (#36)
 - Fixed (`ts_runtime`, `tailscale`): `Device::shutdown` left tasks running, so an application that stops one
   device and starts another kept the old one's: the runtime's bus, scheduler and registry, which a link doesn't
   stop when the runtime stops normally; the netstack's and the dataplane's tasks, which kameo doesn't tell when
