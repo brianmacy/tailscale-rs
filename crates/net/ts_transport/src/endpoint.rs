@@ -161,6 +161,19 @@ impl DynEndpoint {
         self.downcast_ref::<UdpEndpoint>().map(|x| x.0)
     }
 
+    /// Construct the [`DynEndpoint`] of a path through a peer relay: its server's address, and the VNI of the
+    /// endpoint on it, which the Geneve header carries.
+    ///
+    /// Contained type is [`UdpRelayEndpoint`].
+    pub fn udp_relay(server: SocketAddr, vni: u32) -> Self {
+        UdpRelayEndpoint::new(server, vni).into()
+    }
+
+    /// Try to cast this endpoint into a path through a peer relay.
+    pub fn as_udp_relay(&self) -> Option<UdpRelayEndpoint> {
+        self.downcast_ref::<UdpRelayEndpoint>().copied()
+    }
+
     /// Construct a DERP [`DynEndpoint`].
     ///
     /// Contained type is [`DerpEndpoint`].
@@ -215,6 +228,66 @@ impl Endpoint for UdpEndpoint {
     }
 }
 
+/// A path through a peer relay: the server's address, and the VNI of the endpoint on it. Kept as 23 bytes with an
+/// alignment of 1, so that it is stored inline in a [`DynEndpoint`], whose room has that alignment (a
+/// [`SocketAddr`] and the VNI would need 36 bytes, aligned to 4).
+#[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct UdpRelayEndpoint {
+    /// The server's IP address, an IPv4 one mapped into IPv6.
+    ip: [u8; 16],
+    v4: bool,
+    port: [u8; 2],
+    vni: [u8; 4],
+}
+
+impl UdpRelayEndpoint {
+    /// The endpoint `vni` on the server at `server`. The address's IPv6 flow and scope are not kept: relay
+    /// servers are reached at global addresses.
+    pub const fn new(server: SocketAddr, vni: u32) -> Self {
+        let (ip, v4) = match server.ip() {
+            core::net::IpAddr::V4(ip) => (ip.to_ipv6_mapped(), true),
+            core::net::IpAddr::V6(ip) => (ip, false),
+        };
+        Self {
+            ip: ip.octets(),
+            v4,
+            port: server.port().to_be_bytes(),
+            vni: vni.to_be_bytes(),
+        }
+    }
+
+    /// The relay server's address.
+    pub fn server(&self) -> SocketAddr {
+        let ip = core::net::Ipv6Addr::from(self.ip);
+        let port = u16::from_be_bytes(self.port);
+        match (self.v4, ip.to_ipv4_mapped()) {
+            (true, Some(ip)) => SocketAddr::new(core::net::IpAddr::V4(ip), port),
+            _ => SocketAddr::new(core::net::IpAddr::V6(ip), port),
+        }
+    }
+
+    /// The VNI of the endpoint on the server.
+    pub const fn vni(&self) -> u32 {
+        u32::from_be_bytes(self.vni)
+    }
+}
+
+impl Debug for UdpRelayEndpoint {
+    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
+        write!(f, "relay:{}/{}", self.server(), self.vni())
+    }
+}
+
+impl Endpoint for UdpRelayEndpoint {
+    fn ty(&self) -> &str {
+        "udp-relay"
+    }
+
+    fn ep_clone(&self) -> EndpointStorage {
+        smallbox::smallbox![*self]
+    }
+}
+
 /// A derp endpoint address (node key).
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(transparent)]
@@ -237,5 +310,32 @@ impl Endpoint for DerpEndpoint {
 
     fn is_disco_coordinator(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relay_endpoint_is_stored_inline() {
+        assert!(size_of::<UdpRelayEndpoint>() <= size_of::<ts_keys::NodePublicKey>());
+        let v4 = DynEndpoint::udp_relay("192.0.2.1:7777".parse().unwrap(), 5);
+        assert!(!v4.0.is_heap());
+        assert_eq!(
+            v4.as_udp_relay().unwrap().server(),
+            "192.0.2.1:7777".parse().unwrap()
+        );
+        let ep = DynEndpoint::udp_relay("[2001:db8::1]:7777".parse().unwrap(), 0xabcdef);
+        assert!(!ep.0.is_heap());
+        let relay = ep.as_udp_relay().unwrap();
+        assert_eq!(relay.server(), "[2001:db8::1]:7777".parse().unwrap());
+        assert_eq!(relay.vni(), 0xabcdef);
+        assert_eq!(ep.as_udp(), None, "not a direct path");
+        assert_ne!(ep, DynEndpoint::udp("[2001:db8::1]:7777".parse().unwrap()));
+        assert_ne!(
+            ep,
+            DynEndpoint::udp_relay("[2001:db8::1]:7777".parse().unwrap(), 1)
+        );
     }
 }

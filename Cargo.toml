@@ -212,6 +212,8 @@ repository.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+# A Go program that one test runs; not part of the crate.
+exclude = ["tools/go-relay"]
 
 [package.metadata.docs.rs]
 all-features = true

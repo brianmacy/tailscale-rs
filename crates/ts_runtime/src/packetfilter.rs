@@ -115,6 +115,7 @@ mod tests {
             user_profiles: vec![],
             ping: None,
             packetfilter,
+            cap_grants: None,
             pop_browser_url: None,
             dial_plan: None,
             control_time: None,

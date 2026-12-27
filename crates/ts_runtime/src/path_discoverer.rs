@@ -352,9 +352,15 @@ struct Best {
 
 /// Whether path `a` is better than path `b`. As in Go (`betterAddr`).
 ///
-/// A path gets a point for each percent that it is faster, and some for its kind of address. One point alone is not
-/// enough, so that we don't go back and forth between two paths.
+/// A direct path is better than one through a peer relay, however slow. Otherwise a path gets a point for each
+/// percent that it is faster, and some for its kind of address. One point alone is not enough, so that we don't go
+/// back and forth between two paths.
 fn is_better(a: (&DynEndpoint, Duration), b: (&DynEndpoint, Duration)) -> bool {
+    match (a.0.as_udp_relay().is_some(), b.0.as_udp_relay().is_some()) {
+        (false, true) => return true,
+        (true, false) => return false,
+        _ => {}
+    }
     let faster = |fast: Duration, slow: Duration| {
         if fast < slow {
             100 - fast.as_nanos() * 100 / slow.as_nanos()
@@ -410,6 +416,8 @@ struct PeerPd {
     probed_all: Option<Instant>,
     /// How many disco messages it was given.
     disco_received: u64,
+    /// When paths through peer relays were last asked for.
+    relay_searched: Option<Instant>,
 
     /// Lookup from transaction id to the endpoint to which it corresponds, and when the ping was sent.
     ///
@@ -704,6 +712,9 @@ impl kameo::Actor for PeerPd {
         // Disco messages come from the `PathDiscoverer`, only those of this peer.
         env.subscribe::<Arc<PeerState>>(&slf).await?;
         env.subscribe::<NewEndpoints>(&slf).await?;
+        // Few: only the peer's own count.
+        env.subscribe::<crate::relay_manager::RelayPathFound>(&slf)
+            .await?;
 
         env.scheduler
             .ask(
@@ -728,6 +739,7 @@ impl kameo::Actor for PeerPd {
             probing_since: None,
             probed_all: None,
             disco_received: 0,
+            relay_searched: None,
             best: None,
             heartbeats: Default::default(),
             this_node_endpoints: Default::default(),
@@ -746,10 +758,50 @@ impl Message<ScheduleProbe> for PeerPd {
 
     async fn handle(&mut self, _: ScheduleProbe, _: &mut Context<Self, Self::Reply>) {
         self.gc_seen_endpoints();
-        if wants_all_probed(self.best.as_ref(), self.probed_all, Instant::now()) {
+        let now = Instant::now();
+        if wants_all_probed(self.best.as_ref(), self.probed_all, now) {
             self.start_probes().await;
         }
+        if wants_relay_search(self.best.as_ref(), self.relay_searched, now) {
+            self.relay_searched = Some(now);
+            let find = crate::relay_manager::FindRelayPath { peer: self.peer_id };
+            if let Err(error) = self.env.publish_noretain(find).await {
+                tracing::debug!(%error, "asking for paths through peer relays");
+            }
+        }
     }
+}
+
+impl Message<crate::relay_manager::RelayPathFound> for PeerPd {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        found: crate::relay_manager::RelayPathFound,
+        _: &mut Context<Self, Self::Reply>,
+    ) {
+        if found.peer == self.peer_id {
+            self.path_works(found.ep, found.transport, found.latency)
+                .await;
+        }
+    }
+}
+
+/// How often paths through peer relays are looked for while one is used, as in Go (`upgradeUDPRelayInterval`).
+const RELAY_UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether to ask for paths through peer relays, with `best` the best path and the last ask at `searched`. Not
+/// while a direct path is trusted; while one through a relay is, every minute. As in Go
+/// (`wantUDPRelayPathDiscoveryLocked`). Without a trusted path, at every round of probes: the relay manager looks
+/// at most every [`DISCOVERY_INTERVAL`](crate::relay_manager::DISCOVERY_INTERVAL), counting only the times when
+/// it could ask a server, as Go does. A limit here would also count asks made before the netmap had any.
+fn wants_relay_search(best: Option<&Best>, searched: Option<Instant>, now: Instant) -> bool {
+    let trusted = best.is_some_and(|best| now < best.trusted_until);
+    let relayed = best.is_some_and(|best| best.ep.as_udp_relay().is_some());
+    if trusted && !relayed {
+        return false;
+    }
+    !trusted || searched.is_some_and(|at| now - at >= RELAY_UPGRADE_INTERVAL)
 }
 
 /// Whether every address should be probed now, with `best` the best path and every address probed last at
@@ -1229,6 +1281,40 @@ mod tests {
     }
 
     #[test]
+    fn relay_paths_are_looked_for_as_in_go() {
+        let now = Instant::now();
+        let best = |ep: DynEndpoint, trusted: bool| Best {
+            transport: TRANSPORT,
+            ep,
+            latency: Duration::from_millis(10),
+            trusted_until: if trusted {
+                now + Duration::from_secs(1)
+            } else {
+                now
+            },
+        };
+        let direct = best(udp("203.0.113.1:1"), true);
+        let relayed = best(
+            DynEndpoint::udp_relay("203.0.113.9:7777".parse().unwrap(), 7),
+            true,
+        );
+        let gone = best(udp("203.0.113.1:1"), false);
+        let ago = |secs| Some(now - Duration::from_secs(secs));
+
+        // No path, or one no longer trusted: each time; the relay manager keeps to 30 s.
+        assert!(wants_relay_search(None, None, now));
+        assert!(wants_relay_search(None, ago(1), now));
+        assert!(wants_relay_search(Some(&gone), ago(1), now));
+        // Never while a direct path is trusted.
+        assert!(!wants_relay_search(Some(&direct), None, now));
+        assert!(!wants_relay_search(Some(&direct), ago(600), now));
+        // Through a relay: for a better one every minute.
+        assert!(!wants_relay_search(Some(&relayed), None, now));
+        assert!(!wants_relay_search(Some(&relayed), ago(59), now));
+        assert!(wants_relay_search(Some(&relayed), ago(60), now));
+    }
+
+    #[test]
     fn better_paths_are_chosen_as_in_go() {
         let ms = Duration::from_millis;
         let (public, other) = (udp("203.0.113.1:1"), udp("198.51.100.1:1"));
@@ -1253,6 +1339,14 @@ mod tests {
         assert!(is_better((&link_local, ms(10)), (&private, ms(10))));
         // No time at all.
         assert!(!is_better((&public, ms(0)), (&other, ms(0))));
+
+        // Through a peer relay only if there is no direct path, however much faster it is (#38).
+        let relayed = DynEndpoint::udp_relay("203.0.113.9:7777".parse().unwrap(), 7);
+        let other_relay = DynEndpoint::udp_relay("203.0.113.9:7777".parse().unwrap(), 8);
+        assert!(is_better((&public, ms(200)), (&relayed, ms(10))));
+        assert!(!is_better((&relayed, ms(1)), (&public, ms(200))));
+        assert!(is_better((&relayed, ms(10)), (&other_relay, ms(20))));
+        assert!(!is_better((&relayed, ms(10)), (&other_relay, ms(10))));
     }
 
     #[tokio::test(start_paused = true)]

@@ -17,6 +17,7 @@ use ts_dataplane::async_tokio::Arrivals;
 use ts_derp::RegionId;
 use ts_keys::{NodePublicKey, NodeState};
 use ts_netstack_smoltcp::CreateSocket;
+use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
 
 use crate::{
@@ -47,7 +48,13 @@ pub struct Relay(
     Arc<std::sync::atomic::AtomicBool>,
 );
 
-type ToNode = (UnderlayTransportId, Arrivals);
+#[derive(Clone)]
+enum ToNode {
+    /// A node's runtime.
+    Runtime(UnderlayTransportId, Arrivals),
+    /// A test, which plays a node: it gets who sent the packets, and the packets.
+    Tap(tokio::sync::mpsc::UnboundedSender<(NodePublicKey, Vec<PacketMut>)>),
+}
 
 impl Relay {
     const REGION: u32 = 1;
@@ -55,6 +62,35 @@ impl Relay {
     /// Passes nothing on from now on, as when DERP is blocked.
     pub fn cut(&self) {
         self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Connects a node that a test plays, with the key `key`: what is sent to it comes out of the receiver.
+    pub fn tap(
+        &self,
+        key: NodePublicKey,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<(NodePublicKey, Vec<PacketMut>)> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.0.lock().unwrap().insert(key, ToNode::Tap(tx));
+        rx
+    }
+
+    /// Sends packets from `from` to the node with the key `to`, as DERP does.
+    pub async fn deliver(&self, from: NodePublicKey, to: NodePublicKey, packets: Vec<PacketMut>) {
+        if self.1.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let to = self.0.lock().unwrap().get(&to).cloned();
+        match to {
+            Some(ToNode::Runtime(id, tx)) => {
+                // This fails while the other node is gone.
+                tx.send((id, DynEndpoint::derp(from), packets)).await.ok();
+            }
+            Some(ToNode::Tap(tx)) => {
+                // This fails once the test no longer listens.
+                tx.send((from, packets)).ok();
+            }
+            None => {}
+        }
     }
 
     /// Connects a node, in place of an earlier one with its key.
@@ -68,26 +104,57 @@ impl Relay {
             true,
         );
         let (id, mut from_node, to_node) = transport.await.unwrap();
-        self.0.lock().unwrap().insert(key, (id, to_node));
+        self.0
+            .lock()
+            .unwrap()
+            .insert(key, ToNode::Runtime(id, to_node));
 
         let region = RegionId(Self::REGION.try_into().unwrap());
         let map = DerpTransportMap(Arc::new([(region, id)].into()));
         env.publish(map).await.unwrap();
+        // Disco messages for DERP go through `Multiderp`, which knows only its own connections.
+        let disco = DerpDisco {
+            relay: self.clone(),
+            key,
+        };
+        let disco = DerpDisco::spawn(disco);
+        env.subscribe::<crate::disco::SendDisco>(&disco)
+            .await
+            .unwrap();
 
         let relay = self.clone();
         tokio::spawn(async move {
             while let Some((to, packets)) = from_node.recv().await {
-                if relay.1.load(std::sync::atomic::Ordering::Relaxed) {
-                    continue;
-                }
-                let to = to.as_derp().unwrap();
-                let to = relay.0.lock().unwrap().get(&to).cloned();
-                if let Some((id, tx)) = to {
-                    // This fails while the other node is gone.
-                    tx.send((id, DynEndpoint::derp(key), packets)).await.ok();
-                }
+                relay.deliver(key, to.as_derp().unwrap(), packets).await;
             }
         });
+    }
+}
+
+/// Carries a node's disco messages for DERP through the [`Relay`].
+struct DerpDisco {
+    relay: Relay,
+    /// The node's key.
+    key: NodePublicKey,
+}
+
+impl kameo::Actor for DerpDisco {
+    type Args = Self;
+    type Error = crate::Error;
+
+    async fn on_start(args: Self, _: ActorRef<Self>) -> Result<Self, Self::Error> {
+        Ok(args)
+    }
+}
+
+impl Message<crate::disco::SendDisco> for DerpDisco {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: crate::disco::SendDisco, _: &mut Context<Self, Self::Reply>) {
+        if let Some(to) = msg.ep.as_derp() {
+            let packet = PacketMut::from(msg.buf.to_vec());
+            self.relay.deliver(self.key, to, vec![packet]).await;
+        }
     }
 }
 
@@ -129,6 +196,12 @@ impl TestNode {
             control,
             runtime,
         }
+    }
+
+    /// Its runtime's environment.
+    #[cfg(test)]
+    pub(crate) async fn env(&self) -> Env {
+        self.runtime.ask(GetEnv).await.unwrap()
     }
 
     /// Its tailnet IPv4 address.

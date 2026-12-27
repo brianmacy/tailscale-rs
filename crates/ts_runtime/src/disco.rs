@@ -125,9 +125,11 @@ impl Message<IncomingDiscoMsg> for Disco {
                 };
                 tracing::debug!(?ping, "got ping");
 
+                // Through a peer relay, the relay server's address, as in Go.
                 let sender = msg
                     .sender
                     .as_udp()
+                    .or_else(|| msg.sender.as_udp_relay().map(|relay| relay.server()))
                     .unwrap_or_else(|| derp_address(self.env.kv_store()));
 
                 let buf =

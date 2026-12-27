@@ -207,6 +207,34 @@ impl GeneveHeader {
         self.is_valid() && !self.control() && !self.critical() && self.opt_len() == 0
     }
 
+    /// The length of the header without options, as it is sent.
+    pub const LEN: usize = 8;
+
+    /// The header of a packet to a peer relay's endpoint `vni`: a disco message or WireGuard. Only the messages of
+    /// the bind handshake with the relay server are control packets, as in Go.
+    pub const fn encode(protocol: u16, vni: u32, control: bool) -> [u8; Self::LEN] {
+        let header = ((control as u64) << 55)
+            | ((protocol as u64) << 32)
+            | (((vni & 0xff_ffff) as u64) << 8);
+        header.to_be_bytes()
+    }
+
+    /// The header in front of `pkt` if it came through a peer relay: valid, without options, and carrying a disco
+    /// message or WireGuard. Only a disco message may be a control packet: the relay server's answers in the bind
+    /// handshake are.
+    pub fn relayed(mut pkt: &[u8]) -> Option<Self> {
+        let header = Self(pkt.try_get_u64().ok()?);
+        let usable = header.is_valid()
+            && header.opt_len() == 0
+            && !header.critical()
+            && match header.ethertype() {
+                Self::PROTO_DISCO => true,
+                Self::PROTO_WIREGUARD => !header.control(),
+                _ => false,
+            };
+        usable.then_some(header)
+    }
+
     /// Report the [`PacketType`] encapsulated by this header.
     ///
     /// If the [`GeneveHeader::ethertype`] isn't recognized, [`PacketType::Unknown`] is returned.
@@ -224,6 +252,35 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    /// Laid out as Go's `GeneveHeader.Encode` writes it.
+    #[test]
+    fn a_relay_header_is_laid_out_as_in_go() {
+        assert_eq!(
+            GeneveHeader::encode(GeneveHeader::PROTO_WIREGUARD, 0xabcdef, false),
+            [0, 0, 0x7a, 0x12, 0xab, 0xcd, 0xef, 0]
+        );
+        assert_eq!(
+            GeneveHeader::encode(GeneveHeader::PROTO_DISCO, 7, true),
+            [0, 0x80, 0x7a, 0x11, 0, 0, 7, 0]
+        );
+        let header = GeneveHeader::relayed(&[0, 0, 0x7a, 0x12, 0xab, 0xcd, 0xef, 0, 1]).unwrap();
+        assert_eq!(
+            (header.vni(), header.packet_ty()),
+            (0xabcdef, PacketType::Wireguard)
+        );
+        let control = GeneveHeader::relayed(&[0, 0x80, 0x7a, 0x11, 0, 0, 7, 0]).unwrap();
+        assert!(control.control());
+        assert_eq!(control.packet_ty(), PacketType::Disco);
+        // WireGuard is never a control packet, and nothing else comes through a relay.
+        assert!(GeneveHeader::relayed(&[0, 0x80, 0x7a, 0x12, 0, 0, 7, 0]).is_none());
+        assert!(GeneveHeader::relayed(&[0, 0, 0x65, 0x58, 0, 0, 7, 0]).is_none());
+        // Options, another version, or the reserved byte set.
+        assert!(GeneveHeader::relayed(&[1, 0, 0x7a, 0x12, 0, 0, 7, 0]).is_none());
+        assert!(GeneveHeader::relayed(&[0x40, 0, 0x7a, 0x12, 0, 0, 7, 0]).is_none());
+        assert!(GeneveHeader::relayed(&[0, 0, 0x7a, 0x12, 0, 0, 7, 1]).is_none());
+        assert!(GeneveHeader::relayed(&[0, 0, 0x7a, 0x12, 0, 0, 7]).is_none());
+    }
 
     proptest! {
         /// Anybody can send us anything. The headers are there so that the rest is looked at, too.

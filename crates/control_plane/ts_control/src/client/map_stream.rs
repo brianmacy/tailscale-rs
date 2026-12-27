@@ -13,7 +13,7 @@ use ts_packetfilter as pf;
 use ts_packetfilter_state as pf_state;
 use url::Url;
 
-use crate::{DialPlan, NodeId, NodeStatus};
+use crate::{CapGrantsUpdate, DialPlan, NodeId, NodeStatus};
 
 /// Control sends a keep-alive about once a minute, so the connection is dead if nothing arrives for
 /// this long. TCP does not notice by itself while there is nothing to send.
@@ -118,6 +118,9 @@ pub struct StateUpdate {
     pub ping: Option<PingRequest>,
     /// Update to the packet filter.
     pub packetfilter: Option<FilterUpdate>,
+    /// Update to the peer capabilities that the packet filter grants: what `packetfilter` leaves
+    /// out. Apply it to a [`CapGrants`](crate::CapGrants). `None` means they have not changed.
+    pub cap_grants: Option<CapGrantsUpdate>,
     /// This URL should be displayed to the user or opened in their browser automatically.
     pub pop_browser_url: Option<Url>,
     /// New dial plan sent by control.
@@ -198,6 +201,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
         tracing::trace!(?msg_len, ?map_response);
 
         let packetfilter = packet_filter(&map_response);
+        let cap_grants = CapGrantsUpdate::from_map_response(&map_response);
 
         fn nonempty<T>(x: &Option<Vec<T>>) -> bool {
             x.as_ref().is_some_and(|x| !x.is_empty())
@@ -275,6 +279,7 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                     .map(|x| crate::convert_derp_map(x).collect()),
                 ping: map_response.ping_request,
                 packetfilter,
+                cap_grants,
                 pop_browser_url: map_response.pop_browser_url.and_then(|u| {
                     u.parse()
                         .inspect_err(|e| tracing::error!(error = %e, "invalid pop browser url"))

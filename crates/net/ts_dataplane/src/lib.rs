@@ -39,7 +39,7 @@ pub mod underlay_router;
 #[cfg(feature = "async_tokio")]
 mod work;
 
-pub use packet_ident::{PacketIdent, PacketType};
+pub use packet_ident::{GeneveHeader, PacketIdent, PacketType};
 
 /// Duration without traffic after which to remove a peer from the active map.
 const PEER_EXPIRATION: Duration = Duration::from_secs(45);

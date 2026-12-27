@@ -153,7 +153,7 @@ Unsupported features
 </summary>
 
 - Networking
-    - Peer relays
+    - Being a peer relay (using one works)
     - Exit Nodes (either being one, or using one)
     - MagicDNS
     - Private DERP relays

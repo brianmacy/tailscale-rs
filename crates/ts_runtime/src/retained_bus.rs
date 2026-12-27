@@ -610,6 +610,7 @@ mod test {
                 control_time: None,
                 user_profiles: vec![],
                 packetfilter: None,
+                cap_grants: None,
                 pop_browser_url: Some(format!("http://localhost/{number}").parse().unwrap()),
                 dial_plan: None,
                 exit_node_filtered_set: None,

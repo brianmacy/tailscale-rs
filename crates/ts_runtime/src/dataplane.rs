@@ -50,6 +50,8 @@ pub struct DataplaneActor {
     self_addresses: Vec<core::net::IpAddr>,
     /// The addresses that have to show that a peer is there; at most [`MAX_CHALLENGES`].
     challenges: Vec<Challenge>,
+    /// The peer relay servers with which the relay manager binds: their disco messages come through them.
+    relay_servers: crate::relay_manager::RelayServerKeys,
 }
 
 #[kameo::messages]
@@ -107,6 +109,10 @@ impl DataplaneActor {
     /// has not expired, and if the message came through DERP, to the one that DERP reports as the
     /// sender.
     fn is_from_peer(&self, sender: &DiscoPublicKey, ep: &DynEndpoint) -> bool {
+        // A relay server's handshake, which comes through that server.
+        if ep.as_udp_relay().is_some() && self.relay_servers.0.contains(sender) {
+            return true;
+        }
         let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
         let derp_sender = ep.as_derp();
 
@@ -299,6 +305,8 @@ impl kameo::Actor for DataplaneActor {
         env.subscribe::<Arc<PeerState>>(&slf).await?;
         env.subscribe::<crate::PeerApiPort>(&slf).await?;
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
+        env.subscribe::<crate::relay_manager::RelayServerKeys>(&slf)
+            .await?;
 
         let task_dataplane = dataplane.clone();
 
@@ -319,6 +327,7 @@ impl kameo::Actor for DataplaneActor {
             peer_api_port: None,
             self_addresses: Vec::new(),
             challenges: Vec::new(),
+            relay_servers: Default::default(),
         })
     }
 
@@ -448,6 +457,18 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                 self.env.publish_noretain(pkt).await.unwrap();
             }
         }
+    }
+}
+
+impl Message<crate::relay_manager::RelayServerKeys> for DataplaneActor {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        msg: crate::relay_manager::RelayServerKeys,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        self.relay_servers = msg;
     }
 }
 
@@ -733,6 +754,7 @@ mod tests {
                 user_profiles: vec![],
                 ping: None,
                 packetfilter: None,
+                cap_grants: None,
                 pop_browser_url: None,
                 dial_plan: None,
                 control_time: None,
@@ -824,6 +846,7 @@ mod tests {
             peer_api_port: None,
             self_addresses: Vec::new(),
             challenges: Vec::new(),
+            relay_servers: Default::default(),
         };
         let store = |node: &ts_control::Node| {
             let mut txn = env
@@ -875,6 +898,7 @@ mod tests {
             peer_api_port: None,
             self_addresses: Vec::new(),
             challenges: Vec::new(),
+            relay_servers: Default::default(),
         };
 
         let (valid, valid_key) = peer_with_disco_key(1, false);
@@ -896,6 +920,34 @@ mod tests {
         assert!(actor.is_from_peer(&valid_key, &ep));
         assert!(!actor.is_from_peer(&expired_key, &ep));
         assert!(!actor.is_from_peer(&DiscoKeyPair::random().public, &ep));
+    }
+
+    /// A peer relay server is no peer, but the relay manager binds with it through it (#38).
+    #[tokio::test]
+    async fn disco_is_accepted_from_relay_servers_through_them() {
+        let env = Env::new(NodeState::generate());
+        let (dataplane, ..) = ts_dataplane::async_tokio::DataPlane::new(env.keys.node_keys.clone());
+        let server = DiscoKeyPair::random().public;
+        let actor = DataplaneActor {
+            run: crate::task::OwnedTask::none(),
+            dataplane: Arc::new(dataplane),
+            env: env.clone(),
+            disco_keys: HashMap::new(),
+            given: HashMap::new(),
+            peer_api_port: None,
+            self_addresses: Vec::new(),
+            challenges: Vec::new(),
+            relay_servers: crate::relay_manager::RelayServerKeys(Arc::new(
+                [server].into_iter().collect(),
+            )),
+        };
+
+        let at = "192.0.2.1:7777".parse().unwrap();
+        assert!(actor.is_from_peer(&server, &DynEndpoint::udp_relay(at, 9)));
+        // Not straight from its address, nor someone else through it.
+        assert!(!actor.is_from_peer(&server, &DynEndpoint::udp(at)));
+        let stranger = DiscoKeyPair::random().public;
+        assert!(!actor.is_from_peer(&stranger, &DynEndpoint::udp_relay(at, 9)));
     }
 
     /// Passes on what is sent to peers' disco.

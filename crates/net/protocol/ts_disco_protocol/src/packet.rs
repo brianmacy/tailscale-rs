@@ -120,11 +120,6 @@ macro_rules! fmt_pkt {
                 },
             )*
 
-            // Rest: message types not implemented yet (UDP relay, at the moment)
-            Some(no_msgty) => ($fmt)
-                .field("payload", &"<unimplemented>")
-                .field("ty", &no_msgty),
-
             None => ($fmt).field("payload", &"<unknown>").field("ty", &$self.ty_raw()),
         }
     }
@@ -138,7 +133,20 @@ impl Debug for Packet<Plaintext> {
             .field("header", &self.header)
             .field("aead_tag", &self.payload.tag);
 
-        fmt_pkt!(d, self, Ping, Pong, CallMeMaybe).finish()
+        fmt_pkt!(
+            d,
+            self,
+            Ping,
+            Pong,
+            CallMeMaybe,
+            BindUdpRelayEndpoint,
+            BindUdpRelayEndpointChallenge,
+            BindUdpRelayEndpointAnswer,
+            CallMeMaybeVia,
+            AllocateUdpRelayEndpointRequest,
+            AllocateUdpRelayEndpointResponse
+        )
+        .finish()
     }
 }
 

@@ -11,7 +11,9 @@ mod overlay;
 mod underlay;
 
 pub use batch_iter::{BatchRecvIter, BatchSendIter};
-pub use endpoint::{DerpEndpoint, DynEndpoint, DynOrd, Endpoint, EndpointStorage, UdpEndpoint};
+pub use endpoint::{
+    DerpEndpoint, DynEndpoint, DynOrd, Endpoint, EndpointStorage, UdpEndpoint, UdpRelayEndpoint,
+};
 pub use overlay::{OverlayTransport, OverlayTransportId};
 pub use underlay::{UnderlayTransport, UnderlayTransportId};
 

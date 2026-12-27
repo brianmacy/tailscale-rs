@@ -37,7 +37,7 @@ use std::{
 
 use bytes::BytesMut;
 use futures_util::StreamExt;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use kameo::{
     actor::{ActorRef, WeakActorRef},
     error::ActorStopReason,
@@ -52,7 +52,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use ts_bart::RoutingTable;
 use ts_control::{Endpoint, EndpointType};
-use ts_dataplane::async_tokio::{Arrivals, ToUnderlay};
+use ts_dataplane::{
+    GeneveHeader,
+    async_tokio::{Arrivals, ToUnderlay},
+};
 use ts_netcheck::Report;
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
@@ -264,6 +267,28 @@ struct Receiving {
     tx: Arrivals,
     paths: SharedPaths,
     actor: WeakActorRef<DirectActor>,
+    /// In a test, the one address from which datagrams are taken, as behind a firewall: see [`OnlyFrom`].
+    #[cfg(test)]
+    only_from: Arc<std::sync::RwLock<Option<SocketAddr>>>,
+}
+
+/// Makes the node take datagrams from this address only, as a firewall would that lets nothing else in. No
+/// direct path to a peer works then, only one through a peer relay at this address.
+#[cfg(test)]
+pub(crate) struct OnlyFrom(pub SocketAddr);
+
+#[cfg(test)]
+impl Message<OnlyFrom> for DirectActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: OnlyFrom, _: &mut Context<Self, Self::Reply>) {
+        let mut only_from = self
+            .receiving
+            .only_from
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *only_from = Some(msg.0);
+    }
 }
 
 struct Socket {
@@ -890,6 +915,8 @@ impl kameo::Actor for DirectActor {
             tx,
             paths: Default::default(),
             actor: slf.downgrade(),
+            #[cfg(test)]
+            only_from: Default::default(),
         };
         let sock4 = Socket::bind(Ipv4Addr::UNSPECIFIED.into(), &[port], &receiving)
             .await
@@ -1087,6 +1114,15 @@ async fn receive(
         let started = Instant::now();
         for (addr, pkts) in received {
             tracing::trace!(who = %addr, n_pkts = pkts.len(), "udp rx batch (by sender)");
+            #[cfg(test)]
+            if to
+                .only_from
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|only| only != addr)
+            {
+                continue;
+            }
             if let Some(recent) = &mut recent
                 && recent.add(addr, pkts.iter().map(|p| p.len()).sum())
                 && let Some(actor) = to.actor.upgrade()
@@ -1108,19 +1144,21 @@ async fn receive(
             // But not while that buffer is half full: the system would soon drop what comes next, whatever it
             // is, handshakes and disco too. Then the data that has no room is dropped here, and counted, and the
             // rest goes on, as it does first in any case.
-            let pkts = (to.transport_id, DynEndpoint::udp(addr), pkts);
-            let handed = if crowded {
-                to.tx.receive(pkts)
-            } else {
-                to.tx.receive_waiting(pkts).await
-            };
-            if handed.is_err() {
-                // Started again, the actor gets the new one.
-                tracing::error!("the dataplane is gone, starting again");
-                if let Some(actor) = to.actor.upgrade() {
-                    let _ = actor.stop_gracefully().await;
+            for (ep, pkts) in by_relay_endpoint(addr, pkts) {
+                let pkts = (to.transport_id, ep, pkts);
+                let handed = if crowded {
+                    to.tx.receive(pkts)
+                } else {
+                    to.tx.receive_waiting(pkts).await
+                };
+                if handed.is_err() {
+                    // Started again, the actor gets the new one.
+                    tracing::error!("the dataplane is gone, starting again");
+                    if let Some(actor) = to.actor.upgrade() {
+                        let _ = actor.stop_gracefully().await;
+                    }
+                    return;
                 }
-                return;
             }
         }
         // What came while it waited may not have fitted in the socket's buffer.
@@ -1138,6 +1176,57 @@ async fn receive(
         // lets the others on its thread run.
         tokio::task::coop::consume_budget().await;
     }
+}
+
+/// What came from `addr`, by where it came from: packets that came through a peer relay server at that address
+/// (#38) belong to the endpoint on it that the Geneve header's VNI names, with the header skipped; the rest are the
+/// address's own. Neither WireGuard nor disco starts with a zero byte, a Geneve header does, so what doesn't is
+/// not looked at further, and a batch from one place, the usual, is handed on whole.
+fn by_relay_endpoint(
+    addr: SocketAddr,
+    mut pkts: Vec<PacketMut>,
+) -> impl Iterator<Item = (DynEndpoint, Vec<PacketMut>)> {
+    let relayed = |pkt: &PacketMut| {
+        if pkt.first() != Some(&0) {
+            return None;
+        }
+        GeneveHeader::relayed(pkt).map(|header| header.vni())
+    };
+    let endpoint = |vni: Option<u32>| match vni {
+        Some(vni) => DynEndpoint::udp_relay(addr, vni),
+        None => DynEndpoint::udp(addr),
+    };
+    let first = pkts.first().and_then(relayed);
+    if pkts.iter().all(|pkt| relayed(pkt) == first) {
+        if first.is_some() {
+            for pkt in &mut pkts {
+                pkt.truncate_front(GeneveHeader::LEN);
+            }
+        }
+        return Either::Left(core::iter::once((endpoint(first), pkts)));
+    }
+    let mut groups = vec![];
+    // Several endpoints of one server at once, or a relay server that also sends us something else: in runs, in
+    // the order they came.
+    let mut run: Option<(Option<u32>, Vec<PacketMut>)> = None;
+    for mut pkt in pkts {
+        let vni = relayed(&pkt);
+        if vni.is_some() {
+            pkt.truncate_front(GeneveHeader::LEN);
+        }
+        match &mut run {
+            Some((of, run)) if *of == vni => run.push(pkt),
+            _ => {
+                if let Some((of, done)) = run.replace((vni, vec![pkt])) {
+                    groups.push((endpoint(of), done));
+                }
+            }
+        }
+    }
+    if let Some((of, done)) = run {
+        groups.push((endpoint(of), done));
+    }
+    Either::Right(groups.into_iter())
 }
 
 /// What a task sent to each address lately, or received from it, to find the busy ones.
@@ -1189,9 +1278,22 @@ async fn send(
         if pkts.is_empty() {
             continue;
         }
-        let Some(addr) = ep.as_udp() else {
-            tracing::warn!(?ep, "invalid endpoint info for udp direct");
-            continue;
+        let addr = match (ep.as_udp(), ep.as_udp_relay()) {
+            (Some(addr), _) => addr,
+            // To a peer through a relay server (#38): the Geneve header goes in the room in front, which the
+            // tunnel leaves, so nothing is copied.
+            (None, Some(relay)) => {
+                let header =
+                    GeneveHeader::encode(GeneveHeader::PROTO_WIREGUARD, relay.vni(), false);
+                for pkt in &mut pkts {
+                    pkt.extend_front_from_slice(&header);
+                }
+                relay.server()
+            }
+            (None, None) => {
+                tracing::warn!(?ep, "invalid endpoint info for udp direct");
+                continue;
+            }
         };
         // Only the socket that it sends from, and only until it is replaced.
         let (own, path, repaired) = {
@@ -1464,8 +1566,17 @@ impl Message<SendDisco> for DirectActor {
         SendDisco { ep, buf, asks, .. }: SendDisco,
         _: &mut Context<Self, Self::Reply>,
     ) {
-        let Some(ep) = ep.as_udp() else {
-            return;
+        let (ep, buf) = match (ep.as_udp(), ep.as_udp_relay()) {
+            (Some(ep), _) => (ep, buf),
+            // To a peer through a relay server (#38), in a Geneve header. Disco is small and rare: copied.
+            (None, Some(relay)) => {
+                let header = GeneveHeader::encode(GeneveHeader::PROTO_DISCO, relay.vni(), false);
+                let mut relayed = bytes::BytesMut::with_capacity(header.len() + buf.len());
+                relayed.extend_from_slice(&header);
+                relayed.extend_from_slice(&buf);
+                (relay.server(), relayed.freeze())
+            }
+            (None, None) => return,
         };
 
         if self.sock(ep.is_ipv4()).is_none() {
@@ -1749,6 +1860,70 @@ mod tests {
                 Some((UdpRx(received), (sock, batch, buf, left, failed)))
             },
         )
+    }
+
+    /// What came through a peer relay goes on as from its endpoint there, without the Geneve header; the rest as
+    /// before. A batch of one kind stays one batch (#38).
+    #[test]
+    fn relayed_packets_are_sorted_by_endpoint() {
+        let addr: SocketAddr = "192.0.2.1:7777".parse().unwrap();
+        let wireguard = [4u8, 0, 0, 0, 9];
+        let relayed = |vni: u32| {
+            let mut pkt = GeneveHeader::encode(GeneveHeader::PROTO_WIREGUARD, vni, false).to_vec();
+            pkt.extend_from_slice(&wireguard);
+            PacketMut::from(pkt)
+        };
+        let direct = || PacketMut::from(wireguard.to_vec());
+        let sorted = |pkts: Vec<PacketMut>| {
+            by_relay_endpoint(addr, pkts)
+                .map(|(ep, pkts)| {
+                    let all_wireguard = pkts.iter().all(|pkt| pkt.as_ref() == wireguard);
+                    assert!(all_wireguard, "{ep:?}");
+                    (ep, pkts.len())
+                })
+                .collect::<Vec<_>>()
+        };
+        let through = |vni| DynEndpoint::udp_relay(addr, vni);
+
+        assert_eq!(
+            sorted(vec![direct(), direct()]),
+            [(DynEndpoint::udp(addr), 2)]
+        );
+        assert_eq!(sorted(vec![relayed(5), relayed(5)]), [(through(5), 2)]);
+        assert_eq!(
+            sorted(vec![
+                relayed(5),
+                relayed(6),
+                relayed(6),
+                direct(),
+                relayed(5)
+            ]),
+            [
+                (through(5), 1),
+                (through(6), 2),
+                (DynEndpoint::udp(addr), 1),
+                (through(5), 1)
+            ]
+        );
+        // A disco message with the control bit is the server's own, and stays relayed too.
+        let mut challenge = GeneveHeader::encode(GeneveHeader::PROTO_DISCO, 5, true).to_vec();
+        challenge.extend_from_slice(b"TS");
+        let (ep, pkts) = by_relay_endpoint(addr, vec![PacketMut::from(challenge)])
+            .next()
+            .unwrap();
+        assert_eq!((ep, pkts[0].as_ref()), (through(5), &b"TS"[..]));
+        // WireGuard with the control bit is not something a server sends.
+        let mut odd = GeneveHeader::encode(GeneveHeader::PROTO_WIREGUARD, 5, true).to_vec();
+        odd.extend_from_slice(&wireguard);
+        assert_eq!(first_endpoint(addr, odd), DynEndpoint::udp(addr));
+    }
+
+    /// The endpoint that a lone packet is handed on as.
+    fn first_endpoint(addr: SocketAddr, pkt: Vec<u8>) -> DynEndpoint {
+        by_relay_endpoint(addr, vec![PacketMut::from(pkt)])
+            .next()
+            .unwrap()
+            .0
     }
 
     /// Makes each send through the actor take this long.

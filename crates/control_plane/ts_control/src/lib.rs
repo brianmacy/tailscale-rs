@@ -11,6 +11,7 @@ pub const PKG_VERSION: &str = if let Some(version) = option_env!("CARGO_PKG_VERS
     ""
 };
 
+mod cap_grants;
 pub mod client;
 mod config;
 mod control_dialer;
@@ -23,6 +24,7 @@ mod node;
 
 use std::fmt;
 
+pub use cap_grants::{CapGrants, CapGrantsUpdate};
 pub use client::{
     FilterUpdate, PeerUpdate, RegistrationError, SetDnsError, SshActionError, StateUpdate,
     TKA_MAX_ANSWER, TkaBootstrap, TkaOffer, TkaRequestError, connect, logout, register, set_dns,

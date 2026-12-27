@@ -53,6 +53,9 @@ pub mod peer_tracker;
 mod ping_test;
 mod port_mapper;
 mod registry;
+mod relay_manager;
+#[cfg(test)]
+mod relay_test;
 #[cfg(test)]
 mod restart_test;
 mod retained_bus;
@@ -184,6 +187,9 @@ impl kameo::Actor for Runtime {
             .await;
         stunner::Stunner::supervise(&slf, env.clone()).spawn().await;
         path_discoverer::PathDiscoverer::supervise(&slf, env.clone())
+            .spawn()
+            .await;
+        relay_manager::RelayManager::supervise(&slf, env.clone())
             .spawn()
             .await;
 

@@ -12,19 +12,21 @@ pub enum MessageType {
     /// [`CallMeMaybe`][crate::CallMeMaybe] message: request that the recipient open a
     /// magicsock path to us.
     CallMeMaybe = 0x3,
-    /// First message in a bind UDP relay handshake.
+    /// [`BindUdpRelayEndpoint`][crate::BindUdpRelayEndpoint]: first message in a bind UDP relay handshake.
     BindUdpRelayEndpoint = 0x4,
-    /// UDP relay endpoint challenge.
+    /// [`BindUdpRelayEndpointChallenge`][crate::BindUdpRelayEndpointChallenge]: UDP relay endpoint challenge.
     BindUdpRelayEndpointChallenge = 0x5,
-    /// UDP relay challenge answer.
+    /// [`BindUdpRelayEndpointAnswer`][crate::BindUdpRelayEndpointAnswer]: UDP relay challenge answer.
     BindUdpRelayEndpointAnswer = 0x6,
-    /// Like [`MessageType::CallMeMaybe`], but highlights that the response path travels
-    /// through a relay.
+    /// [`CallMeMaybeVia`][crate::CallMeMaybeVia]: like [`MessageType::CallMeMaybe`], but highlights that the
+    /// response path travels through a relay.
     CallMeMaybeVia = 0x7,
-    /// Request allocation of a relay endpoint on a UDP relay server.
-    AllocateUdpRelayEndpointsRequest = 0x8,
-    /// Response to a request for allocation of a relay endpoint.
-    AllocateUdpRelayEndpointsResponse = 0x9,
+    /// [`AllocateUdpRelayEndpointRequest`][crate::AllocateUdpRelayEndpointRequest]: request allocation of a relay
+    /// endpoint on a UDP relay server.
+    AllocateUdpRelayEndpointRequest = 0x8,
+    /// [`AllocateUdpRelayEndpointResponse`][crate::AllocateUdpRelayEndpointResponse]: response to a request for
+    /// allocation of a relay endpoint.
+    AllocateUdpRelayEndpointResponse = 0x9,
 }
 
 impl TryFrom<u8> for MessageType {

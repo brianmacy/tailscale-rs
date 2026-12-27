@@ -38,6 +38,10 @@ $ cargo nextest run --locked --workspace
 
 Or you can run `bin/check`, which runs all of the above.
 
+One test, against Tailscale's own peer relay server, also needs Go: it builds `tools/go-relay` offline, so run
+`go mod download` there once, or set `TS_GO_RELAY` to a program built from there. See
+[`tools/go-relay`](tools/go-relay/README.md).
+
 The GitHub Actions CI/CD pipeline will fail if any of the formatting/linting/dependency/testing checks fail, except `cargo vet`, which is not run in the pipeline.
 
 ## Issues

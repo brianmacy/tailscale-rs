@@ -53,6 +53,7 @@ smol_str = "0.3"
 yoke.workspace = true
 url.workspace = true
 rand.workspace = true
+ts_capabilityversion.workspace = true
 bytes.workspace = true
 itertools.workspace = true
 jiff.workspace = true
@@ -65,7 +66,6 @@ http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, optional = true, features = ["tokio"] }
 serde_json = { workspace = true, optional = true }
-ts_capabilityversion = { workspace = true, optional = true }
 ts_control_noise = { workspace = true, optional = true }
 ts_noise = { workspace = true, optional = true }
 
@@ -78,7 +78,6 @@ rustix = { version = "1", features = ["fs"] }
 quinn-udp = { version = "0.5.16", default-features = false, features = ["tracing"] }
 
 [dev-dependencies]
-ts_capabilityversion.workspace = true
 ts_control = { workspace = true, features = ["insecure-keyfetch"] }
 ts_control_noise.workspace = true
 ts_noise.workspace = true
@@ -105,7 +104,6 @@ test-util = [
     "dep:hyper",
     "dep:hyper-util",
     "dep:serde_json",
-    "dep:ts_capabilityversion",
     "dep:ts_control_noise",
     "dep:ts_noise",
     "ts_control/insecure-keyfetch",

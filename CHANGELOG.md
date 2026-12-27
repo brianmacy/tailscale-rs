@@ -20,6 +20,15 @@ Put changes for the upcoming release here!
   before one that only sends to us. Receiving counts as use, so a peer that only sends to us keeps its socket. A
   datagram too long (`EMSGSIZE`) or a full interface queue (`ENOBUFS`) drops datagrams but keeps the socket. Measured
   on the loopback only; a real network interface hasn't been. See ADR 0006. (#41)
+- Added (`ts_control`, `ts_disco_protocol`, `ts_transport`, `ts_dataplane`, `ts_runtime`): paths through peer
+  relays, the client side of Tailscale's UDP relay servers, ported from Go. While a peer has no trusted direct path,
+  the nodes that the packet filter lets relay for us (`tailscale.com/cap/relay-target`) are asked over DERP for an
+  endpoint, at most every 30 s; the peer is offered it over DERP, both bind to it, and once a ping through it is
+  answered it is used, unless a direct path comes, which always wins. Data and disco go in a Geneve header written
+  into the packet's headroom and stripped by advancing past it, so nothing is copied. Go's limits hold: 10 pings and
+  30 s per handshake, one retry of an allocation after 3 s, given up after 10 s; offers only from known peers, over
+  DERP. Tested against Tailscale's own relay server (`tools/go-relay`, which needs Go). Being a relay is not
+  supported. See ADR 0007. (#38)
 
 - Fixed (`ts_runtime`): after a network change, a stall of the process longer than the 3 s wait for the DERP
   server's answer could end a connection that had already answered: the timer and the answer were both there, and

@@ -90,6 +90,15 @@ jobs:
           persist-credentials: false
       - name: Install Rust (rust-toolchain.toml)
         run: rustup toolchain install
+      # For the test against Tailscale's own peer relay server, which builds tools/go-relay offline.
+      - name: Install Go (tools/go-relay/go.mod)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: tools/go-relay/go.mod
+          cache-dependency-path: tools/go-relay/go.sum
+      - name: Go modules for tools/go-relay
+        working-directory: tools/go-relay
+        run: go mod download
       - name: Lint (cargo clippy), all features
         run: |-
           cargo clippy --workspace --all-features --no-deps --lib -- -D warnings
