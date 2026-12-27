@@ -56,6 +56,8 @@ Put changes for the upcoming release here!
   so round trips were measured too short, down to a few µs. Buffers hardly grew then, and far peers looked near: 64 MiB
   over a round trip of 50 ms took 12 to 19 s, and now take 1.3 s. `Netstack::wait_io_async` takes a clock instead of a
   time. (#32)
+- Fixed (`ts_netstack_smoltcp`): a peer whose data arrived all at once could be taken for one that is near, whose buffers
+  don't grow. (#32)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when a peer was away, as in sleep, for a minute or more while a TCP
   connection of the netstack had something to send to it, the connection stood still for up to another minute after the
   peer was back, until the retransmission timer expired. It now goes on as soon as the peer is heard from. (#48)

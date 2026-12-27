@@ -830,11 +830,11 @@ impl<'a> Socket<'a> {
     fn on_data_received(&mut self, now: Instant) {
         let next = self.remote_seq_no;
         let received = next + self.rx_buffer.len();
-        let window_end = received + self.rx_window();
+        let offered = self.window_end.unwrap_or(received);
         let measured_at = self.rtte.measured_at.filter(|_| self.rtte.have_measurement);
         let measured = measured_at.map(|at| (self.rtte.last_rtt(), at));
         if let Some(buffers) = &mut self.buffers {
-            buffers.on_received(now, (next, received, window_end), measured, self.remote_mss);
+            buffers.on_received(now, (next, received, offered), measured, self.remote_mss);
         }
     }
 

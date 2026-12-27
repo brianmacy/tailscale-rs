@@ -1171,6 +1171,30 @@ fn buffers_do_not_grow_for_a_near_remote() {
     assert_eq!(round_trip(19_100, 20_000), (100_000, 100_000));
 }
 
+/// Much of a window can be under way already when it is looked at, and arrive at once. That doesn't make a remote near:
+/// only what comes after the end of a window took a round trip.
+#[test]
+fn a_window_that_arrives_at_once_does_not_make_a_remote_near() {
+    let memory = BufferMemory::new(1 << 20);
+    let mut s = growing(10_000, 100_000, &memory);
+    s.set_peer(REMOTE_END.addr);
+    // Without a round trip of its own, as if it only receives.
+    s.rtte = RttEstimator::default();
+    let mut at = 0;
+    for round in 0..10 {
+        let end = offered(&mut s, round * 100);
+        while at < end {
+            let len = (end - at).min(1000);
+            arrive(&mut s, round * 100 + 50, at, len);
+            at += len;
+        }
+        read_all(&mut s);
+    }
+    let buffers = s.buffers.as_ref().unwrap();
+    assert_eq!(buffers.tx_limit(50_000), 100_000, "it counts as near");
+    assert!(s.recv_capacity() > 50_000, "{}", s.recv_capacity());
+}
+
 /// The remote has the first five of ten segments and no more room. The others are lost, as they are if they come while
 /// there is no room for them.
 fn with_a_full_remote(selective: bool) -> TestSocket {
