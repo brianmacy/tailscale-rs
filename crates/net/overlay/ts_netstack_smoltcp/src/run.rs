@@ -52,13 +52,13 @@ pub fn run_blocking(
 pub async fn run(
     netstack: &mut netcore::Netstack,
     dev: &mut (impl netcore::AsyncWakeDevice + smoltcp::phy::Device + Unpin),
-    mut now: impl FnMut() -> smoltcp::time::Instant,
+    mut clock: impl FnMut() -> smoltcp::time::Instant,
     sleep: impl AsyncFn(Duration) + Clone,
 ) {
     use futures_util::FutureExt;
 
     loop {
-        let now = now();
+        let now = clock();
 
         let delay = netstack.poll_delay_on(now, dev);
         let span = tracing::trace_span!("loop", %now, ?delay);
@@ -67,7 +67,7 @@ pub async fn run(
         tracing::trace!(parent: &span, "select");
 
         futures_util::select_biased![
-            _ = netstack.wait_io_async(now, dev)
+            _ = netstack.wait_io_async(&mut clock, dev)
                 .instrument(span.clone())
                 .fuse() =>
             {

@@ -52,6 +52,10 @@ Put changes for the upcoming release here!
   meanwhile took 6 to 16 % longer. On macOS it is 7 % faster, and they took from 34 % less to 6 % longer. The pipe out of
   the netstack holds `PIPE_OUT_LIMIT` packets, and `WakingPipe::bounded_each` makes one with a limit for each way. See
   docs/adr/0008-little-waits-in-the-node.md. (#32)
+- Fixed (`tailscale`, `ts_netstack_smoltcp`): the netstack handled packets with the time from before it waited for them,
+  so round trips were measured too short, down to a few µs. Buffers hardly grew then, and far peers looked near: 64 MiB
+  over a round trip of 50 ms took 12 to 19 s, and now take 1.3 s. `Netstack::wait_io_async` takes a clock instead of a
+  time. (#32)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when a peer was away, as in sleep, for a minute or more while a TCP
   connection of the netstack had something to send to it, the connection stood still for up to another minute after the
   peer was back, until the retransmission timer expired. It now goes on as soon as the peer is heard from. (#48)
