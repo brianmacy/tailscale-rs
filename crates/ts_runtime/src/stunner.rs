@@ -223,7 +223,14 @@ impl Message<IncomingStunMsg> for Stunner {
         };
         if let Some(running) = &self.running {
             // This fails if the report has just been finished, or if too many wait.
-            if let Err(error) = running.responses.try_send(Response { from, txn, addr }) {
+            let received = tokio::time::Instant::from_std(msg.received);
+            let response = Response {
+                from,
+                txn,
+                addr,
+                received,
+            };
+            if let Err(error) = running.responses.try_send(response) {
                 tracing::debug!(%error, "dropping a stun response");
             }
         }

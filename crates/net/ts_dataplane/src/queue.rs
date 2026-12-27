@@ -68,6 +68,12 @@ impl<A, B> Batch for (A, B, Vec<PacketMut>) {
     }
 }
 
+impl<A, B, C> Batch for (A, B, Vec<PacketMut>, C) {
+    fn packets(&self) -> &[PacketMut] {
+        &self.2
+    }
+}
+
 /// The space of a batch in the queue. It is free again when this is dropped.
 #[derive(Debug)]
 pub struct Space {

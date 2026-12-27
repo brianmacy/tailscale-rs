@@ -547,7 +547,7 @@ impl Arrivals {
             && self
                 .shared
                 .stun
-                .send_or_drop((id, ep.clone(), stun))
+                .send_or_drop((id, ep.clone(), stun, std::time::Instant::now()))
                 .is_err()
         {
             tracing::warn!("stun packets dropped: no receiver");

@@ -286,6 +286,8 @@ pub struct Response {
     pub txn: TransactionId,
     /// Our address, as the server sees it.
     pub addr: SocketAddr,
+    /// When it was read from the socket: the round trip ends then, not once it has waited in queues.
+    pub received: Instant,
 }
 
 /// An address without what a socket adds to it: the form for IPv4 of an IPv6 socket, and the
@@ -300,6 +302,8 @@ enum Step {
     Due,
     /// We know where to send it.
     Resolved(SocketAddr),
+    /// It has gone, then: with this transaction.
+    Gone(TransactionId, Instant),
     /// Nothing more to do but to wait for the answer.
     Sent,
 }
@@ -356,23 +360,30 @@ where
                     }
                     Step::Resolved(addr) => {
                         let (txn, request) = stun::new_txn();
-                        sent.insert(txn, (key, plain(addr), Instant::now()));
+                        let now = Instant::now();
+                        sent.insert(txn, (key, plain(addr), now, now));
                         steps.push(send(request, addr).map(move |result| {
                             if let Err(error) = result {
                                 tracing::debug!(%addr, %error, "sending a stun request");
                             }
-                            (key, server, Step::Sent)
+                            (key, server, Step::Gone(txn, Instant::now()))
                         }).boxed());
+                    }
+                    // The round trip begins once it has gone, not while it waited to be sent.
+                    Step::Gone(txn, at) => {
+                        if let Some((_, _, _, gone)) = sent.get_mut(&txn) {
+                            *gone = at;
+                        }
                     }
                     Step::Sent => {}
                 }
             }
             response = responses.recv() => {
-                let Some(Response { from, txn, addr }) = response else {
+                let Some(Response { from, txn, addr, received }) = response else {
                     break;
                 };
                 // Nobody else on the way knows the transaction, but another server may.
-                let Some(&(key, server, at)) = sent.get(&txn) else {
+                let Some(&(key, server, asked, gone)) = sent.get(&txn) else {
                     tracing::debug!("stun response to a request that we don't know");
                     continue;
                 };
@@ -382,7 +393,10 @@ where
                 }
                 sent.remove(&txn);
                 let regions = report.latency().len();
-                report.answered(key.0, addr, at.elapsed());
+                // On a busy node we may learn that it has gone only after the answer was read: then the time
+                // it was asked for is all we have.
+                let at = if gone <= received { gone } else { asked };
+                report.answered(key.0, addr, received.saturating_duration_since(at));
                 waiting.remove(&key);
 
                 let latency = report.latency();
@@ -629,6 +643,17 @@ mod tests {
     }
 
     async fn run_from(ip: Ipv4Addr, map: &DerpMap, has: IpVersions) -> (Report, SocketAddr) {
+        run_waiting(ip, map, has, Duration::ZERO, Duration::ZERO).await
+    }
+
+    /// The same, with answers that wait for `queued` after they were read, as in an actor's queue.
+    async fn run_waiting(
+        ip: Ipv4Addr,
+        map: &DerpMap,
+        has: IpVersions,
+        queued: Duration,
+        sent_late: Duration,
+    ) -> (Report, SocketAddr) {
         let sock = Arc::new(UdpSocket::bind((ip, 0)).await.unwrap());
         let us = sock.local_addr().unwrap();
         let (responses_tx, mut responses) = mpsc::channel(16);
@@ -637,13 +662,28 @@ mod tests {
             let mut buf = [0; 1500];
             while let Ok((len, from)) = receive.recv_from(&mut buf).await {
                 if let Some((txn, addr)) = stun::try_decode(&buf[..len]) {
-                    let _stopped = responses_tx.send(Response { from, txn, addr }).await;
+                    let received = Instant::now();
+                    let response = Response {
+                        from,
+                        txn,
+                        addr,
+                        received,
+                    };
+                    let responses_tx = responses_tx.clone();
+                    tokio::spawn(async move {
+                        sleep(queued).await;
+                        let _stopped = responses_tx.send(response).await;
+                    });
                 }
             }
         });
         let send = |request: BytesMut, addr| {
             let sock = sock.clone();
-            async move { sock.send_to(&request, addr).await.map(|_| ()) }
+            async move {
+                let sent = sock.send_to(&request, addr).await.map(|_| ());
+                sleep(sent_late).await;
+                sent
+            }
         };
         let report = report(map, has, None, None, send, &mut responses).await;
         (report, us)
@@ -688,6 +728,31 @@ mod tests {
         assert_eq!(report.mapping_varies_by_dest_ip, Some(false));
         assert_eq!(report.global_addrs().collect::<Vec<_>>(), [us]);
         assert_eq!(report.latency().len(), 2);
+    }
+
+    /// The round trip ends when the answer was read, not when it had waited in the queues after the socket:
+    /// on a busy node, a near region could otherwise seem far.
+    #[tokio::test]
+    async fn the_round_trip_ends_at_the_socket() {
+        let map = (1..).map(id).zip([honest().await]).collect();
+        let queued = Duration::from_millis(300);
+        let (report, _) =
+            run_waiting(Ipv4Addr::LOCALHOST, &map, BOTH, queued, Duration::ZERO).await;
+        let latency = report.latency().into_values().next().expect("an answer");
+        assert!(latency < queued / 3, "{latency:?}");
+    }
+
+    /// The send's future may end only after the answer was read, as on a busy node: the round trip is then
+    /// timed from the request, not taken as none.
+    #[tokio::test]
+    async fn an_answer_before_the_send_ends_is_not_instant() {
+        let map = (1..).map(id).zip([honest().await]).collect();
+        // Read at once, handed over only after the send has ended.
+        let late = Duration::from_millis(150);
+        let queued = late * 2;
+        let (report, _) = run_waiting(Ipv4Addr::LOCALHOST, &map, BOTH, queued, late).await;
+        let latency = report.latency().into_values().next().expect("an answer");
+        assert!(latency > Duration::ZERO && latency < late, "{latency:?}");
     }
 
     #[tokio::test]

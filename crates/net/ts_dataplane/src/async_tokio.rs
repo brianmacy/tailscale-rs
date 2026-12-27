@@ -94,8 +94,14 @@ pub type FromUnderlay = (UnderlayTransportId, DynEndpoint, Vec<PacketMut>);
 
 /// A batch of disco packets received from an underlay transport.
 pub type DiscoBatch = (UnderlayTransportId, DynEndpoint, Vec<PacketMut>);
-/// A batch of stun packets received from an underlay transport.
-pub type StunBatch = (UnderlayTransportId, DynEndpoint, Vec<PacketMut>);
+/// A batch of stun packets received from an underlay transport, and when they were read: their round trip is
+/// measured, and they may wait in queues after that.
+pub type StunBatch = (
+    UnderlayTransportId,
+    DynEndpoint,
+    Vec<PacketMut>,
+    std::time::Instant,
+);
 
 /// Hashset where membership indicates that a peer has had activity recently and we should run
 /// path discovery.
@@ -1212,7 +1218,13 @@ async fn deliver_inbound(
         tracing::warn!("disco packets dropped: no receiver");
     }
 
-    if !stun.is_empty() && core.stun_out.send_or_drop((underlay_id, ep, stun)).is_err() {
+    let read = std::time::Instant::now();
+    if !stun.is_empty()
+        && core
+            .stun_out
+            .send_or_drop((underlay_id, ep, stun, read))
+            .is_err()
+    {
         tracing::warn!("stun packets dropped: no receiver");
     }
 
@@ -1428,7 +1440,7 @@ mod tests {
         let answer = PacketMut::from(&answer[..]);
         from_net.send((underlay, ep(), vec![answer])).await.unwrap();
 
-        let (_, _, got) = tokio::time::timeout(Duration::from_secs(5), stun.recv())
+        let (_, _, got, _) = tokio::time::timeout(Duration::from_secs(5), stun.recv())
             .await
             .expect("the STUN answer goes on while packets from overlays wait")
             .unwrap();

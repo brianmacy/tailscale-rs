@@ -255,6 +255,8 @@ pub struct IncomingStunMsg {
     pub transport: UnderlayTransportId,
     pub sender: DynEndpoint,
     pub pkt: ts_packet::Packet,
+    /// When it was read from the socket: the round trip ends then, not once it has been through the queues.
+    pub received: std::time::Instant,
 }
 
 impl BusMessage for IncomingStunMsg {
@@ -444,7 +446,7 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
         msg: StreamMessage<StunInternal, (), ()>,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        let ((transport_id, ep, pkts), _space) = match msg {
+        let ((transport_id, ep, pkts, received), _space) = match msg {
             StreamMessage::Next(pkt) => pkt.0,
             _ => return,
         };
@@ -455,6 +457,7 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
                     transport: transport_id,
                     pkt: pkt.freeze(),
                     sender: ep.clone(),
+                    received,
                 })
                 .await
                 .unwrap();

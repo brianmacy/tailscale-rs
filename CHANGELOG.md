@@ -24,6 +24,10 @@ Put changes for the upcoming release here!
   messages go to their peer's actor only, instead of to those of all active peers. (#36)
 - Fixed (`ts_derp`): the answer to a server's ping waited for a write in flight, and reading waited with it.
   The newest answer is now sent by whoever writes, and reading goes on. (#36)
+- Fixed (`ts_netcheck`, `ts_runtime`): a STUN round trip ended once the answer had been through the
+  dataplane's queues and actors, which on a busy node could make a near region seem far. It ends when the
+  answer is read from the socket, and begins when the request has gone. `StunBatch` and `Response` carry that
+  time. (#36)
 - Fixed (`ts_dataplane`, `ts_runtime`): a slow link was taken for a stuck one. The dataplane waits for a
   direct path without room as long as it takes packets, but counted only whole batches, and passed it over
   after 50 ms without one: a batch can take longer than that at a few Mbit/s, and what was sealed meanwhile
