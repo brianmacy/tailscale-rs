@@ -424,20 +424,36 @@ impl Batch {
         to: SocketAddr,
         sent: &core::sync::atomic::AtomicUsize,
     ) -> Result<(), (usize, io::Error)> {
+        self.send_from(sock, packets, Some(to), 0, sent).await
+    }
+
+    /// As [`Self::send`], from `packets[start]` on, and to the address that the socket is connected to if `to` is
+    /// `None`. What it says and stores in `sent` counts from the first of `packets`.
+    #[cfg(target_os = "linux")]
+    async fn send_from(
+        &self,
+        sock: &UdpSocket,
+        packets: &[impl AsRef<[u8]>],
+        to: Option<SocketAddr>,
+        mut start: usize,
+        sent: &core::sync::atomic::AtomicUsize,
+    ) -> Result<(), (usize, io::Error)> {
         use core::sync::atomic::Ordering::Relaxed;
 
         if self.state.is_none() {
-            for (i, packet) in packets.iter().enumerate() {
+            for (i, packet) in packets.iter().enumerate().skip(start) {
                 called();
-                sock.send_to(packet.as_ref(), to)
-                    .await
-                    .map_err(|e| (i, e))?;
+                match to {
+                    Some(to) => sock.send_to(packet.as_ref(), to).await,
+                    None => sock.send(packet.as_ref()).await,
+                }
+                .map_err(|e| (i, e))?;
                 sent.store(i + 1, Relaxed);
             }
             return Ok(());
         }
-        let to = socket2::SockAddr::from(to);
-        let mut start = 0;
+        let to = to.map(socket2::SockAddr::from);
+        let to = to.as_ref();
         while start < packets.len() {
             let rest = &packets[start..];
             let train = if self.gso.load(Relaxed) {
@@ -446,7 +462,7 @@ impl Batch {
                 1
             };
             let went = if train > 1 {
-                linux::send(sock, &to, &rest[..train], Some(rest[0].as_ref().len()))
+                linux::send(sock, to, &rest[..train], Some(rest[0].as_ref().len()))
                     .await
                     .map(|()| train)
             } else {
@@ -458,7 +474,7 @@ impl Batch {
                 } else {
                     rest.len()
                 };
-                linux::send_each(sock, &to, &rest[..alone]).await
+                linux::send_each(sock, to, &rest[..alone]).await
             };
             match went {
                 Ok(n) => {
@@ -490,9 +506,9 @@ impl Batch {
         apple::send(sock, packets, Some(to), 0, sent).await
     }
 
-    /// Sends `packets` from a socket that is connected to their address: with the `apple-private-batching`
-    /// feature on macOS, up to [`apple::MOST`] per call, which the system then sends as one list; elsewhere one per
-    /// call. An error that a connected socket reports about an earlier datagram, that nobody listened, ends nothing.
+    /// Sends `packets` from a socket that is connected to their address, in batches as [`Self::send`] does: on
+    /// Linux with GSO or `sendmmsg`; with the `apple-private-batching` feature on macOS, up to [`apple::MOST`] per
+    /// call, which the system then sends as one list; elsewhere one per call. An error that a connected socket reports about an earlier datagram, that nobody listened, ends nothing.
     /// Nor does one about this datagram or this moment, which no other socket would mend: a datagram too long for
     /// the path is dropped, and the rest go; with the interface's queue full, the rest of the batch is dropped, as
     /// the system drops what comes to a full queue (see [`GivenUp`]). It says how many were dropped. On another
@@ -508,7 +524,12 @@ impl Batch {
         while start < packets.len() {
             #[cfg(all(target_os = "macos", feature = "apple-private-batching"))]
             let result = apple::send(sock, packets, None, start, sent).await;
-            #[cfg(not(all(target_os = "macos", feature = "apple-private-batching")))]
+            #[cfg(target_os = "linux")]
+            let result = self.send_from(sock, packets, None, start, sent).await;
+            #[cfg(not(any(
+                target_os = "linux",
+                all(target_os = "macos", feature = "apple-private-batching")
+            )))]
             let result = send_each(sock, packets, start, sent).await;
             match result {
                 Ok(()) => return Ok(dropped),
@@ -572,7 +593,10 @@ impl GivenUp {
 }
 
 /// One datagram per call from a connected socket, from `start` on. On an error, it says which datagram failed.
-#[cfg(not(all(target_os = "macos", feature = "apple-private-batching")))]
+#[cfg(not(any(
+    target_os = "linux",
+    all(target_os = "macos", feature = "apple-private-batching")
+)))]
 async fn send_each(
     sock: &UdpSocket,
     packets: &[impl AsRef<[u8]>],
@@ -854,7 +878,7 @@ mod linux {
     /// of `segment` bytes (GSO), or as one datagram if `segment` is `None`. At most [`MOST`].
     pub async fn send(
         sock: &UdpSocket,
-        to: &socket2::SockAddr,
+        to: Option<&socket2::SockAddr>,
         packets: &[impl AsRef<[u8]>],
         segment: Option<usize>,
     ) -> io::Result<()> {
@@ -866,8 +890,8 @@ mod linux {
             let mut control = [0u64; 4];
             // SAFETY: an all-zero `msghdr` is valid: no name, no data, no control.
             let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
-            msg.msg_name = to.as_ptr().cast_mut().cast();
-            msg.msg_namelen = to.len();
+            // No address on a connected socket.
+            (msg.msg_name, msg.msg_namelen) = name(to);
             msg.msg_iov = iovs.as_mut_ptr();
             msg.msg_iovlen = packets.len() as _;
             if let Some(segment) = segment {
@@ -899,7 +923,7 @@ mod linux {
     /// Sends some of `packets` apart, as many as one call takes, up to [`MOST`]: says how many went.
     pub async fn send_each(
         sock: &UdpSocket,
-        to: &socket2::SockAddr,
+        to: Option<&socket2::SockAddr>,
         packets: &[impl AsRef<[u8]>],
     ) -> io::Result<usize> {
         let n = packets.len().min(MOST);
@@ -908,8 +932,7 @@ mod linux {
             // SAFETY: all-zero `mmsghdr`s are valid: no name, no data, no control.
             let mut msgs: [libc::mmsghdr; MOST] = unsafe { core::mem::zeroed() };
             for (msg, iov) in msgs.iter_mut().zip(&mut iovs[..n]) {
-                msg.msg_hdr.msg_name = to.as_ptr().cast_mut().cast();
-                msg.msg_hdr.msg_namelen = to.len();
+                (msg.msg_hdr.msg_name, msg.msg_hdr.msg_namelen) = name(to);
                 msg.msg_hdr.msg_iov = iov;
                 msg.msg_hdr.msg_iovlen = 1 as _;
             }
@@ -924,6 +947,13 @@ mod linux {
             }
         })
         .await
+    }
+
+    /// The address for a header, or none, for a connected socket.
+    fn name(to: Option<&socket2::SockAddr>) -> (*mut libc::c_void, libc::socklen_t) {
+        to.map_or((core::ptr::null_mut(), 0), |to| {
+            (to.as_ptr().cast_mut().cast(), to.len())
+        })
     }
 
     /// `iovec`s over the first [`MOST`] of `packets`, which the system only reads.
