@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_netcheck`): a report no longer waits out the whole timeout for a region whose probes all couldn't be
+  sent (no route or no address of their family), as with a single DERP region, self-hosted, and no IPv6: it ends once
+  the last of them was due. This differs from Go, which waits; a probe that left, or a send that failed as a datagram
+  can be lost, is still waited for. (#57)
 - Added (`tailscale`, `ts_control`): control hears what the device is and runs, in the registration and in the map
   requests: operating system and version, Linux distribution, machine type and model, each read from the system and
   left out if it can't be. `Config::app_info` and `Device::set_app_info` add what only the application knows: its own
