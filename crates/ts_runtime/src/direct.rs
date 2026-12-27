@@ -1022,6 +1022,8 @@ async fn receive_batch(
     if received.is_empty() {
         sock.readable().await?;
     }
+    // Room for a whole batch at once, rather than grown a packet at a time (#35).
+    received.reserve(MAX_BATCH.saturating_sub(received.len()));
 
     // Batch receive: try to read as many as possible until we exhaust the underlying buffer and see a
     // wouldblock. It needs a limit, as packets can come faster than they are read.
