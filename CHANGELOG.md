@@ -20,6 +20,16 @@ Put changes for the upcoming release here!
   before one that only sends to us. Receiving counts as use, so a peer that only sends to us keeps its socket. A
   datagram too long (`EMSGSIZE`) or a full interface queue (`ENOBUFS`) drops datagrams but keeps the socket. Measured
   on the loopback only; a real network interface hasn't been. See ADR 0006. (#41)
+- Added (`ts_runtime`): tests that hold a batch to fixed counts that don't depend on the machine, in the normal
+  test job: system calls to send and to receive 64 datagrams with each way that the system offers (GSO and GRO,
+  `sendmmsg` and `recvmmsg`, `sendmsg_x`, one at a time), from a shared and from a connected socket, with no
+  allocation or copy; and for `receive_batch`, the same allocations for 64 packets as for 16. With the dataplane's
+  and the tunnel's budgets, a copy, an allocation or a system call more per packet fails them, which was tried at each
+  of these places on macOS and Linux. (#35)
+- Fixed (`ts_runtime`): what those tests found. A received batch's vector grew a packet at a time (6 allocations
+  for 64 packets, now 2); `sendmsg_x` on macOS allocated its headers for each call (now none); and on Linux a peer's
+  own connected socket sent one datagram per call, 64 calls for 64, where it now sends with GSO or `sendmmsg` as the
+  shared socket does, 2 calls. (#35)
 - Documented (`ts_dataplane`): where this node starts an exchange of its own on the same fixed UDP ports as a flow
   that a peer once opened, the replies are left to the rules, and are dropped if those no longer let the peer in.
   Nothing that the node sees tells that from its service answering the peer late, which #28 closed, so it's accepted
