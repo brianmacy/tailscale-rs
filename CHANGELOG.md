@@ -90,7 +90,12 @@ Put changes for the upcoming release here!
   WireGuard's replay window. A packet that can't go ahead keeps its place and isn't dropped. The express side
   gives at most 64 KiB in a row while bulk data waits (`queue::EXPRESS_TURN`), so that a peer's flood of pings or
   acknowledgements can't hold up everybody's data. Part of #47.
-
+- Changed (`ts_control`): the version that control shows for a node is `{name}-{version}` of the application, such as
+  `example-1.4.0`, from `client_name` and `AppInfo::version`; without those it is this library's, such as
+  `tailscale-rs-0.8.0+brianmacy.37`. The bare number of before was marked in the admin console as a client without
+  Tailscale's security updates. Posture rules that compare `node:tsVersion` with a number may decide differently now:
+  see [docs/device-posture.md](docs/device-posture.md). (#58)
+- Fixed (`ts_derp`): it didn't compile by itself, as it didn't declare the `alloc` feature of `futures` that it uses.
 - Added (`tailscale`, `ts_control`): control hears what the device is and runs, in the registration and in the map
   requests: operating system and version, Linux distribution, machine type and model, each read from the system and
   left out if it can't be. `Config::app_info` and `Device::set_app_info` add what only the application knows: its own

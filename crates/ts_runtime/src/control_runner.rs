@@ -2572,6 +2572,11 @@ mod tests {
         );
     }
 
+    /// What a node without an application's version reports as its own.
+    fn library_version() -> String {
+        format!("tailscale-rs-{}", ts_control::PKG_VERSION)
+    }
+
     /// Both requests describe the node in the same way: as the system and the application do.
     #[tokio::test]
     async fn control_hears_what_the_node_is() {
@@ -2615,7 +2620,7 @@ mod tests {
                 assert_eq!(told[name], or_null(fact), "{name}");
             }
             assert_eq!(told["App"], "tailscale-rs (Example 1.2.3)");
-            assert_eq!(told["IPNVersion"], ts_control::PKG_VERSION);
+            assert_eq!(told["IPNVersion"], "example-1.2.3");
             assert_eq!(told["Package"], "homebrew");
             assert_eq!(told["AllowsUpdate"], true);
             assert_eq!(told["StateEncrypted"], false);
@@ -2629,6 +2634,7 @@ mod tests {
             .await;
         let told = control.host_info();
         assert_eq!(told["App"], "tailscale-rs (Example)");
+        assert_eq!(told["IPNVersion"], library_version());
         for name in ["Package", "AllowsUpdate", "StateEncrypted"] {
             assert!(told[name].is_null(), "{name}");
         }
@@ -2658,7 +2664,7 @@ mod tests {
                 serde_json::json!({
                     "App": "tailscale-rs",
                     "Hostname": hostname,
-                    "IPNVersion": ts_control::PKG_VERSION,
+                    "IPNVersion": library_version(),
                 })
             );
         }

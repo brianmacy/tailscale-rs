@@ -16,7 +16,7 @@ lazy_static::lazy_static! {
 #[serde(default)]
 pub struct AppInfo {
     /// The application's own version, such as `1.4.0`. It is shown after the application's name, and left out if that
-    /// isn't set.
+    /// isn't set. With both, the node's version is theirs, too: see [`Config::format_version`].
     pub version: Option<String>,
 
     /// How this copy of the application was installed, such as `homebrew`, `appstore` or `deb`
@@ -107,6 +107,24 @@ impl Config {
         full_name
     }
 
+    /// The version that control shows for this node (`HostInfo.IPNVersion`): `{name}-{version}` of the application, such
+    /// as `example-1.4.0`, or of this library if the application gave no version. The name is the first word of
+    /// `client_name`, in lower case.
+    ///
+    /// In Go this is the version of Tailscale's own client, and control marks a node whose number is older than its
+    /// releases as one without their security updates. A bare number of ours would be compared with those, though it
+    /// says nothing about them. With a name in front, none is claimed.
+    pub fn format_version(&self) -> String {
+        let is_in_word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+        let name = self.client_name.as_deref().unwrap_or_default();
+        let name = name.split(|c| !is_in_word(c)).next().unwrap_or_default();
+
+        match &self.app_info.version {
+            Some(version) if !name.is_empty() => format!("{}-{version}", name.to_lowercase()),
+            _ => format!("tailscale-rs-{}", crate::PKG_VERSION),
+        }
+    }
+
     /// What control is told of this node, in the registration as in the map requests.
     pub fn host_info(&self) -> HostInfo<'_> {
         let HostFacts {
@@ -123,7 +141,7 @@ impl Config {
         HostInfo {
             hostname: self.hostname.as_deref().map(Into::into),
             app: self.format_client_name().into(),
-            ipn_version: crate::PKG_VERSION.into(),
+            ipn_version: self.format_version().into(),
             os: os.into(),
             os_version: os_version.into(),
             distro: distro.into(),
@@ -185,5 +203,36 @@ impl Default for Config {
             old_node_key: None,
             tailnet_lock_dir: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_version_carries_the_name_of_what_it_is_of() {
+        let version = |name: Option<&str>, version: Option<&str>| {
+            Config {
+                client_name: name.map(Into::into),
+                app_info: AppInfo {
+                    version: version.map(Into::into),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .format_version()
+        };
+        let library = format!("tailscale-rs-{}", crate::PKG_VERSION);
+
+        assert_eq!(version(Some("Example"), Some("1.4.0")), "example-1.4.0");
+        assert_eq!(
+            version(Some("my-app/1.4.0 port/80"), Some("1.4.0")),
+            "my-app-1.4.0"
+        );
+        assert_eq!(version(Some("Example"), None), library);
+        assert_eq!(version(None, Some("1.4.0")), library);
+        assert_eq!(version(Some(" "), Some("1.4.0")), library);
+        assert_eq!(version(None, None), library);
     }
 }

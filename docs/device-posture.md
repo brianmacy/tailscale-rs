@@ -7,7 +7,7 @@ system or said by the application. A value that isn't known is left out, and a r
 |---|---|---|
 | `node:os` | `OS` | `macOS`, `iOS`, `linux`, `windows` and so on, as Go's client |
 | `node:osVersion` | `OSVersion` | macOS: the product version (`kern.osproductversion`), such as `15.6.1`. Linux: the kernel's release, such as `6.12.48-amd64`. Not known on Windows and FreeBSD |
-| `node:tsVersion` | `IPNVersion` | This library's version, such as `0.8.0+brianmacy.36` |
+| `node:tsVersion` | `IPNVersion` | The application's name and version, such as `example-1.4.0`; without them this library's, such as `tailscale-rs-0.8.0+brianmacy.36` |
 | `node:tsReleaseTrack` | none | Control's own conclusion, see below |
 | `node:tsAutoUpdate` | `AllowsUpdate` | `AppInfo::allows_update`: whether the application installs its updates by itself |
 | `node:tsStateEncrypted` | `StateEncrypted` | `AppInfo::state_encrypted`: whether the node's keys are stored encrypted |
@@ -18,14 +18,19 @@ what the names and Tailscale's documentation say.
 
 ## Version and release track
 
-The version is this library's own. It isn't one of Tailscale's, and doesn't pretend to be, so a rule such as
-`node:tsVersion >= '1.80'` doesn't match, as `0.8.0` is lower. To let these devices in on purpose, write a posture of
-their own for them.
+The version is the application's own, or this library's. It isn't one of Tailscale's, and doesn't pretend to be: the name
+in front says whose it is (`Config::format_version`). A bare `0.8.0` did not, and the admin console marked such a device
+as one without Tailscale's security updates.
+
+**Don't rely on a rule such as `node:tsVersion >= '1.80'` for these devices.** It says nothing about them, and how control
+compares a version that begins with a name isn't published: it may count as newer than any number, as it does in Go's
+`util/cmpver`, and then the rule lets the device in. To admit or to keep out these devices, write a rule that names their
+versions, such as `node:tsVersion IN ['example-1.4.0']`.
 
 How control gets `tsVersion` and `tsReleaseTrack` from `IPNVersion` is not in Tailscale's published source. Go's client
 calls a version with an even second number stable and one with an odd one unstable (`versionToTrack` in
-`clientupdate/clientupdate.go`). If control does the same, `0.8.0` counts as `stable`. Read a device's attributes before
-you rely on that.
+`clientupdate/clientupdate.go`). Whether it finds a track for a version with a
+name in front isn't known. Read a device's attributes before you rely on that.
 
 ## State encryption
 
