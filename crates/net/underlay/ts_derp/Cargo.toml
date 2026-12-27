@@ -22,7 +22,7 @@ ts_util = { workspace = true, features = ["alloc"] }
 # Unconditionally required dependencies.
 bytes.workspace = true
 crypto_box.workspace = true
-futures.workspace = true
+futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
