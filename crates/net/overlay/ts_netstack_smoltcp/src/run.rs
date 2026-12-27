@@ -21,7 +21,7 @@ pub fn run_blocking(
         netstack.poll_device_io(now, &mut *dev);
 
         let delay = netstack
-            .poll_delay(now)
+            .poll_delay_on(now, dev)
             .unwrap_or(Duration::MAX)
             .min(poll_max_delay);
 
@@ -60,7 +60,7 @@ pub async fn run(
     loop {
         let now = now();
 
-        let delay = netstack.poll_delay(now);
+        let delay = netstack.poll_delay_on(now, dev);
         let span = tracing::trace_span!("loop", %now, ?delay);
         let cmd_fut = netstack.wait_for_cmd();
 

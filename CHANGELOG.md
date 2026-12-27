@@ -37,6 +37,9 @@ Put changes for the upcoming release here!
   it waited 200 ms or more and began again with one packet at a time. (#51)
 - Added (`tailscale`): `DroppedPackets::tcp_memory` counts the TCP segments that the netstack dropped because its
   buffers had no memory left. (#51)
+- Fixed (`tailscale`, `ts_netstack_smoltcp`): while the pipe between the netstack and the device was full, the netstack
+  woke about every millisecond, or in `run_blocking` without a pause, to send what there was no room for. It now waits
+  for room; commands and its own timers still wake it. (#60)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when a peer was away, as in sleep, for a minute or more while a TCP
   connection of the netstack had something to send to it, the connection stood still for up to another minute after the
   peer was back, until the retransmission timer expired. It now goes on as soon as the peer is heard from. (#48)
