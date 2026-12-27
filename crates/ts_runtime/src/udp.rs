@@ -742,35 +742,27 @@ mod apple {
         let (name, namelen) = addr.as_ref().map_or((core::ptr::null_mut(), 0), |addr| {
             (addr.as_ptr().cast_mut().cast(), addr.len())
         });
-        let mut iovs = packets
-            .iter()
-            .map(|p| IoSlice::new(p.as_ref()))
-            .collect::<Vec<_>>();
-        let hdrs = iovs
-            .iter_mut()
-            .map(|iov| MsghdrX {
-                msg_name: name,
-                msg_namelen: namelen,
-                // An `IoSlice` is an `iovec` on Unix.
-                msg_iov: (&raw mut *iov).cast(),
-                msg_iovlen: 1,
-                msg_control: core::ptr::null_mut(),
-                msg_controllen: 0,
-                msg_flags: 0,
-                msg_datalen: iov.len(),
-            })
-            .collect::<Vec<_>>();
+        // On the stack, at most `MOST`: nothing is allocated for a call (#35).
+        let n = packets.len().min(MOST);
+        let mut iovs = [IoSlice::new(&[]); MOST];
+        for (iov, packet) in iovs.iter_mut().zip(packets) {
+            *iov = IoSlice::new(packet.as_ref());
+        }
+        let hdrs: [MsghdrX; MOST] = core::array::from_fn(|i| MsghdrX {
+            msg_name: name,
+            msg_namelen: namelen,
+            // An `IoSlice` is an `iovec` on Unix.
+            msg_iov: (&raw mut iovs[i]).cast(),
+            msg_iovlen: 1,
+            msg_control: core::ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+            msg_datalen: iovs[i].len(),
+        });
         super::called();
-        // SAFETY: each header points to the address and to one `iovec`, which live until the call
-        // returns, and the call reads `hdrs.len()` of them, which is the count given. It writes nothing.
-        let sent = unsafe {
-            sendmsg_x(
-                sock.as_raw_fd(),
-                hdrs.as_ptr(),
-                hdrs.len() as libc::c_uint,
-                0,
-            )
-        };
+        // SAFETY: each of the first `n` headers points to the address and to one `iovec`, which live until the
+        // call returns, and the call reads `n` of them, which is the count given. It writes nothing.
+        let sent = unsafe { sendmsg_x(sock.as_raw_fd(), hdrs.as_ptr(), n as libc::c_uint, 0) };
         match sent {
             ..0 => Err(io::Error::last_os_error()),
             // Not documented; as if the socket were busy, so that it waits.
