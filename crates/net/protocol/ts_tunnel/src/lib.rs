@@ -3,6 +3,7 @@
 mod config;
 mod endpoint;
 mod handshake;
+mod health;
 mod ids;
 mod load;
 mod macs;
@@ -17,6 +18,7 @@ pub use ts_keys::{NodeKeyPair, NodePrivateKey, NodePublicKey};
 pub use crate::{
     config::{POST_QUANTUM_ONLY, PeerConfig, PeerId, Psk},
     endpoint::{Endpoint, Event, EventResult, RecvResult, SendResult},
+    health::{Health, PendingHandshake},
     load::Source,
     messages::{data_receiver, is_handshake_retry},
     session::{OpenJob, Opened, RecvKey, SealJob, Sender, Until},

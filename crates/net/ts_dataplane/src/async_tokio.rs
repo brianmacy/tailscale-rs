@@ -171,6 +171,8 @@ struct CoreState {
 
     /// Send handle for peer activity changes.
     peer_activity_out: watch::Sender<ActivePeers>,
+    /// [`crate::DataPlane::health_version`], for who waits for it to change.
+    health_out: watch::Sender<u64>,
 
     /// The timer event that the outbound task waits for, as it last read it.
     sleeping_until: Option<std::time::Instant>,
@@ -178,11 +180,13 @@ struct CoreState {
     /// The tunnel's sessions version that the receiving tasks' table and the outbound task's snapshot were last
     /// made from.
     published_sessions: Option<u64>,
+    /// The health version that `health_out` has.
+    published_health: u64,
 }
 
 impl CoreState {
-    /// Gives the receiving tasks the sessions that may receive, if they began or ended since the last time.
-    /// Cheap if they didn't: called after anything that may change them.
+    /// Gives the receiving tasks the sessions that may receive, if they began or ended since the last time, and tells
+    /// who waits for it that a peer's health changed. Cheap if nothing did: called after anything that may change them.
     fn publish(&mut self, arrivals: &Arrivals, departures: &Departures) {
         let version = self.sync.wireguard.sessions_version();
         let now = std::time::Instant::now();
@@ -192,6 +196,12 @@ impl CoreState {
             self.published_sessions = Some(version);
         }
         departures.publish_peers(&self.sync, now, changed);
+
+        let health = self.sync.health_version();
+        if self.published_health != health {
+            self.health_out.send_replace(health);
+            self.published_health = health;
+        }
     }
 
     /// Publishes the routes and the underlays to the outbound task anew.
@@ -438,6 +448,8 @@ impl DataPlane {
                 stun_out: stun_tx,
                 disco_out: disco_tx,
                 peer_activity_out: peer_tx,
+                health_out: watch::Sender::new(0),
+                published_health: 0,
                 sleeping_until: None,
                 published_sessions: None,
                 overlay_transports: Default::default(),
@@ -1024,6 +1036,11 @@ impl DataPlane {
             stun: core.stun_out.dropped(),
             without_session: core.sync.wireguard.dropped_without_session(),
         }
+    }
+
+    /// A number that changes with [`crate::DataPlane::health_version`].
+    pub async fn health_changes(&self) -> watch::Receiver<u64> {
+        self.core_state.lock().await.health_out.subscribe()
     }
 
     /// Get a mutable reference to the inner [`crate::DataPlane`].

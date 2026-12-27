@@ -19,6 +19,9 @@ Put changes for the upcoming release here!
 - Changed (Rust API): `RegionLatency`, which `Device::network_report` gives for each DERP region, has the new field
   `id`, the region's number in the DERP map, so that a peer's `NodeInfo::derp_region` can be matched with it. Its type
   is now public as `tailscale::RegionId`. Code that builds a `RegionLatency` itself has to set it.
+- Added (`tailscale`): `Device::peer_health` tells how the tunnel to each peer is doing: when it was last heard from and
+  sent to, since when it has left data or a handshake unanswered, when a handshake last completed or was given up, and
+  its path. `Device::peer_health_changes` changes when that does, though not with each packet, so nobody has to poll.
 - Fixed (`ts_netmon`, macOS): a routing message with an address of `sa_len` 0 that has a family, or of `sa_len` 1,
   panicked the network monitor. Such an address is now that family's zero address, as Go reads it, and takes 4 bytes.
   A message of a dump that can't be read is skipped by its own length and logged; until a dump is read in full,

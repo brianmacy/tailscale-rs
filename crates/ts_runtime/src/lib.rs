@@ -46,6 +46,8 @@ mod packetfilter;
 mod path_discoverer;
 #[cfg(test)]
 mod peer_api_test;
+#[cfg(test)]
+mod peer_health_test;
 pub mod peer_tracker;
 #[cfg(test)]
 mod ping_test;
@@ -291,13 +293,21 @@ macro_rules! forward {
 
 forward!(NetstackActor, netstack_actor::GetChannel);
 forward!(path_discoverer::PathDiscoverer, path_discoverer::PeerPaths);
-forward!(DataplaneActor, dataplane::DroppedPackets);
+forward!(
+    DataplaneActor,
+    dataplane::DroppedPackets,
+    dataplane::GetPeerHealth,
+    dataplane::PeerHealthChanges,
+);
+pub use dataplane::PeerHealth;
 pub use path_discoverer::PeerPath;
 forward!(home_region::HomeRegion, home_region::GetNetworkReport);
 pub use home_region::{NetworkReport, RegionLatency};
 pub use tailnet_lock::{FilteredPeer, TailnetLockState, TrustedKey};
 #[doc(inline)]
 pub use ts_derp::RegionId;
+#[doc(inline)]
+pub use ts_tunnel::PendingHandshake;
 forward!(
     ControlRunner,
     control_runner::Ipv4,

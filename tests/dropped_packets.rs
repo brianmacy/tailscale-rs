@@ -1,4 +1,4 @@
-//! A device counts the packets that it drops.
+//! A device counts the packets that it drops, and tells of peers that don't answer.
 
 use std::{net::Ipv4Addr, time::Duration};
 
@@ -55,6 +55,9 @@ async fn packets_for_a_peer_that_does_not_answer_are_counted() {
         "nothing was sent"
     );
 
+    assert_eq!(device.peer_health().await.unwrap(), []);
+    let changes = device.peer_health_changes().await.unwrap();
+
     let flood = async {
         while device.dropped_packets().await.unwrap().without_session == 0 {
             let peer = Ipv4Addr::new(100, 64, 0, 2);
@@ -64,6 +67,17 @@ async fn packets_for_a_peer_that_does_not_answer_are_counted() {
     timeout(Duration::from_secs(10), flood)
         .await
         .expect("some don't fit");
+
+    // Its health says so, and its changes were told.
+    let health = device.peer_health().await.unwrap();
+    let [(key, health)] = &health[..] else {
+        panic!("one peer has a handshake under way: {health:?}");
+    };
+    assert_eq!(*key, peer_key);
+    assert!(health.handshake_pending.unwrap().initiations >= 1);
+    assert_eq!((health.last_sent, health.last_received), (None, None));
+    assert_eq!((health.last_handshake, health.path.as_ref()), (None, None));
+    assert!(changes.has_changed().unwrap());
 
     device.force_shutdown(None).await;
     assert!(device.dropped_packets().await.is_err());

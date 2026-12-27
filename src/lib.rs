@@ -158,8 +158,6 @@ pub use ts_packet::PacketMut;
 /// feature is on: then only peers with hybrid post-quantum handshakes can connect. An embedder that must
 /// never use the classical handshake can check it at compile time: `const { assert!(tailscale::POST_QUANTUM_ONLY) }`.
 pub use ts_runtime::POST_QUANTUM_ONLY;
-#[doc(inline)]
-pub use ts_runtime::PeerPath;
 /// A control server and whole nodes, for tests of programs built on this crate (feature `test-util`).
 /// Never for a program.
 #[cfg(feature = "test-util")]
@@ -169,6 +167,8 @@ pub use ts_runtime::testing;
 pub use ts_runtime::{FilteredPeer, TailnetLockState, TrustedKey};
 #[doc(inline)]
 pub use ts_runtime::{NetworkReport, RegionId, RegionLatency};
+#[doc(inline)]
+pub use ts_runtime::{PeerHealth, PeerPath, PendingHandshake};
 use ts_runtime::{Spawn, control_runner::AuthResponse};
 
 #[cfg(feature = "axum")]
@@ -635,6 +635,33 @@ impl Device {
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)
+    }
+
+    /// How the tunnel to each peer is doing: when the peer was last heard from, whether it leaves data or a handshake
+    /// unanswered, and how it is reached. For peers with a session or a handshake under way, and those whose last
+    /// handshake was given up; nothing is said about the others.
+    pub async fn peer_health(&self) -> Result<Vec<(keys::NodePublicKey, PeerHealth)>, Error> {
+        self.runtime()?
+            .ask(ts_runtime::GetPeerHealth)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// A number that goes up when a peer's [`PeerHealth`] changes in a way that matters, for one or more peers at once.
+    /// Wait for it to change, then read [`Device::peer_health`] again, instead of polling.
+    ///
+    /// It changes when a handshake starts, is repeated (about every 5 s), completes or is given up; when nothing has come
+    /// back for 15 s, and when something does again after that; when the path changes; and when the peer goes. It doesn't
+    /// when only [`last_received`](PeerHealth::last_received) or [`last_sent`](PeerHealth::last_sent) moves on, nor when
+    /// [`unanswered_since`](PeerHealth::unanswered_since) comes and goes with ordinary traffic, nor when the session of an
+    /// idle peer ends.
+    pub async fn peer_health_changes(&self) -> Result<tokio::sync::watch::Receiver<u64>, Error> {
+        Ok(self
+            .runtime()?
+            .ask(ts_runtime::PeerHealthChanges)
+            .await
+            .map_err(ts_runtime::Error::from)?)
     }
 
     /// What this node last found out about the network it is in, as `tailscale netcheck` shows: whether

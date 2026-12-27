@@ -19,7 +19,7 @@ use ts_disco_protocol::{Packet, Ping, Plaintext, Pong};
 use ts_keys::{DiscoPublicKey, NodePublicKey};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
-use ts_tunnel::Source;
+use ts_tunnel::{PendingHandshake, Source};
 
 use crate::{
     Error, Task,
@@ -27,12 +27,41 @@ use crate::{
     env::Env,
     outbox::{BusMessage, Waiting},
     packetfilter::PacketFilterState,
+    path_discoverer::PeerPath,
     peer_tracker::PeerState,
     route_updater::{PeerRouteUpdate, SelfRouteUpdate},
     src_filter::SourceFilterState,
 };
 
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
+
+/// How the tunnel to a peer is doing, as `Device::peer_health` in the `tailscale` crate tells it.
+///
+/// Nothing back from a peer for up to 10 s says nothing about it: see [`unanswered_since`](Self::unanswered_since).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerHealth {
+    /// When the last packets from the peer came that could be decrypted: data or keepalives.
+    pub last_received: Option<Instant>,
+    /// When data was last sent to the peer, encrypted for a session. Keepalives and handshakes don't count, nor does data
+    /// that still waits for a session.
+    pub last_sent: Option<Instant>,
+    /// Since when data has gone to the peer with nothing coming back: neither data, nor a keepalive, nor a handshake
+    /// message.
+    ///
+    /// Up to 10 s of it are normal while all goes one way, and more by what the way takes: a peer that has nothing to say
+    /// answers data only with a keepalive after 10 s. With traffic both ways it comes and goes with each round trip. If
+    /// nothing has come after 15 s, a new handshake starts.
+    pub unanswered_since: Option<Instant>,
+    /// The handshake that this node began and that the peer hasn't answered yet. One starts every 2 minutes or so while
+    /// there is traffic, and is usually answered within a round trip; without an answer it is repeated about every 5 s.
+    pub handshake_pending: Option<PendingHandshake>,
+    /// When a handshake with the peer last completed, whoever began it.
+    pub last_handshake: Option<Instant>,
+    /// When a handshake was last given up, after 90 s without an answer, if none has completed since.
+    pub handshake_failed: Option<Instant>,
+    /// How the peer is reached, idle or not; `None` if there is no way to it.
+    pub path: Option<PeerPath>,
+}
 
 pub struct DataplaneActor {
     dataplane: Arc<ts_dataplane::async_tokio::DataPlane>,
@@ -81,6 +110,46 @@ impl DataplaneActor {
         backpressure: Backpressure,
     ) -> (UnderlayTransportId, Rx<ToUnderlay>, Arrivals) {
         self.dataplane.new_underlay_transport(backpressure).await
+    }
+
+    /// How the tunnel to each peer is doing that has a session or a handshake under way, or whose last handshake failed.
+    #[message]
+    pub async fn get_peer_health(&self) -> Vec<(NodePublicKey, PeerHealth)> {
+        let known: Vec<_> = {
+            let dp = self.dataplane.inner().await;
+            dp.wireguard
+                .peer_health(Instant::now())
+                .map(|(id, key, health)| {
+                    let id = PeerId(id.0);
+                    let way = dp.ur_out.table.get(&id).map(|(_, ep)| ep.as_udp());
+                    (id, key, health, way)
+                })
+                .collect()
+        };
+        let store = self.env.kv_store();
+        let health = known.into_iter().map(|(id, key, health, way)| {
+            let path = way.map(|direct| {
+                let region = store.Peers.with(KV_OWNER, &id, |node| node.derp_region);
+                PeerPath::new(store, direct, region.flatten())
+            });
+            let health = PeerHealth {
+                last_received: health.last_received,
+                last_sent: health.last_sent,
+                unanswered_since: health.unanswered_since,
+                handshake_pending: health.handshake_pending,
+                last_handshake: health.last_handshake,
+                handshake_failed: health.handshake_failed,
+                path,
+            };
+            (key, health)
+        });
+        health.collect()
+    }
+
+    /// A number that changes when a peer's health does: read [`GetPeerHealth`] again then.
+    #[message]
+    pub async fn peer_health_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.dataplane.health_changes().await
     }
 
     /// Send a message directly to an underlay transport, bypassing the routing layer.
@@ -495,7 +564,7 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
         let dp = &mut *self.dataplane.inner().await;
         dp.or_out.swap(msg.inner.overlay_out_routes.clone());
 
-        dp.ur_out.table = msg.inner.underlay_routes.clone();
+        dp.set_underlay_routes(msg.inner.underlay_routes.clone());
         dp.ur_out.handshake_retries = msg.inner.handshake_retry_routes.clone();
         dp.wireguard.set_peer_addresses(
             msg.inner
