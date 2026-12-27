@@ -29,6 +29,17 @@ shares a port between sockets in another way.
   error. The rest of that batch then goes through the actor from the shared socket. `Socket::stop` cancels the
   socket's token, so that a send under way lets go of it and its port is free.
 - Receiving stays one datagram per call. `recvmsg_x` on these sockets was no faster (below).
+- What comes to the shared socket is counted before anyone knows who sent it, so each task counts at most 256
+  addresses per second (`MAX_COUNTED`). An address that is busy only with what it sends us gets a socket of its own
+  only while one is free; one that we send much to takes the place of such an address when all 16 are taken,
+  unless we have sent to that one since.
+- A socket counts as used if it sent or received since the last look: a peer that only sends us, with a
+  keepalive every 10 s, keeps it.
+- Two send errors concern a datagram or the moment, not the socket, and keep it (`udp::GivenUp`): `EMSGSIZE` drops
+  the datagram that is too long and sends the rest; `ENOBUFS`, the interface's queue full, drops the rest of the
+  batch, as the system drops UDP at a full queue from any socket, which never waits for room there. Both are counted
+  as unsent. Any other error closes the socket as before. The `EMSGSIZE` case is tested on the loopback; a full
+  interface queue can't be made there, so the `ENOBUFS` case is reasoned from XNU's UDP output, not measured.
 
 ## Measurements
 

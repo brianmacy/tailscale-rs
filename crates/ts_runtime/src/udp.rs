@@ -473,21 +473,35 @@ impl Batch {
     /// Sends `packets` from a socket that is connected to their address: with the `apple-private-batching`
     /// feature on macOS, up to [`apple::MOST`] per call, which the system then sends as one list; elsewhere one per
     /// call. An error that a connected socket reports about an earlier datagram, that nobody listened, ends nothing.
-    /// On another error, it says how many it sent before. `sent` tells how many have gone so far.
+    /// Nor does one about this datagram or this moment, which no other socket would mend: a datagram too long for
+    /// the path is dropped, and the rest go; with the interface's queue full, the rest of the batch is dropped, as
+    /// the system drops what comes to a full queue (see [`GivenUp`]). It says how many were dropped. On another
+    /// error, it says how many it sent before. `sent` tells how many have gone so far, or were given up.
     pub async fn send_connected(
         &self,
         sock: &UdpSocket,
         packets: &[impl AsRef<[u8]>],
         sent: &core::sync::atomic::AtomicUsize,
-    ) -> Result<(), (usize, io::Error)> {
+    ) -> Result<usize, (usize, io::Error)> {
         let mut start = 0;
+        let mut dropped = 0;
         while start < packets.len() {
             #[cfg(all(target_os = "macos", feature = "apple-private-batching"))]
             let result = apple::send(sock, packets, None, start, sent).await;
             #[cfg(not(all(target_os = "macos", feature = "apple-private-batching")))]
             let result = send_each(sock, packets, start, sent).await;
             match result {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(dropped),
+                Err((at, error)) if GivenUp::of(&error) == Some(GivenUp::This) => {
+                    dropped += 1;
+                    start = at + 1;
+                    sent.store(start, core::sync::atomic::Ordering::Relaxed);
+                }
+                Err((at, error)) if GivenUp::of(&error) == Some(GivenUp::Rest) => {
+                    dropped += packets.len() - at;
+                    sent.store(packets.len(), core::sync::atomic::Ordering::Relaxed);
+                    return Ok(dropped);
+                }
                 // About a datagram that went before: the one that it stopped at is sent again, once.
                 Err((at, error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
                     match sock.send(packets[at].as_ref()).await {
@@ -501,7 +515,38 @@ impl Batch {
                 Err(failed) => return Err(failed),
             }
         }
-        Ok(())
+        Ok(dropped)
+    }
+}
+
+/// A send error that is about one datagram or about this moment, not about the socket: another socket would do no
+/// better, so the socket is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GivenUp {
+    /// `EMSGSIZE`: this datagram is longer than the path takes (on macOS, 9216 bytes on the loopback, as
+    /// `net.inet.udp.maxdgram` says). It is dropped; the next ones may go.
+    This,
+    /// `ENOBUFS`: the interface's queue is full. The system has dropped this datagram, and drops the next ones until
+    /// the queue drains, as it does with UDP from any socket, which never waits for room there. What is left of the
+    /// batch is dropped and counted; the next batch tries again.
+    Rest,
+}
+
+impl GivenUp {
+    /// What `error` gives up, if it is one of these.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn of(error: &io::Error) -> Option<Self> {
+        match error.raw_os_error()? {
+            libc::EMSGSIZE => Some(Self::This),
+            libc::ENOBUFS => Some(Self::Rest),
+            _ => None,
+        }
+    }
+
+    /// What `error` gives up: on this system, nothing is known to.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub fn of(_: &io::Error) -> Option<Self> {
+        None
     }
 }
 
@@ -1025,11 +1070,11 @@ mod tests {
         let packets: Vec<_> = (0..100u8).map(|i| vec![i; 1000]).collect();
         let told = Default::default();
         let batch = Batch::new(&sender);
-        batch
+        let dropped = batch
             .send_connected(&sender, &packets, &told)
             .await
             .unwrap();
-        assert_eq!(told.into_inner(), packets.len());
+        assert_eq!((told.into_inner(), dropped), (packets.len(), 0));
         let mut buf = [0; 2000];
         for packet in &packets {
             let n = arrives(&receiver, receiver.recv(&mut buf))
@@ -1044,13 +1089,52 @@ mod tests {
         drop(nobody);
         for _ in 0..3 {
             let told = Default::default();
-            batch
+            let dropped = batch
                 .send_connected(&sender, &packets[..10], &told)
                 .await
                 .unwrap();
-            assert_eq!(told.into_inner(), 10);
+            assert_eq!((told.into_inner(), dropped), (10, 0));
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    /// A datagram too long for the path is dropped, and the socket goes on with the rest: no other socket could
+    /// send it either. Before, any error closed a busy address's socket of its own (#41).
+    #[tokio::test]
+    async fn a_connected_socket_drops_only_a_datagram_too_long() {
+        let localhost = IpAddr::from([127, 0, 0, 1]);
+        let (sender, receiver) = (bind(localhost, 0).unwrap(), bind(localhost, 0).unwrap());
+        sender
+            .connect(receiver.local_addr().unwrap())
+            .await
+            .unwrap();
+        // Longer than any UDP datagram can be.
+        let packets = [vec![1; 100], vec![2; 70_000], vec![3; 100]];
+        let told = Default::default();
+        let batch = Batch::new(&sender);
+        let dropped = batch.send_connected(&sender, &packets, &told).await;
+        assert_eq!(dropped.map_err(|(at, e)| (at, e.to_string())), Ok(1));
+        assert_eq!(told.into_inner(), packets.len());
+        let mut buf = [0; 2000];
+        for packet in [&packets[0], &packets[2]] {
+            let n = arrives(&receiver, receiver.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], &packet[..]);
+        }
+    }
+
+    /// Which errors keep the socket, and what they give up. A full interface queue can't be made on the loopback,
+    /// so only the reading of the error is tested for it.
+    #[test]
+    fn some_send_errors_give_up_datagrams_not_the_socket() {
+        let of = |code| GivenUp::of(&io::Error::from_raw_os_error(code));
+        assert_eq!(of(libc::EMSGSIZE), Some(GivenUp::This));
+        assert_eq!(of(libc::ENOBUFS), Some(GivenUp::Rest));
+        assert_eq!(of(libc::EPIPE), None);
+        assert_eq!(of(libc::ENETUNREACH), None);
+        assert_eq!(GivenUp::of(&io::ErrorKind::ConnectionRefused.into()), None);
     }
 
     /// A socket with a buffer far smaller than ours, so that it fills soon.
