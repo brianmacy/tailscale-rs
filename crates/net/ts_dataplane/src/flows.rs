@@ -18,6 +18,15 @@
 //! again, whatever the far side sends meanwhile, so that a peer whose access was taken away does not keep it on what it
 //! opened before (brianmacy/tailscale-rs#28).
 //!
+//! That holds when this node takes up such a flow itself, too, and the price is accepted (brianmacy/tailscale-rs#61):
+//! where this node starts an exchange of its own on the same UDP ports as one that the peer once opened, which needs
+//! fixed ports on both ends (such as NTP's 123 or IKE's 500), the replies are left to the rules. If those no longer let
+//! the peer in, the replies are dropped for as long as the flow is remembered, which its own packets keep up. Nothing
+//! that this node sees tells such an exchange from its service answering the peer late: both are a datagram on that
+//! flow from this node after a silence, and only the socket that sent it knows. Go's filter lets both in, as it lets
+//! in whatever answers a UDP flow that this node sent on, whatever the rules; that is what #28 closed. An exchange
+//! from a port of its own, as most clients use, gets its replies.
+//!
 //! What this node sends includes what it forwards from beyond, as an exit node or a subnet router. So a packet to a
 //! peer opens a flow only if it can't be part of one that the peer opened, as far as that can be told
 //! ([`Flows::sent`]).
@@ -313,7 +322,9 @@ impl Flows {
                 return;
             }
             // Of a flow that goes on after all, it's still known whose it is, even if this node speaks first, as a
-            // service that answers late does (brianmacy/tailscale-rs#28). Only a new connection is this node's.
+            // service that answers late does (brianmacy/tailscale-rs#28). Only a new connection is this node's. An
+            // exchange of this node's own on the same fixed UDP ports looks the same, and is left to the rules too
+            // (brianmacy/tailscale-rs#61, see the module's documentation).
             if !opens {
                 *known = Peers {
                     last: now,
@@ -891,6 +902,31 @@ mod tests {
         flows.rules_changed();
         let reply = Known::LetIn(Grounds::Reply);
         assert_eq!(flows.known(&from_peer, later + TCP_IDLE), reply);
+    }
+
+    /// Where this node reuses the fixed ports of a flow that a peer once opened, the replies are left to the rules
+    /// (brianmacy/tailscale-rs#61). That is accepted, as nothing tells it from a service that answers late
+    /// (brianmacy/tailscale-rs#28). From a port of its own, the exchange gets its replies.
+    #[test]
+    fn this_node_reusing_a_peers_fixed_ports_is_left_to_the_rules() {
+        let now = Instant::now();
+        let later = now + DATAGRAM_IDLE;
+        let mut flows = keeping(KEPT);
+        let from_peer = udp(PEER, ME, 123, 123);
+        flows.let_in(&from_peer, now, Grounds::Rules);
+
+        // The peer's flow goes idle, and the rules change; then this node asks on the same ports.
+        flows.rules_changed();
+        flows.sent(&udp(ME, PEER, 123, 123), later);
+        assert_eq!(flows.known(&from_peer, later), Known::No);
+        // While it keeps asking, that stays so.
+        flows.sent(&udp(ME, PEER, 123, 123), later + DATAGRAM_IDLE);
+        assert_eq!(flows.known(&from_peer, later + DATAGRAM_IDLE), Known::No);
+
+        // From a port of its own, it's this node's flow.
+        flows.sent(&udp(ME, PEER, 40000, 123), later);
+        let reply = udp(PEER, ME, 123, 40000);
+        assert_eq!(flows.known(&reply, later), Known::LetIn(Grounds::Reply));
     }
 
     /// With all the flows there can be: looking at each of them this often would take minutes.

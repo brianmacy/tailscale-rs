@@ -20,6 +20,10 @@ Put changes for the upcoming release here!
   before one that only sends to us. Receiving counts as use, so a peer that only sends to us keeps its socket. A
   datagram too long (`EMSGSIZE`) or a full interface queue (`ENOBUFS`) drops datagrams but keeps the socket. Measured
   on the loopback only; a real network interface hasn't been. See ADR 0006. (#41)
+- Documented (`ts_dataplane`): where this node starts an exchange of its own on the same fixed UDP ports as a flow
+  that a peer once opened, the replies are left to the rules, and are dropped if those no longer let the peer in.
+  Nothing that the node sees tells that from its service answering the peer late, which #28 closed, so it's accepted
+  and tested. Go lets both in. An exchange from a port of its own is unaffected. (#61)
 - Fixed (`ts_control_serde`, `ts_control`, `ts_runtime`, `tailscale`): control may send this node without addresses
   and say why in `Health`, as it does when the node's OS changed since its last connection; a node or peer that
   didn't have exactly one IPv4 and one IPv6 address ended the map stream, which reconnected without end, and the
