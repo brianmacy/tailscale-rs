@@ -1,6 +1,6 @@
 //! Basic smoke tests for TCP sockets.
 
-use core::{net::SocketAddr, time::Duration};
+use core::{cell::Cell, future::pending, net::SocketAddr, time::Duration};
 
 use futures_util::FutureExt;
 use smoltcp::{
@@ -380,6 +380,47 @@ fn half_open_connections_are_limited() {
     // What is still half-open asks again.
     let repeated = server.sent(&client.dev.pipe, 1, 1);
     assert!((1..=128).contains(&repeated), "{repeated}");
+}
+
+/// A connection that comes after a long silence is answered, also when its first packet comes twice at once, as it does
+/// when both had to wait for a WireGuard session. The stack had been waiting for packets all that time.
+#[test]
+fn a_connection_after_a_long_silence_is_not_refused() {
+    let server_ep: SocketAddr = "100.64.0.1:22".parse().unwrap();
+    let (near, mut far) = WakingPipe::unbounded();
+    let mut dev = WakingPipeDev::new(near, Medium::Ip, 1500);
+    let mut stack = netcore::Netstack::new(Default::default(), Instant::ZERO);
+    assert!(stack.direct_set_ips([server_ep.ip()]));
+    let channel = stack.command_channel();
+
+    let clock = Cell::new(Instant::ZERO);
+    let mut run = Box::pin(ts_netstack_smoltcp::run(
+        &mut stack,
+        &mut dev,
+        || clock.get(),
+        async |_| pending().await,
+    ));
+    let mut listen = Box::pin(channel.tcp_listen(server_ep));
+    assert!((&mut listen).now_or_never().is_none());
+    assert!((&mut run).now_or_never().is_none());
+    let _listener = listen.now_or_never().expect("it listens").unwrap();
+    assert!((&mut run).now_or_never().is_none());
+
+    clock.set(Instant::from_secs(300));
+    let client = (Ipv4Address::new(100, 64, 0, 2), 32768);
+    let packet = syn(client, (Ipv4Address::new(100, 64, 0, 1), 22));
+    far.tx.send(&packet);
+    far.tx.send(&packet);
+    assert!((&mut run).now_or_never().is_none());
+
+    let mut answers = Vec::new();
+    while let Some(packet) = far.rx.recv_ready() {
+        let ip = Ipv4Packet::new_checked(packet.as_ref()).unwrap();
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        answers.push((tcp.syn(), tcp.rst()));
+    }
+    assert!(answers.contains(&(true, false)), "{answers:?}");
+    assert!(!answers.iter().any(|&(_, rst)| rst), "{answers:?}");
 }
 
 /// Connections given up long ago don't count as waiting, even if the application accepts none in the

@@ -58,16 +58,16 @@ pub async fn run(
     use futures_util::FutureExt;
 
     loop {
-        let now = now();
+        let started = now();
 
-        let delay = netstack.poll_delay_on(now, dev);
-        let span = tracing::trace_span!("loop", %now, ?delay);
+        let delay = netstack.poll_delay_on(started, dev);
+        let span = tracing::trace_span!("loop", now = %started, ?delay);
         let cmd_fut = netstack.wait_for_cmd();
 
         tracing::trace!(parent: &span, "select");
 
         futures_util::select_biased![
-            _ = netstack.wait_io_async(now, dev)
+            _ = netstack.wait_io_async(&mut now, dev)
                 .instrument(span.clone())
                 .fuse() =>
             {

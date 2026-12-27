@@ -636,14 +636,15 @@ impl Netstack {
     /// The future becomes ready when `dev` sends or receives packets on the network. All
     /// synchronously-available network I/O is always performed.
     ///
-    /// Assumes that alarms are handled separately and that `now` does not advance
-    /// over the course of the polled future.
-    pub fn wait_io_async<'stack, 'dev, D>(
+    /// Assumes that alarms are handled separately. Asks `now` for the time whenever it is polled:
+    /// it may have waited for a long time when a packet arrives.
+    pub fn wait_io_async<'stack, 'dev, D, F>(
         &'stack mut self,
-        now: smoltcp::time::Instant,
+        now: &'dev mut F,
         dev: &'dev mut D,
-    ) -> IoPoller<'stack, 'dev, D>
+    ) -> IoPoller<'stack, 'dev, D, F>
     where
+        F: FnMut() -> smoltcp::time::Instant,
         D: AsyncWakeDevice + smoltcp::phy::Device + Unpin,
     {
         IoPoller {
@@ -665,7 +666,7 @@ impl Netstack {
 /// # Cancel safety
 ///
 /// This future is completely cancel-safe.
-pub struct IoPoller<'stack, 'dev, D> {
+pub struct IoPoller<'stack, 'dev, D, F> {
     stack: &'stack mut Netstack,
     /// Whether egress has returned `Poll::Ready(false)`, indicating that it is not waiting
     /// for transmit capacity in `dev` but just has no more work to do with
@@ -684,21 +685,22 @@ pub struct IoPoller<'stack, 'dev, D> {
     /// will not arise from a `Poll::Ready(false)` state without commands being processed.
     egress_done: bool,
 
-    /// The current instant to use while polling this future.
+    /// Tells the current instant.
     ///
     /// Alarms (e.g. for TCP retransmit) must be set externally.
-    now: smoltcp::time::Instant,
+    now: &'dev mut F,
 
     dev: Pin<&'dev mut D>,
 }
 
-impl<D> Future for IoPoller<'_, '_, D>
+impl<D, F> Future for IoPoller<'_, '_, D, F>
 where
+    F: FnMut() -> smoltcp::time::Instant,
     D: AsyncWakeDevice + smoltcp::phy::Device + Unpin,
 {
     type Output = ();
 
-    #[tracing::instrument(skip_all, fields(%self.now), ret, level = "trace")]
+    #[tracing::instrument(skip_all, ret, level = "trace")]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // Logic here: future resolves when _either_ egress or ingress has made progress.
         // If neither makes forward progress (either because pending or nothing to do), return
@@ -712,7 +714,9 @@ where
             ..
         } = self.get_mut();
 
-        let now = *now;
+        // With the time at which the wait began, a new connection would seem to have been silent
+        // ever since, and be reset for it.
+        let now = now();
 
         stack.end_late_connects(now);
         stack.drain_tcp_closes(now);
