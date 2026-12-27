@@ -30,7 +30,9 @@ Put changes for the upcoming release here!
   dataplane's queues. The queue from the overlays and those to the underlays have a small express side, which is
   taken from first. From the overlays, ICMP and TCP without data go there (not FIN or RST, so none overtakes its own
   flow's data); what went ahead there goes ahead to its underlay too, once sealed, overtaking at most half of
-  WireGuard's replay window. A packet that can't go ahead keeps its place and isn't dropped. Part of #47.
+  WireGuard's replay window. A packet that can't go ahead keeps its place and isn't dropped. The express side
+  gives at most 64 KiB in a row while bulk data waits (`queue::EXPRESS_TURN`), so that a peer's flood of pings or
+  acknowledgements can't hold up everybody's data. Part of #47.
 
 - Added (`tailscale`, `ts_control`): control hears what the device is and runs, in the registration and in the map
   requests: operating system and version, Linux distribution, machine type and model, each read from the system and

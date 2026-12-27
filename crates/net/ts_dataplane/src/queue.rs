@@ -23,6 +23,10 @@ pub(crate) const PACKET_OVERHEAD: usize = 128;
 /// The least time between two lines in the log about dropped packets.
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
+/// The most bytes that the express side may give in a row while batches wait in the main queue: then one of those
+/// is due. So a flood of small packets, as one peer's pings or acknowledgements, can't hold up everybody's data.
+pub const EXPRESS_TURN: usize = 64 * 1024;
+
 /// Something that can wait in a queue.
 pub trait Batch {
     /// The packets in it.
@@ -181,6 +185,7 @@ fn channel_with<T: Batch>(
         dropped,
         taken,
         express: None,
+        express_run: 0,
     };
     (tx, rx)
 }
@@ -471,6 +476,8 @@ pub struct Rx<T> {
     taken: Arc<AtomicU64>,
     /// The express side.
     express: Option<Box<Rx<T>>>,
+    /// The bytes that the express side gave since the main queue last did, while that had batches waiting.
+    express_run: usize,
 }
 
 impl<T> Rx<T> {
@@ -493,17 +500,35 @@ impl<T> Rx<T> {
     ///
     /// This is for those who put it into a queue of their own.
     pub async fn recv_with_space(&mut self) -> Option<(T, Space)> {
+        let from_main = |(batch, mut space): (T, Space)| {
+            if let Some((behind, packets)) = space.behind.take() {
+                behind.fetch_sub(packets, Ordering::Relaxed);
+            }
+            (batch, space)
+        };
         let batch = match &mut self.express {
+            // The main queue's turn, after the express side gave its share.
+            Some(_) if self.express_run >= EXPRESS_TURN && !self.rx.is_empty() => {
+                self.express_run = 0;
+                self.rx.recv().await.map(from_main)
+            }
             // Both end together, as they have the same senders; what is left on the express side comes first.
             Some(express) => tokio::select! {
                 biased;
-                Some(batch) = express.rx.recv() => Some(batch),
-                batch = self.rx.recv() => batch.map(|(batch, mut space)| {
-                    if let Some((behind, packets)) = space.behind.take() {
-                        behind.fetch_sub(packets, Ordering::Relaxed);
+                Some(batch) = express.rx.recv() => {
+                    // Only what overtakes counts.
+                    if self.rx.is_empty() {
+                        self.express_run = 0;
+                    } else {
+                        let bytes = batch.1.permit.as_ref().map_or(0, |permit| permit.num_permits());
+                        self.express_run += bytes;
                     }
-                    (batch, space)
-                }),
+                    Some(batch)
+                }
+                batch = self.rx.recv() => {
+                    self.express_run = 0;
+                    batch.map(from_main)
+                }
             },
             None => self.rx.recv().await,
         };
@@ -582,6 +607,46 @@ mod tests {
         tx.send(mixed(&[(1, 1000), (2, 1000)])).await.unwrap();
         tx.send_or_drop(mixed(&[(7, 50)])).unwrap();
         assert_eq!(numbers(&mut rx).await, [vec![1, 2], vec![7]]);
+    }
+
+    /// A flood on the express side holds up the main queue for no more than its turn: data still moves.
+    #[tokio::test]
+    async fn a_flood_of_small_packets_lets_data_through() {
+        let (tx, mut rx) = express_channel(
+            Dropped::new("test"),
+            1_000_000,
+            1_000_000,
+            Some(small),
+            usize::MAX,
+        );
+        tx.send(mixed(&[(1, 1000)])).await.unwrap();
+        tx.send(mixed(&[(2, 1000)])).await.unwrap();
+        // Far more than a turn of small packets, which would all go first.
+        let flood = 4 * EXPRESS_TURN / 50;
+        for _ in 0..flood {
+            tx.send_or_drop(mixed(&[(0, 50)])).unwrap();
+        }
+        let mut small_before = vec![];
+        let mut seen = 0;
+        while let Ok(Some((_, batch))) = timeout(SOON, rx.recv()).await {
+            match batch[0].as_ref()[0] {
+                0 => seen += 1,
+                n => small_before.push((n, seen)),
+            }
+        }
+        assert_eq!(seen, flood);
+        let turn = EXPRESS_TURN.div_ceil(50 + PACKET_OVERHEAD);
+        let [(1, first), (2, second)] = small_before[..] else {
+            panic!("{small_before:?}");
+        };
+        assert!(
+            first <= turn,
+            "{first} small batches went before the first data"
+        );
+        assert!(
+            second - first <= turn + 1,
+            "{second} small batches before the second"
+        );
     }
 
     /// A batch sent ahead goes ahead whole, whatever its packets, and says so when it comes out.
