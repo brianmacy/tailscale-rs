@@ -22,7 +22,8 @@ pub struct TcpOptions {
     pub silence_timeout: Duration,
 
     /// How large the buffer for received data can get. It begins with [`Config::tcp_buffer_size`] and grows with what
-    /// the application reads in a round trip.
+    /// the application reads in a round trip. If the round trip is below 1 ms, it doesn't grow: more would only wait in
+    /// queues.
     pub receive_buffer_max: usize,
 
     /// How large the buffer for data to send can get. It begins likewise and grows with the congestion window.
@@ -99,7 +100,9 @@ impl Default for Config {
             udp_buffer_size: 1024 * 4,
             udp_message_count: 32,
 
-            tcp_buffer_size: 1024 * 64,
+            // On Linux, 64 KiB cost 24 % of the speed with one connection each way; on macOS, more only made the ping
+            // longer. See docs/adr/0007-tcp-buffers.md.
+            tcp_buffer_size: 1024 * if cfg!(target_os = "linux") { 80 } else { 64 },
             tcp: TcpOptions::default(),
 
             raw_buffer_size: 1024 * 4,

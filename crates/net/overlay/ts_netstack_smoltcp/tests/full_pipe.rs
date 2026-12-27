@@ -21,7 +21,7 @@ const LIMIT: usize = 4;
 /// Far more than fits the pipe, and less than the send buffer.
 const SIZE: usize = 40_000;
 
-/// How often the client's stack looked at the clock, which it does once a round.
+/// How often the client's stack looked at the clock, which it does at least once a round.
 static ROUNDS: AtomicUsize = AtomicUsize::new(0);
 
 fn clock() -> Instant {

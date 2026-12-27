@@ -8,7 +8,7 @@ use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use spin::Mutex;
 
@@ -34,6 +34,17 @@ const REVIEW: Duration = Duration::from_secs(10);
 /// How long a measured round trip counts. After that, the path may be another one.
 const ROUND_TRIP_COUNTS: Duration = Duration::from_secs(10);
 
+/// A remote with a shorter round trip is near: the first limit already lets hundreds of Mbit/s through, so what is beyond
+/// it mostly waits in queues, on both machines, and everything else with it.
+const NEAR: Duration = Duration::from_millis(1);
+
+/// A remote isn't near any more when all round trips were at least this long for [`FAR_FOR`], as when its path is another
+/// one now. Queues that the first limit can fill are shorter.
+const FAR: Duration = Duration::from_millis(10);
+
+/// See [`FAR`].
+const FAR_FOR: Duration = Duration::from_secs(10);
+
 /// How long a write waits before it asks for memory again.
 pub(super) const RETRY: Duration = Duration::from_millis(100);
 
@@ -55,6 +66,8 @@ struct Shared {
 struct Peer {
     /// How much the buffers of all connections with it have.
     used: AtomicUsize,
+    /// Whether it is [`NEAR`], as any of them found out. One that begins when the queues are full can't tell.
+    near: AtomicBool,
 }
 
 impl BufferMemory {
@@ -249,9 +262,9 @@ struct Arrival {
     round: (Instant, TcpSeqNumber),
     /// What it read in the round before.
     last_read: u64,
-    /// When the window was last looked at, and where it ended.
+    /// When the window was last looked at, and where it ended for the remote.
     window: (Instant, TcpSeqNumber),
-    /// The shortest time in which as much as a window arrived. If the window is what limits the remote, that is the
+    /// The shortest time until something came from beyond that end. If the window is what limits the remote, that is the
     /// round trip.
     window_time: Option<Duration>,
     /// Octets per second when the limit last grew by `window_time`.
@@ -275,6 +288,8 @@ pub(super) struct Buffers {
     used: bool,
     read: Option<TcpSeqNumber>,
     review_at: Option<Instant>,
+    /// Since when all round trips of this connection were [`FAR`].
+    far_since: Option<Instant>,
 }
 
 impl Buffers {
@@ -296,7 +311,28 @@ impl Buffers {
             used: false,
             read: None,
             review_at: None,
+            far_since: None,
         }
+    }
+
+    /// Learns from a round trip, or from something that takes at least one, whether the remote is near.
+    pub(super) fn on_round_trip(&mut self, now: Instant, time: Duration) {
+        let Some(peer) = &self.memory.peer else {
+            return;
+        };
+        if time < FAR {
+            self.far_since = None;
+            if time < NEAR {
+                peer.near.store(true, Ordering::Relaxed);
+            }
+        } else if now >= *self.far_since.get_or_insert(now) + FAR_FOR {
+            peer.near.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn is_near(&self) -> bool {
+        let peer = self.memory.peer.as_ref();
+        peer.is_some_and(|peer| peer.near.load(Ordering::Relaxed))
     }
 
     /// Says who the remote is, whose connections share what one peer may have.
@@ -313,8 +349,11 @@ impl Buffers {
     }
 
     /// How much the transmit buffer may hold: what the congestion window lets be under way, and as much again for the
-    /// application to refill meanwhile.
+    /// application to refill meanwhile. To a remote that is near it doesn't grow.
     pub(super) fn tx_limit(&self, congestion_window: usize) -> usize {
+        if self.is_near() {
+            return self.first_limit;
+        }
         congestion_window
             .saturating_mul(2)
             .clamp(self.first_limit, self.tx_max)
@@ -358,29 +397,41 @@ impl Buffers {
     }
 
     /// Raises the limit of the receive buffer to what the application reads in two round trips, or more if it reads
-    /// faster and faster, as in slow start. That is what Linux and gVisor do.
+    /// faster and faster, as in slow start. That is what Linux and gVisor do. From a remote that is near it doesn't.
     ///
-    /// `next` is where the application reads next, `received` what comes next, and `window_end` where the window ends.
+    /// `next` is where the application reads next, `received` what comes next, and `offered` where the window ends that
+    /// the remote was told of.
     /// `measured` is the round trip, and when it was measured.
     pub(super) fn on_received(
         &mut self,
         now: Instant,
-        (next, received, window_end): (TcpSeqNumber, TcpSeqNumber, TcpSeqNumber),
+        (next, received, offered): (TcpSeqNumber, TcpSeqNumber, TcpSeqNumber),
         measured: Option<(Duration, Instant)>,
         mss: usize,
     ) {
         let arrival = self.arrival.get_or_insert(Arrival {
             round: (now, next),
             last_read: 0,
-            window: (now, window_end),
+            window: (now, offered),
             window_time: None,
             speed: 0,
         });
-        if received >= arrival.window.1 {
-            let time = (now - arrival.window.0).max(Duration::from_millis(1));
+        // What lies beyond was sent after the remote was told of more, and that took a round trip. The rest may have been
+        // under way already.
+        if received > arrival.window.1 {
+            let window_took = now - arrival.window.0;
+            let time = window_took.max(Duration::from_millis(1));
             arrival.window_time = Some(arrival.window_time.map_or(time, |last| last.min(time)));
-            arrival.window = (now, window_end);
+            arrival.window = (now, offered);
+            self.on_round_trip(now, window_took);
         }
+        if self.is_near() {
+            self.rx_limit = self.first_limit;
+            return;
+        }
+        let Some(arrival) = &mut self.arrival else {
+            return;
+        };
         let measured = measured.filter(|(_, at)| now < *at + ROUND_TRIP_COUNTS);
         let Some(round_trip) = measured.map(|(time, _)| time).or(arrival.window_time) else {
             return;
@@ -489,6 +540,7 @@ impl Buffers {
     ) {
         self.rx.release(&self.memory, rx_buffer);
         self.tx.release(&self.memory, tx_buffer);
+        self.far_since = None;
         self.rx_limit = self.first_limit;
         self.arrival = None;
         self.used = false;

@@ -1181,6 +1181,56 @@ fn a_fin_beyond_the_window_comes_again() {
     assert_eq!((s.state, read_all(&mut s)), (State::CloseWait, 904));
 }
 
+/// All connections with a remote that is near keep their buffers small, until its round trip has been long for a while.
+#[test]
+fn buffers_do_not_grow_for_a_near_remote() {
+    let memory = BufferMemory::new(1 << 20);
+    let connection = || {
+        let mut s = growing(10_000, 100_000, &memory);
+        s.set_peer(REMOTE_END.addr);
+        s
+    };
+    let (mut first, second) = (connection(), connection());
+    let limits = |s: &TestSocket| s.buffers.as_ref().unwrap().tx_limit(50_000);
+    let mut round_trip = |millis, micros| {
+        let buffers = first.buffers.as_mut().unwrap();
+        buffers.on_round_trip(Instant::from_millis(millis), Duration::from_micros(micros));
+        (limits(&first), limits(&second))
+    };
+    assert_eq!(round_trip(0, 5_000), (100_000, 100_000));
+    assert_eq!(round_trip(1, 500), (10_000, 10_000));
+    // Its queues may be full for a while.
+    assert_eq!(round_trip(10, 20_000), (10_000, 10_000));
+    assert_eq!(round_trip(9_000, 5_000), (10_000, 10_000));
+    assert_eq!(round_trip(9_100, 20_000), (10_000, 10_000));
+    assert_eq!(round_trip(19_000, 20_000), (10_000, 10_000));
+    assert_eq!(round_trip(19_100, 20_000), (100_000, 100_000));
+}
+
+/// Much of a window can be under way already when it is looked at, and arrive at once. That doesn't make a remote near:
+/// only what comes after the end of a window took a round trip.
+#[test]
+fn a_window_that_arrives_at_once_does_not_make_a_remote_near() {
+    let memory = BufferMemory::new(1 << 20);
+    let mut s = growing(10_000, 100_000, &memory);
+    s.set_peer(REMOTE_END.addr);
+    // Without a round trip of its own, as if it only receives.
+    s.rtte = RttEstimator::default();
+    let mut at = 0;
+    for round in 0..10 {
+        let end = offered(&mut s, round * 100);
+        while at < end {
+            let len = (end - at).min(1000);
+            arrive(&mut s, round * 100 + 50, at, len);
+            at += len;
+        }
+        read_all(&mut s);
+    }
+    let buffers = s.buffers.as_ref().unwrap();
+    assert_eq!(buffers.tx_limit(50_000), 100_000, "it counts as near");
+    assert!(s.recv_capacity() > 50_000, "{}", s.recv_capacity());
+}
+
 /// The remote has the first five of ten segments and no more room. The others are lost, as they are if they come while
 /// there is no room for them.
 fn with_a_full_remote(selective: bool) -> TestSocket {

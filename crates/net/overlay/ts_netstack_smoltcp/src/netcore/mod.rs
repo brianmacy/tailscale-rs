@@ -636,20 +636,20 @@ impl Netstack {
     /// The future becomes ready when `dev` sends or receives packets on the network. All
     /// synchronously-available network I/O is always performed.
     ///
-    /// Assumes that alarms are handled separately. Asks `now` for the time whenever it is polled:
-    /// it may have waited for a long time when a packet arrives.
-    pub fn wait_io_async<'stack, 'dev, D, F>(
+    /// Assumes that alarms are handled separately. `clock` is asked for the time whenever the future
+    /// is polled, as a packet can come long after it was made.
+    pub fn wait_io_async<'stack, 'dev, D, C>(
         &'stack mut self,
-        now: &'dev mut F,
+        clock: C,
         dev: &'dev mut D,
-    ) -> IoPoller<'stack, 'dev, D, F>
+    ) -> IoPoller<'stack, 'dev, D, C>
     where
-        F: FnMut() -> smoltcp::time::Instant,
         D: AsyncWakeDevice + smoltcp::phy::Device + Unpin,
+        C: FnMut() -> smoltcp::time::Instant + Unpin,
     {
         IoPoller {
             stack: self,
-            now,
+            clock,
             egress_done: false,
             dev: Pin::new(dev),
         }
@@ -666,7 +666,7 @@ impl Netstack {
 /// # Cancel safety
 ///
 /// This future is completely cancel-safe.
-pub struct IoPoller<'stack, 'dev, D, F> {
+pub struct IoPoller<'stack, 'dev, D, C> {
     stack: &'stack mut Netstack,
     /// Whether egress has returned `Poll::Ready(false)`, indicating that it is not waiting
     /// for transmit capacity in `dev` but just has no more work to do with
@@ -685,18 +685,18 @@ pub struct IoPoller<'stack, 'dev, D, F> {
     /// will not arise from a `Poll::Ready(false)` state without commands being processed.
     egress_done: bool,
 
-    /// Tells the current instant.
+    /// Tells the time each time this future is polled.
     ///
     /// Alarms (e.g. for TCP retransmit) must be set externally.
-    now: &'dev mut F,
+    clock: C,
 
     dev: Pin<&'dev mut D>,
 }
 
-impl<D, F> Future for IoPoller<'_, '_, D, F>
+impl<D, C> Future for IoPoller<'_, '_, D, C>
 where
-    F: FnMut() -> smoltcp::time::Instant,
     D: AsyncWakeDevice + smoltcp::phy::Device + Unpin,
+    C: FnMut() -> smoltcp::time::Instant + Unpin,
 {
     type Output = ();
 
@@ -707,7 +707,7 @@ where
         // pending.
 
         let Self {
-            now,
+            clock,
             stack,
             dev,
             egress_done,
@@ -716,7 +716,7 @@ where
 
         // With the time at which the wait began, a new connection would seem to have been silent
         // ever since, and be reset for it.
-        let now = now();
+        let now = clock();
 
         stack.end_late_connects(now);
         stack.drain_tcp_closes(now);

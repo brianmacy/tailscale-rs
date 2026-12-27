@@ -168,6 +168,19 @@ Put changes for the upcoming release here!
   send it again, or asked for room with empty packets, which nobody has to answer. (#62)
 - Changed (`tailscale`, `ts_netstack_smoltcp`): a read from a TCP connection of the netstack gives all that has arrived.
   Before, it stopped at the end of the ring buffer, and the rest took another request. (#32)
+- Changed (`tailscale`, `ts_dataplane`, `ts_netstack_smoltcp`): what the netstack sends counts until the socket has it,
+  and only as much as is sent in 250 µs on Linux, or 500 µs elsewhere, may be on its way through the node. The rest waits
+  in the buffers of the TCP connections, where it is in nobody else's way. Against 0.8.0+brianmacy.36, and together with
+  the growing buffers, TCP between two near nodes is 18 % faster on average on Linux, but the slowest 1 % of the pings
+  meanwhile took 5 to 12 % longer. On macOS it is 6 % faster, and they took from 33 % less to 3 % longer. The pipe out of
+  the netstack holds `PIPE_OUT_LIMIT` packets, and `WakingPipe::bounded_each` makes one with a limit for each way. See
+  docs/adr/0008-little-waits-in-the-node.md. (#32)
+- Fixed (`tailscale`, `ts_netstack_smoltcp`): the netstack handled packets with the time from before it waited for them,
+  so round trips were measured too short, down to a few µs. Buffers hardly grew then, and far peers looked near: 64 MiB
+  over a round trip of 50 ms took 12 to 19 s, and now take 1.3 s. `Netstack::wait_io_async` takes a clock instead of a
+  time. (#32)
+- Fixed (`ts_netstack_smoltcp`): a peer whose data arrived all at once could be taken for one that is near, whose buffers
+  don't grow. (#32)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when a peer was away, as in sleep, for a minute or more while a TCP
   connection of the netstack had something to send to it, the connection stood still for up to another minute after the
   peer was back, until the retransmission timer expired. It now goes on as soon as the peer is heard from. (#48)
@@ -231,12 +244,13 @@ Put changes for the upcoming release here!
   lost at random, not because a queue is full, a connection can be slower than before, as with other systems' CUBIC. This
   takes a changed copy of smoltcp, `ts_smoltcp`.
 - Changed (`tailscale`, `ts_netstack_smoltcp`): the buffers of the netstack's TCP connections grow while a connection
-  needs it, from 64 KiB up to 4 MiB each. Before, 64 KiB for each round trip was the most: 25 Mbit/s at 20 ms and
+  needs it, from 64 KiB (80 KiB on Linux) up to 4 MiB each. Before, 64 KiB for each round trip was the most: 25 Mbit/s at 20 ms and
   10 Mbit/s at 50 ms, where a link of 100 Mbit/s now carries 92 and 94. They take memory only while there is data in
   them, and all together 32 MiB at most (`Config::tcp`: `receive_buffer_max`, `send_buffer_max`, `buffer_memory`;
   `Netstack::tcp_memory` tells what is used, and how many segments found none and were dropped). When the application
-  reads nothing for 10 to 20 s, a connection's limit goes back to 64 KiB. `Config::tcp_buffer_size` of the netstack
-  is 64 KiB by default rather than 16. The connections with one peer get half of the 32 MiB at most, so that it can't
+  reads nothing for 10 to 20 s, a connection's limit goes back to where it began. To and from a peer with a round trip
+  below 1 ms they don't grow, as more would mostly wait in queues and make the ping longer. `Config::tcp_buffer_size`
+  of the netstack is 64 KiB by default, and 80 KiB on Linux, rather than 16. The connections with one peer get half of the 32 MiB at most, so that it can't
   keep the others from working. See docs/adr/0007-tcp-buffers.md. (#32)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when the last data of a TCP connection of the netstack and its end came in
   one packet, but the data went beyond the window, the end was taken without the data, and the application read a clean
