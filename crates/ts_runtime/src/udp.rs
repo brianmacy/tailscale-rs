@@ -295,7 +295,7 @@ thread_local! {
 
 /// Counts a system call that sends or receives datagrams, for the tests that hold the path to its budget (#35).
 /// Nothing outside tests.
-fn called() {
+pub(crate) fn called() {
     #[cfg(test)]
     CALLS.with(|n| n.set(n.get() + 1));
 }
@@ -508,11 +508,13 @@ impl Batch {
 
     /// Sends `packets` from a socket that is connected to their address, in batches as [`Self::send`] does: on
     /// Linux with GSO or `sendmmsg`; with the `apple-private-batching` feature on macOS, up to [`apple::MOST`] per
-    /// call, which the system then sends as one list; elsewhere one per call. An error that a connected socket reports about an earlier datagram, that nobody listened, ends nothing.
-    /// Nor does one about this datagram or this moment, which no other socket would mend: a datagram too long for
-    /// the path is dropped, and the rest go; with the interface's queue full, the rest of the batch is dropped, as
-    /// the system drops what comes to a full queue (see [`GivenUp`]). It says how many were dropped. On another
-    /// error, it says how many it sent before. `sent` tells how many have gone so far, or were given up.
+    /// call, which the system then sends as one list; elsewhere one per call.
+    ///
+    /// An error that a connected socket reports about an earlier datagram, that nobody listened, ends nothing. Nor
+    /// does one about this datagram or this moment, which no other socket would mend: a datagram too long for the
+    /// path is dropped, and the rest go; with the interface's queue full, the rest of the batch is dropped, as the
+    /// system drops what comes to a full queue (see [`GivenUp`]). It says how many were dropped. On another error,
+    /// it says how many it sent before. `sent` tells how many have gone so far, or were given up.
     pub async fn send_connected(
         &self,
         sock: &UdpSocket,
@@ -1146,6 +1148,53 @@ mod tests {
         }
     }
 
+    /// That nobody listened, which the system reports about an earlier datagram, loses nothing of the batch in which
+    /// it is told: with GSO the system refuses the whole train, which the first of it is sent again alone and the rest
+    /// as a train after it. Someone listens at the address again before the batch, and gets all of it, in order.
+    #[tokio::test]
+    async fn a_refused_train_is_sent_whole() {
+        let localhost = IpAddr::from([127, 0, 0, 1]);
+        for (name, make) in ways() {
+            let sender = bind(localhost, 0).unwrap();
+            let first = bind(localhost, 0).unwrap();
+            let to = first.local_addr().unwrap();
+            sender.connect(to).await.unwrap();
+            let out = make(&sender);
+            drop(first);
+            // Nobody listens: the system hears so and tells it at the next send.
+            sender.send(&[0; 100]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let receiver = bind(to.ip(), to.port()).unwrap();
+            let packets = (0..32u16)
+                .map(|i| i.to_be_bytes().repeat(600))
+                .collect::<Vec<_>>();
+            let told = Default::default();
+            let dropped = out.send_connected(&sender, &packets, &told).await;
+            assert_eq!(
+                dropped.map_err(|(at, e)| (at, e.to_string())),
+                Ok(0),
+                "{name}"
+            );
+            assert_eq!(told.into_inner(), packets.len(), "{name}");
+            let mut buf = [0; 2000];
+            for (i, packet) in packets.iter().enumerate() {
+                let n = arrives(&receiver, receiver.recv(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&buf[..n], &packet[..], "{name}: datagram {i}");
+            }
+        }
+    }
+
+    /// The ways to send that this system has, as [`budgets`] has them.
+    fn ways() -> Vec<Way> {
+        budgets()
+            .into_iter()
+            .map(|(name, make, _, _)| (name, make))
+            .collect()
+    }
+
     /// A datagram too long for the path is dropped, and the socket goes on with the rest: no other socket could
     /// send it either. Before, any error closed a busy address's socket of its own (#41).
     #[tokio::test]
@@ -1749,6 +1798,9 @@ mod tests {
         budgets
     }
 
+    /// A way to send, by name.
+    type Way = (&'static str, fn(&UdpSocket) -> Batch);
+
     /// A way to send and receive, and the most calls that a batch takes to send and to receive.
     type Budget = (&'static str, fn(&UdpSocket) -> Batch, usize, usize);
 
@@ -1843,5 +1895,54 @@ mod tests {
                 assert_eq!(slabs.copied, 0, "{name}: copied on arrival");
             }
         }
+    }
+
+    /// Every system call on a socket that sends or receives datagrams, in this file and in `direct.rs`, outside
+    /// their tests, is counted: `called()` comes in the 3 lines before it, so that a call added without it fails
+    /// here rather than going past the budgets unseen. It reads the source, so it knows calls only by their shape:
+    /// a method of a variable named `sock`, or the system's own functions. A socket under another name isn't seen.
+    #[test]
+    fn every_system_call_on_a_socket_is_counted() {
+        const CALLS: &[&str] = &[
+            "sock.send(",
+            "sock.send_to(",
+            "sock.try_send(",
+            "sock.try_send_to(",
+            "sock.recv(",
+            "sock.recv_from(",
+            "sock.try_recv(",
+            "sock.try_recv_from(",
+            "libc::sendmsg(",
+            "libc::sendmmsg(",
+            "libc::recvmsg(",
+            "libc::recvmmsg(",
+            "sendmsg_x(sock",
+            "state.recv(",
+        ];
+        let mut found = 0;
+        for (file, source) in [
+            ("udp.rs", include_str!("udp.rs")),
+            ("direct.rs", include_str!("direct.rs")),
+        ] {
+            let code = source.split("\nmod tests {").next().unwrap();
+            let lines = code.lines().collect::<Vec<_>>();
+            for (i, line) in lines.iter().enumerate() {
+                if line.trim_start().starts_with("//")
+                    || !CALLS.iter().any(|call| line.contains(call))
+                {
+                    continue;
+                }
+                found += 1;
+                let before = &lines[i.saturating_sub(3)..i];
+                assert!(
+                    before.iter().any(|line| line.contains("called();")),
+                    "{file}:{}: a system call that isn't counted: {}",
+                    i + 1,
+                    line.trim()
+                );
+            }
+        }
+        // Catches a change of shape that this test would no longer see.
+        assert!(found >= 12, "only {found} calls found");
     }
 }
