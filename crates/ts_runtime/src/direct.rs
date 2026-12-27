@@ -2295,7 +2295,7 @@ mod tests {
 
     /// What a batch costs on its way from the socket to the dataplane, which doesn't depend on the machine: the
     /// same few allocations whatever its size, and system calls only as the socket's way of receiving takes them,
-    /// one more to find it empty (#35).
+    /// one more where the slab ends and one to find the socket empty (#35).
     #[tokio::test]
     async fn a_received_batch_costs_the_same_whatever_its_size() {
         for (name, batch) in [
@@ -2327,7 +2327,7 @@ mod tests {
             assert!(small.2 <= RECEIVED_BATCH, "{name}: {} allocations", small.2);
             #[cfg(target_os = "linux")]
             let most = if name == "batched" {
-                64usize.div_ceil(udp::Batch::PER_CALL) + 1
+                64usize.div_ceil(udp::Batch::PER_CALL) + 2
             } else {
                 64 + 1
             };

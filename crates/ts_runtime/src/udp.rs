@@ -1686,19 +1686,20 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             // GSO joins at most 54 of them, the most that fit in one datagram, and GRO joins them again; recvmmsg
-            // takes up to `PER_CALL` messages, sendmmsg up to `linux::MOST`.
+            // takes up to `PER_CALL` messages, sendmmsg up to `linux::MOST`. Receiving takes one more call where
+            // the slab ends, which has room for `PER_CALL` and is filled from where the last batch left it.
             budgets.extend([
                 (
                     "gso and gro",
                     Batch::new as fn(&UdpSocket) -> Batch,
                     2,
-                    N.div_ceil(Batch::PER_CALL),
+                    N.div_ceil(Batch::PER_CALL) + 1,
                 ),
                 (
                     "sendmmsg and recvmmsg",
                     Batch::without_offloads,
                     N.div_ceil(linux::MOST),
-                    N.div_ceil(Batch::PER_CALL),
+                    N.div_ceil(Batch::PER_CALL) + 1,
                 ),
                 ("one at a time", |_| Batch::single(), N, N),
             ]);
@@ -1788,21 +1789,14 @@ mod tests {
                 eprintln!(
                     "{name}, connected {connected}: {sent_in} calls to send, {received_in} to receive"
                 );
-                let limit = if connected
-                    && !cfg!(all(target_os = "macos", feature = "apple-private-batching"))
-                {
-                    // Without sendmsg_x, a connected socket sends one at a time.
-                    packets.len()
-                } else {
-                    send_calls
-                };
+                // A socket of a peer's own sends in batches as the shared one does.
                 assert!(
-                    sent_in <= limit,
-                    "{name}: {sent_in} calls to send, at most {limit}"
+                    sent_in <= send_calls,
+                    "{name}, connected {connected}: {sent_in} calls to send, at most {send_calls}"
                 );
                 assert!(
                     received_in <= receive_calls,
-                    "{name}: {received_in} calls to receive, at most {receive_calls}"
+                    "{name}, connected {connected}: {received_in} calls to receive, at most {receive_calls}"
                 );
                 assert_eq!(
                     (sending, receiving),
