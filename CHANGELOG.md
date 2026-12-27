@@ -43,6 +43,8 @@ Put changes for the upcoming release here!
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): a TCP connection of the netstack could stand still for good, until the peer
   counted as gone, when data was lost just as the peer's receive buffer was full. The netstack then had no timer to
   send it again, or asked for room with empty packets, which nobody has to answer. (#62)
+- Changed (`tailscale`, `ts_netstack_smoltcp`): a read from a TCP connection of the netstack gives all that has arrived.
+  Before, it stopped at the end of the ring buffer, and the rest took another request. (#32)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when a peer was away, as in sleep, for a minute or more while a TCP
   connection of the netstack had something to send to it, the connection stood still for up to another minute after the
   peer was back, until the retransmission timer expired. It now goes on as soon as the peer is heard from. (#48)

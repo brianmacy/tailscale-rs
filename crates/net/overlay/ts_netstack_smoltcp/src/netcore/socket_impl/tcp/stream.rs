@@ -1,6 +1,6 @@
 use core::sync::atomic::Ordering;
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use smoltcp::{
     iface::SocketHandle,
     socket::tcp,
@@ -161,15 +161,7 @@ impl Netstack {
                 let handle = handle.unwrap();
                 let sock = self.socket_set.get_mut::<tcp::Socket>(handle);
 
-                match sock.recv(|buf| {
-                    let mut len = buf.len();
-
-                    if let Some(max_len) = max_len {
-                        len = len.min(max_len);
-                    }
-
-                    (len, Bytes::copy_from_slice(&buf[..len]))
-                }) {
+                match recv_all(sock, max_len.unwrap_or(usize::MAX)) {
                     Ok(buf) if buf.is_empty() => Response::WouldBlock {
                         handle: Some(handle),
                         command: TcpStreamCommand::Recv { max_len }.into(),
@@ -323,6 +315,22 @@ impl Netstack {
                 self.pending_tcp_closes.push(handle.into());
                 Response::Error(error)
             }
+        }
+    }
+}
+
+/// Takes all that has arrived out of `sock`, up to `max_len` bytes, also if it goes on at the start of the ring.
+fn recv_all(sock: &mut tcp::Socket<'_>, max_len: usize) -> Result<Bytes, tcp::RecvError> {
+    let len = sock.recv_queue().min(max_len);
+    let mut data = BytesMut::with_capacity(len);
+    loop {
+        sock.recv(|part| {
+            let part = &part[..part.len().min(len - data.len())];
+            data.extend_from_slice(part);
+            (part.len(), ())
+        })?;
+        if data.len() == len {
+            return Ok(data.freeze());
         }
     }
 }

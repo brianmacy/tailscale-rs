@@ -458,6 +458,17 @@ fn receive(end: &mut Polled, stream: &TcpStream) -> Vec<u8> {
         .into()
 }
 
+/// One read gives all that has arrived, wherever in the ring it is: another one would be another request.
+#[test]
+fn one_read_gives_all_that_is_there() {
+    let (mut client, mut server, stream, peer, _listener) = accepted();
+    let data: Vec<u8> = (0..6000u32).map(|i| i as u8).collect();
+    for round in 0..20 {
+        deliver(&mut client, &mut server, &stream, &data);
+        assert!(receive(&mut server, &peer) == data, "round {round}");
+    }
+}
+
 /// A caller that gives up on receiving, as `select!` does, loses nothing, even if the data was on its way to it.
 #[test]
 fn receiving_given_up_loses_nothing() {
