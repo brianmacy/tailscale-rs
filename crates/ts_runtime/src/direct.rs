@@ -2291,6 +2291,53 @@ mod tests {
         }
     }
 
+    /// What a batch costs on its way from the socket to the dataplane, which doesn't depend on the machine: the
+    /// same few allocations whatever its size, and system calls only as the socket's way of receiving takes them,
+    /// one more to find it empty (#35).
+    #[tokio::test]
+    async fn a_received_batch_costs_the_same_whatever_its_size() {
+        for (name, batch) in [
+            ("batched", udp::Batch::new as fn(&UdpSocket) -> udp::Batch),
+            ("one at a time", |_: &UdpSocket| udp::Batch::single()),
+        ] {
+            let sock = local_peer().await;
+            let batch = batch(&sock);
+            let mut buf = batch.buffer();
+            let mut costs = vec![];
+            // The first makes the slab.
+            for n in [16u16, 16, 64] {
+                numbered(&sock, n).await;
+                let (calls, allocations) = (udp::calls(), crate::counting_alloc::allocations());
+                let mut left = vec![];
+                let received = receive_batch(&sock, &batch, &mut buf, &mut left)
+                    .await
+                    .unwrap();
+                costs.push((
+                    n,
+                    udp::calls() - calls,
+                    crate::counting_alloc::allocations() - allocations,
+                ));
+                assert_eq!(numbers(&received), (0..n).collect::<Vec<_>>());
+            }
+            eprintln!("{name}: (packets, calls, allocations): {costs:?}");
+            let (_, small, large) = (costs[0], costs[1], costs[2]);
+            assert_eq!(small.2, large.2, "{name}: allocations grow with the batch");
+            assert!(small.2 <= RECEIVED_BATCH, "{name}: {} allocations", small.2);
+            #[cfg(target_os = "linux")]
+            let most = if name == "batched" {
+                64usize.div_ceil(udp::Batch::PER_CALL) + 1
+            } else {
+                64 + 1
+            };
+            #[cfg(not(target_os = "linux"))]
+            let most = 64 + 1;
+            assert!(large.1 <= most, "{name}: {} calls for 64", large.1);
+        }
+    }
+
+    /// The most allocations that a received batch costs: the map by address and the vector for it.
+    const RECEIVED_BATCH: usize = 2;
+
     /// With `recvmmsg`.
     #[cfg(target_os = "linux")]
     #[tokio::test]
