@@ -29,7 +29,8 @@ pub struct TcpOptions {
     pub send_buffer_max: usize,
 
     /// How much memory the buffers of all connections may take together. One grows only while as much as it has then
-    /// stays free, so there is some left for new connections. What finds none waits: data to send with the
+    /// stays free, so there is some left for new connections. All connections with one remote address together get at
+    /// most as much as they leave free, so half of it. What finds none waits: data to send with the
     /// application, received data with the remote, which sends it again
     /// ([`TcpMemory::dropped`](super::TcpMemory::dropped)).
     pub buffer_memory: usize,

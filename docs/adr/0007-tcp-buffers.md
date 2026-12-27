@@ -23,9 +23,14 @@ way, which costs either packets or ping.
   and `send_buffer_max`), a window that carries 670 Mbit/s at 50 ms. Go lets one grow to 8 MiB for receiving and 6 MiB
   for sending, but without a limit for all. With 4 MiB, a few connections can have it at the same time.
 - **All connections of a netstack share `TcpOptions::buffer_memory`,** 32 MiB. A buffer only gets a new size if as
-  much again and an eighth of all memory stay free. So the more is taken, the less one connection gets, and there are
-  4 KiB for a new one after others have taken what they can. Data that finds no memory is dropped and counted
+  much again and an eighth of all memory stay free; for one below 128 KiB less than an eighth, down to half of that. So
+  the more is taken, the less one connection gets, and a new one still gets a useful buffer after others have taken what
+  they can, or 4 KiB at the very least. Data that finds no memory is dropped and counted
   (`Netstack::tcp_memory`), and comes again.
+- **One peer gets at most half,** or as much as is still free if others have some. A peer is an address. Without that,
+  one with many connections that nobody reads from left nothing for the others: even the smallest buffers can fill the
+  memory together. The second address to do so gets half of what is left, and so on, so a node that uses both its IPv4
+  and its IPv6 address still leaves a quarter.
 - **Memory goes back** at once when a connection ends, every 10 s as far as it wasn't needed, and as soon as a buffer
   is empty if less than a quarter is free. Without the last, finished connections kept the memory from the others: a
   thousand that carried 100 KB one after another took 20.7 s instead of 2.9 s.
@@ -68,8 +73,11 @@ question of 64 bytes after the other on another connection, as a ping. "Before" 
 A connection that fills a link also fills part of its queue, which is what the ping shows. At 1 Gbit/s the 4 MiB are the
 limit; with 8 MiB it was 877 Mbit/s.
 
-Connections that were busy and that nobody reads from now, on a link of 100 Mbit/s and 50 ms, and what a new one gets
-that sends 5 MB, with the time to connect: 53 Mbit/s beside none, 4 or 8 of them, 43 beside 16, and 18 beside 31.
+Connections that were busy and that nobody reads from now, on a link of 100 Mbit/s and 50 ms, and what a new one of the
+same peer gets that sends 5 MB, with the time to connect: 53 Mbit/s beside none or 4 of them, 34 beside 8, 18 beside 16,
+and 10 beside 31. Without the bound for a peer it was 53 beside 8, 43 beside 16 and 18 beside 31, but another peer could
+get nothing: beside 100 unread connections that shared 256 KiB, its transfer hadn't ended after 60 s. With the bound it
+gets 41 Mbit/s there, on a link of 100 Mbit/s and 10 ms.
 
 From a round trip of 1 s on it is 1 to 2 % behind Go: the first retransmission timeout is 1 s, so the handshake is
 repeated, and the round trip can't be measured by it.

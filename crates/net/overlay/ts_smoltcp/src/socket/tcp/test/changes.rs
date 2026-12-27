@@ -565,6 +565,38 @@ fn all_buffers_share_one_limit() {
     assert_eq!(memory.used(), 0);
 }
 
+/// A peer with many connections that nobody reads from gets half of the memory. The rest is for others.
+#[test]
+fn one_peer_does_not_take_the_memory_of_others() {
+    let peer = |last| IpAddress::v4(100, 64, 0, last);
+    for len in [1000, 60_000] {
+        let memory = BufferMemory::new(1 << 20);
+        let mut unread: Vec<_> = (0..400).map(|_| growing(65_536, 65_536, &memory)).collect();
+        for s in &mut unread {
+            s.set_peer(peer(1));
+            arrive(s, 0, 0, len);
+        }
+        assert!(memory.dropped() > 0);
+        assert!(memory.used() > memory.limit() / 4, "{}", memory.used());
+        assert!(memory.used() <= memory.limit() / 2, "{}", memory.used());
+
+        let dropped = memory.dropped();
+        let mut other = growing(65_536, 65_536, &memory);
+        other.set_peer(peer(2));
+        arrive(&mut other, 0, 0, 60_000);
+        assert_eq!((other.recv_queue(), memory.dropped()), (60_000, dropped));
+
+        // What a peer gives back, it may have again, and so may another.
+        drop((unread, other));
+        assert_eq!(memory.used(), 0);
+        let mut again = growing(65_536, 65_536, &memory);
+        again.set_peer(peer(1));
+        arrive(&mut again, 0, 0, 60_000);
+        again.set_peer(peer(2));
+        assert_eq!((again.recv_queue(), memory.dropped()), (60_000, dropped));
+    }
+}
+
 /// What finds no memory isn't acknowledged, but counted. It is taken when it comes again.
 #[test]
 fn data_without_memory_is_dropped_and_comes_again() {

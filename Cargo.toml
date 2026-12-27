@@ -100,6 +100,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_with = "3"
 smallvec = "1.15"
+spin = { version = "0.9", default-features = false }
 static_assertions = "1.1"
 thiserror = { version = "2", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros"] }

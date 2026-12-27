@@ -6122,6 +6122,7 @@ dependencies = [
  "managed",
  "rand 0.10.4",
  "rstest",
+ "spin",
 ]
 
 [[package]]

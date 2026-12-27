@@ -834,6 +834,12 @@ impl<'a> Socket<'a> {
         }
     }
 
+    fn set_peer(&mut self, address: IpAddress) {
+        if let Some(buffers) = &mut self.buffers {
+            buffers.set_peer(address);
+        }
+    }
+
     /// Makes room in the receive buffer for `len` octets that begin `offset` octets after what has arrived in order.
     /// Returns whether there is memory for them.
     fn reserve_rx(&mut self, offset: usize, len: usize) -> bool {
@@ -1291,6 +1297,7 @@ impl<'a> Socket<'a> {
             local: local_endpoint,
             remote: remote_endpoint,
         });
+        self.set_peer(remote_endpoint.addr);
         self.set_state(State::SynSent);
 
         let seq = Self::random_seq_no(cx);
@@ -2590,6 +2597,7 @@ impl<'a> Socket<'a> {
                     local: IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
                     remote: IpEndpoint::new(ip_repr.src_addr(), repr.src_port),
                 });
+                self.set_peer(ip_repr.src_addr());
                 self.local_seq_no = Self::random_seq_no(cx);
                 // An earlier handshake that failed says nothing about this one.
                 self.rtte = RttEstimator::default();

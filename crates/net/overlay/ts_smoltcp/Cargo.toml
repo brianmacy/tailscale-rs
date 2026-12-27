@@ -25,6 +25,8 @@ byteorder = { version = "1.0", default-features = false }
 cfg-if = "1.0"
 heapless.workspace = true
 managed = { version = "0.8", default-features = false, features = ["alloc", "map"] }
+# A lock without std, as in flume, which the netstack uses.
+spin = { workspace = true, features = ["spin_mutex"] }
 
 [dev-dependencies]
 rand.workspace = true

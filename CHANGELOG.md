@@ -102,7 +102,8 @@ Put changes for the upcoming release here!
   them, and all together 32 MiB at most (`Config::tcp`: `receive_buffer_max`, `send_buffer_max`, `buffer_memory`;
   `Netstack::tcp_memory` tells what is used, and how many segments found none and were dropped). When the application
   reads nothing for 10 to 20 s, a connection's limit goes back to 64 KiB. `Config::tcp_buffer_size` of the netstack
-  is 64 KiB by default rather than 16. See docs/adr/0007-tcp-buffers.md. (#32)
+  is 64 KiB by default rather than 16. The connections with one peer get half of the 32 MiB at most, so that it can't
+  keep the others from working. See docs/adr/0007-tcp-buffers.md. (#32)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when the last data of a TCP connection of the netstack and its end came in
   one packet, but the data went beyond the window, the end was taken without the data, and the application read a clean
   end with bytes missing. Now the end counts only once all data before it is there.

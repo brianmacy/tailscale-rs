@@ -410,7 +410,7 @@ fn a_long_round_trip_does_not_count_as_loss() {
 /// of it comes back once they are closed.
 #[test]
 fn unread_connections_share_the_memory() {
-    const COUNT: u16 = 100;
+    const COUNT: u16 = 40;
     let link = Link {
         rate: 1_000_000_000,
         rtt: Duration::from_millis(10),
@@ -419,7 +419,7 @@ fn unread_connections_share_the_memory() {
         seed: 0,
     };
     let mut config = Config::default();
-    config.tcp.buffer_memory = 2_000_000;
+    config.tcp.buffer_memory = 800_000;
     let mut simulation = Simulation::new(link, &config);
     let client = simulation.client.stack.command_channel();
     let server = simulation.server.stack.command_channel();
@@ -443,12 +443,12 @@ fn unread_connections_share_the_memory() {
     let mut writers: Task<Vec<()>> = Box::pin(join_all(writers));
     assert!(
         simulation
-            .run_for(Duration::from_secs(3), &mut writers)
+            .run_for(Duration::from_secs(1), &mut writers)
             .is_none()
     );
     for end in [&simulation.client, &simulation.server] {
         let memory = end.stack.tcp_memory();
-        assert!(memory.used > memory.limit / 2, "{memory:?}");
+        assert!(memory.used > memory.limit / 4, "{memory:?}");
     }
     let client = simulation.client.stack.command_channel();
     let read = simulation.run(Box::pin(async move { client.tcp_memory().await }));
@@ -540,7 +540,7 @@ fn nothing_is_missing_at_the_end_when_memory_is_scarce() {
 /// Connections that had grown and that nobody reads from now don't keep another from being fast.
 #[test]
 fn stalled_connections_leave_memory_for_a_new_one() {
-    const COUNT: u16 = 31;
+    const COUNT: u16 = 15;
     let link = Link {
         rate: 100_000_000,
         rtt: Duration::from_millis(50),
@@ -548,11 +548,11 @@ fn stalled_connections_leave_memory_for_a_new_one() {
         loss: 0.0,
         seed: 0,
     };
-    // An eighth of the defaults, so that less has to be sent.
+    // A quarter of the defaults, so that less has to be sent.
     let mut config = Config::default();
-    config.tcp.receive_buffer_max /= 8;
-    config.tcp.send_buffer_max /= 8;
-    config.tcp.buffer_memory /= 8;
+    config.tcp.receive_buffer_max /= 4;
+    config.tcp.send_buffer_max /= 4;
+    config.tcp.buffer_memory /= 4;
     let mut simulation = Simulation::new(link, &config);
     let client = simulation.client.stack.command_channel();
     let server = simulation.server.stack.command_channel();
@@ -578,7 +578,7 @@ fn stalled_connections_leave_memory_for_a_new_one() {
     let stalled = simulation.run_for(Duration::from_secs(30), &mut writers);
     assert!(stalled.is_none());
     let memory = simulation.server.stack.tcp_memory();
-    assert!(memory.used > memory.limit / 2, "{memory:?}");
+    assert!(memory.used > memory.limit / 4, "{memory:?}");
 
     let client = simulation.client.stack.command_channel();
     let start = simulation.now;
@@ -589,9 +589,75 @@ fn stalled_connections_leave_memory_for_a_new_one() {
         (listener, to, from)
     }));
     let mbits = 8e6 / (simulation.now - start).total_micros() as f64;
-    // 2.5 here, and 18 with the defaults. It would be 0.6 if it only got the 4 KiB that are always left.
-    assert!(mbits > 2.0, "{mbits} Mbit/s, {memory:?}");
+    // It would be 0.6 if it only got the 4 KiB that are always left, and 3.3 if every larger buffer had to leave as
+    // much as the largest.
+    assert!(mbits > 4.0, "{mbits} Mbit/s, {memory:?}");
     drop((streams, accepted, writers));
+}
+
+/// Nor does a peer with more connections than there is memory for keep another peer's from working.
+#[test]
+fn one_peer_leaves_memory_for_another() {
+    const COUNT: u16 = 100;
+    let link = Link {
+        rate: 100_000_000,
+        rtt: Duration::from_millis(10),
+        queue: 1_280_000,
+        loss: 0.0,
+        seed: 0,
+    };
+    let mut simulation = Simulation::new(link, &Config::default());
+    // Both peers are at the client's end.
+    let other: SocketAddr = "100.64.0.3:1000".parse().unwrap();
+    assert!(
+        simulation
+            .client
+            .stack
+            .direct_set_ips([FROM.ip(), other.ip()])
+    );
+    let mut config = Config::default();
+    config.tcp.buffer_memory = 256 * 1024;
+    simulation.server = End::new("100.64.0.1", link, config);
+    let client = simulation.client.stack.command_channel();
+    let server = simulation.server.stack.command_channel();
+    let (listener, accepted, connected) = simulation.run(Box::pin(async move {
+        let listener = server.tcp_listen(TO).await.unwrap();
+        let (mut accepted, mut connected) = (vec![], vec![]);
+        for i in 0..COUNT {
+            let from = SocketAddr::new(FROM.ip(), FROM.port() + i);
+            let (to, from) = futures_util::join!(listener.accept(), client.tcp_connect(from, TO));
+            accepted.push(to.unwrap());
+            connected.push(from.unwrap());
+        }
+        (listener, accepted, connected)
+    }));
+    let writers = connected.into_iter().map(async |stream| {
+        loop {
+            stream.send(&[1; 16 * 1024]).await.unwrap();
+        }
+    });
+    let mut writers: Task<Vec<()>> = Box::pin(join_all(writers));
+    let stalled = simulation.run_for(Duration::from_secs(5), &mut writers);
+    assert!(stalled.is_none());
+    let memory = simulation.server.stack.tcp_memory();
+    assert!(memory.dropped > 0, "{memory:?}");
+
+    let client = simulation.client.stack.command_channel();
+    let start = simulation.now;
+    let mut transfer: Task<_> = Box::pin(async move {
+        let (to, from) = futures_util::join!(listener.accept(), client.tcp_connect(other, TO));
+        let (to, from) = (to.unwrap(), from.unwrap());
+        stream(&from, &to, 1_000_000).await;
+        (listener, to, from)
+    });
+    let streams = simulation.run_for(Duration::from_secs(60), &mut transfer);
+    let mbits = 8e6 / (simulation.now - start).total_micros() as f64;
+    // Without a bound for the first peer, it was none at all.
+    assert!(
+        streams.is_some() && mbits > 20.0,
+        "{mbits} Mbit/s, {memory:?}"
+    );
+    drop((accepted, writers));
 }
 
 /// A connection that was busy and is idle now keeps no memory.

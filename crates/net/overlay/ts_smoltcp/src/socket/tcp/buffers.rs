@@ -4,17 +4,26 @@
 //! offered to the remote. Memory is taken when data comes that needs it, and given back when that is long gone. So a
 //! connection that is idle keeps none, and still takes whatever fits the window it once offered.
 
-use alloc::sync::Arc;
+use alloc::{
+    collections::BTreeMap,
+    sync::{Arc, Weak},
+};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use super::{Duration, Instant, SocketBuffer, TcpSeqNumber};
+use spin::Mutex;
+
+use super::{Duration, Instant, IpAddress, SocketBuffer, TcpSeqNumber};
 
 /// The least memory that a buffer takes.
 const LEAST: usize = 4096;
 
-/// Buffers of [`LEAST`] octets may take all the memory, larger ones leave this part of it. So connections still work when
-/// others have taken what they can get.
+/// Buffers from [`LARGE`] on leave this part of the memory to smaller ones. Those leave less of it the smaller they are,
+/// down to half, and the ones of [`LEAST`] octets may take all. So a new connection still works, and mostly well,
+/// when others have taken what they can get.
 const SPARE_PART: usize = 8;
+
+/// See [`SPARE_PART`].
+const LARGE: usize = 128 * 1024;
 
 /// If less than this part of the memory is free, an empty buffer gives back what it has at once.
 const SCARCE_PART: usize = 4;
@@ -37,6 +46,15 @@ struct Shared {
     limit: usize,
     free: AtomicUsize,
     dropped: AtomicUsize,
+    /// The remotes that have connections. Only locked to look one up, when a connection begins.
+    peers: Mutex<BTreeMap<IpAddress, Weak<Peer>>>,
+}
+
+/// A remote, by its address.
+#[derive(Debug, Default)]
+struct Peer {
+    /// How much the buffers of all connections with it have.
+    used: AtomicUsize,
 }
 
 impl BufferMemory {
@@ -46,6 +64,7 @@ impl BufferMemory {
             limit,
             free: AtomicUsize::new(limit),
             dropped: AtomicUsize::new(0),
+            peers: Mutex::default(),
         }))
     }
 
@@ -68,32 +87,95 @@ impl BufferMemory {
         self.0.free.load(Ordering::Relaxed)
     }
 
+    fn peer(&self, address: IpAddress) -> Arc<Peer> {
+        let mut peers = self.0.peers.lock();
+        if let Some(peer) = peers.get(&address).and_then(Weak::upgrade) {
+            return peer;
+        }
+        peers.retain(|_, peer| peer.strong_count() > 0);
+        let peer = Arc::default();
+        peers.insert(address, Arc::downgrade(&peer));
+        peer
+    }
+}
+
+/// A connection's access to the memory.
+///
+/// The connections with one peer may have as much as they leave free, so half of all if there is no other peer. Without
+/// that, one with many connections that nobody reads from could leave nothing for the others.
+#[derive(Debug)]
+struct Account {
+    memory: BufferMemory,
+    /// None before the remote is known.
+    peer: Option<Arc<Peer>>,
+}
+
+impl Account {
+    /// How much is free, less what the peer has.
+    fn room(&self) -> usize {
+        self.memory.free().saturating_sub(self.peer_used())
+    }
+
+    fn peer_used(&self) -> usize {
+        self.peer.as_ref().map_or(0, |peer| peer.used.load(Ordering::Relaxed))
+    }
+
+    /// By how much taking one octet changes the room.
+    fn weight(&self) -> usize {
+        if self.peer.is_some() { 2 } else { 1 }
+    }
+
     fn is_scarce(&self) -> bool {
-        self.free() < self.0.limit / SCARCE_PART
+        self.room() < self.memory.limit() / SCARCE_PART
     }
 
     /// The largest size that a buffer of `size` octets may get. As much as it has then must stay free, apart from what is
     /// for the smallest ones. So the more is taken, the less one buffer gets.
     fn share(&self, size: usize) -> usize {
-        ((self.free() + size).saturating_sub(self.0.limit / SPARE_PART) / 2).max(LEAST)
+        let weight = self.weight();
+        let room = (self.room() + weight * size).saturating_sub(self.memory.limit() / SPARE_PART);
+        (room / (weight + 1)).max(LEAST)
     }
 
     fn take(&self, size: usize, new_size: usize) -> bool {
         let more = new_size - size;
+        let spare = self.memory.limit() / SPARE_PART;
         let stays = match new_size {
             ..=LEAST => 0,
-            _ => new_size + self.0.limit / SPARE_PART,
+            _ => {
+                let by_size = spare / (LARGE / LEAST) * (new_size.min(LARGE) / LEAST);
+                new_size + spare / 2 + by_size / 2
+            }
         };
-        self.0
+        let peer_used = self.peer_used();
+        let peer_will_use = if self.peer.is_some() { peer_used + more } else { 0 };
+        let shared = &self.memory.0;
+        let is_taken = shared
             .free
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |free| {
-                free.checked_sub(more).filter(|rest| *rest >= stays)
+                free.checked_sub(more).filter(|rest| *rest >= peer_will_use + stays)
             })
-            .is_ok()
+            .is_ok();
+        if is_taken && let Some(peer) = &self.peer {
+            peer.used.fetch_add(more, Ordering::Relaxed);
+        }
+        is_taken
     }
 
     fn give_back(&self, size: usize) {
-        self.0.free.fetch_add(size, Ordering::Relaxed);
+        if let Some(peer) = &self.peer {
+            peer.used.fetch_sub(size, Ordering::Relaxed);
+        }
+        self.memory.0.free.fetch_add(size, Ordering::Relaxed);
+    }
+
+    /// Sets the remote. The connection has `taken` octets by now.
+    fn set_peer(&mut self, address: IpAddress, taken: usize) {
+        let peer = self.memory.peer(address);
+        peer.used.fetch_add(taken, Ordering::Relaxed);
+        if let Some(last) = self.peer.replace(peer) {
+            last.used.fetch_sub(taken, Ordering::Relaxed);
+        }
     }
 }
 
@@ -110,7 +192,7 @@ impl Usage {
     /// Makes room for `needed` octets in all, of which `used` are there. Whatever comes next fits too, up to `limit`.
     fn reserve(
         &mut self,
-        memory: &BufferMemory,
+        memory: &Account,
         buffer: &mut SocketBuffer<'_>,
         (used, needed, limit): (usize, usize, usize),
     ) -> bool {
@@ -130,7 +212,7 @@ impl Usage {
     }
 
     /// Gives back what wasn't needed since the last review. `used` octets are in the buffer.
-    fn review(&mut self, memory: &BufferMemory, buffer: &mut SocketBuffer<'_>, used: usize) {
+    fn review(&mut self, memory: &Account, buffer: &mut SocketBuffer<'_>, used: usize) {
         let size = match self.peak.max(used) {
             0 => 0,
             peak => peak.next_power_of_two().max(LEAST),
@@ -144,7 +226,7 @@ impl Usage {
     }
 
     /// Gives back all of an empty buffer.
-    fn release(&mut self, memory: &BufferMemory, buffer: &mut SocketBuffer<'_>) {
+    fn release(&mut self, memory: &Account, buffer: &mut SocketBuffer<'_>) {
         if self.taken > 0 {
             buffer.resize(0, 0);
             memory.give_back(self.taken);
@@ -177,7 +259,7 @@ pub(super) struct Buffers {
     tx_max: usize,
     /// How much the receive buffer may hold now.
     rx_limit: usize,
-    memory: BufferMemory,
+    memory: Account,
     rx: Usage,
     tx: Usage,
     arrival: Option<Arrival>,
@@ -195,7 +277,7 @@ impl Buffers {
             rx_max: rx_max.max(first_limit),
             tx_max: tx_max.max(first_limit),
             rx_limit: first_limit,
-            memory,
+            memory: Account { memory, peer: None },
             rx: Usage::default(),
             tx: Usage::default(),
             arrival: None,
@@ -203,6 +285,11 @@ impl Buffers {
             read: None,
             review_at: None,
         }
+    }
+
+    /// Says who the remote is, whose connections share what one peer may have.
+    pub(super) fn set_peer(&mut self, address: IpAddress) {
+        self.memory.set_peer(address, self.rx.taken + self.tx.taken);
     }
 
     pub(super) fn rx_max(&self) -> usize {
@@ -232,7 +319,7 @@ impl Buffers {
         let sizes = (used, needed, self.rx_limit);
         let reserved = self.rx.reserve(&self.memory, buffer, sizes);
         if !reserved {
-            self.memory.0.dropped.fetch_add(1, Ordering::Relaxed);
+            self.memory.memory.0.dropped.fetch_add(1, Ordering::Relaxed);
         }
         reserved
     }
