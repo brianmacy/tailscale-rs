@@ -16,6 +16,9 @@ Put changes for the upcoming release here!
   where it can't, instead of an error about an unknown path. (#55)
 - Changed (`ts_control`): `Config` has the new fields `app_info` and `host`, and the registration has the SSH host keys,
   as the map requests do. (#55)
+- Changed (Rust API): `RegionLatency`, which `Device::network_report` gives for each DERP region, has the new field
+  `id`, the region's number in the DERP map, so that a peer's `NodeInfo::derp_region` can be matched with it. Its type
+  is now public as `tailscale::RegionId`. Code that builds a `RegionLatency` itself has to set it.
 - Fixed (`ts_netmon`, macOS): a routing message with an address of `sa_len` 0 that has a family, or of `sa_len` 1,
   panicked the network monitor. Such an address is now that family's zero address, as Go reads it, and takes 4 bytes.
   A message of a dump that can't be read is skipped by its own length and logged; until a dump is read in full,

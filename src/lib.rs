@@ -168,7 +168,7 @@ pub use ts_runtime::testing;
 #[doc(inline)]
 pub use ts_runtime::{FilteredPeer, TailnetLockState, TrustedKey};
 #[doc(inline)]
-pub use ts_runtime::{NetworkReport, RegionLatency};
+pub use ts_runtime::{NetworkReport, RegionId, RegionLatency};
 use ts_runtime::{Spawn, control_runner::AuthResponse};
 
 #[cfg(feature = "axum")]

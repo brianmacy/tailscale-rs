@@ -296,6 +296,8 @@ pub use path_discoverer::PeerPath;
 forward!(home_region::HomeRegion, home_region::GetNetworkReport);
 pub use home_region::{NetworkReport, RegionLatency};
 pub use tailnet_lock::{FilteredPeer, TailnetLockState, TrustedKey};
+#[doc(inline)]
+pub use ts_derp::RegionId;
 forward!(
     ControlRunner,
     control_runner::Ipv4,

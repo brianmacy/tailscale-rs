@@ -67,6 +67,8 @@ pub struct NetworkReport {
 /// A DERP region and how far away it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegionLatency {
+    /// Its number in the DERP map, as in a node's `derp_region`.
+    pub id: RegionId,
     /// Its short name, such as `nyc`, or its number if control gave none.
     pub code: String,
     /// Its name.
@@ -261,6 +263,7 @@ impl Message<GetNetworkReport> for HomeRegion {
             .filter_map(|(id, &latency)| {
                 let info = &map.get(id)?.info;
                 Some(RegionLatency {
+                    id: *id,
                     code: region_code(store, KV_OWNER, *id),
                     name: info.name.clone(),
                     latency,
@@ -453,7 +456,8 @@ mod tests {
             },
         };
         setup.actor.ask(mapped).await.unwrap();
-        let region = |code: &str, ms, is_home| RegionLatency {
+        let region = |number, code: &str, ms, is_home| RegionLatency {
+            id: id(number),
             code: code.into(),
             name: code.into(),
             latency: Duration::from_millis(ms),
@@ -463,7 +467,7 @@ mod tests {
             udp: true,
             port_mapping: Some(external),
             port_mapping_protocols: vec!["NAT-PMP", "UPnP"],
-            regions: vec![region("tor", 20, true), region("nyc", 50, false)],
+            regions: vec![region(2, "tor", 20, true), region(1, "nyc", 50, false)],
             ..Default::default()
         };
         assert_eq!(report().await, known);
