@@ -37,7 +37,7 @@ use crate::{
     Error,
     direct::{DirectActor, OnlyFrom},
     disco::Disco,
-    path_discoverer::PeerBestPath,
+    path_discoverer::{PathDiscoverer, PeerBestPath, PeerPath, PeerPaths},
     test_node::{ECHO_PORT, Relay, TestNode, free_port},
 };
 
@@ -330,6 +330,17 @@ async fn peers_talk_through_a_go_relay_server_without_a_direct_path() {
             .await
             .expect("a path through the relay server");
     }
+    // And the node says so, rather than that it goes over DERP.
+    let env = a.env().await;
+    let found = env.ask::<PathDiscoverer, _>(None, PeerPaths, true);
+    let found = found.await.unwrap();
+    let to_b = found
+        .iter()
+        .find(|(key, _)| *key == b.keys.node_keys.public);
+    assert!(
+        matches!(to_b, Some((_, PeerPath::PeerRelay { server: at, .. })) if *at == server),
+        "{found:?}"
+    );
 
     // Now only the relay server carries anything.
     relay.cut();

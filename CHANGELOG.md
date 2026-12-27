@@ -33,6 +33,10 @@ Put changes for the upcoming release here!
   once control sends them. `Health` and `DisplayMessages` are kept per map session as Go keeps them, logged, and
   passed on by `Device::control_messages`, to wait on; Go's text and title are used for `Health`. The C binding's
   peer address lookups return 0 for a peer without such an address. (#59)
+- Changed, breaking (`ts_runtime`, `tailscale`): `PeerPath` has a case of its own for a path through a peer relay,
+  `PeerRelay { server, vni }`, as Go's `PeerStatus.PeerRelay`, where `Device::peer_paths` reported such a path as
+  DERP; a `match` that names every case needs one more. `PeerPath::from_endpoint` makes one from an endpoint. Between
+  two relay paths, the server's address counts as a direct path's does, as in Go. (#38)
 - Added (`ts_control`, `ts_disco_protocol`, `ts_transport`, `ts_dataplane`, `ts_runtime`): paths through peer
   relays, the client side of Tailscale's UDP relay servers, ported from Go. While a peer has no trusted direct path,
   the nodes that the packet filter lets relay for us (`tailscale.com/cap/relay-target`) are asked over DERP for an
