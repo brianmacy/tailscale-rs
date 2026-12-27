@@ -14,6 +14,11 @@ Put changes for the upcoming release here!
   direct UDP socket's receive buffer before they were read, as when the dataplane was behind and the reader waited for
   it. Read on Linux with `SO_MEMINFO`, after a batch that waited and otherwise at most every 100 ms; other systems
   don't tell, and it stays 0 there. (#46)
+- Changed (`ts_dataplane`, `ts_runtime`): changes that leave the packet path as it was no longer hold it up.
+  A peer that only goes online or offline publishes no routes or source filter again, and takes no lock in the
+  dataplane; WireGuard's peers are compared, and read from the store before the lock is taken; a look through
+  `DataPlane::inner()` no longer makes the packet path's tables again, only a change does
+  (`DataPlane::tables_made` counts that). (#36)
 - Fixed (`ts_dataplane`, `ts_runtime`): a slow link was taken for a stuck one. The dataplane waits for a
   direct path without room as long as it takes packets, but counted only whole batches, and passed it over
   after 50 ms without one: a batch can take longer than that at a few Mbit/s, and what was sealed meanwhile

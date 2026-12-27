@@ -33,6 +33,8 @@ pub struct RouteUpdater {
     best_paths: Arc<BestPathMap>,
     /// Which of the peers' routes are used.
     prefs: RoutePrefs,
+    /// What was published last: the same again isn't, as the dataplane takes its lock to swap tables in.
+    published: Option<Arc<PeerRoutesInner>>,
     env: Env,
 }
 
@@ -133,7 +135,8 @@ impl RouteUpdater {
             .collect();
 
         // Also to those without an underlay route yet, as replies are accepted from nobody else.
-        for (route, id) in routes_in_use(peers.iter(), &self.prefs) {
+        routes.in_use = routes_in_use(peers.iter(), &self.prefs).collect();
+        for &(route, id) in &routes.in_use {
             routes
                 .overlay_out_routes
                 .insert(route, OutboundRouteAction::Wireguard(id));
@@ -142,17 +145,30 @@ impl RouteUpdater {
         routes
     }
 
+    /// Publishes the peers' routes, unless they are the same as last time: as when a peer only went online or
+    /// offline.
     async fn publish_peer_routes(&mut self) {
         let new_routes = self.build_peer_routes();
-
-        if let Err(e) = self
+        if self
+            .published
+            .as_ref()
+            .is_some_and(|published| published.same_as(&new_routes))
+        {
+            tracing::trace!("peer routes unchanged");
+            return;
+        }
+        let inner = Arc::new(new_routes);
+        // Only what has gone is left out next time; the bus hands it to an actor that subscribes again later,
+        // such as a dataplane that its supervisor restarted.
+        match self
             .env
             .publish(PeerRouteUpdate {
-                inner: Arc::new(new_routes),
+                inner: inner.clone(),
             })
             .await
         {
-            tracing::error!(error = %e, "publishing peer route update");
+            Ok(()) => self.published = Some(inner),
+            Err(e) => tracing::error!(error = %e, "publishing peer route update"),
         }
     }
 }
@@ -179,6 +195,7 @@ impl kameo::Actor for RouteUpdater {
             derp_transport_map: Default::default(),
             best_paths: Default::default(),
             prefs: Default::default(),
+            published: None,
             env,
         })
     }
@@ -210,23 +227,25 @@ pub struct PeerRoutesInner {
     /// The UDP addresses that each peer may send from: those in the netmap, and its direct path.
     pub peer_addresses: HashMap<SocketAddr, PeerId>,
     pub overlay_out_routes: ts_bart::Table<OutboundRouteAction>,
+    /// The routes in `overlay_out_routes`, in the order they were inserted.
+    pub in_use: Vec<(IpNet, PeerId)>,
+}
+
+impl PeerRoutesInner {
+    /// Whether these are the same routes as `other`.
+    fn same_as(&self, other: &Self) -> bool {
+        self.in_use == other.in_use
+            && self.underlay_routes == other.underlay_routes
+            && self.handshake_retry_routes == other.handshake_retry_routes
+            && self.peer_addresses == other.peer_addresses
+    }
 }
 
 impl Message<Arc<PeerState>> for RouteUpdater {
     type Reply = ();
 
     async fn handle(&mut self, _msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
-        let new_routes = self.build_peer_routes();
-
-        if let Err(e) = self
-            .env
-            .publish(PeerRouteUpdate {
-                inner: Arc::new(new_routes),
-            })
-            .await
-        {
-            tracing::error!(error = %e, "publishing peer route update");
-        }
+        self.publish_peer_routes().await;
     }
 }
 
@@ -360,6 +379,25 @@ mod tests {
 
     #[derive(kameo::Actor)]
     struct Routes(watch::Sender<Arc<PeerRoutesInner>>);
+
+    /// Routes that couldn't be published are tried again, not taken as sent.
+    #[tokio::test]
+    async fn routes_that_were_not_published_are_not_left_out() {
+        let env = Env::new(NodeState::generate());
+        let mut updater = RouteUpdater {
+            default_overlay_transport: OverlayTransportId(1),
+            self_routes: Vec::new(),
+            derp_transport_map: Default::default(),
+            best_paths: Default::default(),
+            prefs: Default::default(),
+            published: None,
+            env: env.clone(),
+        };
+        env.bus.stop_gracefully().await.unwrap();
+        env.bus.wait_for_shutdown().await;
+        updater.publish_peer_routes().await;
+        assert!(updater.published.is_none());
+    }
 
     impl Message<PeerRouteUpdate> for Routes {
         type Reply = ();

@@ -1075,14 +1075,24 @@ impl DataPlane {
         }
     }
 
+    /// How many times the peers' table of the packet path was made anew: for tests, and to see how often
+    /// changes take the lock for that.
+    pub fn tables_made(&self) -> usize {
+        self.departures
+            .peer_tables
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Get a mutable reference to the inner [`crate::DataPlane`].
     ///
     /// Primarily intended for mutating the routing tables.
     ///
-    /// The returned value is a mutex guard, so limit how long it's held.
+    /// The returned value is a mutex guard, so limit how long it's held. Used to change anything, it publishes
+    /// the routes and peers to the packet path again when dropped.
     pub async fn inner(&self) -> impl DerefMut<Target = crate::DataPlane> {
         Inner {
             core: self.core_state.lock().await,
+            changed: false,
             events_changed: &self.events_changed,
             arrivals: &self.arrivals,
             departures: &self.departures,
@@ -1091,9 +1101,13 @@ impl DataPlane {
 }
 
 /// The synchronous dataplane, locked. Dropped, it publishes the sessions to the receiving tasks if peers went
-/// or have new keys, and wakes the outbound task if a change set a sooner timer.
+/// or have new keys, the routes and peers to the outbound task if it was changed, and wakes the outbound task if
+/// a change set a sooner timer.
 struct Inner<'a> {
     core: tokio::sync::MutexGuard<'a, CoreState>,
+    /// Whether it was used to change anything: only then are the routes and peers published again, which takes
+    /// the lock longer on a large tailnet.
+    changed: bool,
     events_changed: &'a tokio::sync::Notify,
     arrivals: &'a Arrivals,
     departures: &'a Departures,
@@ -1109,17 +1123,20 @@ impl core::ops::Deref for Inner<'_> {
 
 impl DerefMut for Inner<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        self.changed = true;
         &mut self.core.sync
     }
 }
 
 impl Drop for Inner<'_> {
     fn drop(&mut self) {
-        // Routes or peers may have changed, which the sessions version doesn't tell.
         self.core.publish(self.arrivals, self.departures);
-        self.core.publish_routes(self.departures);
-        self.departures
-            .publish_peers(&self.core.sync, std::time::Instant::now(), true);
+        // Routes or peers may have changed, which the sessions version doesn't tell.
+        if self.changed {
+            self.core.publish_routes(self.departures);
+            self.departures
+                .publish_peers(&self.core.sync, std::time::Instant::now(), true);
+        }
         self.core.wake_if_sooner(self.events_changed);
     }
 }
@@ -1340,6 +1357,20 @@ mod tests {
     use ts_tunnel::NodeKeyPair;
 
     use super::*;
+
+    /// A look through `inner()` publishes nothing again: on a large tailnet that would hold the lock for long.
+    /// A change does.
+    #[tokio::test]
+    async fn only_a_change_publishes_the_tables_again() {
+        let (dp, ..) = DataPlane::new(NodeKeyPair::random());
+        // The first look publishes the sessions that there are at first.
+        drop(dp.inner().await);
+        let made = dp.tables_made();
+        assert!(dp.inner().await.own_addresses().is_empty());
+        assert_eq!(dp.tables_made(), made, "only looked");
+        dp.inner().await.or_out.swap(Default::default());
+        assert_eq!(dp.tables_made(), made + 1, "changed");
+    }
 
     fn packet() -> PacketMut {
         PacketMut::from(&[0u8; 1200][..])

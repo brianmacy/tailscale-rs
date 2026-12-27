@@ -619,6 +619,8 @@ mod tests {
     struct Recorder {
         accepted: watch::Sender<Vec<bool>>,
         sent: watch::Sender<Vec<bool>>,
+        /// How many source filters and route tables were published.
+        published: Arc<core::sync::atomic::AtomicUsize>,
     }
 
     fn address(id: u8) -> IpAddr {
@@ -634,6 +636,8 @@ mod tests {
         type Reply = ();
 
         async fn handle(&mut self, filter: SourceFilterState, _: &mut Context<Self, Self::Reply>) {
+            self.published
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             self.accepted.send_replace(
                 [1, 2, 3]
                     .map(|id| filter.0.lookup(behind(id)).is_some())
@@ -646,6 +650,8 @@ mod tests {
         type Reply = ();
 
         async fn handle(&mut self, routes: PeerRouteUpdate, _: &mut Context<Self, Self::Reply>) {
+            self.published
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let routes = &routes.inner.overlay_out_routes;
             let sent = [1, 2, 3]
                 .map(|id| matches!(routes.lookup(address(id)), Some(RouteAction::Wireguard(_))));
@@ -659,6 +665,7 @@ mod tests {
         tracker: ActorRef<PeerTracker>,
         accepted: watch::Receiver<Vec<bool>>,
         sent: watch::Receiver<Vec<bool>>,
+        published: Arc<core::sync::atomic::AtomicUsize>,
         keys: [NodePublicKey; 3],
     }
 
@@ -667,9 +674,11 @@ mod tests {
             let env = Env::new(NodeState::generate());
             let (accepted_tx, accepted) = watch::channel(vec![]);
             let (sent_tx, sent) = watch::channel(vec![]);
+            let published = Arc::new(core::sync::atomic::AtomicUsize::new(0));
             let recorder = Recorder::spawn(Recorder {
                 accepted: accepted_tx,
                 sent: sent_tx,
+                published: published.clone(),
             });
             env.subscribe::<SourceFilterState>(&recorder).await.unwrap();
             env.subscribe::<PeerRouteUpdate>(&recorder).await.unwrap();
@@ -697,6 +706,7 @@ mod tests {
                 tracker,
                 accepted,
                 sent,
+                published,
                 keys: [1, 2, 3].map(|_| NodeKeyPair::random().public),
             }
         }
@@ -785,6 +795,69 @@ mod tests {
 
         // Somebody corrected our clock.
         us.update(Some(now), None).await;
+        us.expect([true, true, false]).await;
+    }
+
+    /// A peer that only goes offline changes no route and no key: neither the routes nor the source filter
+    /// are published again, so the dataplane doesn't take its lock to swap them in.
+    #[tokio::test]
+    async fn a_peer_that_goes_offline_changes_no_tables() {
+        let mut us = Us::start().await;
+        let peers = vec![us.node(1, None), us.node(2, None)];
+        us.update(None, Some(PeerUpdate::Full(peers))).await;
+        us.expect([true, true, false]).await;
+        let count = us.published.clone();
+        let published = || count.load(core::sync::atomic::Ordering::Relaxed);
+        let before = published();
+
+        let offline = PeerUpdate::Delta {
+            patch: vec![NodeUpdate {
+                id: 2,
+                status: ts_control::NodeStatus::Offline(ts_control::NodeLastSeen {
+                    control: None,
+                    estimated: Timestamp::now(),
+                }),
+                ..Default::default()
+            }],
+            upsert: vec![],
+            remove: vec![],
+        };
+        us.update(None, Some(offline)).await;
+        // A route that does change is published, after the offline one if that was.
+        let changed = PeerUpdate::Delta {
+            patch: vec![],
+            upsert: vec![us.node(3, None)],
+            remove: vec![],
+        };
+        us.update(None, Some(changed)).await;
+        us.expect([true, true, true]).await;
+        assert_eq!(published() - before, 2, "only the change to peer 3");
+    }
+
+    /// A dataplane that starts again, as its supervisor does after a panic, gets the routes, the source filter
+    /// and the peers that were published before, although none of them changes again.
+    #[tokio::test]
+    async fn a_restarted_dataplane_gets_the_tables_that_are_unchanged() {
+        let mut us = Us::start().await;
+        let peers = vec![us.node(1, None), us.node(2, None)];
+        us.update(None, Some(PeerUpdate::Full(peers))).await;
+        us.expect([true, true, false]).await;
+
+        us.dataplane.kill();
+        us.dataplane.wait_for_shutdown().await;
+        let (accepted_tx, accepted) = watch::channel(vec![]);
+        let (sent_tx, sent) = watch::channel(vec![]);
+        let late = Recorder::spawn(Recorder {
+            accepted: accepted_tx,
+            sent: sent_tx,
+            published: Default::default(),
+        });
+        // As the dataplane's on_start does.
+        us.env.subscribe::<SourceFilterState>(&late).await.unwrap();
+        us.env.subscribe::<PeerRouteUpdate>(&late).await.unwrap();
+        us.dataplane = DataplaneActor::spawn(us.env.clone());
+        us.accepted = accepted;
+        us.sent = sent;
         us.expect([true, true, false]).await;
     }
 

@@ -39,6 +39,8 @@ pub struct DataplaneActor {
     env: Env,
     /// The disco keys that WireGuard's peers had last.
     disco_keys: HashMap<PeerId, Option<DiscoPublicKey>>,
+    /// What WireGuard was given for each peer: its key, and whether it uses hybrid handshakes.
+    given: HashMap<PeerId, (NodePublicKey, bool)>,
     /// The port of this node's peer API, if it has one.
     peer_api_port: Option<u16>,
     /// This node's own tailnet addresses.
@@ -307,6 +309,7 @@ impl kameo::Actor for DataplaneActor {
             dataplane,
             env,
             disco_keys: HashMap::new(),
+            given: HashMap::new(),
             peer_api_port: None,
             self_addresses: Vec::new(),
             challenges: Vec::new(),
@@ -550,31 +553,55 @@ impl Message<Arc<PeerState>> for DataplaneActor {
     type Reply = ();
 
     async fn handle(&mut self, msg: Arc<PeerState>, _ctx: &mut Context<Self, Self::Reply>) {
+        self.apply_peers(&msg).await;
+    }
+}
+
+impl DataplaneActor {
+    /// Gives WireGuard what changed for the peers, and says whether anything did. What it needs is read from
+    /// the store first, and the dataplane's lock, which packets wait for, is taken only if something did
+    /// change: not when a peer only went online or offline, say.
+    async fn apply_peers(&mut self, msg: &PeerState) -> bool {
+        // First, because a new peer may have the key of a deleted one.
+        let mut removed = vec![];
+        let mut upserted = vec![];
         {
-            let mut dp = self.dataplane.inner().await;
-            let wg = &mut dp.wireguard;
             let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
-
-            // First, because a new peer may have the key of a deleted one.
             for delete in &msg.deletions {
-                wg.remove_peer(ts_tunnel::PeerId(delete.0));
                 self.disco_keys.remove(delete);
+                if self.given.remove(delete).is_some() {
+                    removed.push(*delete);
+                }
             }
-
             for &upsert in &msg.upserts {
                 peers.with(&upsert, |node| {
                     if node.expired {
-                        wg.remove_peer(ts_tunnel::PeerId(upsert.0));
                         self.disco_keys.remove(&upsert);
+                        if self.given.remove(&upsert).is_some() {
+                            removed.push(upsert);
+                        }
                         return;
                     }
 
                     let hybrid = node.uses_hybrid_handshakes();
+                    // Every start of a node has a new disco key, so the peer has lost its sessions. As in Go
+                    // (`discoChanged`).
+                    let before = self.disco_keys.insert(upsert, node.disco_key);
+                    let restarted =
+                        node.disco_key.is_some() && before.is_some_and(|key| key != node.disco_key);
+                    let given = (node.node_key, hybrid);
+                    if !restarted && self.given.get(&upsert) == Some(&given) {
+                        return;
+                    }
+                    self.given.insert(upsert, given);
                     if ts_tunnel::POST_QUANTUM_ONLY && !hybrid {
                         tracing::warn!(
                             peer = %node.hostname,
                             "can't connect to this peer, it has no post-quantum handshakes and the `classical-fallback` feature is off"
                         );
+                    }
+                    if restarted {
+                        tracing::debug!(peer = %node.hostname, "the disco key changed");
                     }
                     let mut config = ts_tunnel::PeerConfig::new(
                         ts_tunnel::PeerId(upsert.0),
@@ -582,20 +609,32 @@ impl Message<Arc<PeerState>> for DataplaneActor {
                         [0u8; 32],
                     );
                     config.hybrid = hybrid;
-                    wg.upsert_peer(config);
-
-                    // Every start of a node has a new disco key, so the peer has lost its sessions. As in Go
-                    // (`discoChanged`).
-                    let before = self.disco_keys.insert(upsert, node.disco_key);
-                    if node.disco_key.is_some() && before.is_some_and(|key| key != node.disco_key) {
-                        tracing::debug!(peer = %node.hostname, "the disco key changed");
-                        wg.handshake_on_next_send(ts_tunnel::PeerId(upsert.0));
-                    }
+                    upserted.push((config, restarted));
                 });
+            }
+        }
+        if removed.is_empty() && upserted.is_empty() {
+            tracing::trace!("no change for wireguard's peers");
+            return false;
+        }
+
+        {
+            let mut dp = self.dataplane.inner().await;
+            let wg = &mut dp.wireguard;
+            for id in removed {
+                wg.remove_peer(ts_tunnel::PeerId(id.0));
+            }
+            for (config, restarted) in upserted {
+                let id = config.id;
+                wg.upsert_peer(config);
+                if restarted {
+                    wg.handshake_on_next_send(id);
+                }
             }
         }
 
         tracing::trace!("applied new peer state");
+        true
     }
 }
 
@@ -751,6 +790,59 @@ mod tests {
         (node, disco)
     }
 
+    /// A peer that only goes online changes nothing for WireGuard: the dataplane's lock isn't taken, and the
+    /// packet path's tables aren't made again. A new key, and a peer that is gone, do.
+    #[tokio::test]
+    async fn only_what_wireguard_needs_takes_the_lock() {
+        let env = Env::new(NodeState::generate());
+        let (dataplane, ..) = ts_dataplane::async_tokio::DataPlane::new(env.keys.node_keys.clone());
+        let dataplane = Arc::new(dataplane);
+        let mut actor = DataplaneActor {
+            dataplane: dataplane.clone(),
+            env: env.clone(),
+            disco_keys: HashMap::new(),
+            given: HashMap::new(),
+            peer_api_port: None,
+            self_addresses: Vec::new(),
+            challenges: Vec::new(),
+        };
+        let store = |node: &ts_control::Node| {
+            let mut txn = env
+                .kv_store()
+                .begin_transaction(crate::peer_tracker::KV_OWNER);
+            txn.Peers
+                .indexes()
+                .stable_id()
+                .upsert(&node.stable_id, node, || ts_transport::PeerId(1));
+            txn.commit().unwrap();
+        };
+        let (mut node, _) = peer_with_disco_key(1, false);
+        store(&node);
+        let changed = PeerState {
+            upserts: [ts_transport::PeerId(1)].into(),
+            ..Default::default()
+        };
+        assert!(actor.apply_peers(&changed).await, "a new peer");
+
+        let made = dataplane.tables_made();
+        node.status = ts_control::NodeStatus::Online;
+        store(&node);
+        assert!(!actor.apply_peers(&changed).await, "only online");
+        assert_eq!(dataplane.tables_made(), made);
+
+        node.node_key = NodeKeyPair::random().public;
+        store(&node);
+        assert!(actor.apply_peers(&changed).await, "a new key");
+        assert!(dataplane.tables_made() > made);
+
+        let gone = PeerState {
+            deletions: [ts_transport::PeerId(1)].into(),
+            ..Default::default()
+        };
+        assert!(actor.apply_peers(&gone).await, "gone");
+        assert!(!actor.apply_peers(&gone).await, "gone already");
+    }
+
     #[tokio::test]
     async fn disco_is_not_accepted_from_expired_peers() {
         let env = Env::new(NodeState::generate());
@@ -759,6 +851,7 @@ mod tests {
             dataplane: Arc::new(dataplane),
             env: env.clone(),
             disco_keys: HashMap::new(),
+            given: HashMap::new(),
             peer_api_port: None,
             self_addresses: Vec::new(),
             challenges: Vec::new(),
