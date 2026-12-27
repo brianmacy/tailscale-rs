@@ -289,6 +289,24 @@ pub fn connect_from(_: &UdpSocket, _: SocketAddr) -> io::Result<UdpSocket> {
 /// too, as it joins no more than that.
 const DATAGRAM: usize = u16::MAX as usize;
 
+#[cfg(test)]
+thread_local! {
+    static CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Counts a system call that sends or receives datagrams, for the tests that hold the path to its budget (#35).
+/// Nothing outside tests.
+fn called() {
+    #[cfg(test)]
+    CALLS.with(|n| n.set(n.get() + 1));
+}
+
+/// The system calls that sent or received datagrams on this thread so far. A wait for the socket is none.
+#[cfg(test)]
+pub fn calls() -> usize {
+    CALLS.with(core::cell::Cell::get)
+}
+
 /// Sends and receives several datagrams per system call where the system offers it. On Linux, it receives
 /// with `recvmmsg`, and same-sized datagrams are joined into one for the system to split (GSO) and joined
 /// on arrival (GRO), where the system and the network card can. On macOS with the `apple-private-batching`
@@ -381,6 +399,7 @@ impl Batch {
         }
         let _ = most;
         let (buf, _, copy) = slabs.room_for(1);
+        called();
         let (n, from) = sock.try_recv_from(&mut buf[..DATAGRAM])?;
         let packet = if copy {
             copied(&buf[..n])
@@ -406,19 +425,36 @@ impl Batch {
         to: SocketAddr,
         sent: &core::sync::atomic::AtomicUsize,
     ) -> Result<(), (usize, io::Error)> {
+        self.send_from(sock, packets, Some(to), 0, sent).await
+    }
+
+    /// As [`Self::send`], from `packets[start]` on, and to the address that the socket is connected to if `to` is
+    /// `None`. What it says and stores in `sent` counts from the first of `packets`.
+    #[cfg(target_os = "linux")]
+    async fn send_from(
+        &self,
+        sock: &UdpSocket,
+        packets: &[impl AsRef<[u8]>],
+        to: Option<SocketAddr>,
+        mut start: usize,
+        sent: &core::sync::atomic::AtomicUsize,
+    ) -> Result<(), (usize, io::Error)> {
         use core::sync::atomic::Ordering::Relaxed;
 
         if self.state.is_none() {
-            for (i, packet) in packets.iter().enumerate() {
-                sock.send_to(packet.as_ref(), to)
-                    .await
-                    .map_err(|e| (i, e))?;
+            for (i, packet) in packets.iter().enumerate().skip(start) {
+                called();
+                match to {
+                    Some(to) => sock.send_to(packet.as_ref(), to).await,
+                    None => sock.send(packet.as_ref()).await,
+                }
+                .map_err(|e| (i, e))?;
                 sent.store(i + 1, Relaxed);
             }
             return Ok(());
         }
-        let to = socket2::SockAddr::from(to);
-        let mut start = 0;
+        let to = to.map(socket2::SockAddr::from);
+        let to = to.as_ref();
         while start < packets.len() {
             let rest = &packets[start..];
             let train = if self.gso.load(Relaxed) {
@@ -427,7 +463,7 @@ impl Batch {
                 1
             };
             let went = if train > 1 {
-                linux::send(sock, &to, &rest[..train], Some(rest[0].as_ref().len()))
+                linux::send(sock, to, &rest[..train], Some(rest[0].as_ref().len()))
                     .await
                     .map(|()| train)
             } else {
@@ -439,7 +475,7 @@ impl Batch {
                 } else {
                     rest.len()
                 };
-                linux::send_each(sock, &to, &rest[..alone]).await
+                linux::send_each(sock, to, &rest[..alone]).await
             };
             match went {
                 Ok(n) => {
@@ -471,9 +507,9 @@ impl Batch {
         apple::send(sock, packets, Some(to), 0, sent).await
     }
 
-    /// Sends `packets` from a socket that is connected to their address: with the `apple-private-batching`
-    /// feature on macOS, up to [`apple::MOST`] per call, which the system then sends as one list; elsewhere one per
-    /// call. An error that a connected socket reports about an earlier datagram, that nobody listened, ends nothing.
+    /// Sends `packets` from a socket that is connected to their address, in batches as [`Self::send`] does: on
+    /// Linux with GSO or `sendmmsg`; with the `apple-private-batching` feature on macOS, up to [`apple::MOST`] per
+    /// call, which the system then sends as one list; elsewhere one per call. An error that a connected socket reports about an earlier datagram, that nobody listened, ends nothing.
     /// Nor does one about this datagram or this moment, which no other socket would mend: a datagram too long for
     /// the path is dropped, and the rest go; with the interface's queue full, the rest of the batch is dropped, as
     /// the system drops what comes to a full queue (see [`GivenUp`]). It says how many were dropped. On another
@@ -489,7 +525,12 @@ impl Batch {
         while start < packets.len() {
             #[cfg(all(target_os = "macos", feature = "apple-private-batching"))]
             let result = apple::send(sock, packets, None, start, sent).await;
-            #[cfg(not(all(target_os = "macos", feature = "apple-private-batching")))]
+            #[cfg(target_os = "linux")]
+            let result = self.send_from(sock, packets, None, start, sent).await;
+            #[cfg(not(any(
+                target_os = "linux",
+                all(target_os = "macos", feature = "apple-private-batching")
+            )))]
             let result = send_each(sock, packets, start, sent).await;
             match result {
                 Ok(()) => return Ok(dropped),
@@ -505,6 +546,7 @@ impl Batch {
                 }
                 // About a datagram that went before: the one that it stopped at is sent again, once.
                 Err((at, error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    called();
                     match sock.send(packets[at].as_ref()).await {
                         Ok(_) => {}
                         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {}
@@ -552,7 +594,10 @@ impl GivenUp {
 }
 
 /// One datagram per call from a connected socket, from `start` on. On an error, it says which datagram failed.
-#[cfg(not(all(target_os = "macos", feature = "apple-private-batching")))]
+#[cfg(not(any(
+    target_os = "linux",
+    all(target_os = "macos", feature = "apple-private-batching")
+)))]
 async fn send_each(
     sock: &UdpSocket,
     packets: &[impl AsRef<[u8]>],
@@ -560,6 +605,7 @@ async fn send_each(
     sent: &core::sync::atomic::AtomicUsize,
 ) -> Result<(), (usize, io::Error)> {
     for (i, packet) in packets.iter().enumerate().skip(start) {
+        called();
         sock.send(packet.as_ref()).await.map_err(|e| (i, e))?;
         sent.store(i + 1, core::sync::atomic::Ordering::Relaxed);
     }
@@ -721,34 +767,27 @@ mod apple {
         let (name, namelen) = addr.as_ref().map_or((core::ptr::null_mut(), 0), |addr| {
             (addr.as_ptr().cast_mut().cast(), addr.len())
         });
-        let mut iovs = packets
-            .iter()
-            .map(|p| IoSlice::new(p.as_ref()))
-            .collect::<Vec<_>>();
-        let hdrs = iovs
-            .iter_mut()
-            .map(|iov| MsghdrX {
-                msg_name: name,
-                msg_namelen: namelen,
-                // An `IoSlice` is an `iovec` on Unix.
-                msg_iov: (&raw mut *iov).cast(),
-                msg_iovlen: 1,
-                msg_control: core::ptr::null_mut(),
-                msg_controllen: 0,
-                msg_flags: 0,
-                msg_datalen: iov.len(),
-            })
-            .collect::<Vec<_>>();
-        // SAFETY: each header points to the address and to one `iovec`, which live until the call
-        // returns, and the call reads `hdrs.len()` of them, which is the count given. It writes nothing.
-        let sent = unsafe {
-            sendmsg_x(
-                sock.as_raw_fd(),
-                hdrs.as_ptr(),
-                hdrs.len() as libc::c_uint,
-                0,
-            )
-        };
+        // On the stack, at most `MOST`: nothing is allocated for a call (#35).
+        let n = packets.len().min(MOST);
+        let mut iovs = [IoSlice::new(&[]); MOST];
+        for (iov, packet) in iovs.iter_mut().zip(packets) {
+            *iov = IoSlice::new(packet.as_ref());
+        }
+        let hdrs: [MsghdrX; MOST] = core::array::from_fn(|i| MsghdrX {
+            msg_name: name,
+            msg_namelen: namelen,
+            // An `IoSlice` is an `iovec` on Unix.
+            msg_iov: (&raw mut iovs[i]).cast(),
+            msg_iovlen: 1,
+            msg_control: core::ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+            msg_datalen: iovs[i].len(),
+        });
+        super::called();
+        // SAFETY: each of the first `n` headers points to the address and to one `iovec`, which live until the
+        // call returns, and the call reads `n` of them, which is the count given. It writes nothing.
+        let sent = unsafe { sendmsg_x(sock.as_raw_fd(), hdrs.as_ptr(), n as libc::c_uint, 0) };
         match sent {
             ..0 => Err(io::Error::last_os_error()),
             // Not documented; as if the socket were busy, so that it waits.
@@ -840,7 +879,7 @@ mod linux {
     /// of `segment` bytes (GSO), or as one datagram if `segment` is `None`. At most [`MOST`].
     pub async fn send(
         sock: &UdpSocket,
-        to: &socket2::SockAddr,
+        to: Option<&socket2::SockAddr>,
         packets: &[impl AsRef<[u8]>],
         segment: Option<usize>,
     ) -> io::Result<()> {
@@ -852,8 +891,8 @@ mod linux {
             let mut control = [0u64; 4];
             // SAFETY: an all-zero `msghdr` is valid: no name, no data, no control.
             let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
-            msg.msg_name = to.as_ptr().cast_mut().cast();
-            msg.msg_namelen = to.len();
+            // No address on a connected socket.
+            (msg.msg_name, msg.msg_namelen) = name(to);
             msg.msg_iov = iovs.as_mut_ptr();
             msg.msg_iovlen = packets.len() as _;
             if let Some(segment) = segment {
@@ -871,6 +910,7 @@ mod linux {
                     libc::CMSG_DATA(cmsg).cast::<u16>().write_unaligned(segment);
                 }
             }
+            super::called();
             // SAFETY: the header points to the address, to `packets.len()` iovecs over packets that live until
             // the call returns, and to `control`, all of the lengths given. The call only reads them.
             match unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) } {
@@ -884,7 +924,7 @@ mod linux {
     /// Sends some of `packets` apart, as many as one call takes, up to [`MOST`]: says how many went.
     pub async fn send_each(
         sock: &UdpSocket,
-        to: &socket2::SockAddr,
+        to: Option<&socket2::SockAddr>,
         packets: &[impl AsRef<[u8]>],
     ) -> io::Result<usize> {
         let n = packets.len().min(MOST);
@@ -893,11 +933,11 @@ mod linux {
             // SAFETY: all-zero `mmsghdr`s are valid: no name, no data, no control.
             let mut msgs: [libc::mmsghdr; MOST] = unsafe { core::mem::zeroed() };
             for (msg, iov) in msgs.iter_mut().zip(&mut iovs[..n]) {
-                msg.msg_hdr.msg_name = to.as_ptr().cast_mut().cast();
-                msg.msg_hdr.msg_namelen = to.len();
+                (msg.msg_hdr.msg_name, msg.msg_hdr.msg_namelen) = name(to);
                 msg.msg_hdr.msg_iov = iov;
                 msg.msg_hdr.msg_iovlen = 1 as _;
             }
+            super::called();
             // SAFETY: each of the `n` headers points to the address and to one iovec over a packet, which
             // live until the call returns. The call writes only each header's `msg_len`.
             match unsafe { libc::sendmmsg(sock.as_raw_fd(), msgs.as_mut_ptr(), n as _, 0) } {
@@ -908,6 +948,13 @@ mod linux {
             }
         })
         .await
+    }
+
+    /// The address for a header, or none, for a connected socket.
+    fn name(to: Option<&socket2::SockAddr>) -> (*mut libc::c_void, libc::socklen_t) {
+        to.map_or((core::ptr::null_mut(), 0), |to| {
+            (to.as_ptr().cast_mut().cast(), to.len())
+        })
     }
 
     /// `iovec`s over the first [`MOST`] of `packets`, which the system only reads.
@@ -944,6 +991,7 @@ mod linux {
             let mut bufs: [IoSliceMut<'_>; BATCH_SIZE] =
                 core::array::from_fn(|_| IoSliceMut::new(chunks.next().unwrap_or_default()));
             sock.try_io(Interest::READABLE, || {
+                super::called();
                 state.recv(sock.into(), &mut bufs[..most], &mut meta)
             })?
         };
@@ -1679,6 +1727,143 @@ mod tests {
             assert!(sock.send_buffer_size().unwrap() >= BUFFER_SIZE);
         } else {
             eprintln!("no CAP_NET_ADMIN here: only the size that the system allows");
+        }
+    }
+
+    /// The ways that a batch can be sent and received here, and the most system calls that 64 datagrams of 1200
+    /// bytes may take to send and to receive. One more call, or one allocation, per datagram fails it (#35).
+    fn budgets() -> Vec<Budget> {
+        const N: usize = 64;
+        let mut budgets: Vec<Budget> = Vec::new();
+        #[cfg(target_os = "linux")]
+        {
+            // GSO joins at most 54 of them, the most that fit in one datagram, and GRO joins them again; recvmmsg
+            // takes up to `PER_CALL` messages, sendmmsg up to `linux::MOST`. Receiving takes one more call where
+            // the slab ends, which has room for `PER_CALL` and is filled from where the last batch left it.
+            budgets.extend([
+                (
+                    "gso and gro",
+                    Batch::new as fn(&UdpSocket) -> Batch,
+                    2,
+                    N.div_ceil(Batch::PER_CALL) + 1,
+                ),
+                (
+                    "sendmmsg and recvmmsg",
+                    Batch::without_offloads,
+                    N.div_ceil(linux::MOST),
+                    N.div_ceil(Batch::PER_CALL) + 1,
+                ),
+                ("one at a time", |_| Batch::single(), N, N),
+            ]);
+        }
+        #[cfg(all(target_os = "macos", feature = "apple-private-batching"))]
+        budgets.extend([(
+            "sendmsg_x",
+            Batch::new as fn(&UdpSocket) -> Batch,
+            N.div_ceil(apple::MOST),
+            N,
+        )]);
+        #[cfg(not(any(
+            target_os = "linux",
+            all(target_os = "macos", feature = "apple-private-batching")
+        )))]
+        budgets.extend([("one at a time", Batch::new as fn(&UdpSocket) -> Batch, N, N)]);
+        budgets
+    }
+
+    /// A way to send and receive, and the most calls that a batch takes to send and to receive.
+    type Budget = (&'static str, fn(&UdpSocket) -> Batch, usize, usize);
+
+    /// Sends a batch as the sending task does where it can, from where the packets are, and receives it as the
+    /// receiving task does, into a slab: counting system calls and allocations, which don't depend on the machine.
+    /// A connected socket of its own is counted too.
+    #[tokio::test]
+    async fn a_batch_takes_few_system_calls_and_no_allocation() {
+        let localhost = IpAddr::from([127, 0, 0, 1]);
+        let packets = (0..64u16)
+            .map(|i| i.to_be_bytes().repeat(600))
+            .collect::<Vec<_>>();
+        for (name, make, send_calls, receive_calls) in budgets() {
+            for connected in [false, true] {
+                let (sender, receiver) = (bind(localhost, 0).unwrap(), bind(localhost, 0).unwrap());
+                let to = receiver.local_addr().unwrap();
+                let (out, into) = (make(&sender), make(&receiver));
+                let mut slabs = into.buffer();
+                let mut received = Vec::with_capacity(packets.len());
+                // The first round makes the slab, the second is counted.
+                let mut counted = (0, 0, 0, 0);
+                if connected {
+                    sender.connect(to).await.unwrap();
+                }
+                for _ in 0..2 {
+                    received.clear();
+                    let (calls_before, allocations) =
+                        (calls(), crate::counting_alloc::allocations());
+                    let sent = Default::default();
+                    if connected {
+                        out.send_connected(&sender, &packets, &sent).await.unwrap();
+                    } else {
+                        #[cfg(any(
+                            target_os = "linux",
+                            all(target_os = "macos", feature = "apple-private-batching")
+                        ))]
+                        out.send(&sender, &packets, to, &sent).await.unwrap();
+                        #[cfg(not(any(
+                            target_os = "linux",
+                            all(target_os = "macos", feature = "apple-private-batching")
+                        )))]
+                        for packet in &packets {
+                            called();
+                            sender.send_to(packet, to).await.unwrap();
+                        }
+                    }
+                    counted.0 = calls() - calls_before;
+                    counted.1 = crate::counting_alloc::allocations() - allocations;
+
+                    let readable = arrives(&receiver, receiver.readable()).await;
+                    readable.unwrap().unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let (calls_before, allocations) =
+                        (calls(), crate::counting_alloc::allocations());
+                    while received.len() < packets.len() {
+                        into.try_recv(
+                            &receiver,
+                            &mut slabs,
+                            packets.len() - received.len(),
+                            &mut received,
+                        )
+                        .unwrap();
+                    }
+                    counted.2 = calls() - calls_before;
+                    counted.3 = crate::counting_alloc::allocations() - allocations;
+                }
+                let (sent_in, sending, received_in, receiving) = counted;
+                eprintln!(
+                    "{name}, connected {connected}: {sent_in} calls to send, {received_in} to receive"
+                );
+                // A socket of a peer's own sends in batches as the shared one does.
+                assert!(
+                    sent_in <= send_calls,
+                    "{name}, connected {connected}: {sent_in} calls to send, at most {send_calls}"
+                );
+                assert!(
+                    received_in <= receive_calls,
+                    "{name}, connected {connected}: {received_in} calls to receive, at most {receive_calls}"
+                );
+                assert_eq!(
+                    (sending, receiving),
+                    (0, 0),
+                    "{name}: allocations to send and receive"
+                );
+                for (i, (_, packet)) in received.iter().enumerate() {
+                    assert_eq!(
+                        packet.as_ref(),
+                        packets[i].as_slice(),
+                        "{name}: datagram {i}"
+                    );
+                }
+                assert_eq!(slabs.copied, 0, "{name}: copied on arrival");
+            }
         }
     }
 }
