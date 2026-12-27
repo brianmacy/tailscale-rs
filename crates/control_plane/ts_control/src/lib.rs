@@ -3,8 +3,6 @@
 extern crate alloc;
 
 /// Package version of `ts_control` as reported by cargo.
-// TODO(npry): this is used to populate Hostinfo.ipn_version, which requests "long format":
-//  attach build info and whatever else that entails
 pub const PKG_VERSION: &str = if let Some(version) = option_env!("CARGO_PKG_VERSION") {
     version
 } else {
