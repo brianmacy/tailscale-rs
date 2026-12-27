@@ -48,6 +48,8 @@ struct Wire {
     sent: u64,
     data: u64,
     dropped: u64,
+    /// The longest that a packet waited in the queue.
+    longest_wait: Duration,
     /// Whether the far end is away, so that nothing arrives.
     is_down: bool,
 }
@@ -62,6 +64,7 @@ impl Wire {
             sent: 0,
             data: 0,
             dropped: 0,
+            longest_wait: Duration::ZERO,
             is_down: false,
         }
     }
@@ -84,6 +87,7 @@ impl Wire {
             self.dropped += 1;
             return;
         }
+        self.longest_wait = self.longest_wait.max(self.free_at - now);
         self.free_at += self.time_for(bytes);
         self.under_way
             .push_back((self.free_at + self.link.rtt / 2, packet));
@@ -788,13 +792,54 @@ fn a_peer_that_slept_gets_its_answer_at_once() {
     }
 }
 
+/// More than the first buffers under way to a remote that is near only wait in a queue, and with them all else that goes there. On
+/// a longer way they are what makes it fast. A connection that begins while the queue is full knows what the others do.
+#[test]
+fn a_near_remote_gets_no_long_queue() {
+    for (rtt, longest) in [(200, 1500), (50_000, 1_000_000)] {
+        let longest = Duration::from_micros(longest);
+        let link = Link {
+            rate: 1_000_000_000,
+            rtt: Duration::from_micros(rtt),
+            queue: 50_000_000,
+            loss: 0.0,
+            seed: 0,
+        };
+        let mut simulation = Simulation::new(link, &Config::default());
+        let client = simulation.client.stack.command_channel();
+        let server = simulation.server.stack.command_channel();
+        simulation.run(Box::pin(async move {
+            let listener = server.tcp_listen(TO).await.unwrap();
+            let mut busy = Vec::new();
+            for port in [0, 1] {
+                let from = SocketAddr::new(FROM.ip(), FROM.port() + port);
+                let (from, to) =
+                    futures_util::join!(client.tcp_connect(from, TO), listener.accept());
+                let (from, to) = (from.unwrap(), to.unwrap());
+                // The first fills the queue before the second begins.
+                stream(&from, &to, 20_000_000).await;
+                busy.push((from, to));
+            }
+            join_all(busy.iter().map(|(from, to)| stream(from, to, 40_000_000))).await;
+        }));
+        let wait = simulation.client.wire.longest_wait;
+        assert!(
+            wait <= longest,
+            "round trip {rtt} µs: a packet waited {wait}"
+        );
+    }
+}
+
 /// Real machines take many ACKs at a time, and their timers are exact to 1 ms at best. What an ACK lets go doesn't wait
 /// for such a timer, so a fast network is used in full, in both directions too.
 #[test]
 fn a_fast_network_does_not_wait_for_timers() {
     const SIZE: usize = 40_000_000;
-    // Less than the link's queue, so that nothing is lost.
-    let mut config = Config::default();
+    // Less than the link's queue, so that nothing is lost. From the start, as they don't grow on so short a way.
+    let mut config = Config {
+        tcp_buffer_size: 4_000_000,
+        ..Default::default()
+    };
     config.tcp.receive_buffer_max = 4_000_000;
     config.tcp.send_buffer_max = 4_000_000;
     for (receives_every, rtt) in [(50, 200), (100, 500), (250, 500), (250, 1000)] {

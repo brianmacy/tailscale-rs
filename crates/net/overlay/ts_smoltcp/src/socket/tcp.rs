@@ -270,14 +270,18 @@ impl RttEstimator {
         }
     }
 
-    fn on_ack(&mut self, timestamp: Instant, seq: TcpSeqNumber) {
+    /// Returns the round trip that this ACK ends, if one was being measured.
+    fn on_ack(&mut self, timestamp: Instant, seq: TcpSeqNumber) -> Option<Duration> {
         if let Some((sent_timestamp, sent_seq)) = self.timestamp
             && seq >= sent_seq
         {
-            self.sample((timestamp - sent_timestamp).total_millis() as u32);
+            let round_trip = timestamp - sent_timestamp;
+            self.sample(round_trip.total_millis() as u32);
             self.measured_at = Some(timestamp);
             self.timestamp = None;
+            return Some(round_trip);
         }
+        None
     }
 
     fn on_rto(&mut self) {
@@ -831,6 +835,15 @@ impl<'a> Socket<'a> {
         let measured = measured_at.map(|at| (self.rtte.last_rtt(), at));
         if let Some(buffers) = &mut self.buffers {
             buffers.on_received(now, (next, received, window_end), measured, self.remote_mss);
+        }
+    }
+
+    /// Measures the round trip, if this ACK ends one.
+    fn on_acked(&mut self, now: Instant, ack_number: TcpSeqNumber) {
+        if let Some(round_trip) = self.rtte.on_ack(now, ack_number)
+            && let Some(buffers) = &mut self.buffers
+        {
+            buffers.on_round_trip(now, round_trip);
         }
     }
 
@@ -1977,7 +1990,7 @@ impl<'a> Socket<'a> {
         ack_len: usize,
         ranges: &[Option<(u32, u32)>; 3],
     ) {
-        self.rtte.on_ack(now, ack_number);
+        self.on_acked(now, ack_number);
         let is_new = ack_number > self.local_seq_no;
         self.local_seq_no = ack_number;
         self.remote_last_seq = self.remote_last_seq.max(ack_number);
@@ -2844,7 +2857,7 @@ impl<'a> Socket<'a> {
                     {
                         self.pacer.on_ack(cx.now(), ack_len, pace);
                     }
-                    self.rtte.on_ack(cx.now(), ack_number);
+                    self.on_acked(cx.now(), ack_number);
                     let new_flight_size = self.flight_size().saturating_sub(ack_len);
                     self.congestion_controller.inner_mut().on_ack(
                         cx.now(),

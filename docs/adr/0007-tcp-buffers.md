@@ -19,7 +19,16 @@ way, which costs either packets or ping.
 - **Receiving:** the limit is twice what the application read in the last round trip and 16 segments, and more while
   it reads faster and faster. An application that doesn't read, or a remote that sends little, doesn't raise it.
 - **Sending:** the limit is twice the congestion window.
-- **It starts at 64 KiB (`Config::tcp_buffer_size`) and ends at 4 MiB for one buffer** (`TcpOptions::receive_buffer_max`
+- **For a remote that is near, buffers stay at their starting size.** With a round trip below 1 ms, that already carries
+  hundreds of Mbit/s. More mostly waited in queues on both machines, and everything else that goes there with it: at the
+  same speed, between two nodes on one machine, the slowest 1 % of the pings took 2 to 5 times as long. All connections
+  with a remote share what one of them found out, as one that begins while the queues are full can't tell. When a
+  connection's round trips are 10 ms or more for 10 s, the path is another one, and the buffers grow again.
+- **The starting size is 80 KiB on Linux and 64 KiB elsewhere** (`Config::tcp_buffer_size`). To a remote that is near,
+  64 KiB cost 8 % of the speed on Linux against 0.8.0+brianmacy.36, and 24 % with one connection each way; 80 KiB make
+  it 14 % faster, with a somewhat longer ping. On macOS, 72 and 80 KiB made nothing faster and only the ping longer. The
+  measurements are in [ADR 0008](0008-little-waits-in-the-node.md).
+- **It ends at 4 MiB for one buffer** (`TcpOptions::receive_buffer_max`
   and `send_buffer_max`), a window that carries 670 Mbit/s at 50 ms. Go lets one grow to 8 MiB for receiving and 6 MiB
   for sending, but without a limit for all. With 4 MiB, a few connections can have it at the same time.
 - **All connections of a netstack share `TcpOptions::buffer_memory`,** 32 MiB. A buffer only gets a new size if as
@@ -47,7 +56,7 @@ way, which costs either packets or ping.
 ## Measurements
 
 One connection over a simulated link, in simulated time, so the numbers don't depend on the machine. Go is its netstack
-over the same link. Mbit/s, before and after:
+over the same link. Mbit/s, before and after, all from a start of 64 KiB, also below:
 
 | Link | Round trip | Before | After | Go |
 |---|---|---|---|---|
