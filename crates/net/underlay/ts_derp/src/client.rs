@@ -34,6 +34,9 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Client<Io> {
     read_conn: Mutex<FramedRead<ReadHalf<Io>, frame::Codec>>,
     write_conn: Mutex<FramedWrite<WriteHalf<Io>, frame::Codec>>,
+    /// The answer to the server's last ping, until it is sent: by whoever writes, so that reading never waits
+    /// for a write.
+    pong: std::sync::Mutex<Option<frame::Pong>>,
     last_frame: watch::Sender<Instant>,
     addrs: Option<ConnAddrs>,
 }
@@ -123,6 +126,7 @@ where
         Ok(Self {
             read_conn: Mutex::new(fr),
             write_conn: Mutex::new(fw),
+            pong: Default::default(),
             last_frame: watch::Sender::new(Instant::now()),
             addrs: None,
         })
@@ -178,13 +182,48 @@ where
         // here does not notice the server's silence.
         let send = async {
             let mut wr = self.write_conn.lock().await;
-            wr.send((raw, additional_payload)).await
+            self.send_pong(&mut wr).await?;
+            wr.send((raw, additional_payload)).await?;
+            self.send_pong(&mut wr).await
         };
         timeout(SEND_TIMEOUT, send)
             .await
             .map_err(|_| Error::ServerSilent)??;
+        // One that came after the last look, while this one wrote, is sent by whoever writes next: or now.
+        self.flush_pong().await
+    }
 
+    /// Sends the answer to the server's last ping, if one waits.
+    async fn send_pong(
+        &self,
+        wr: &mut FramedWrite<WriteHalf<Io>, frame::Codec>,
+    ) -> Result<(), Error> {
+        let pong = self.pong.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(pong) = pong {
+            wr.send((RawFrame::from_body(&pong, 0)?, &[][..])).await?;
+            tracing::trace!(payload = ?pong.payload, "pong");
+        }
         Ok(())
+    }
+
+    /// Sends the answer to the server's last ping, if one waits and nobody else writes; whoever does sends it.
+    async fn flush_pong(&self) -> Result<(), Error> {
+        loop {
+            if self
+                .pong
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+            {
+                return Ok(());
+            }
+            let Ok(mut wr) = self.write_conn.try_lock() else {
+                return Ok(());
+            };
+            timeout(SEND_TIMEOUT, self.send_pong(&mut wr))
+                .await
+                .map_err(|_| Error::ServerSilent)??;
+        }
     }
 
     /// Waits for a single data packet from a peer to arrive via this DERP server and returns it.
@@ -226,10 +265,9 @@ where
 
                     tracing::trace!(payload = ?ping.payload, "ping");
 
-                    let pong: frame::Pong = ping.into();
-                    self.send_frame(&pong).await?;
-
-                    tracing::trace!(payload = ?pong.payload, "pong");
+                    // The newest one is answered, and reading goes on while another writes.
+                    *self.pong.lock().unwrap_or_else(|e| e.into_inner()) = Some(ping.into());
+                    self.flush_pong().await?;
                 }
                 FrameType::PeerGone => {
                     let Some((gone, _rest)) = frame.as_type::<PeerGone>() else {
@@ -396,6 +434,7 @@ mod tests {
         Client {
             read_conn: Mutex::new(FramedRead::new(read, frame::Codec)),
             write_conn: Mutex::new(FramedWrite::new(write, frame::Codec)),
+            pong: Default::default(),
             last_frame: watch::Sender::new(Instant::now()),
             addrs: None,
         }
@@ -429,6 +468,59 @@ mod tests {
         let error = client.send_one(key, &[0; 4096]).await.unwrap_err();
         assert!(matches!(error, Error::ServerSilent), "{error}");
         assert_eq!(started.elapsed(), SEND_TIMEOUT);
+    }
+
+    /// A ping from the server, while a write is held up because the server reads nothing, doesn't hold up
+    /// reading: a packet behind it arrives at once. The answer goes once the server reads again.
+    #[tokio::test(start_paused = true)]
+    async fn a_ping_doesnt_hold_up_reading_while_a_write_waits() {
+        let (ours, server) = tokio::io::duplex(1024);
+        let (mut from_us, mut to_us) = tokio::io::split(server);
+        let client = std::sync::Arc::new(client(ours));
+        let writer = {
+            let client = client.clone();
+            let key = ts_keys::NodeKeyPair::random().public;
+            tokio::spawn(async move { client.send_one(key, &[0; 4096]).await })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let raw_frame = |typ: FrameType, body: &[u8]| {
+            let len = u32::try_from(body.len()).unwrap().to_be_bytes();
+            [&[u8::from(typ)], &len[..], body].concat()
+        };
+        to_us
+            .write_all(&raw_frame(FrameType::Ping, &[7; 8]))
+            .await
+            .unwrap();
+        let packet = [&[1; 32][..], b"hello"].concat();
+        to_us
+            .write_all(&raw_frame(FrameType::RecvPacket, &packet))
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(1), client.recv_one()).await;
+        let (_, packet) = received.expect("reading waited for the write").unwrap();
+        assert_eq!(packet.as_ref(), b"hello");
+
+        // The server reads again: the write, and then the answer.
+        let mut written = vec![];
+        let reader = tokio::spawn(async move {
+            let mut buf = [0; 8192];
+            loop {
+                let n = tokio::io::AsyncReadExt::read(&mut from_us, &mut buf)
+                    .await
+                    .unwrap();
+                written.extend_from_slice(&buf[..n]);
+                let pong = raw_frame(FrameType::Pong, &[7; 8]);
+                if written.windows(pong.len()).any(|w| w == pong) {
+                    return;
+                }
+            }
+        });
+        writer.await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("the answer was sent")
+            .unwrap();
     }
 
     /// An idle server sends nothing else, and nobody else gets to know of them.
