@@ -144,6 +144,26 @@ pub fn is_low_order_x25519(key: &[u8; 32]) -> bool {
 mod tests {
     use super::*;
 
+    /// A key of the right length in bytes with a character of more than one byte in it is refused, and doesn't
+    /// panic.
+    #[test]
+    fn a_key_with_a_wide_character_is_refused() {
+        for wide in ["é", "€", "💬"] {
+            let hex = "0".repeat(X25519_LEN_HEX_STR - wide.len());
+            for key in [
+                alloc::format!("nodekey:{wide}{hex}"),
+                alloc::format!("nodekey:{hex}{wide}"),
+            ] {
+                assert_eq!(key.len(), key_hex_str_len("nodekey"));
+                assert_eq!(
+                    parse_hex(&key, "nodekey"),
+                    Err(ParseError::InvalidFormat),
+                    "{key}"
+                );
+            }
+        }
+    }
+
     /// Each listed point, with bit 255 clear or set, is low order: X25519 with a random private
     /// key gives the all-zero secret, which is what makes them dangerous.
     #[test]
