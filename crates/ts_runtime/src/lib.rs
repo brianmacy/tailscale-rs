@@ -22,8 +22,6 @@ mod backoff;
 pub mod control_runner;
 #[cfg(test)]
 mod counting_alloc;
-#[cfg(all(test, target_os = "macos"))]
-mod crowded_socket_test;
 mod dataplane;
 mod direct;
 mod disco;
@@ -34,6 +32,8 @@ mod exit_dns;
 mod expiry;
 #[cfg(test)]
 mod flood_test;
+#[cfg(test)]
+mod handshake_flood_test;
 mod home_region;
 #[cfg(target_os = "linux")]
 mod host_watch;

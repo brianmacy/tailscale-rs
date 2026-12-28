@@ -1078,9 +1078,6 @@ async fn receive_batch(
 /// A hand-over that took this long waited for room: then the socket's buffer may have filled meanwhile.
 const WAITED: Duration = Duration::from_millis(1);
 
-/// How often the receiving task looks at least whether the socket's buffer is half full, while it reads.
-const LOOK_AT_BUFFER: Duration = Duration::from_millis(1);
-
 /// Receives from a socket and passes what comes on to the dataplane, until the socket is replaced. A socket of
 /// one address's own stops at the first error, as the shared one serves the address then.
 async fn receive(
@@ -1095,8 +1092,6 @@ async fn receive(
     let mut buf = batch.buffer();
     let mut left = vec![];
     let mut drops = udp::BufferDrops::of(&sock);
-    // Whether the socket's buffer was half full when last looked at, and when that was.
-    let (mut crowded, mut looked) = (false, Instant::now());
     // On a shared socket, to find who sends much: see BUSY_BYTES.
     let mut recent = (shared && cfg!(target_os = "macos")).then(Recent::new);
     loop {
@@ -1146,18 +1141,9 @@ async fn receive(
             // it waits, as long as room is freed now and then: so the system's socket buffer holds what comes
             // meanwhile, rather than what was read being dropped. Only a dataplane that frees none for 50 ms
             // gets the rest dropped and counted. Sending is another task's, and doesn't wait for this.
-            //
-            // But not while that buffer is half full: the system would soon drop what comes next, whatever it
-            // is, handshakes and disco too. Then the data that has no room is dropped here, and counted, and the
-            // rest goes on, as it does first in any case.
             for (ep, pkts) in by_relay_endpoint(addr, pkts) {
                 let pkts = (to.transport_id, ep, pkts);
-                let handed = if crowded {
-                    to.tx.receive(pkts)
-                } else {
-                    to.tx.receive_waiting(pkts).await
-                };
-                if handed.is_err() {
+                if to.tx.receive_waiting(pkts).await.is_err() {
                     // Started again, the actor gets the new one.
                     tracing::error!("the dataplane is gone, starting again");
                     if let Some(actor) = to.actor.upgrade() {
@@ -1169,11 +1155,6 @@ async fn receive(
         }
         // What came while it waited may not have fitted in the socket's buffer.
         let waited = started.elapsed() >= WAITED;
-        // Many short waits fill it as well as a long one.
-        if waited || crowded || looked.elapsed() >= LOOK_AT_BUFFER {
-            crowded = udp::buffer_half_full(&sock);
-            looked = Instant::now();
-        }
         let dropped = drops.since(&sock, waited);
         if dropped > 0 {
             to.tx.dropped_in_socket(dropped);
