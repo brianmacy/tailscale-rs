@@ -29,6 +29,11 @@ impl<Io: AsyncRead + AsyncWrite> ServerEnd<Io> {
         self.to_node.send((raw, payload)).await.unwrap();
     }
 
+    /// Its two halves: what the node sends, and the way to send it frames.
+    pub fn split(self) -> (FramedRead<ReadHalf<Io>, Codec>, ToNode<Io>) {
+        (self.frames, ToNode(self.to_node))
+    }
+
     async fn accept(conn: Io) -> Self {
         let (from_node, to_node) = tokio::io::split(conn);
         let mut server = Self {
@@ -51,6 +56,21 @@ impl<Io: AsyncRead + AsyncWrite> ServerEnd<Io> {
         };
         server.send(&info, &payload).await;
         server
+    }
+}
+
+/// The half of a [`ServerEnd`] that sends the node frames.
+pub struct ToNode<Io = TcpStream>(FramedWrite<WriteHalf<Io>, Codec>);
+
+impl<Io: AsyncRead + AsyncWrite> ToNode<Io> {
+    /// Sends the node a frame.
+    pub async fn send(
+        &mut self,
+        frame: &(impl Body + IntoBytes + Immutable),
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        let raw = RawFrame::from_body(frame, payload.len()).unwrap();
+        self.0.send((raw, payload)).await
     }
 }
 

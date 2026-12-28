@@ -68,6 +68,8 @@ mod retained_bus;
 mod route_updater;
 #[cfg(test)]
 mod sim_link_test;
+#[cfg(test)]
+mod slow_link;
 mod src_filter;
 #[cfg(test)]
 mod stranger_test;
