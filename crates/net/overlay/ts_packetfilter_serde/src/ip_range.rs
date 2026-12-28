@@ -135,8 +135,10 @@ impl<'a> TryFrom<&'a str> for IpRange {
 
     fn try_from(s: &'a str) -> Result<Self, Self::Error> {
         let (rest, val) = Self::parser().parse_complete(s).finish()?;
-
-        debug_assert!(rest.is_empty());
+        // Only a wildcard can leave text behind it, which Go refuses too.
+        if !rest.is_empty() {
+            return Err(nom::error::Error::new(rest, nom::error::ErrorKind::Eof));
+        }
 
         Ok(val)
     }
