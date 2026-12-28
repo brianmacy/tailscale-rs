@@ -1,9 +1,6 @@
 mod send_queue;
 mod uniderp;
 
-#[cfg(test)]
-pub(crate) use uniderp::connect_for_test;
-
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -20,6 +17,8 @@ use ts_control::DerpRegion;
 use ts_derp::RegionId;
 use ts_packet::PacketMut;
 use ts_transport::UnderlayTransportId;
+#[cfg(test)]
+pub(crate) use uniderp::connect_for_test;
 
 #[cfg(test)]
 pub use self::uniderp::Heard;
