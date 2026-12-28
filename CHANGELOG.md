@@ -6,6 +6,15 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (`ts_runtime`, tests and the `test-util` feature): the test relay between whole nodes can be a simulated link,
+  `Relay::with_link(Link { one_way, loss, reorder, seed })`, which delays, loses and reorders packets in real time, and
+  can lose the next few at a moment that a test chooses. Its seed is printed, and `TS_LINK_SEED` runs a case with
+  another. Four cases run in the normal test job, over nodes that reach each other only through it: 16 MiB over 50
+  and 100 ms, at least twice as fast as a window that never grows; 4 MiB whole and in order over 1 % loss and 1 %
+  reordering; an old and a new connection after two minutes of silence; and 2 packets lost just as a full receiver
+  reads again. The silence takes two minutes of the job. (#35)
+- Fixed (`ts_runtime`): a node that stopped could panic in its path discoverer, which published its last paths after
+  the node's bus was gone. (#35)
 - Speed: these changes were measured against 0.8.0+brianmacy.36 on an exit node, with 1 and 4 clients sending,
   receiving and both, 4 rounds of each in turn: throughput is 1 % lower on average and 2.2 % at most, and ping's
   99th percentile is level or lower. It holds its speed; it isn't faster.

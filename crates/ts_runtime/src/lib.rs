@@ -64,6 +64,8 @@ mod relay_test;
 mod restart_test;
 mod retained_bus;
 mod route_updater;
+#[cfg(test)]
+mod sim_link_test;
 mod src_filter;
 #[cfg(test)]
 mod stranger_test;
@@ -86,7 +88,7 @@ mod throughput_test;
 pub mod testing {
     pub use crate::{
         test_control::{Requests, TestControl},
-        test_node::{ECHO_PORT, Relay, TestNode, free_port},
+        test_node::{ECHO_PORT, Link, Relay, TestNode, free_port},
     };
 }
 #[cfg(test)]
