@@ -1497,6 +1497,18 @@ mod tests {
         }
     }
 
+    /// A discoverer that stops after the node's bus, as when a node stops, stops without a panic. Found
+    /// by the simulated link's tests, where each node that stopped panicked here (#35).
+    #[tokio::test(start_paused = true)]
+    async fn stopping_after_the_bus_is_no_panic() {
+        let setup = start_at(ADDRESS, true).await;
+        setup.env.bus.stop_gracefully().await.unwrap();
+        setup.env.bus.wait_for_shutdown().await;
+        setup.discoverer.stop_gracefully().await.unwrap();
+        let stopped = setup.discoverer.wait_for_shutdown_result().await;
+        assert!(stopped.is_ok(), "{stopped:?}");
+    }
+
     /// A disco message goes only to the actor of the peer that sent it, not to those of all active peers.
     #[tokio::test(start_paused = true)]
     async fn disco_goes_only_to_its_peer() {
