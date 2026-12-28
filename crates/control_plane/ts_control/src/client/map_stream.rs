@@ -380,6 +380,9 @@ pub async fn send_map_request(
 }
 
 #[cfg(test)]
+mod fuzz_test;
+
+#[cfg(test)]
 mod test {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;

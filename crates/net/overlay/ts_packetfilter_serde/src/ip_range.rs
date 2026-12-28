@@ -200,6 +200,15 @@ mod test {
 
     use super::*;
 
+    /// As in Go, a wildcard is `*` alone: anything after it is refused, and doesn't panic.
+    #[test]
+    fn text_after_a_wildcard_is_refused() {
+        for s in ["*s", "**", "* ", "*-1.2.3.4", "*/8"] {
+            assert!(IpRange::try_from(s).is_err(), "{s:?}");
+        }
+        assert_eq!(IpRange::try_from("*"), Ok(IpRange::Wildcard));
+    }
+
     #[test]
     fn valid_src_ip() {
         assert_eq!(
