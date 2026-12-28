@@ -230,11 +230,19 @@ impl PathDiscoverer {
         }
     }
 
+    /// Tells the node of the best paths. Once the node's bus is gone, as when the node stops, nobody is left to
+    /// tell.
     async fn publish_best_paths(&self) {
-        self.env
-            .publish(BestPaths(Arc::new(self.best_paths.clone())))
-            .await
-            .unwrap();
+        let published = self
+            .env
+            .publish(BestPaths(Arc::new(self.best_paths.clone())));
+        match published.await {
+            Ok(()) => {}
+            Err(error) if error.kind == crate::ErrorKind::ActorGone => {
+                tracing::debug!(%error, "the node's bus is gone: the best paths go to nobody");
+            }
+            Err(error) => tracing::error!(%error, "publishing the best paths"),
+        }
     }
 }
 
