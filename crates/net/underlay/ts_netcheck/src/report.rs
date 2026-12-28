@@ -454,7 +454,7 @@ mod tests {
         atomic::{AtomicUsize, Ordering::Relaxed},
     };
 
-    use tokio::net::UdpSocket;
+    use tokio::{net::UdpSocket, sync::watch};
     use ts_derp::{RegionInfo, TlsValidationConfig};
 
     use super::*;
@@ -703,6 +703,11 @@ mod tests {
                         addr,
                         received,
                     };
+                    if queued.is_zero() {
+                        // In the order they were read, which a test may depend on.
+                        let _stopped = responses_tx.send(response).await;
+                        continue;
+                    }
                     let responses_tx = responses_tx.clone();
                     tokio::spawn(async move {
                         sleep(queued).await;
@@ -789,22 +794,40 @@ mod tests {
         assert!(latency > Duration::ZERO && latency < late, "{latency:?}");
     }
 
+    /// A server that answers as if we were behind `ip`, once `turn` answers of all servers have gone
+    /// before it, so that they come in a known order and the report's timing has no say in them.
+    async fn in_turn(ip: [u8; 4], turn: usize, sent: &Arc<watch::Sender<usize>>) -> DerpRegion {
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let sent = sent.clone();
+        tokio::spawn(async move {
+            let mut before = sent.subscribe();
+            let mut buf = [0; 1500];
+            loop {
+                let (len, from) = sock.recv_from(&mut buf).await.unwrap();
+                let txn = stun::try_decode_request(&buf[..len]).unwrap();
+                assert!(before.wait_for(|&n| n >= turn).await.is_ok());
+                let seen = (ip, from.port()).into();
+                sock.send_to(&stun::response(txn, seen), from)
+                    .await
+                    .unwrap();
+                sent.send_modify(|n| *n += 1);
+            }
+        });
+        region(vec![server(Ipv4Addr::LOCALHOST, IpUsage::Disable, port)])
+    }
+
+    /// As with two internet connections, of which each server sees one. It takes the first answer and
+    /// two of the other address to keep both: with four regions, the report could stop before the
+    /// fourth answer, once three had come, and on a busy machine it did.
     #[tokio::test]
     async fn servers_that_disagree() {
-        // As with two internet connections, of which each server sees one.
-        let line = async |ip: [u8; 4]| {
-            let answer = move |_, txn, from: SocketAddr| {
-                let seen = (ip, from.port()).into();
-                vec![stun::response(txn, seen)]
-            };
-            serve(answer).await.0
-        };
         let (one, two) = ([192, 0, 2, 1], [198, 51, 100, 1]);
+        let sent = Arc::new(watch::Sender::new(0));
         let regions = vec![
-            line(one).await,
-            line(two).await,
-            line(one).await,
-            line(two).await,
+            in_turn(one, 0, &sent).await,
+            in_turn(two, 1, &sent).await,
+            in_turn(two, 2, &sent).await,
         ];
         let (report, us) = run(regions).await;
         assert_eq!(report.mapping_varies_by_dest_ip, Some(true));
