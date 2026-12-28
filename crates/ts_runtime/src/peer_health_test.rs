@@ -90,7 +90,8 @@ async fn a_peer_that_stops_answering_and_comes_back() {
     let silent = silent.await;
     let since = silent.unanswered_since.expect("nothing came back");
     assert!(since <= gone + Duration::from_secs(1), "{silent:?}");
-    assert!(silent.last_received.unwrap() <= gone, "{silent:?}");
+    // The last packets may still be on their way when it is gone.
+    assert!(silent.last_received.unwrap() <= since, "{silent:?}");
     assert!(silent.last_sent.unwrap() > since, "it still sends");
     let retried = until(&a, &b, Duration::from_secs(7), |health| {
         health
