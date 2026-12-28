@@ -32,6 +32,8 @@ mod exit_dns;
 mod expiry;
 #[cfg(test)]
 mod flood_test;
+#[cfg(test)]
+mod handshake_flood_test;
 mod home_region;
 #[cfg(target_os = "linux")]
 mod host_watch;

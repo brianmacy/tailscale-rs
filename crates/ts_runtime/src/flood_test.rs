@@ -31,7 +31,7 @@ const WAIT: Duration = Duration::from_millis(200);
 pub(crate) static ONE_FLOOD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// How many threads flood: two, but no more than half the cores.
-fn flooders() -> usize {
+pub(crate) fn flooders() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     (cores / 2).clamp(1, 2)
 }
