@@ -1,5 +1,6 @@
 //! Commands for UDP sockets.
 
+use alloc::vec::Vec;
 use core::{
     fmt::{Debug, Formatter},
     net::SocketAddr,
@@ -29,6 +30,19 @@ pub enum Command {
         buf: Bytes,
     },
 
+    /// Send several messages to the given endpoint.
+    ///
+    /// It is answered once all of them have been put into the socket's buffer. Until then, those that don't fit yet wait
+    /// for room.
+    SendMany {
+        /// The endpoint to send the messages to.
+        endpoint: SocketAddr,
+        /// The payloads of the messages, one after the other.
+        buf: Bytes,
+        /// The size of each payload. That of the last may be smaller.
+        segment: NonZeroUsize,
+    },
+
     /// Receive a packet incoming on the socket.
     Recv {
         /// If `Some`, limit the length of the received packet to at most the contained
@@ -41,6 +55,12 @@ pub enum Command {
         /// For use in emulating an API like `recv_from(&mut [u8])`, where the caller
         /// supplies the buffer.
         max_len: Option<NonZeroUsize>,
+    },
+
+    /// Receive the packets that are there, or the next one if there is none.
+    RecvMany {
+        /// How many packets to receive at most.
+        most: NonZeroUsize,
     },
 
     /// Close the socket.
@@ -56,6 +76,17 @@ impl Debug for Command {
                 .field("endpoint", endpoint)
                 .field("buf_len", &buf.len())
                 .finish(),
+            Self::SendMany {
+                endpoint,
+                buf,
+                segment,
+            } => f
+                .debug_struct("SendMany")
+                .field("endpoint", endpoint)
+                .field("buf_len", &buf.len())
+                .field("segment", segment)
+                .finish(),
+            Self::RecvMany { most } => f.debug_struct("RecvMany").field("most", most).finish(),
             Self::Recv { max_len } => f.debug_struct("Recv").field("max_len", max_len).finish(),
             Self::Close => f.debug_struct("Close").finish(),
         }
@@ -91,6 +122,8 @@ pub enum Response {
         /// The contained value is the original length of the packet before truncation.
         truncated: Option<usize>,
     },
+    /// Packets were received: the remote address that sent each, and its payload.
+    RecvMany(Vec<(SocketAddr, Bytes)>),
 }
 
 impl From<Response> for command::Response {
@@ -116,6 +149,10 @@ impl Debug for Response {
                 .field("remote", remote)
                 .field("buf_len", &buf.len())
                 .field("truncated", truncated)
+                .finish(),
+            Self::RecvMany(packets) => f
+                .debug_struct("RecvMany")
+                .field("packets", &packets.len())
                 .finish(),
         }
     }

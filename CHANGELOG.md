@@ -204,6 +204,13 @@ Put changes for the upcoming release here!
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when a peer was away, as in sleep, for a minute or more while a TCP
   connection of the netstack had something to send to it, the connection stood still for up to another minute after the
   peer was back, until the retransmission timer expired. It now goes on as soon as the peer is heard from. (#48)
+- Added (`tailscale`, `ts_netstack_smoltcp`): a UDP socket of the netstack sends and receives several datagrams with one
+  request: `UdpSocket::send_many` waits until the socket has taken all of them and drops none, and `recv_many` gives
+  those that are there. Between two nodes on one machine, with buffers of 1 MiB, datagrams of 1200 bytes went 2.9 times
+  as fast on macOS and 10 times as fast on Linux when 16 were sent and up to 64 received at a time, with a third and a
+  sixth of the processor time. The default buffers hold about 3 datagrams, so a receiver with those still loses most of
+  such a burst: set `udp_buffer_size` and `udp_message_count`. The public enums `netcore::udp::Command` and `Response`
+  have new variants. (#50)
 - Fixed, security (`ts_dataplane`): a UDP flow that a peer opened to this node's own service, idle for 5 minutes and
   then taken up again by the service first, became the node's own and outlasted later rule changes. It stays the
   peer's, and the rules are asked again; only a new TCP connection that the node opens is its own. (#28, #54)

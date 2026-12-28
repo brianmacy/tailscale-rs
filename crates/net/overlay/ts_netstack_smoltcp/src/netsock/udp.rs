@@ -1,6 +1,8 @@
+use alloc::vec::Vec;
 use core::{
     fmt::{Debug, Formatter},
     net::SocketAddr,
+    num::NonZeroUsize,
 };
 
 use bytes::Bytes;
@@ -53,6 +55,36 @@ impl UdpSocket {
         .to_ok()
     }
 
+    /// Send several packets to the given endpoint with one request to the netstack.
+    ///
+    /// Each has `segment` bytes of `contents`, the last one maybe fewer. This waits until the socket has taken all of
+    /// them, however many it has room for at a time, and drops none.
+    pub fn send_many_blocking(
+        &self,
+        endpoint: SocketAddr,
+        contents: Bytes,
+        segment: usize,
+    ) -> Result<(), netcore::Error> {
+        self.request_blocking(send_many(endpoint, contents, segment)?)?
+            .to_ok()
+    }
+
+    /// Send several packets to the given endpoint with one request to the netstack.
+    ///
+    /// Each has `segment` bytes of `contents`, the last one maybe fewer. This waits until the socket has taken all of
+    /// them, however many it has room for at a time, and drops none. If the future is dropped before that, the rest is
+    /// not sent.
+    pub async fn send_many(
+        &self,
+        endpoint: SocketAddr,
+        contents: Bytes,
+        segment: usize,
+    ) -> Result<(), netcore::Error> {
+        self.request(send_many(endpoint, contents, segment)?)
+            .await?
+            .to_ok()
+    }
+
     /// Receive a packet into the given buffer.
     pub fn recv_from_blocking(
         &self,
@@ -90,6 +122,29 @@ impl UdpSocket {
         let resp = self.request(udp::Command::Recv { max_len: None }).await?;
 
         self._udp_recv_bytes(resp)
+    }
+
+    /// Receive all packets that are there, but `most` at most, with one request to the netstack.
+    ///
+    /// If there is none, this waits for one. They share their memory, which is free again once all of them are dropped:
+    /// copy one that is kept for long.
+    pub fn recv_many_blocking(
+        &self,
+        most: usize,
+    ) -> Result<Vec<(SocketAddr, Bytes)>, netcore::Error> {
+        let resp = self.request_blocking(recv_many(most)?)?;
+        try_response_as!(resp, udp::Response::RecvMany(packets));
+        Ok(packets)
+    }
+
+    /// Receive all packets that are there, but `most` at most, with one request to the netstack.
+    ///
+    /// If there is none, this waits for one. They share their memory, which is free again once all of them are dropped:
+    /// copy one that is kept for long. If the future is dropped, no packet is lost: the next one who receives gets them.
+    pub async fn recv_many(&self, most: usize) -> Result<Vec<(SocketAddr, Bytes)>, netcore::Error> {
+        let resp = self.request(recv_many(most)?).await?;
+        try_response_as!(resp, udp::Response::RecvMany(packets));
+        Ok(packets)
     }
 
     fn _udp_recv(
@@ -132,6 +187,24 @@ impl UdpSocket {
     }
 
     socket_requestor_impl!();
+}
+
+fn send_many(
+    endpoint: SocketAddr,
+    buf: Bytes,
+    segment: usize,
+) -> Result<udp::Command, netcore::Error> {
+    let segment = NonZeroUsize::new(segment).ok_or_else(netcore::Error::zero_buffer)?;
+    Ok(udp::Command::SendMany {
+        endpoint,
+        buf,
+        segment,
+    })
+}
+
+fn recv_many(most: usize) -> Result<udp::Command, netcore::Error> {
+    let most = NonZeroUsize::new(most).ok_or_else(netcore::Error::zero_buffer)?;
+    Ok(udp::Command::RecvMany { most })
 }
 
 impl Drop for UdpSocket {

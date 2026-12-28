@@ -1,7 +1,7 @@
-use alloc::vec;
+use alloc::{vec, vec::Vec};
 use core::net::SocketAddr;
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use smoltcp::{iface::SocketHandle, socket::udp, wire::IpVersion};
 
 use crate::{
@@ -45,23 +45,8 @@ impl netcore::Netstack {
                 let handle = handle.unwrap();
 
                 let sock = self.socket_set.get_mut::<udp::Socket>(handle);
-                let sock_is_v4 = sock
-                    .endpoint()
-                    .addr
-                    .is_some_and(|ep| ep.version() == IpVersion::Ipv4);
-
-                if endpoint.is_ipv4() != sock_is_v4 {
-                    return Response::Error(Error::wrong_ip_version());
-                }
-
-                if buf.len() > sock.payload_send_capacity() {
-                    tracing::error!(
-                        len = buf.len(),
-                        socket_capacity = sock.payload_send_capacity(),
-                        "requested message size overflows socket capacity",
-                    );
-
-                    return Response::Error(Error::big_packet());
+                if let Err(error) = check_send(sock, endpoint, buf.len()) {
+                    return Response::Error(error);
                 }
 
                 match sock.send_slice(&buf, endpoint) {
@@ -78,6 +63,69 @@ impl netcore::Netstack {
                         Response::Error(Error::unaddressable())
                     }
                 }
+            }
+            UdpCommand::SendMany {
+                endpoint,
+                mut buf,
+                segment,
+            } => {
+                let handle = handle.unwrap();
+
+                let sock = self.socket_set.get_mut::<udp::Socket>(handle);
+                if let Err(error) = check_send(sock, endpoint, segment.get().min(buf.len())) {
+                    return Response::Error(error);
+                }
+
+                while !buf.is_empty() {
+                    let len = segment.get().min(buf.len());
+                    match sock.send_slice(&buf[..len], endpoint) {
+                        Ok(()) => buf.advance(len),
+                        // There will be room, as for a single one.
+                        Err(udp::SendError::BufferFull) => {
+                            return Response::WouldBlock {
+                                command: UdpCommand::SendMany {
+                                    endpoint,
+                                    buf,
+                                    segment,
+                                }
+                                .into(),
+                                handle: Some(handle),
+                            };
+                        }
+                        Err(udp::SendError::Unaddressable) => {
+                            tracing::error!(?endpoint, "invalid endpoint");
+                            return Response::Error(Error::unaddressable());
+                        }
+                    }
+                }
+
+                Response::Ok
+            }
+            UdpCommand::RecvMany { most } => {
+                let sock = self
+                    .socket_set
+                    .get_mut::<udp::Socket>(unwrap_handle!(handle));
+
+                let queued = sock.recv_queue();
+                let Ok((first, _)) = sock.peek() else {
+                    return Response::WouldBlock {
+                        command: UdpCommand::RecvMany { most }.into(),
+                        handle,
+                    };
+                };
+                // One allocation for the contents of all, if they are of about the same size.
+                let size = first.len().saturating_mul(most.get()).min(queued);
+                let mut contents = BytesMut::with_capacity(size);
+                let mut packets = Vec::new();
+                while packets.len() < most.get()
+                    && let Ok((payload, meta)) = sock.recv()
+                {
+                    contents.extend_from_slice(payload);
+                    let remote = SocketAddr::new(meta.endpoint.addr.into(), meta.endpoint.port);
+                    packets.push((remote, contents.split().freeze()));
+                }
+
+                UdpResponse::RecvMany(packets).into()
             }
             UdpCommand::Recv { max_len } => {
                 let sock = self
@@ -135,4 +183,28 @@ impl netcore::Netstack {
             vec![0; self.config.udp_buffer_size],
         )
     }
+}
+
+/// Checks that `sock` can send messages of up to `len` bytes to `endpoint`, at least once it has room.
+fn check_send(sock: &udp::Socket<'_>, endpoint: SocketAddr, len: usize) -> Result<(), Error> {
+    let sock_is_v4 = sock
+        .endpoint()
+        .addr
+        .is_some_and(|ep| ep.version() == IpVersion::Ipv4);
+
+    if endpoint.is_ipv4() != sock_is_v4 {
+        return Err(Error::wrong_ip_version());
+    }
+
+    if len > sock.payload_send_capacity() {
+        tracing::error!(
+            len,
+            socket_capacity = sock.payload_send_capacity(),
+            "requested message size overflows socket capacity",
+        );
+
+        return Err(Error::big_packet());
+    }
+
+    Ok(())
 }

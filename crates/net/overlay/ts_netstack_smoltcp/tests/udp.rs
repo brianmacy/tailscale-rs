@@ -1,12 +1,15 @@
 //! Basic smoke tests for udp sockets.
 
-use core::net::SocketAddr;
+use core::{net::SocketAddr, ops::Range, time::Duration};
 
 use bytes::Bytes;
 use futures_util::FutureExt;
-use netcore::{HasChannel, Netstack, Pipe, PipeDev, Response, udp};
+use netcore::{Error, HasChannel, Netstack, Pipe, PipeDev, Response, udp};
 use smoltcp::{phy::Medium, time::Instant, wire};
-use ts_netstack_smoltcp::{netcore, netsock::CreateSocket};
+use ts_netstack_smoltcp::{
+    netcore,
+    netsock::{CreateSocket, UdpSocket},
+};
 
 // Rough schematic:
 //
@@ -329,4 +332,209 @@ fn giving_up_loses_nothing() {
         let (from, len) = recv.now_or_never().expect("there is one").unwrap();
         assert_eq!((from, &buf[..len]), (ep, packet));
     }
+}
+
+const AT: ([u8; 4], u16) = ([127, 0, 0, 1], 1000);
+
+/// A stack with a UDP socket at [`AT`], and the other end of its device.
+fn with_socket(config: netcore::Config) -> (Netstack, UdpSocket, PipeDev, Pipe) {
+    let config = netcore::Config {
+        loopback: true,
+        ..config
+    };
+    let mut stack = Netstack::new(config, Instant::ZERO);
+    let channel = stack.command_channel();
+    let mut bind = Box::pin(channel.udp_bind(AT.into()));
+    assert!((&mut bind).now_or_never().is_none());
+    stack.process_cmds();
+    let socket = bind.now_or_never().expect("it answers").unwrap();
+    let (net, phy) = Pipe::unbounded();
+    let dev = PipeDev {
+        pipe: net,
+        medium: Medium::Ip,
+        mtu: 1500,
+    };
+    (stack, socket, dev, phy)
+}
+
+/// The contents of the datagrams that the stack sent.
+fn sent(phy: &Pipe) -> Vec<Bytes> {
+    phy.rx.try_iter().map(|packet| packet.slice(28..)).collect()
+}
+
+/// Many datagrams are sent with one request, in order, even if the socket has room for few of them: the rest waits.
+#[test]
+fn many_are_sent_with_one_request() {
+    let (mut stack, socket, mut dev, phy) = with_socket(Default::default());
+    let contents: Bytes = (0..40_500u32).map(|n| n as u8 ^ (n >> 8) as u8).collect();
+
+    let mut send = Box::pin(socket.send_many(AT.into(), contents.clone(), 1000));
+    assert!((&mut send).now_or_never().is_none());
+    wait_and_process_cmd(&mut stack).unwrap();
+    assert!((&mut send).now_or_never().is_none(), "it has no room yet");
+    stack.poll_device_io(Instant::ZERO, &mut dev);
+    send.now_or_never().expect("all are sent").unwrap();
+
+    let none = stack.wait_for_cmd_blocking(Some(Duration::ZERO));
+    assert!(none.is_err(), "there was a second request");
+    let expected: Vec<_> = contents.chunks(1000).map(Bytes::copy_from_slice).collect();
+    assert_eq!(sent(&phy), expected);
+}
+
+/// What others send on the same socket doesn't wait until all of a large batch has been sent.
+#[test]
+fn many_leave_room_for_others() {
+    let (mut stack, socket, mut dev, phy) = with_socket(Default::default());
+    let mut many = Box::pin(socket.send_many(AT.into(), vec![1; 100_000].into(), 1000));
+    assert!((&mut many).now_or_never().is_none());
+    stack.process_cmds();
+    let mut one = Box::pin(socket.send_to(AT.into(), &[2; 1000]));
+    assert!((&mut one).now_or_never().is_none());
+    stack.process_cmds();
+
+    stack.poll_device_io(Instant::ZERO, &mut dev);
+    many.now_or_never().expect("all are sent").unwrap();
+    one.now_or_never().expect("it is sent").unwrap();
+    let sent = sent(&phy);
+    assert_eq!(sent.len(), 101);
+    let place = sent.iter().position(|it| it[0] == 2).unwrap();
+    assert!(place < 10, "it was sent after {place} others");
+}
+
+/// What can't be sent is refused, before any of it is.
+#[test]
+fn many_that_cannot_be_sent_are_refused() {
+    let (mut stack, socket, mut dev, phy) = with_socket(Default::default());
+    let v6: SocketAddr = "[::1]:1000".parse().unwrap();
+    let nowhere: SocketAddr = "0.0.0.0:1000".parse().unwrap();
+    for (to, len, segment, expected) in [
+        (AT.into(), 100, 0, Err(Error::zero_buffer())),
+        (AT.into(), 9000, 5000, Err(Error::big_packet())),
+        (v6, 100, 10, Err(Error::wrong_ip_version())),
+        (nowhere, 100, 10, Err(Error::unaddressable())),
+        (AT.into(), 0, 10, Ok(())),
+        // The segment is only a limit.
+        (AT.into(), 100, 5000, Ok(())),
+    ] {
+        let mut send = Box::pin(socket.send_many(to, vec![0; len].into(), segment));
+        let result = (&mut send).now_or_never().unwrap_or_else(|| {
+            stack.process_cmds();
+            send.now_or_never().expect("it is answered")
+        });
+        assert_eq!(result, expected, "{len} bytes by {segment} to {to}");
+    }
+    stack.poll_device_io(Instant::ZERO, &mut dev);
+    assert_eq!(sent(&phy), [vec![0; 100]]);
+}
+
+/// All that have arrived are received with one request, up to a limit, and none is lost if the caller gives up.
+#[test]
+fn many_are_received_with_one_request() {
+    let (mut stack, socket, mut dev, phy) = with_socket(netcore::Config {
+        udp_buffer_size: 1 << 16,
+        ..Default::default()
+    });
+    let arrive = |stack: &mut Netstack, dev: &mut PipeDev, numbers: Range<u8>| {
+        for n in numbers {
+            let contents = vec![n; 100 * usize::from(n)];
+            let mut send = Box::pin(socket.send_to(AT.into(), &contents));
+            assert!((&mut send).now_or_never().is_none());
+            stack.process_cmds();
+        }
+        stack.poll_device_io(Instant::ZERO, dev);
+        for packet in phy.rx.try_iter().collect::<Vec<_>>() {
+            phy.tx.send(packet).unwrap();
+        }
+        stack.poll_device_io(Instant::ZERO, dev);
+    };
+    let receive = |stack: &mut Netstack, most| {
+        let mut recv = Box::pin(socket.recv_many(most));
+        assert!((&mut recv).now_or_never().is_none());
+        stack.process_cmds();
+        recv.now_or_never().expect("there are some").unwrap()
+    };
+    let expected = |numbers: Range<u8>| -> Vec<(SocketAddr, Bytes)> {
+        let datagram = |n| (AT.into(), vec![n; 100 * usize::from(n)].into());
+        numbers.map(datagram).collect()
+    };
+
+    // It waits for the first.
+    let mut recv = Box::pin(socket.recv_many(10));
+    assert!((&mut recv).now_or_never().is_none());
+    stack.process_cmds();
+    assert!((&mut recv).now_or_never().is_none());
+    arrive(&mut stack, &mut dev, 0..3);
+    let received = recv.now_or_never().expect("there are some").unwrap();
+    assert_eq!(received, expected(0..3));
+
+    arrive(&mut stack, &mut dev, 0..9);
+    assert_eq!(receive(&mut stack, 4), expected(0..4));
+    assert_eq!(receive(&mut stack, 100), expected(4..9));
+
+    // Given up, twice, with others after them.
+    arrive(&mut stack, &mut dev, 0..6);
+    for most in [6, 3] {
+        let mut recv = Box::pin(socket.recv_many(most));
+        assert!((&mut recv).now_or_never().is_none());
+        stack.process_cmds();
+        drop(recv);
+    }
+    arrive(&mut stack, &mut dev, 6..8);
+    let mut one = Box::pin(socket.recv_from_bytes());
+    assert!((&mut one).now_or_never().is_none());
+    stack.process_cmds();
+    let one = one.now_or_never().expect("there is one").unwrap();
+    assert_eq!([one], *expected(0..1));
+    assert_eq!(receive(&mut stack, 2), expected(1..3));
+    assert_eq!(receive(&mut stack, 100), expected(3..6));
+    assert_eq!(receive(&mut stack, 100), expected(6..8));
+
+    let none = socket.recv_many(0).now_or_never().expect("it is refused");
+    assert_eq!(none, Err(Error::zero_buffer()));
+}
+
+/// Several who receive and give up, in any order, lose none of what they got.
+#[test]
+fn many_who_give_up_lose_nothing() {
+    let (mut stack, socket, mut dev, phy) = with_socket(Default::default());
+    let arrive = |stack: &mut Netstack, dev: &mut PipeDev, numbers: Range<u8>| {
+        for n in numbers {
+            let mut send = Box::pin(socket.send_to(AT.into(), core::slice::from_ref(&n)));
+            assert!((&mut send).now_or_never().is_none());
+            stack.process_cmds();
+            stack.poll_device_io(Instant::ZERO, dev);
+            phy.tx.send(phy.rx.recv().unwrap()).unwrap();
+            stack.poll_device_io(Instant::ZERO, dev);
+        }
+    };
+    // Is answered, but doesn't look at the answer yet.
+    let answered = |stack: &mut Netstack, most| {
+        let mut recv = Box::pin(socket.recv_many(most));
+        assert!((&mut recv).now_or_never().is_none());
+        stack.process_cmds();
+        recv
+    };
+
+    arrive(&mut stack, &mut dev, 0..3);
+    let first = answered(&mut stack, 3);
+    arrive(&mut stack, &mut dev, 3..4);
+    let second = answered(&mut stack, 3);
+    drop((first, second));
+
+    let zero = answered(&mut stack, 1);
+    let one = answered(&mut stack, 1);
+    let two = answered(&mut stack, 1);
+    drop(zero);
+    let around = answered(&mut stack, 2);
+    drop(around);
+    stack.process_cmds();
+    drop((one, two));
+
+    let mut received = Vec::new();
+    while received.len() < 4 {
+        let recv = answered(&mut stack, 4);
+        let packets = recv.now_or_never().expect("one was lost").unwrap();
+        received.extend(packets.iter().map(|(_, buf)| buf[0]));
+    }
+    assert_eq!(received, [0, 1, 2, 3]);
 }
