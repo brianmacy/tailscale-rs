@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod config;
+mod early;
 mod endpoint;
 mod handshake;
 mod health;

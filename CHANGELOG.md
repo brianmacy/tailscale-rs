@@ -10,6 +10,11 @@ Put changes for the upcoming release here!
   stream target's inputs mostly broke the length and so barely reached the JSON. (#35)
 - Fixed (`ts_keys`): a key string of the right length in bytes with a character of more than one byte in it, in a
   netmap or a config, panicked; it is refused as malformed. (#35)
+- Fixed (`tailscale`, `ts_tunnel`, `ts_dataplane`): the first contact between two nodes could take 5.5 s. Control tells
+  them of each other one after the other, and a handshake that came before this node knew the peer was dropped, until
+  the peer repeated it. It is now kept for up to 5 s and answered as soon as control has named the peer; nothing is
+  answered before, and at most 16 are kept, so that a stranger with one address can't push out others' handshakes. A
+  peer that is known before the way to it gets its answer where it sent from; before, that was dropped too. (#63)
 - Added (tests, `ts_test_util::fuzz`): fuzz targets that run as plain tests on stable Rust, in the normal test job.
   Each gets a committed corpus, seeds made from real messages, and 20,000 inputs mutated from them with a printed
   seed; `TS_FUZZ_SEED` and `TS_FUZZ_COUNT` run another or a longer search. They cover a datagram from the underlay

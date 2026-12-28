@@ -53,6 +53,9 @@ pub enum Subsystem {
 
     /// Peer activity garbage collection.
     PeerGc,
+
+    /// Answering handshakes that came before their peers were known.
+    EarlyHandshakes,
 }
 
 /// Transforms packets to make tailscale happen.
@@ -97,6 +100,9 @@ pub struct DataPlane {
 
     /// Next event for the peer gc subsystem.
     pub peer_gc_next: Option<Handle<Subsystem>>,
+
+    /// Set while early handshakes are to be answered, see [`DataPlane::peers_or_routes_changed`].
+    early_next: Option<Handle<Subsystem>>,
 }
 
 impl DataPlane {
@@ -116,6 +122,7 @@ impl DataPlane {
             active_peers: Default::default(),
             wg_next: None,
             peer_gc_next: None,
+            early_next: None,
         }
     }
 
@@ -181,6 +188,24 @@ impl DataPlane {
         });
         self.path_changes += u64::from(is_news);
         self.ur_out.table = routes;
+    }
+
+    /// To be called after changing the peers of [`Self::wireguard`] or the routes to them.
+    ///
+    /// A handshake may have come before this node knew the peer that sent it. If the peer and the route to it are there
+    /// now, [`Self::process_events`] is due at once, and answers it.
+    pub fn peers_or_routes_changed(&mut self) {
+        if self.early_next.is_none() && self.reachable_early_peers().next().is_some() {
+            let now = TimeRange::new_around(Instant::now(), Duration::ZERO);
+            self.early_next = Some(self.events.add(now, Subsystem::EarlyHandshakes));
+        }
+    }
+
+    fn reachable_early_peers(&self) -> impl Iterator<Item = ts_tunnel::PeerId> + '_ {
+        let routes = &self.ur_out.table;
+        self.wireguard
+            .early_peers()
+            .filter(|id| routes.contains_key(&PeerId(id.0)))
     }
 
     /// A number that goes up when [`ts_tunnel::Endpoint::health_version`] does, or when the way changes to a peer that
@@ -386,7 +411,7 @@ impl DataPlane {
         let ts_tunnel::RecvResult {
             to_local,
             to_peers,
-            to_source,
+            mut to_source,
             opening: _,
         } = received;
         let now = Instant::now();
@@ -518,7 +543,16 @@ impl DataPlane {
             all
         };
         let to_local = self.or_in.route(to_local);
-        let to_peers = self.ur_out.route(to_peers);
+        // A peer may be known before the way to it is: it gets its answer where it sent from.
+        let routes = &self.ur_out.table;
+        let to_peers = self.ur_out.route(to_peers.filter_map(|(id, packets)| {
+            if routes.contains_key(&id) {
+                return Some((id, packets));
+            }
+            tracing::debug!(peer_id = %id, "no route to the peer yet, answering where it sent from");
+            to_source.extend(packets);
+            None
+        }));
 
         self.ensure_events(now);
 
@@ -554,16 +588,24 @@ impl DataPlane {
             match event {
                 Subsystem::Wireguard => {
                     let res = self.wireguard.dispatch_events(now);
-                    to_peers.extend(
-                        res.to_peers
-                            .into_iter()
-                            .map(|(id, pkts)| (ts_transport::PeerId(id.0), pkts))
-                            .inspect(|(id, _)| {
-                                self.active_peers.insert(*id, now);
-                            }),
-                    );
+                    for (id, packets) in res.to_peers {
+                        let id = PeerId(id.0);
+                        self.active_peers.insert(id, now);
+                        to_peers.entry(id).or_insert_with(Vec::new).extend(packets);
+                    }
                 }
                 Subsystem::PeerGc => should_gc = true,
+                Subsystem::EarlyHandshakes => {
+                    self.early_next = None;
+                    let peers: Vec<_> = self.reachable_early_peers().collect();
+                    for peer in peers {
+                        for (id, packets) in self.wireguard.answer_early(peer, now).to_peers {
+                            let id = PeerId(id.0);
+                            self.active_peers.insert(id, now);
+                            to_peers.entry(id).or_insert_with(Vec::new).extend(packets);
+                        }
+                    }
+                }
             }
         }
 

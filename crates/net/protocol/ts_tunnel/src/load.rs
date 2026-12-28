@@ -45,7 +45,7 @@ pub enum Source {
 
 impl Source {
     /// The same address, without the parts that a single sender can choose freely.
-    fn host(self) -> Self {
+    pub(crate) fn host(self) -> Self {
         match self {
             Self::Udp(addr) => {
                 let ip = match addr.ip() {

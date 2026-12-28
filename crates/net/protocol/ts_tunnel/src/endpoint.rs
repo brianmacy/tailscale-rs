@@ -13,6 +13,7 @@ use zerocopy::{IntoBytes, TryFromBytes};
 
 use crate::{
     config::{PeerConfig, PeerId},
+    early::EarlyHandshakes,
     handshake::{HANDSHAKE_RETRY_TIMEOUT, Handshake, ReceivedHandshake, TimeoutError},
     health::Health,
     ids::IdMap,
@@ -480,7 +481,7 @@ impl Peer {
         endpoint: &mut EndpointState,
         handshake: ReceivedHandshake,
         now: Instant,
-        out: &mut RecvResult,
+        out: &mut impl QueueToPeer,
     ) {
         // A replay, or the peer's clock is behind or was stepped back: either way it is refused,
         // and a handshake that this node starts, which doesn't depend on the peer's clock, is sent
@@ -695,6 +696,8 @@ pub struct Endpoint {
     /// Addresses that proved to have a key, see [`Self::introduce`], with the key and when; at most
     /// [`MAX_INTRODUCTIONS`].
     introductions: HashMap<SocketAddr, (NodePublicKey, Instant)>,
+    /// Handshakes of keys that are no peer's yet, see [`Self::answer_early`].
+    early: EarlyHandshakes,
     /// The peers that were removed, at most [`MAX_REMOVED_PEERS`]. A restart forgets them.
     removed: HashMap<NodePublicKey, Removed>,
     /// The oldest handshake time taken from a peer that this endpoint has not heard from yet: when
@@ -790,6 +793,7 @@ impl Endpoint {
             peers: HashMap::new(),
             peer_addresses: HashMap::new(),
             introductions: HashMap::new(),
+            early: EarlyHandshakes::default(),
             removed_dropped: 0,
             removed: HashMap::new(),
             clock_floor: TAI64N::from(SystemTime::now()),
@@ -861,6 +865,7 @@ impl Endpoint {
         self.removed_dropped += peer.queue.dropped();
         let key = peer.config.key;
         self.state.ids.remove_peer(&key);
+        self.early.take(&key, Instant::now());
         let removed = Removed {
             // The clock floor is no handshake's time.
             last_seen: peer
@@ -1133,8 +1138,41 @@ impl Endpoint {
         let Some(peer_id) = self.state.ids.get_by_nodekey(&handshake.peer_static()) else {
             tracing::debug!(peer_key = %handshake.peer_static(), "no peer id stored for peer's key");
             self.introduce(from, handshake.peer_static(), now);
+            self.early.keep(handshake, from, now);
             return;
         };
+        self.answer_handshake(peer_id, handshake, now, out);
+    }
+
+    /// The peers that sent a handshake before they were peers, which [`Self::answer_early`] answers.
+    pub fn early_peers(&self) -> impl Iterator<Item = PeerId> + '_ {
+        self.early
+            .keys()
+            .filter_map(|key| self.state.ids.get_by_nodekey(key))
+    }
+
+    /// Answers the last handshake of a peer that came before it was a peer, if that was so lately that the peer still
+    /// waits for the answer. It is checked as one that comes now.
+    ///
+    /// To be called when the peer has been added and can be reached. It is dropped if the peer is removed before.
+    pub fn answer_early(&mut self, peer: PeerId, now: Instant) -> EventResult {
+        let mut out = EventResult::default();
+        if let Some(key) = self.peer_key(peer)
+            && let Some(handshake) = self.early.take(&key, now)
+        {
+            tracing::debug!(peer_id = ?peer, "answering a handshake from before the peer was known");
+            self.answer_handshake(peer, handshake, now, &mut out);
+        }
+        out
+    }
+
+    fn answer_handshake(
+        &mut self,
+        peer_id: PeerId,
+        handshake: ReceivedHandshake,
+        now: Instant,
+        out: &mut impl QueueToPeer,
+    ) {
         let floor = self.raise_clock_floor();
         let Some(peer) = self.peers.get_mut(&peer_id) else {
             tracing::error!(?peer_id, "no peer entry for peer id");
@@ -1384,6 +1422,7 @@ mod tests {
     use crate::messages::{HybridInitiation as TestInitiation, HybridResponse as TestResponse};
     use crate::{
         config::PeerConfig,
+        early::MAX_EARLY,
         handshake::{HANDSHAKE_FAILURE_TIMEOUT, HANDSHAKE_RETRY_TIMEOUT},
         load::MAX_WAITING_HANDSHAKES,
         messages::{HybridInitiation, HybridResponse, TransportDataHeader},
@@ -2389,6 +2428,85 @@ mod tests {
             t.at(31),
         );
         assert_eq!(endpoint.introductions.len(), 1);
+    }
+
+    /// An endpoint, another that sends it a handshake before it is a peer, and what makes it one.
+    fn early(t: &TestClock) -> (Endpoint, PeerConfig, PacketMut) {
+        let (key, peer) = (NodeKeyPair::random(), NodeKeyPair::random());
+        let config = |key: &NodeKeyPair| PeerConfig::new(PeerId(1), key.public, [0; 32]);
+        let mut from = Endpoint::new(peer.clone());
+        from.upsert_peer(config(&key));
+        let sent = from.send(t.at(0), [(PeerId(1), vec![packet(1)])]);
+        let handshake = sent.to_peers.into_values().flatten().next().unwrap();
+        (Endpoint::new(key), config(&peer), handshake)
+    }
+
+    fn at_address(last: u8) -> Source {
+        Source::Udp(([192, 0, 2, last], 41641).into())
+    }
+
+    /// Nothing goes out for a key that is no peer's, and one that was a peer's in between has to begin again.
+    #[test]
+    fn an_early_handshake_is_answered_once_and_only_to_a_peer() {
+        let t = TestClock::new();
+        for (removed, answered_at, answers) in
+            [(false, 1, 1), (false, 4, 1), (false, 6, 0), (true, 1, 0)]
+        {
+            let (mut endpoint, peer, handshake) = early(&t);
+            let config = || PeerConfig::new(peer.id, peer.key, peer.psk);
+            let acts = endpoint.recv(t.at(0), at_address(1), [handshake.clone()]);
+            assert!(acts.to_peers.is_empty() && acts.to_source.is_empty());
+            assert_eq!(endpoint.early_peers().count(), 0);
+            let acts = endpoint.answer_early(peer.id, t.at(0));
+            assert_eq!(acts, EventResult::default());
+
+            endpoint.upsert_peer(config());
+            assert_eq!(endpoint.early_peers().collect::<Vec<_>>(), [peer.id]);
+            if removed {
+                endpoint.remove_peer(peer.id);
+                endpoint.upsert_peer(config());
+            }
+            let count = |acts: EventResult| acts.to_peers.values().map(Vec::len).sum::<usize>();
+            let now = t.at(answered_at);
+            let first = endpoint.answer_early(peer.id, now);
+            assert_eq!(count(first), answers, "at {answered_at} s, {removed}");
+            assert_eq!(count(endpoint.answer_early(peer.id, now)), 0);
+
+            // Answered, it counts as seen: repeated, it is refused.
+            if answers == 1 {
+                let acts = endpoint.recv(now, at_address(1), [handshake]);
+                assert!(acts.to_peers.is_empty() && acts.to_source.is_empty());
+            }
+        }
+    }
+
+    /// A stranger that sends handshakes for many keys of its own doesn't push out a real one, and with many addresses
+    /// it takes no more memory.
+    #[test]
+    fn strangers_leave_an_early_handshake_alone() {
+        let t = TestClock::new();
+        let strangers = 3 * MAX_EARLY as u8;
+        for (many_addresses, answers) in [(false, 1), (true, 0)] {
+            let (mut endpoint, peer, handshake) = early(&t);
+            let mine = endpoint.state.my_key.public;
+            endpoint.recv(t.at(0), at_address(1), [handshake]);
+            for i in 0..strangers {
+                let mut stranger = Endpoint::new(NodeKeyPair::random());
+                stranger.upsert_peer(PeerConfig::new(PeerId(1), mine, [0; 32]));
+                let sent = stranger.send(t.at(0), [(PeerId(1), vec![packet(1)])]);
+                let from = at_address(if many_addresses { 2 + i } else { 2 });
+                // Far enough apart that it is not under load.
+                let now = t.at(0) + Duration::from_millis(50 * u64::from(i));
+                endpoint.recv(now, from, sent.to_peers.into_values().flatten());
+                assert!(endpoint.early.keys().count() <= MAX_EARLY);
+            }
+            endpoint.upsert_peer(PeerConfig::new(peer.id, peer.key, peer.psk));
+            let acts = endpoint.answer_early(peer.id, t.at(3));
+            assert_eq!(acts.to_peers.len(), answers, "{many_addresses}");
+            // The others are forgotten in time.
+            endpoint.answer_early(peer.id, t.at(9));
+            assert_eq!(endpoint.early.keys().count(), 0);
+        }
     }
 
     #[test]
