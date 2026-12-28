@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_dataplane`): a handshake kept from before its peer was known was answered only once there was a route to
+  the peer as well, so a peer without a home DERP and without a direct path yet waited for its own retry, 5 s later,
+  while a handshake that came after control named it was answered at once where it came from. A kept one is now
+  answered in the same way, once and with the same limits. `DataPlane::process_inbound` and `process_inbound_later`
+  take the underlay that the packets came from, to answer there. (#63)
 - Added (tests, `ts_runtime`): a node that control sends without addresses passes nothing to or from a peer, and
   once control sends them, a datagram goes both ways on the same connection to control. Going back from this
   version to one before .36, which reports no OS, is untested. (#59)

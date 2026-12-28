@@ -27,7 +27,9 @@ pub struct EarlyHandshakes(HashMap<NodePublicKey, Early>);
 
 struct Early {
     handshake: ReceivedHandshake,
-    /// Where it came from, see [`Source::host`].
+    /// Where it came from.
+    from: Source,
+    /// The host that it came from, see [`Source::host`].
     host: Source,
     at: Instant,
 }
@@ -50,6 +52,7 @@ impl EarlyHandshakes {
             key,
             Early {
                 handshake,
+                from,
                 host,
                 at: now,
             },
@@ -71,6 +74,11 @@ impl EarlyHandshakes {
     pub fn take(&mut self, key: &NodePublicKey, now: Instant) -> Option<ReceivedHandshake> {
         self.forget_old(now);
         self.0.remove(key).map(|it| it.handshake)
+    }
+
+    /// The keys of those that are kept, and where each came from.
+    pub fn sources(&self) -> impl Iterator<Item = (&NodePublicKey, Source)> {
+        self.0.iter().map(|(key, it)| (key, it.from))
     }
 
     /// The keys of those that are kept.
