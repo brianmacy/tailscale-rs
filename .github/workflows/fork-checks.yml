@@ -94,6 +94,8 @@ jobs:
       - name: Install Go (tools/go-relay/go.mod)
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
+          # Off, as a cache could carry something harmful from one run into another.
+          cache: false
           go-version-file: tools/go-relay/go.mod
           cache-dependency-path: tools/go-relay/go.sum
       - name: Go modules for tools/go-relay
