@@ -73,6 +73,21 @@ pub enum Socket<'a> {
 }
 
 impl<'a> Socket<'a> {
+    pub(crate) fn kind(&self) -> Kind {
+        match self {
+            #[cfg(feature = "socket-raw")]
+            Socket::Raw(_) => Kind::Raw,
+            #[cfg(feature = "socket-icmp")]
+            Socket::Icmp(_) => Kind::Icmp,
+            #[cfg(feature = "socket-udp")]
+            Socket::Udp(_) => Kind::Udp,
+            #[cfg(feature = "socket-tcp")]
+            Socket::Tcp(_) => Kind::Tcp,
+            #[allow(unreachable_patterns)]
+            _ => Kind::Other,
+        }
+    }
+
     pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
         match self {
             #[cfg(feature = "socket-raw")]
@@ -89,6 +104,21 @@ impl<'a> Socket<'a> {
             Socket::Dns(s) => s.poll_at(cx),
         }
     }
+}
+
+/// What a socket is for, so that a packet is only shown to those that may take it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(unused)]
+pub(crate) enum Kind {
+    Raw,
+    Icmp,
+    Udp,
+    Tcp,
+    Other,
+}
+
+impl Kind {
+    pub(crate) const COUNT: usize = Self::Other as usize + 1;
 }
 
 /// A conversion trait for network sockets.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::socket::Kind;
 
 #[cfg(feature = "socket-dns")]
 use crate::socket::dns::Socket as DnsSocket;
@@ -25,25 +26,21 @@ impl InterfaceInner {
         ));
 
         #[cfg(feature = "socket-udp")]
-        for udp_socket in sockets
-            .items_mut()
-            .filter_map(|i| UdpSocket::downcast_mut(&mut i.socket))
+        if let Some((_, socket)) = sockets.find_from(Kind::Udp, 0, |socket| {
+            UdpSocket::downcast(socket).is_some_and(|it| it.accepts(self, &ip_repr, &udp_repr))
+        }) && let Some(udp_socket) = UdpSocket::downcast_mut(socket)
         {
-            if udp_socket.accepts(self, &ip_repr, &udp_repr) {
-                udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
-                return None;
-            }
+            udp_socket.process(self, meta, &ip_repr, &udp_repr, udp_packet.payload());
+            return None;
         }
 
         #[cfg(feature = "socket-dns")]
-        for dns_socket in sockets
-            .items_mut()
-            .filter_map(|i| DnsSocket::downcast_mut(&mut i.socket))
+        if let Some((_, socket)) = sockets.find_from(Kind::Other, 0, |socket| {
+            DnsSocket::downcast(socket).is_some_and(|it| it.accepts(&ip_repr, &udp_repr))
+        }) && let Some(dns_socket) = DnsSocket::downcast_mut(socket)
         {
-            if dns_socket.accepts(&ip_repr, &udp_repr) {
-                dns_socket.process(self, &ip_repr, &udp_repr, udp_packet.payload());
-                return None;
-            }
+            dns_socket.process(self, &ip_repr, &udp_repr, udp_packet.payload());
+            return None;
         }
 
         // The packet wasn't handled by a socket, send an ICMP port unreachable packet.

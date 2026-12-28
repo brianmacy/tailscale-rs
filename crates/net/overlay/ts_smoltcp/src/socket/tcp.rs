@@ -2253,6 +2253,11 @@ impl<'a> Socket<'a> {
         Some(self.ack_reply(ip_repr, repr))
     }
 
+    /// The local and the remote end of the connection, if there is one.
+    pub(crate) fn flow(&self) -> Option<(IpEndpoint, IpEndpoint)> {
+        self.tuple.map(|tuple| (tuple.local, tuple.remote))
+    }
+
     pub(crate) fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr) -> bool {
         if self.state == State::Closed {
             return false;

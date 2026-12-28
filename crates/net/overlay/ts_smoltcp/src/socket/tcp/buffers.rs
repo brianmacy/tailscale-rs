@@ -28,6 +28,10 @@ const LARGE: usize = 128 * 1024;
 /// If less than this part of the memory is free, an empty buffer gives back what it has at once.
 const SCARCE_PART: usize = 4;
 
+/// By this part of the memory less must be free before all sockets are asked for theirs again. That is less than what lies
+/// between [`SCARCE_PART`] and a small buffer that gets none.
+const SCARCER_PART: usize = 32;
+
 /// How often a connection looks for memory that it doesn't need anymore.
 const REVIEW: Duration = Duration::from_secs(10);
 
@@ -96,7 +100,16 @@ impl BufferMemory {
         self.0.dropped.load(Ordering::Relaxed)
     }
 
-    fn free(&self) -> usize {
+    /// Whether so much less is free than `before` that sockets have to be asked again to give back empty buffers. As long
+    /// as it isn't scarce for any peer, they may keep them.
+    pub(crate) fn is_scarcer(&self, before: usize) -> bool {
+        let (free, limit) = (self.free(), self.limit());
+        // If one peer has all that is taken, this is its room.
+        let least_room = free.saturating_sub(limit - free);
+        least_room < limit / SCARCE_PART && before.min(limit) - free.min(before) >= limit / SCARCER_PART
+    }
+
+    pub(crate) fn free(&self) -> usize {
         self.0.free.load(Ordering::Relaxed)
     }
 

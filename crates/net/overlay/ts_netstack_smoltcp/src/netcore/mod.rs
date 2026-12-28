@@ -413,8 +413,7 @@ impl Netstack {
         //
         // This is why this function is structured as a loop: we need to keep polling until both
         // ingress and egress report that they are done and no sockets have changed state.
-        // Unfortunately poll_egress is O(n) in the number of sockets, but that's an unavoidable
-        // cost of correctness given the design of smoltcp.
+        // Only sockets that may have something to do are looked at for that.
 
         let mut changed = false;
 
@@ -465,6 +464,7 @@ impl Netstack {
 
             let _span = tracing::trace_span!("egress").entered();
 
+            self.socket_set.on_memory_use(&self.tcp_memory);
             match self.iface.poll_egress(now, dev, &mut self.socket_set) {
                 PollResult::SocketStateChanged => {
                     changed = true;
@@ -588,6 +588,7 @@ impl Netstack {
         mut dev: Pin<&mut (impl AsyncWakeDevice + smoltcp::phy::Device + Unpin)>,
     ) -> Poll<bool> {
         core::task::ready!(dev.as_mut().poll_tx(cx));
+        self.socket_set.on_memory_use(&self.tcp_memory);
 
         match self
             .iface
