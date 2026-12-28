@@ -69,7 +69,11 @@ impl Peer {
         let keys = NodeState::generate();
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut wireguard = Endpoint::new(keys.node_keys.clone());
-        wireguard.upsert_peer(PeerConfig::new(NODE, node.node_keys.public, [0; 32]));
+        // The handshake that the node uses with a peer of this capability version: with `classical-fallback`,
+        // the default is the classical one, which the node doesn't answer for it.
+        let mut config = PeerConfig::new(NODE, node.node_keys.public, [0; 32]);
+        config.hybrid = true;
+        wireguard.upsert_peer(config);
         Self {
             id,
             keys,

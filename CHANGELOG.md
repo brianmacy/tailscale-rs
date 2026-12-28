@@ -10,7 +10,8 @@ Put changes for the upcoming release here!
   data at 70 % of what the node reads on the machine that runs the test, measured first; each must get its session
   with its first handshake. The flood as fast as the peers send is an ignored test to run by hand: faster than the
   node reads, the system drops datagrams in the socket's buffer before they are read, handshakes among them, and
-  how many depends on the machine. (#45)
+  how many depends on the machine. Its peers use the hybrid handshake that the node uses with them, so it also
+  passes with `classical-fallback`, which makes the classical one the default for a new `PeerConfig`. (#45)
 - Removed (`ts_runtime`): the reader of a direct socket no longer stops waiting for the dataplane while the
   socket's buffer is half full, a change made earlier in this release. Measured again, it made no difference: on
   Linux, 12 of 40 new peers needed a second handshake during a flood of 750,000 packets/s with it and 10 of 40
