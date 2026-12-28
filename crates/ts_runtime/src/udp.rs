@@ -164,40 +164,6 @@ pub fn dropped_in_buffer(_: &UdpSocket) -> Option<u32> {
     None
 }
 
-/// Whether the socket's receive buffer is at least half full, as when what comes is read more slowly: then the
-/// system may soon drop what comes next, whatever it is. `false` where it can't be told.
-#[cfg(target_os = "linux")]
-pub fn buffer_half_full(sock: &UdpSocket) -> bool {
-    // Both with what the kernel adds to each datagram: the limit is twice what was asked.
-    meminfo(sock).is_some_and(|info| {
-        let held = u64::from(info[libc::SK_MEMINFO_RMEM_ALLOC as usize]);
-        held * 2 >= u64::from(info[libc::SK_MEMINFO_RCVBUF as usize])
-    })
-}
-
-/// Whether the socket's receive buffer is at least half full, as when what comes is read more slowly: then the
-/// system may soon drop what comes next, whatever it is. `false` where it can't be told.
-#[cfg(target_os = "macos")]
-pub fn buffer_half_full(sock: &UdpSocket) -> bool {
-    use std::os::fd::AsRawFd;
-
-    let Ok(limit) = socket2::SockRef::from(sock).recv_buffer_size() else {
-        return false;
-    };
-    // The bytes of all datagrams that wait.
-    let mut held: libc::c_int = 0;
-    // SAFETY: the descriptor stays open while `sock` is borrowed, and the call writes one `c_int`, to a local
-    // variable of that type.
-    let result = unsafe { libc::ioctl(sock.as_raw_fd(), libc::FIONREAD, &raw mut held) };
-    result == 0 && usize::try_from(held).is_ok_and(|held| held * 2 >= limit)
-}
-
-/// Other systems don't tell.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn buffer_half_full(_: &UdpSocket) -> bool {
-    false
-}
-
 /// What the system dropped in one socket's receive buffer, read now and then: see [`dropped_in_buffer`].
 pub struct BufferDrops {
     last: Option<u32>,
@@ -1392,21 +1358,6 @@ mod tests {
         assert!(dropped > 0, "{read} read");
         assert_eq!(read as u64 + dropped, SENT as u64);
         assert_eq!(drops.since(&sock, true), 0, "counted again");
-    }
-
-    /// A buffer that fills up says so before the system drops, and not once it is read.
-    #[tokio::test]
-    async fn a_buffer_says_when_it_is_half_full() {
-        let sock = small_socket();
-        assert!(!buffer_half_full(&sock), "empty");
-        send_each(&sock, &[&[1u8; 1000][..]]).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!buffer_half_full(&sock), "one datagram");
-        send_each(&sock, &[&[1u8; 1000][..]; 200]).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(buffer_half_full(&sock), "filled");
-        assert!(read_all(&sock) > 1);
-        assert!(!buffer_half_full(&sock), "read");
     }
 
     /// A socket that is read as fast as it is sent to drops nothing, and until [`BufferDrops::EVERY`] has

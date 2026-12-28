@@ -36,20 +36,14 @@ fn flooders() -> usize {
     (cores / 2).clamp(1, 2)
 }
 
-/// A disco ping from `from` to `to`.
-pub(crate) fn ping(from: &DiscoKeyPair, to: &DiscoPublicKey) -> Bytes {
+fn ping(from: &DiscoKeyPair, to: &DiscoPublicKey) -> Bytes {
     Disco::mk_pkt::<Ping>(Ping::size_with_padding(0), from, to, |ping| {
         ping.tx_id = rand::random()
     })
 }
 
-/// Whether the node at `node` answers a ping of `peer`, sent from `sock`, within 200 ms.
-pub(crate) async fn answers(
-    sock: &UdpSocket,
-    node: SocketAddr,
-    peer: &DiscoKeyPair,
-    us: &NodeState,
-) -> bool {
+/// Whether a ping is answered.
+async fn answers(sock: &UdpSocket, node: SocketAddr, peer: &DiscoKeyPair, us: &NodeState) -> bool {
     let ping = ping(peer, &us.disco_keys.public);
     sock.send_to(&ping, node).await.unwrap();
     let pong = async {

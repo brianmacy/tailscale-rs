@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Removed (`ts_runtime`): the reader of a direct socket no longer stops waiting for the dataplane while the
+  socket's buffer is half full, a change made earlier in this release. Measured again, it made no difference: on
+  Linux, 12 of 40 new peers needed a second handshake during a flood of 750,000 packets/s with it and 10 of 40
+  without; on macOS, another peer's pings during a flood were answered in 1 to 3 ms either way. (#45)
 - Added (tests, `ts_runtime`): a node that control sends without addresses passes nothing to or from a peer, and
   once control sends them, a datagram goes both ways on the same connection to control. Going back from this
   version to one before .36, which reports no OS, is untested. (#59)
@@ -133,12 +137,6 @@ Put changes for the upcoming release here!
   in all, which at 1 Mbit/s was about 90 full packets. Packets that go through the direct actor, as to a repaired
   address, go in pieces of at most 1 s each, so that the actor gets to its disco answers, rebinding and repairs
   between them. (#44)
-- Fixed (`ts_runtime`): a peer that flooded a node faster than it took the packets could have the system drop the
-  others' handshakes and path probes in the node's full socket, as the reader waited for the dataplane meanwhile.
-  It now waits only while the socket's buffer is less than half full, read on Linux with `SO_MEMINFO` and on macOS
-  with `FIONREAD`; beyond that, the data that has no room is dropped and counted, and handshakes, disco and STUN go
-  on as always first. During such a flood, pings of another peer were answered in about 70 ms instead of 150 to
-  195 ms, and none was lost. (#45)
 - Changed (`ts_dataplane`): pings and the acknowledgements of other flows no longer wait behind bulk data in the
   dataplane's queues. The queue from the overlays and those to the underlays have a small express side, which is
   taken from first. From the overlays, ICMP and TCP without data go there (not FIN or RST, so none overtakes its own
