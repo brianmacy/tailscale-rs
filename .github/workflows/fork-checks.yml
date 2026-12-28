@@ -103,6 +103,11 @@ jobs:
         run: |-
           cargo clippy --workspace --all-features --no-deps --lib -- -D warnings
           cargo clippy --workspace --all-features --no-deps --all-targets -- -D warnings -A missing_docs
+      # A test of sends that are too long for the path runs in a network namespace of its own (`unshare -rn`), which
+      # Ubuntu 24.04 refuses to users without privileges. Only this throwaway machine is changed.
+      - name: Let tests make network namespaces
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test, all features
         run: cargo test --workspace --all-features
       # `--all-features` includes `classical-fallback`, so the code of the default build needs its own run.
