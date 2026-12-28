@@ -7,6 +7,8 @@ extern crate alloc;
 mod call_me_maybe;
 mod endpoint;
 mod error;
+#[cfg(test)]
+mod fuzz_test;
 mod header;
 mod message_type;
 mod packet;

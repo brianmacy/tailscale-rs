@@ -135,8 +135,10 @@ impl<'a> TryFrom<&'a str> for IpRange {
 
     fn try_from(s: &'a str) -> Result<Self, Self::Error> {
         let (rest, val) = Self::parser().parse_complete(s).finish()?;
-
-        debug_assert!(rest.is_empty());
+        // Only a wildcard can leave text behind it, which Go refuses too.
+        if !rest.is_empty() {
+            return Err(nom::error::Error::new(rest, nom::error::ErrorKind::Eof));
+        }
 
         Ok(val)
     }
@@ -199,6 +201,15 @@ mod test {
     use proptest::prelude::*;
 
     use super::*;
+
+    /// As in Go, a wildcard is `*` alone: anything after it is refused, and doesn't panic.
+    #[test]
+    fn text_after_a_wildcard_is_refused() {
+        for s in ["*s", "**", "* ", "*-1.2.3.4", "*/8"] {
+            assert!(IpRange::try_from(s).is_err(), "{s:?}");
+        }
+        assert_eq!(IpRange::try_from("*"), Ok(IpRange::Wildcard));
+    }
 
     #[test]
     fn valid_src_ip() {

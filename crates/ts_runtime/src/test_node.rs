@@ -41,11 +41,46 @@ impl Message<GetEnv> for Runtime {
     }
 }
 
-/// Takes the place of a DERP server: passes packets on to the node with the key that they are for.
+/// Takes the place of a DERP server: passes packets on to the node with the key that they are for. With a
+/// [`Link`], it delays, loses and reorders them on the way, as a link between the nodes would (#35).
 #[derive(Clone, Default)]
 pub struct Relay(
     Arc<Mutex<HashMap<NodePublicKey, ToNode>>>,
     Arc<std::sync::atomic::AtomicBool>,
+    Option<Arc<Mutex<Line>>>,
+);
+
+/// What a link between the nodes does to each packet that the [`Relay`] passes on, in each direction alike.
+#[derive(Debug, Clone, Copy)]
+pub struct Link {
+    /// How long a packet takes one way: half of a round trip.
+    pub one_way: core::time::Duration,
+    /// The share of packets lost at random.
+    pub loss: f64,
+    /// The share of packets held back by another half of `one_way`, so that later ones pass them.
+    pub reorder: f64,
+    /// Where the random numbers begin. It is printed, so that a run can be made again.
+    pub seed: u64,
+}
+
+/// A [`Link`] at work: its random numbers, what it is told to lose, and the packets under way.
+struct Line {
+    link: Link,
+    rng: rand::rngs::StdRng,
+    /// How many of the next packets are lost, whatever `link.loss` says.
+    lose_next: usize,
+    /// How many were lost, and how many held back.
+    lost: u64,
+    reordered: u64,
+    under_way: tokio::sync::mpsc::UnboundedSender<UnderWay>,
+}
+
+/// Packets from a node to another, which arrive at a time.
+type UnderWay = (
+    tokio::time::Instant,
+    NodePublicKey,
+    NodePublicKey,
+    Vec<PacketMut>,
 );
 
 #[derive(Clone)]
@@ -58,6 +93,48 @@ enum ToNode {
 
 impl Relay {
     const REGION: u32 = 1;
+
+    /// A relay whose packets go over `link`, which it prints.
+    pub fn with_link(link: Link) -> Self {
+        use rand::SeedableRng;
+
+        eprintln!("the relay's link: {link:?}");
+        let (under_way, packets) = tokio::sync::mpsc::unbounded_channel();
+        let relay = Self(
+            Default::default(),
+            Default::default(),
+            Some(Arc::new(Mutex::new(Line {
+                link,
+                rng: rand::rngs::StdRng::seed_from_u64(link.seed),
+                lose_next: 0,
+                lost: 0,
+                reordered: 0,
+                under_way,
+            }))),
+        );
+        // It holds no `Relay`, so it ends once the last of them is gone.
+        tokio::spawn(carry(relay.0.clone(), relay.1.clone(), packets));
+        relay
+    }
+
+    /// Loses the next `n` packets, in either direction: for a loss at a moment that the test chooses.
+    pub fn lose_next(&self, n: usize) {
+        self.line().lose_next = n;
+    }
+
+    /// How many packets the link lost so far, and how many it held back.
+    pub fn lost_and_reordered(&self) -> (u64, u64) {
+        let line = self.line();
+        (line.lost, line.reordered)
+    }
+
+    fn line(&self) -> std::sync::MutexGuard<'_, Line> {
+        self.2
+            .as_ref()
+            .expect("a relay with a link")
+            .lock()
+            .unwrap()
+    }
 
     /// Passes nothing on from now on, as when DERP is blocked.
     pub fn cut(&self) {
@@ -74,25 +151,93 @@ impl Relay {
         rx
     }
 
-    /// Sends packets from `from` to the node with the key `to`, as DERP does.
+    /// Sends packets from `from` to the node with the key `to`, as DERP does, over the link if there is one.
     pub async fn deliver(&self, from: NodePublicKey, to: NodePublicKey, packets: Vec<PacketMut>) {
-        if self.1.load(std::sync::atomic::Ordering::Relaxed) {
-            return;
+        let Some(line) = &self.2 else {
+            return pass_on(&self.0, &self.1, from, to, packets).await;
+        };
+        use rand::RngExt;
+
+        let now = tokio::time::Instant::now();
+        let mut line = line.lock().unwrap();
+        let link = line.link;
+        let at = now + link.one_way;
+        let (mut on_time, mut late) = (Vec::with_capacity(packets.len()), vec![]);
+        let (mut lost, mut reordered) = (0, 0);
+        for packet in packets {
+            if line.lose_next > 0 {
+                line.lose_next -= 1;
+                lost += 1;
+            } else if line.rng.random_bool(link.loss) {
+                lost += 1;
+            } else if line.rng.random_bool(link.reorder) {
+                reordered += 1;
+                late.push(packet);
+            } else {
+                on_time.push(packet);
+            }
         }
-        let to = self.0.lock().unwrap().get(&to).cloned();
-        match to {
-            Some(ToNode::Runtime(id, tx)) => {
-                // This fails while the other node is gone.
-                tx.send((id, DynEndpoint::derp(from), packets)).await.ok();
+        line.lost += lost;
+        line.reordered += reordered;
+        for (at, packets) in [(at, on_time), (at + link.one_way / 2, late)] {
+            if !packets.is_empty() {
+                // This fails once the carrying task is gone, at the end of the test.
+                line.under_way.send((at, from, to, packets)).ok();
             }
-            Some(ToNode::Tap(tx)) => {
-                // This fails once the test no longer listens.
-                tx.send((from, packets)).ok();
-            }
-            None => {}
         }
     }
+}
 
+/// Passes on the packets that are under way at their time, in the order of their times.
+async fn carry(
+    nodes: Arc<Mutex<HashMap<NodePublicKey, ToNode>>>,
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    mut packets: tokio::sync::mpsc::UnboundedReceiver<UnderWay>,
+) {
+    let mut due = std::collections::BTreeMap::new();
+    let mut count = 0u64;
+    loop {
+        let next = due.first_key_value().map(|(&(at, _), _)| at);
+        tokio::select! {
+            got = packets.recv() => {
+                let Some((at, from, to, packets)) = got else { return };
+                due.insert((at, count), (from, to, packets));
+                count += 1;
+            }
+            () = tokio::time::sleep_until(next.unwrap_or_else(tokio::time::Instant::now)), if next.is_some() => {
+                let (_, (from, to, packets)) = due.pop_first().expect("one is due");
+                pass_on(&nodes, &cut, from, to, packets).await;
+            }
+        }
+    }
+}
+
+/// Passes packets from `from` on to the node with the key `to`, unless the relay is cut.
+async fn pass_on(
+    nodes: &Mutex<HashMap<NodePublicKey, ToNode>>,
+    cut: &std::sync::atomic::AtomicBool,
+    from: NodePublicKey,
+    to: NodePublicKey,
+    packets: Vec<PacketMut>,
+) {
+    if cut.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let to = nodes.lock().unwrap().get(&to).cloned();
+    match to {
+        Some(ToNode::Runtime(id, tx)) => {
+            // This fails while the other node is gone.
+            tx.send((id, DynEndpoint::derp(from), packets)).await.ok();
+        }
+        Some(ToNode::Tap(tx)) => {
+            // This fails once the test no longer listens.
+            tx.send((from, packets)).ok();
+        }
+        None => {}
+    }
+}
+
+impl Relay {
     /// Connects a node, in place of an earlier one with its key.
     async fn connect(&self, runtime: &ActorRef<Runtime>, key: NodePublicKey) {
         let env = runtime.ask(GetEnv).await.unwrap();

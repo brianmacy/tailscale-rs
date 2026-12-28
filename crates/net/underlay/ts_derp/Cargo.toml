@@ -42,6 +42,7 @@ reqwest.workspace = true
 tokio = { workspace = true, features = ["full", "test-util"] }
 ts_cli_util.workspace = true
 ts_control_serde.workspace = true
+ts_test_util.workspace = true
 
 [features]
 # Enable insecure TLS connections for running in test configurations

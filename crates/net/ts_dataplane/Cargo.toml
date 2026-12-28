@@ -38,6 +38,7 @@ etherparse = "0.19"
 ipnet.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "sync", "test-util"] }
+ts_test_util.workspace = true
 
 [lints]
 workspace = true

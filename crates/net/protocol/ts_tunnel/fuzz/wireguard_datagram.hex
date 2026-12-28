@@ -1,0 +1,10 @@
+# Inputs for the fuzz target `fuzz_wireguard_datagram` (tests/fuzz.rs): a datagram from the sender's address, in hex.
+# Add each input that a target ever failed on.
+# Each message type with nothing after it, and an unknown one.
+01000000
+02000000
+03000000
+04000000
+05000000
+# Data for a session that doesn't exist, too short for its tag.
+0400000001000000000000000000000000

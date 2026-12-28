@@ -1,0 +1,5 @@
+# Inputs for the fuzz target `fuzz_disco_sealed` (src/fuzz_test.rs): one datagram per line, in hex.
+# Add each input that a target ever failed on.
+# The magic alone, and the magic with a header cut short.
+5453f09f92ac
+5453f09f92ac0101010101010101010101010101010101010101010101010101010101010101

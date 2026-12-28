@@ -230,11 +230,19 @@ impl PathDiscoverer {
         }
     }
 
+    /// Tells the node of the best paths. Once the node's bus is gone, as when the node stops, nobody is left to
+    /// tell.
     async fn publish_best_paths(&self) {
-        self.env
-            .publish(BestPaths(Arc::new(self.best_paths.clone())))
-            .await
-            .unwrap();
+        let published = self
+            .env
+            .publish(BestPaths(Arc::new(self.best_paths.clone())));
+        match published.await {
+            Ok(()) => {}
+            Err(error) if error.kind == crate::ErrorKind::ActorGone => {
+                tracing::debug!(%error, "the node's bus is gone: the best paths go to nobody");
+            }
+            Err(error) => tracing::error!(%error, "publishing the best paths"),
+        }
     }
 }
 
@@ -1495,6 +1503,18 @@ mod tests {
         async fn handle(&mut self, _: DiscoReceived, _: &mut Context<Self, Self::Reply>) -> u64 {
             self.disco_received
         }
+    }
+
+    /// A discoverer that stops after the node's bus, as when a node stops, stops without a panic. Found
+    /// by the simulated link's tests, where each node that stopped panicked here (#35).
+    #[tokio::test(start_paused = true)]
+    async fn stopping_after_the_bus_is_no_panic() {
+        let setup = start_at(ADDRESS, true).await;
+        setup.env.bus.stop_gracefully().await.unwrap();
+        setup.env.bus.wait_for_shutdown().await;
+        setup.discoverer.stop_gracefully().await.unwrap();
+        let stopped = setup.discoverer.wait_for_shutdown_result().await;
+        assert!(stopped.is_ok(), "{stopped:?}");
     }
 
     /// A disco message goes only to the actor of the peer that sent it, not to those of all active peers.

@@ -43,6 +43,7 @@ hex = "0.4"
 tokio = { workspace = true, features = ["full", "macros"] }
 ts_cli_util.workspace = true
 proptest.workspace = true
+ts_test_util.workspace = true
 tracing-subscriber = "0.3"
 
 [lints]

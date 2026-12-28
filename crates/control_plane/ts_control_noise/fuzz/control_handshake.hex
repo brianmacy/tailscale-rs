@@ -1,0 +1,6 @@
+# Inputs for the fuzz target `fuzz_control_handshake` (src/fuzz_test.rs): control's answer to our handshake, in hex.
+# Add each input that a target ever failed on.
+# A response cut short, one of length 0, and an error instead.
+02
+020000
+030003616263

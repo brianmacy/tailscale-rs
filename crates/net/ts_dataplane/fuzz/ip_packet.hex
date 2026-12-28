@@ -1,0 +1,10 @@
+# Inputs for the fuzz target `fuzz_ip_packet` (src/fuzz_test.rs): one IP packet per line, in hex.
+# Add each input that a target ever failed on.
+# Version 4 with a header length below 20, and above the packet.
+40000014000000004006000064400002644000 01
+4f00001400000000400600006440000264400001
+# A total length past the end, and below the header.
+450000ff000000004011000064400002644000019c40003500080000
+450000100000000040110000644000026440000100
+# Version 6 with a payload length past the end.
+6000000000ff1140fd7a115ca1e00000000000000000000002fdfdfdfdfdfdfdfdfdfdfdfdfdfdfdfd

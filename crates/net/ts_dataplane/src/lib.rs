@@ -29,6 +29,8 @@ mod express;
 #[cfg(feature = "async_tokio")]
 mod flow_queue;
 mod flows;
+#[cfg(test)]
+mod fuzz_test;
 mod group;
 mod header;
 pub mod overlay_router;

@@ -3,6 +3,8 @@
 mod codec;
 mod error;
 mod framed_io;
+#[cfg(test)]
+mod fuzz_test;
 mod handshake;
 mod messages;
 

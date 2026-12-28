@@ -1,0 +1,12 @@
+# Inputs for the fuzz target `fuzz_map_stream` (src/client/map_stream/fuzz_test.rs): the netmap stream from control,
+# in hex: each message's length, little-endian, then its JSON.
+# Add each input that a target ever failed on.
+# A length cut short, one past the limit, and one past the end.
+0100
+ffffffff
+10000000 7b7d
+# JSON that isn't an object, and a packet filter with a port range turned round.
+0400000074727565
+490000007b225061636b657446696c746572223a5b7b22447374506f727473223a5b7b224950223a222a222c22506f727473223a7b224669727374223a392c224c617374223a317d7d5d7d5d7d
+# Found by the target: a wildcard with text after it, in a port rule's IP.
+490000007b225061636b657446696c746572223a5b7b22447374506f727473223a5b7b224950223a222a7322ff7b224669727374223a392c224c617374223a317d7d5d7d5d7da0fc2783a5473e056d839e8a64ee9f6d832e351750525e494453

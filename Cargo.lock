@@ -5637,6 +5637,7 @@ dependencies = [
  "ts_packetfilter",
  "ts_packetfilter_serde",
  "ts_packetfilter_state",
+ "ts_test_util",
  "ts_tka",
  "ts_tls_util",
  "url",
@@ -5662,6 +5663,7 @@ dependencies = [
  "ts_capabilityversion",
  "ts_keys",
  "ts_noise",
+ "ts_test_util",
  "ts_util",
  "zerocopy",
 ]
@@ -5700,6 +5702,7 @@ dependencies = [
  "ts_disco_protocol",
  "ts_packet",
  "ts_packetfilter",
+ "ts_test_util",
  "ts_time",
  "ts_transport",
  "ts_tunnel",
@@ -5726,6 +5729,7 @@ dependencies = [
  "ts_http_util",
  "ts_keys",
  "ts_packet",
+ "ts_test_util",
  "ts_tls_util",
  "ts_transport",
  "ts_util",
@@ -5764,6 +5768,7 @@ dependencies = [
  "rand 0.10.4",
  "thiserror 2.0.21",
  "ts_keys",
+ "ts_test_util",
  "ts_util",
  "zerocopy",
 ]
@@ -6142,6 +6147,10 @@ dependencies = [
 [[package]]
 name = "ts_test_util"
 version = "0.8.0+brianmacy.36"
+dependencies = [
+ "hex",
+ "rand 0.10.4",
+]
 
 [[package]]
 name = "ts_time"
@@ -6214,6 +6223,7 @@ dependencies = [
  "ts_keys",
  "ts_noise",
  "ts_packet",
+ "ts_test_util",
  "ts_time",
  "zerocopy",
 ]

@@ -1,0 +1,12 @@
+# Inputs for the fuzz target `fuzz_underlay_datagram` (src/fuzz_test.rs): one datagram from the underlay per line,
+# in hex. Add each input that a target ever failed on.
+# Empty, and shorter than every header.
+00
+5453f09f92ac
+# A Geneve header alone, for WireGuard and for disco, with and without the control bit.
+00007a1200abcdef00
+00807a1100abcdef00
+# A Geneve header with options that run past the end.
+3f007a1200abcdef00
+# STUN's magic cookie in a packet too short for STUN.
+000100002112a442
