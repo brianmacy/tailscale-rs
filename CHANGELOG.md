@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (tests): a fuzz target for the JSON of one netmap message, with its length put in front by the test, as the
+  stream target's inputs mostly broke the length and so barely reached the JSON. (#35)
+- Fixed (`ts_keys`): a key string of the right length in bytes with a character of more than one byte in it, in a
+  netmap or a config, panicked; it is refused as malformed. (#35)
 - Added (tests, `ts_test_util::fuzz`): fuzz targets that run as plain tests on stable Rust, in the normal test job.
   Each gets a committed corpus, seeds made from real messages, and 20,000 inputs mutated from them with a printed
   seed; `TS_FUZZ_SEED` and `TS_FUZZ_COUNT` run another or a longer search. They cover a datagram from the underlay

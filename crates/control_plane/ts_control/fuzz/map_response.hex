@@ -1,0 +1,11 @@
+# Inputs for the fuzz target `fuzz_map_response` (src/client/map_stream/fuzz_test.rs): the JSON of one message from
+# control, in hex, which the test puts its length in front of.
+# Add each input that a target ever failed on.
+# Empty, not an object, and null where a list or a map is read.
+7b7d
+5b5d
+7b225065657273223a6e756c6c2c225061636b657446696c746572223a6e756c6c2c22444552504d6170223a6e756c6c7d
+# A wildcard with text after it, in a port rule's IP, which the stream target found.
+7b225061636b657446696c746572223a5b7b22447374506f727473223a5b7b224950223a222a73222c22506f727473223a7b224669727374223a392c224c617374223a317d7d5d7d5d7d
+# Found by the target: a key of the right length in bytes with a character of two bytes in it.
+7b2250656572734368616e676564223a5b7b224944223a312c224b6579223a226e6f64656b65793ac3a93030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030227d5d7d

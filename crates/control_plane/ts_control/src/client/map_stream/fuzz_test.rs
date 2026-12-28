@@ -16,9 +16,9 @@ fn prefixed(json: &[u8]) -> Vec<u8> {
     [&len[..], json].concat()
 }
 
-/// A whole netmap, each of its parts as a message of its own, the changes that follow a first netmap, and two
-/// messages in one stream.
-fn seeds() -> Vec<Vec<u8>> {
+/// A whole netmap, each of its parts as a message of its own, and the changes that follow a first netmap: the
+/// JSON alone.
+fn messages() -> Vec<Vec<u8>> {
     let netmap = include_bytes!("../../../../ts_control_serde/tests/data/map_response.json");
     let whole: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(netmap).expect("a netmap");
@@ -38,7 +38,12 @@ fn seeds() -> Vec<Vec<u8>> {
         br#"{"PingRequest":{"URL":"https://example.com/ping","URLIsNoise":false,"Types":"disco","IP":"100.64.0.1"}}"#.to_vec(),
         br#"{"PopBrowserURL":"https://example.com/a"}"#.to_vec(),
     ]);
-    let mut seeds: Vec<_> = messages.iter().map(|m| prefixed(m)).collect();
+    messages
+}
+
+/// The messages as control sends them, and two in one stream.
+fn seeds() -> Vec<Vec<u8>> {
+    let mut seeds: Vec<_> = messages().iter().map(|m| prefixed(m)).collect();
     seeds.push([seeds[1].clone(), seeds[seeds.len() - 1].clone()].concat());
     seeds
 }
@@ -65,6 +70,23 @@ fn fuzz_map_stream() {
         &seeds(),
         COUNT,
         |bytes| read(&runtime, bytes),
+    );
+}
+
+/// The JSON of one message, with its length put in front by the test: a change to the JSON is read as JSON, and
+/// not lost to a length that no longer fits it.
+#[test]
+fn fuzz_map_response() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    ts_test_util::fuzz::run(
+        "map_response",
+        include_str!("../../../fuzz/map_response.hex"),
+        &messages(),
+        COUNT,
+        |json| read(&runtime, &prefixed(json)),
     );
 }
 
