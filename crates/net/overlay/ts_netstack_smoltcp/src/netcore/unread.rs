@@ -1,3 +1,6 @@
+use alloc::vec::Vec;
+use core::num::NonZeroUsize;
+
 use bytes::Bytes;
 use smoltcp::iface::SocketHandle;
 
@@ -29,6 +32,20 @@ impl Netstack {
                         unread.insert(position, response);
                     }
                 }
+                Response::Udp(udp::Response::RecvMany(packets)) => {
+                    if let Some(handle) = handle.filter(|&handle| self.is_open(handle)) {
+                        let unread = self.unread.entry(handle).or_default();
+                        let (read, first) = position;
+                        for (i, (remote, buf)) in packets.into_iter().enumerate() {
+                            let packet = udp::Response::RecvFrom {
+                                remote,
+                                buf,
+                                truncated: None,
+                            };
+                            unread.insert((read, first + i), packet.into());
+                        }
+                    }
+                }
                 Response::TcpStream(tcp::stream::Response::Connected { handle }) => {
                     self.abort_tcp(handle);
                 }
@@ -51,6 +68,9 @@ impl Netstack {
         handle: SocketHandle,
         command: &Command,
     ) -> Option<(Position, Response)> {
+        if let Command::Udp(udp::Command::RecvMany { most }) = command {
+            return self.read_many_again(handle, *most);
+        }
         let max_len = match command {
             Command::TcpStream(tcp::stream::Command::Recv { max_len }) => *max_len,
             Command::Udp(udp::Command::Recv { max_len })
@@ -86,6 +106,32 @@ impl Netstack {
             self.unread.remove(&handle);
         }
         Some((position, response))
+    }
+
+    /// Takes the datagrams that came back, up to `most` of them. Those that are still in the socket are for the next one
+    /// who wants to receive.
+    ///
+    /// It stops where some are missing, as another has them: if all came back again, they would take each other's place.
+    fn read_many_again(
+        &mut self,
+        handle: SocketHandle,
+        most: NonZeroUsize,
+    ) -> Option<(Position, Response)> {
+        let unread = self.unread.get_mut(&handle)?;
+        let (&(read, first), _) = unread.first_key_value()?;
+        let mut packets = Vec::with_capacity(unread.len().min(most.get()));
+        while packets.len() < most.get()
+            && let Some(response) = unread.remove(&(read, first + packets.len()))
+        {
+            let Response::Udp(udp::Response::RecvFrom { remote, buf, .. }) = response else {
+                unreachable!("a UDP socket receives only datagrams")
+            };
+            packets.push((remote, buf));
+        }
+        if unread.is_empty() {
+            self.unread.remove(&handle);
+        }
+        Some(((read, first), udp::Response::RecvMany(packets).into()))
     }
 
     /// Whether someone may still use the socket. This is `O(n)` in the number of sockets.

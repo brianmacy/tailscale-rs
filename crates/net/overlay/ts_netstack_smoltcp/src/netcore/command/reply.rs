@@ -2,7 +2,7 @@
 
 use smoltcp::iface::SocketHandle;
 
-use super::{Command, Request, Response, raw, tcp, udp};
+use super::{Command, Request, Response, raw, tcp};
 use crate::netcore::TcpListenerHandle;
 
 /// Where data was in what a socket received: the number of the read that took it out of the socket, and how much of
@@ -37,7 +37,7 @@ impl Answer {
             Response::TcpStream(
                 tcp::stream::Response::Recv { .. } | tcp::stream::Response::Connected { .. }
             ) | Response::TcpListen(_)
-                | Response::Udp(udp::Response::Bound { .. } | udp::Response::RecvFrom { .. })
+                | Response::Udp(_)
                 | Response::Raw(raw::Response::Opened { .. } | raw::Response::Recv { .. })
         )
     }

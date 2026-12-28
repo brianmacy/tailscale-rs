@@ -622,13 +622,25 @@ impl Netstack {
         // NB: we pop_front here and push_back in process_one_cmd: since we're taking len()
         // elements, we see everything that is currently in the deque exactly once, no matter
         // how many of them end up still blocked and pushed onto the back.
+        //
+        // Datagrams of a batch that found room go behind all others, which would otherwise get none until all of the
+        // batch has been sent.
+        let mut progressed = VecDeque::new();
         for _ in 0..self.blocked_commands.len() {
             // A socket that came back may have taken its commands along.
             let Some(cmd) = self.blocked_commands.pop_front() else {
                 break;
             };
+            let before = batch_left(&cmd);
+            let waiting = self.blocked_commands.len();
             self.process_one_cmd(cmd);
+            if self.blocked_commands.len() > waiting
+                && self.blocked_commands.back().and_then(batch_left) < before
+            {
+                progressed.extend(self.blocked_commands.pop_back());
+            }
         }
+        self.blocked_commands.append(&mut progressed);
     }
 
     /// Attempt to send and receive packets on `dev`.
@@ -781,6 +793,14 @@ where
         } else {
             Poll::Pending
         }
+    }
+}
+
+/// How much of a batch of datagrams still waits for room, if the request is to send one.
+fn batch_left(request: &Request) -> Option<usize> {
+    match &request.command {
+        Command::Udp(udp::Command::SendMany { buf, .. }) => Some(buf.len()),
+        _ => None,
     }
 }
 
