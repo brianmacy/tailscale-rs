@@ -108,3 +108,19 @@ fn a_handshake_before_the_way_is_known_is_answered_where_it_came_from() {
     let result = node.process_inbound(transport(), &from, [handshake]);
     assert_eq!(result.to_source.len(), 1);
 }
+
+/// Someone on the path who sends a kept handshake again from another address doesn't get the answer: it goes
+/// where the first of the two came from, and only once. A copy has the same timestamp, and only a newer one
+/// takes the place of a kept handshake, which only the peer can make.
+#[test]
+fn a_copy_of_an_early_handshake_from_elsewhere_changes_nothing() {
+    let (mut node, key, handshake) = node_and_handshake();
+    let copy = PacketMut::from(handshake.as_ref());
+    let from = DynEndpoint::udp(([192, 0, 2, 7], 41641).into());
+    let elsewhere = DynEndpoint::udp(([198, 51, 100, 9], 41641).into());
+    node.process_inbound(transport(), &from, [handshake]);
+    let result = node.process_inbound(transport(), &elsewhere, [copy]);
+    assert!(result.to_peers.is_empty() && result.to_source.is_empty());
+    learn_peer(&mut node, &key);
+    assert_eq!(sent(&mut node), [((transport(), from), 1)]);
+}
