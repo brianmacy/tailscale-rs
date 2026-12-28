@@ -13,8 +13,8 @@ use ts_bart::RoutingTable;
 use ts_packet::PacketMut;
 use ts_packetfilter::{FilterExt, IpProto};
 use ts_time::{Handle, Scheduler, TimeRange};
-use ts_transport::{DynEndpoint, PeerId};
-use ts_tunnel::{Endpoint, NodeKeyPair, Source};
+use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
+use ts_tunnel::{Endpoint, NodeKeyPair, NodePublicKey, Source};
 
 use crate::flows::{Grounds, Known};
 
@@ -103,7 +103,14 @@ pub struct DataPlane {
 
     /// Set while early handshakes are to be answered, see [`DataPlane::peers_or_routes_changed`].
     early_next: Option<Handle<Subsystem>>,
+
+    /// The way that each handshake kept by [`Endpoint::early_sources`] came: where it is answered while there is no
+    /// route to its peer. At most as many as are kept, and those just answered or forgotten.
+    early_ways: HashMap<NodePublicKey, Way>,
 }
+
+/// An underlay, and an address on it.
+type Way = (UnderlayTransportId, DynEndpoint);
 
 impl DataPlane {
     /// Creates a new data plane for a wireguard node key.
@@ -123,6 +130,7 @@ impl DataPlane {
             wg_next: None,
             peer_gc_next: None,
             early_next: None,
+            early_ways: HashMap::new(),
         }
     }
 
@@ -192,20 +200,44 @@ impl DataPlane {
 
     /// To be called after changing the peers of [`Self::wireguard`] or the routes to them.
     ///
-    /// A handshake may have come before this node knew the peer that sent it. If the peer and the route to it are there
-    /// now, [`Self::process_events`] is due at once, and answers it.
+    /// A handshake may have come before this node knew the peer that sent it. If the peer is there now,
+    /// [`Self::process_events`] is due at once, and answers it: over the route to the peer, or, if there is none
+    /// yet, where the handshake came from, as one that comes now would be.
     pub fn peers_or_routes_changed(&mut self) {
-        if self.early_next.is_none() && self.reachable_early_peers().next().is_some() {
+        if self.early_next.is_none() && !self.answerable_early_peers().is_empty() {
             let now = TimeRange::new_around(Instant::now(), Duration::ZERO);
             self.early_next = Some(self.events.add(now, Subsystem::EarlyHandshakes));
         }
     }
 
-    fn reachable_early_peers(&self) -> impl Iterator<Item = ts_tunnel::PeerId> + '_ {
+    /// The peers whose early handshake can be answered now, with the way that it came for those without a route.
+    fn answerable_early_peers(&self) -> Vec<(ts_tunnel::PeerId, Option<Way>)> {
         let routes = &self.ur_out.table;
         self.wireguard
             .early_peers()
-            .filter(|id| routes.contains_key(&PeerId(id.0)))
+            .filter_map(|id| {
+                if routes.contains_key(&PeerId(id.0)) {
+                    return Some((id, None));
+                }
+                let way = self.early_ways.get(&self.wireguard.peer_key(id)?)?;
+                Some((id, Some(way.clone())))
+            })
+            .collect()
+    }
+
+    /// Notes the way that the handshakes kept from `from` came, after a batch from there with a handshake.
+    fn note_early_ways(&mut self, from: Source, underlay: UnderlayTransportId, ep: &DynEndpoint) {
+        let kept: HashMap<NodePublicKey, Source> = self
+            .wireguard
+            .early_sources()
+            .map(|(key, source)| (*key, source))
+            .collect();
+        self.early_ways.retain(|key, _| kept.contains_key(key));
+        for (key, source) in kept {
+            if source == from {
+                self.early_ways.insert(key, (underlay, ep.clone()));
+            }
+        }
     }
 
     /// A number that goes up when [`ts_tunnel::Endpoint::health_version`] does, or when the way changes to a peer that
@@ -344,10 +376,11 @@ impl DataPlane {
     /// once.
     pub fn process_inbound(
         &mut self,
+        underlay: UnderlayTransportId,
         from: &DynEndpoint,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> InboundResult {
-        let mut later = self.process_inbound_later(from, packets);
+        let mut later = self.process_inbound_later(underlay, from, packets);
         let opened = core::mem::take(&mut later.received.opening)
             .into_iter()
             .map(|(peer, job)| (peer, job.open()));
@@ -361,6 +394,7 @@ impl DataPlane {
     /// received.
     pub fn process_inbound_later(
         &mut self,
+        underlay: UnderlayTransportId,
         from: &DynEndpoint,
         packets: impl IntoIterator<Item = PacketMut>,
     ) -> InboundLater {
@@ -380,13 +414,19 @@ impl DataPlane {
             }
         }
 
+        let ep = from;
         let from = from
             .as_udp()
             .map(Source::Udp)
             .or_else(|| from.as_derp().map(Source::Derp))
             .unwrap_or(Source::Other);
 
+        // A handshake from a key that is no peer's yet is kept: so is the way it came.
+        let initiation = wireguard.iter().any(|packet| packet.first() == Some(&1));
         let received = self.wireguard.recv_later(Instant::now(), from, wireguard);
+        if initiation {
+            self.note_early_ways(from, underlay, ep);
+        }
         InboundLater {
             received,
             disco,
@@ -581,6 +621,8 @@ impl DataPlane {
     /// data plane to function correctly. It is harmless to call it more frequently.
     pub fn process_events(&mut self) -> underlay_router::outbound::Result {
         let mut to_peers = HashMap::new();
+        // Answers to early handshakes of peers without a route, where they came from.
+        let mut back = underlay_router::outbound::Result::new();
         let now = Instant::now();
         let mut should_gc = false;
 
@@ -597,14 +639,22 @@ impl DataPlane {
                 Subsystem::PeerGc => should_gc = true,
                 Subsystem::EarlyHandshakes => {
                     self.early_next = None;
-                    let peers: Vec<_> = self.reachable_early_peers().collect();
-                    for peer in peers {
+                    for (peer, way) in self.answerable_early_peers() {
                         for (id, packets) in self.wireguard.answer_early(peer, now).to_peers {
                             let id = PeerId(id.0);
                             self.active_peers.insert(id, now);
-                            to_peers.entry(id).or_insert_with(Vec::new).extend(packets);
+                            match &way {
+                                None => to_peers.entry(id).or_insert_with(Vec::new).extend(packets),
+                                Some(way) => back.entry(way.clone()).or_default().extend(packets),
+                            }
                         }
                     }
+                    let kept: Vec<NodePublicKey> = self
+                        .wireguard
+                        .early_sources()
+                        .map(|(key, _)| *key)
+                        .collect();
+                    self.early_ways.retain(|key, _| kept.contains(key));
                 }
             }
         }
@@ -631,7 +681,10 @@ impl DataPlane {
             self.peer_gc_next = None;
         }
 
-        let to_peers = self.ur_out.route(to_peers);
+        let mut to_peers = self.ur_out.route(to_peers);
+        for (way, packets) in back {
+            to_peers.entry(way).or_default().extend(packets);
+        }
         self.ensure_events(now);
 
         to_peers

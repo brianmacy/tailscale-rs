@@ -945,7 +945,7 @@ impl DataPlane {
         let active_peer_count = core.sync.active_peers.len();
 
         if let Some((underlay_id, ep, packets)) = received {
-            let mut later = core.sync.process_inbound_later(&ep, packets);
+            let mut later = core.sync.process_inbound_later(underlay_id, &ep, packets);
             let jobs = core::mem::take(&mut later.received.opening);
             // Handshakes, disco and STUN go on at once; the data, once it is opened.
             let result = core.sync.finish_inbound(later, []);

@@ -79,7 +79,7 @@ fn through(a: &mut DataPlane, b: &mut DataPlane, from_a: &DynEndpoint, n: u16) -
 
     let sent = as_received(&mut received, sent);
     let arrived: Vec<_> = sent.iter().map(|p| p.as_ptr() as usize).collect();
-    let (received, receiving) = allocations(|| b.process_inbound(from_a, sent).to_local);
+    let (received, receiving) = allocations(|| b.process_inbound(0.into(), from_a, sent).to_local);
     let received: Vec<_> = received.into_values().flatten().collect();
     assert_eq!(received.len(), n as usize);
     for (i, (packet, at)) in received.iter().zip(&arrived).enumerate() {

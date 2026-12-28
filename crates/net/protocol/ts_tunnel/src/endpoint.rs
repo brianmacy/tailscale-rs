@@ -1151,6 +1151,12 @@ impl Endpoint {
             .filter_map(|key| self.state.ids.get_by_nodekey(key))
     }
 
+    /// The keys that sent a handshake before they were peers, and where each came from: for an answer to go back
+    /// there while there is no other way to the peer, as for a handshake that comes once it is a peer.
+    pub fn early_sources(&self) -> impl Iterator<Item = (&NodePublicKey, Source)> + '_ {
+        self.early.sources()
+    }
+
     /// Answers the last handshake of a peer that came before it was a peer, if that was so lately that the peer still
     /// waits for the answer. It is checked as one that comes now.
     ///
