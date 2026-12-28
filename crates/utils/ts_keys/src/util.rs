@@ -47,6 +47,10 @@ pub fn parse_hex(s: &str, want_prefix: &'static str) -> Result<[u8; 32], ParseEr
     if hex_str.len() != X25519_LEN_HEX_STR {
         return Err(ParseError::WrongLength);
     }
+    // Hex digits are ASCII; the slices below would cut a wider character apart.
+    if !hex_str.is_ascii() {
+        return Err(ParseError::InvalidFormat);
+    }
 
     // s.split(':') should only return 2 parts: the prefix and the hex string. If
     // the string contained additional colons, it's malformed and not a valid key
