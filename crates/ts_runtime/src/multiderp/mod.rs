@@ -1,6 +1,9 @@
 mod send_queue;
 mod uniderp;
 
+#[cfg(test)]
+pub(crate) use uniderp::connect_for_test;
+
 use std::{
     collections::HashMap,
     sync::Arc,

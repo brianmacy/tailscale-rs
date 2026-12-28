@@ -6,6 +6,12 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (tests, `ts_runtime`): two nodes transfer 1 MiB over the slowest path that we support, 1 Mbit/s with a
+  round trip of 1 s and a queue of a round trip, while one asks the other for an echo every 250 ms: directly, and
+  through a DERP server that each node reaches over a TCP connection on such a link, with the node's own DERP
+  client, its queue and its limits. The transfer must reach 0.35 Mbit/s (0.54 direct and 0.65 through DERP when
+  nothing is lost; 0.40 direct when slow start overshoots the queue), at most a tenth of the echoes may go missing,
+  and their median must stay under 2.5 s. (#44, #35)
 - Added (tests, `ts_runtime`): a node that control sends without addresses passes nothing to or from a peer, and
   once control sends them, a datagram goes both ways on the same connection to control. Going back from this
   version to one before .36, which reports no OS, is untested. (#59)
