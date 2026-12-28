@@ -6,6 +6,15 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (tests, `ts_test_util::fuzz`): fuzz targets that run as plain tests on stable Rust, in the normal test job.
+  Each gets a committed corpus, seeds made from real messages, and 20,000 inputs mutated from them with a printed
+  seed; `TS_FUZZ_SEED` and `TS_FUZZ_COUNT` run another or a longer search. They cover a datagram from the underlay
+  with or without a Geneve header, an IP packet, disco (sealed, and every message a peer can seal, CallMeMaybeVia
+  and the relay messages among them), what a DERP server sends, control's Noise handshake and records, the netmap
+  stream, and a WireGuard datagram. Nothing new is downloaded. (#35)
+- Fixed (`ts_control_noise`): a malformed message from control could panic the client. (#35)
+- Fixed (`ts_packetfilter_serde`): an IP range of `*` followed by other text was read as the wildcard, and a debug
+  build panicked on it; as in Go, it is refused. (#35)
 - Added (`ts_runtime`, tests and the `test-util` feature): the test relay between whole nodes can be a simulated link,
   `Relay::with_link(Link { one_way, loss, reorder, seed })`, which delays, loses and reorders packets in real time, and
   can lose the next few at a moment that a test chooses. Its seed is printed, and `TS_LINK_SEED` runs a case with
