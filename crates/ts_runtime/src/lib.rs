@@ -41,6 +41,8 @@ mod kv;
 mod multiderp;
 mod netmon;
 mod netstack_actor;
+#[cfg(test)]
+mod no_addresses_test;
 mod outbox;
 #[cfg(test)]
 mod packet_tunnel_test;

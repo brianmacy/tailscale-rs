@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (tests, `ts_runtime`): a node that control sends without addresses passes nothing to or from a peer, and
+  once control sends them, a datagram goes both ways on the same connection to control. Going back from this
+  version to one before .36, which reports no OS, is untested. (#59)
 - Added (tests): a fuzz target for the JSON of one netmap message, with its length put in front by the test, as the
   stream target's inputs mostly broke the length and so barely reached the JSON. (#35)
 - Fixed (`ts_keys`): a key string of the right length in bytes with a character of more than one byte in it, in a
