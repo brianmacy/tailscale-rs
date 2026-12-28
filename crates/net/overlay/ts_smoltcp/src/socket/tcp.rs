@@ -2026,6 +2026,11 @@ impl<'a> Socket<'a> {
         {
             self.pacer.on_ack(now, delivered, pace);
         }
+        // The window may grow, and with it the room for more data.
+        #[cfg(feature = "async")]
+        if delivered > 0 {
+            self.tx_waker.wake();
+        }
 
         // An ACK for the segment that was sent again takes a round trip. If it's here much sooner, the segment was only
         // late, and there's no reason to send slower.

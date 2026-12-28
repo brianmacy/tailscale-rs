@@ -16,6 +16,7 @@ use smoltcp::{
     wire::{HardwareAddress, IpAddress},
 };
 
+mod blocked;
 mod command;
 mod config;
 mod pipe;
@@ -79,12 +80,17 @@ pub struct Netstack {
 
     /// Received data that came back, by where it was, for the next ones who want to receive.
     unread: BTreeMap<smoltcp::iface::SocketHandle, BTreeMap<Position, Response>>,
-    /// How many commands may have taken data out of a socket.
-    reads: u64,
+    /// How many commands were tried so far, those tried again included.
+    dispatched: u64,
 
     /// Commands pending in a wouldblock state: to be processed again in the future for
     /// completion.
+    ///
+    /// Only those that wait for more than a change of their socket: accepting and connecting.
     blocked_commands: VecDeque<Request>,
+
+    /// Those that wait for a change of their socket.
+    blocked_on_sockets: blocked::BlockedOnSockets,
 
     /// TCP sockets without an owner that are in the process of being closed/aborted.
     ///
@@ -164,10 +170,11 @@ impl Netstack {
             returns,
             returned,
             unread: Default::default(),
-            reads: 0,
+            dispatched: 0,
             tcp_memory: smoltcp::socket::tcp::BufferMemory::new(ns_config.tcp.buffer_memory),
             config: ns_config,
             blocked_commands: Default::default(),
+            blocked_on_sockets: Default::default(),
             pending_tcp_closes: Default::default(),
             connecting: Default::default(),
             excessive_pending_warned: false,
@@ -324,8 +331,8 @@ impl Netstack {
         };
         let unread = handle.and_then(|handle| self.read_again(handle, &command));
         let (position, cmd_resp) = unread.unwrap_or_else(|| {
-            self.reads += 1;
-            ((self.reads, 0), self.dispatch(command, handle))
+            self.dispatched += 1;
+            ((self.dispatched, 0), self.dispatch(command, handle))
         });
         tracing::trace!(?cmd_resp, "command processed");
 
@@ -336,7 +343,7 @@ impl Netstack {
                     &command,
                     Command::TcpStream(tcp::stream::Command::Write { buf }) if buf.is_empty()
                 );
-                self.blocked_commands.push_back(Request {
+                self.block(Request {
                     command,
                     handle,
                     resp,
@@ -613,36 +620,6 @@ impl Netstack {
         self.pump_blocked_commands();
     }
 
-    /// Reprocess all blocked socket commands.
-    ///
-    /// This is `O(n)` in the number of socket commands in the queue: it attempts to run
-    /// all of them. Any that return [`Response::WouldBlock`] are requeued as normal.
-    #[tracing::instrument(skip_all, level = "trace")]
-    fn pump_blocked_commands(&mut self) {
-        // NB: we pop_front here and push_back in process_one_cmd: since we're taking len()
-        // elements, we see everything that is currently in the deque exactly once, no matter
-        // how many of them end up still blocked and pushed onto the back.
-        //
-        // Datagrams of a batch that found room go behind all others, which would otherwise get none until all of the
-        // batch has been sent.
-        let mut progressed = VecDeque::new();
-        for _ in 0..self.blocked_commands.len() {
-            // A socket that came back may have taken its commands along.
-            let Some(cmd) = self.blocked_commands.pop_front() else {
-                break;
-            };
-            let before = batch_left(&cmd);
-            let waiting = self.blocked_commands.len();
-            self.process_one_cmd(cmd);
-            if self.blocked_commands.len() > waiting
-                && self.blocked_commands.back().and_then(batch_left) < before
-            {
-                progressed.extend(self.blocked_commands.pop_back());
-            }
-        }
-        self.blocked_commands.append(&mut progressed);
-    }
-
     /// Attempt to send and receive packets on `dev`.
     ///
     /// The future becomes ready when `dev` sends or receives packets on the network. All
@@ -796,14 +773,6 @@ where
     }
 }
 
-/// How much of a batch of datagrams still waits for room, if the request is to send one.
-fn batch_left(request: &Request) -> Option<usize> {
-    match &request.command {
-        Command::Udp(udp::Command::SendMany { buf, .. }) => Some(buf.len()),
-        _ => None,
-    }
-}
-
 /// How long it is from `now` until `at`, or zero if that has passed.
 fn until(now: smoltcp::time::Instant, at: smoltcp::time::Instant) -> core::time::Duration {
     if at > now {
@@ -836,4 +805,59 @@ fn set_loopback<const N: usize>(ips: &mut heapless::Vec<smoltcp::wire::IpCidr, N
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{boxed::Box, vec::Vec};
+
+    use futures_util::FutureExt;
+
+    use super::*;
+    use crate::netsock::CreateSocket;
+
+    /// A packet for one socket costs nothing for the others, however many wait for theirs.
+    #[test]
+    fn only_a_socket_that_changed_is_looked_at() {
+        let config = Config {
+            loopback: true,
+            command_channel_capacity: None,
+            ..Default::default()
+        };
+        let mut stack = Netstack::new(config, smoltcp::time::Instant::ZERO);
+        let channel = stack.command_channel();
+        let sockets: Vec<_> = (1..=1000)
+            .map(|port| {
+                let mut bind = Box::pin(channel.udp_bind(([127, 0, 0, 1], port).into()));
+                assert!((&mut bind).now_or_never().is_none());
+                stack.process_cmds();
+                bind.now_or_never().expect("it answers").unwrap()
+            })
+            .collect();
+        let mut reads: Vec<_> = sockets
+            .iter()
+            .map(|socket| Box::pin(socket.recv_from_bytes()))
+            .collect();
+        for read in &mut reads {
+            assert!(read.now_or_never().is_none());
+        }
+        let mut dev = smoltcp::phy::Loopback::new(smoltcp::phy::Medium::Ip);
+        stack.process_cmds();
+        stack.poll_device_io(smoltcp::time::Instant::ZERO, &mut dev);
+
+        let before = stack.dispatched;
+        for (index, read) in reads.iter_mut().enumerate().step_by(100) {
+            let mut send = Box::pin(sockets[0].send_to(sockets[index].local_addr(), b"hello"));
+            assert!((&mut send).now_or_never().is_none());
+            stack.process_cmds();
+            stack.poll_device_io(smoltcp::time::Instant::ZERO, &mut dev);
+            send.now_or_never().expect("it is sent").unwrap();
+            assert_eq!(
+                read.now_or_never().expect("it is there").unwrap().1,
+                "hello"
+            );
+        }
+        let commands = stack.dispatched - before;
+        assert!(commands <= 3 * 10, "{commands} commands for 10 datagrams");
+    }
 }

@@ -37,6 +37,7 @@ rstest = "0.17"
 [features]
 default = [
     "alloc",
+    "async",
     "auto-icmp-echo-reply",
     "medium-ip",
     "proto-ipv4",
@@ -51,6 +52,7 @@ default = [
     "socket-udp",
 ]
 alloc = []
+async = []
 auto-icmp-echo-reply = []
 medium-ip = ["socket"]
 proto-ipv4 = []

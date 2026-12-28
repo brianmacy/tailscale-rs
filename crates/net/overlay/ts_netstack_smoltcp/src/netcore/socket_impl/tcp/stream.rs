@@ -213,6 +213,7 @@ impl Netstack {
 
                 // An aborted socket has an endpoint until it has sent its `RST`.
                 if sock.state() == tcp::State::Closed && sock.remote_endpoint().is_none() {
+                    self.blocked_on_sockets.remove(*handle);
                     self.socket_set.remove(*handle);
                     return false;
                 }

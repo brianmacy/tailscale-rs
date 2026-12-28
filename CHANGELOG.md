@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_netstack_smoltcp`): a command that waits for a socket, such as a read of a connection without data, is
+  tried again only when that socket has changed, not after each packet for any of them. So idle connections slow a
+  busy one less. (Part of #37)
 - Added (tests): a fuzz target for the JSON of one netmap message, with its length put in front by the test, as the
   stream target's inputs mostly broke the length and so barely reached the JSON. (#35)
 - Fixed (`ts_keys`): a key string of the right length in bytes with a character of more than one byte in it, in a
