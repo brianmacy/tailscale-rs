@@ -1201,7 +1201,7 @@ mod tests {
     fn ways() -> Vec<Way> {
         budgets()
             .into_iter()
-            .map(|(name, make, _, _)| (name, make))
+            .map(|(name, make, ..)| (name, make))
             .collect()
     }
 

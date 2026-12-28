@@ -793,12 +793,11 @@ impl Message<OwnAddresses> for DataplaneActor {
 mod tests {
     use std::sync::Mutex;
 
+    use kameo::actor::Spawn;
     use tracing_subscriber::fmt::MakeWriter;
     use ts_capabilityversion::CapabilityVersion;
     use ts_disco_protocol::Header;
     use ts_keys::{DiscoKeyPair, Export, NodeKeyPair, NodeState};
-
-    use kameo::actor::Spawn;
 
     use super::*;
     use crate::disco::Disco;

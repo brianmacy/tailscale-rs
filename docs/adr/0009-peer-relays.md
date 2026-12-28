@@ -1,4 +1,4 @@
-# ADR 0007: paths through peer relays
+# ADR 0009: paths through peer relays
 
 ## Context
 

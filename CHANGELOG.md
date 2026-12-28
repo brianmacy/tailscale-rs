@@ -77,7 +77,7 @@ Put changes for the upcoming release here!
   DERP. Ours, as Go has none: a peer's offers have at most 8 handshakes under way at once, and of an endpoint's
   addresses, unspecified, multicast, broadcast, port 0 and repeated ones are skipped and at most 32 get a bind. It
   wakes at the next retry, timeout or end of a handshake, and not at all while nothing is under way. Tested against Tailscale's own relay server (`tools/go-relay`, which needs Go). Being a relay is not
-  supported. See ADR 0007. (#38)
+  supported. See ADR 0009. (#38)
 
 - Fixed (`ts_runtime`): after a network change, a stall of the process longer than the 3 s wait for the DERP
   server's answer could end a connection that had already answered: the timer and the answer were both there, and
