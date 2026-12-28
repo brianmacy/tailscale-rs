@@ -454,9 +454,11 @@ impl Batch {
         }
         let to = to.map(socket2::SockAddr::from);
         let to = to.as_ref();
+        // Up to where packets go apart, as a train of them was refused as too long.
+        let mut apart = 0;
         while start < packets.len() {
             let rest = &packets[start..];
-            let train = if self.gso.load(Relaxed) {
+            let train = if self.gso.load(Relaxed) && start >= apart {
                 linux::joinable(rest, linux::MOST)
             } else {
                 1
@@ -467,7 +469,9 @@ impl Batch {
                     .map(|()| train)
             } else {
                 // Until the next run of same-sized packets, or all of them without GSO.
-                let alone = if self.gso.load(Relaxed) {
+                let alone = if start < apart {
+                    apart - start
+                } else if self.gso.load(Relaxed) {
                     (1..rest.len())
                         .find(|&i| linux::joinable(&rest[i..], linux::MOST) > 1)
                         .unwrap_or(rest.len())
@@ -482,6 +486,11 @@ impl Batch {
                     sent.store(start, Relaxed);
                 }
                 // Before Linux 5.3, a card that can't compute checksums refuses GSO.
+                // Too long for the path as a train, which can't be sent in fragments as datagrams alone can: these
+                // go apart, and only those that are too long then too are dropped (#35).
+                Err(error) if train > 1 && error.raw_os_error() == Some(libc::EMSGSIZE) => {
+                    apart = start + train;
+                }
                 Err(error) if train > 1 && error.raw_os_error() == Some(libc::EIO) => {
                     self.gso.store(false, Relaxed);
                     GSO_REFUSED.fetch_add(1, Relaxed);

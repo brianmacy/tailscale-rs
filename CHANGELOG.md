@@ -29,7 +29,9 @@ Put changes for the upcoming release here!
 - Fixed (`ts_runtime`): what those tests found. A received batch's vector grew a packet at a time (6 allocations
   for 64 packets, now 2); `sendmsg_x` on macOS allocated its headers for each call (now none); and on Linux a peer's
   own connected socket sent one datagram per call, 64 calls for 64, where it now sends with GSO or `sendmmsg` as the
-  shared socket does, 2 calls. (#35)
+  shared socket does, 2 calls. On Linux, datagrams too long for the path, which the system sends alone in fragments,
+  were all dropped when they came as a GSO train, which it refuses; they now go apart, as before for a peer's own
+  socket. Every system call on a socket that sends or receives is counted, and a test fails if one isn't. (#35)
 - Documented (`ts_dataplane`): where this node starts an exchange of its own on the same fixed UDP ports as a flow
   that a peer once opened, the replies are left to the rules, and are dropped if those no longer let the peer in.
   Nothing that the node sees tells that from its service answering the peer late, which #28 closed, so it's accepted
