@@ -900,9 +900,10 @@ fn one_ack_does_not_let_a_whole_window_go() {
 }
 
 /// While much of a large window is sent again, and when that ends, no ACK lets more go than fits in 1 ms at the pace
-/// (#51). The remote is 50 ms away and ACKs every segment. Of the first window, one segment in ten is lost.
+/// (#51). The remote is 50 ms away and ACKs every segment. Of the first window, one segment in ten is lost, also when
+/// it is sent again. So an ACK for one that was missing for long can open much of the window.
 #[test]
-fn no_ack_of_a_recovery_lets_a_large_burst_go() {
+fn the_pace_holds_for_an_ack_that_ends_a_long_gap() {
     use rand::{RngExt, SeedableRng};
     use std::collections::VecDeque;
 
@@ -913,7 +914,7 @@ fn no_ack_of_a_recovery_lets_a_large_burst_go() {
     // Twice the window in a round trip of 100 ms, and the segment that is more than was left.
     let limit = 2 * WINDOW / 100 + 1;
 
-    let mut rng = rand::rngs::StdRng::seed_from_u64(51);
+    let mut rng = rand::rngs::StdRng::seed_from_u64(1);
     let mut s = with_window(WINDOW, 100);
     s.remote_win_scale = Some(8);
     let mut arrived = vec![false; 20 * WINDOW];
@@ -936,10 +937,9 @@ fn no_ack_of_a_recovery_lets_a_large_burst_go() {
             went.extend(burst);
         }
         for segment in went {
-            let is_new = segment >= newest;
+            again += usize::from(segment < newest);
             newest = newest.max(segment + 1);
-            again += usize::from(!is_new);
-            if is_new && segment < WINDOW && rng.random_bool(0.1) {
+            if segment < WINDOW && rng.random_bool(0.1) {
                 lost += 1;
             } else {
                 segments.push_back((time + ONE_WAY, segment));
