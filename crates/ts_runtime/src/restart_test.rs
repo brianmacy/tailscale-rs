@@ -78,7 +78,32 @@ async fn a_peer_that_hears_of_us_later_answers_at_once() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     b.knows(&a);
-    until_answered(&a, &b, Duration::from_secs(1)).await;
+    let took = until_answered(&a, &b, Duration::from_secs(1)).await;
+    println!("answered {took:?} after the peer heard of us");
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
+/// The same without DERP, so that there is no way to the peer until its path is found. The peer ignores our first
+/// pings, as it doesn't know us yet; they go again within a second while our traffic waits, not after 5 s, and the
+/// handshake that found no way goes as soon as the path is there (brianmacy/tailscale-rs#65).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_hears_of_us_later_is_reached_soon_without_derp() {
+    let a = TestNode::start_without_derp(1, NodeState::generate(), free_port().await).await;
+    let b = TestNode::start_without_derp(2, NodeState::generate(), free_port().await).await;
+    b.echo().await;
+    a.knows(&b);
+    let start = Instant::now();
+    let sock = a.bind(999).await;
+    sock.send_to((b.address(), ECHO_PORT).into(), b"early")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    b.knows(&a);
+    until_answered(&a, &b, Duration::from_secs(10)).await;
+    let took = start.elapsed();
+    println!("answered {took:?} after the first packet");
+    assert!(took < Duration::from_millis(1_500), "{took:?}");
     Runtime::stop(&a.runtime).await;
     Runtime::stop(&b.runtime).await;
 }

@@ -318,6 +318,15 @@ pub struct TestNode {
 impl TestNode {
     /// Starts node `id`, `100.64.0.<id>`, with a control server of its own, connected to `relay`.
     pub async fn start(id: u8, keys: NodeState, port: u16, relay: &Relay) -> Self {
+        let node = Self::start_without_derp(id, keys, port).await;
+        relay
+            .connect(&node.runtime, node.keys.node_keys.public)
+            .await;
+        node
+    }
+
+    /// The same without DERP: its peers are reached only directly, once their paths are found.
+    pub async fn start_without_derp(id: u8, keys: NodeState, port: u16) -> Self {
         let control = TestControl::start().await;
         let runtime = Runtime::spawn(Config {
             control_config: ts_control::Config {
@@ -333,7 +342,6 @@ impl TestNode {
             port_mapping: false,
         });
         control.wait_for(|requests| requests.streams == 1).await;
-        relay.connect(&runtime, keys.node_keys.public).await;
         Self {
             id,
             keys,

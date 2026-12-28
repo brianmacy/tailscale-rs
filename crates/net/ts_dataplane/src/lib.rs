@@ -56,6 +56,16 @@ pub enum Subsystem {
 
     /// Answering handshakes that came before their peers were known.
     EarlyHandshakes,
+
+    /// Sending the handshakes that found no way to their peers once there is one, or forgetting them.
+    Unrouted,
+}
+
+/// The last handshake initiation to a peer that found no way to it, see [`DataPlane::waiting_for_a_way`].
+struct Unrouted {
+    /// When it was sent: it is sent again once there is a way only until the tunnel would repeat it anyway.
+    at: Instant,
+    packet: PacketMut,
 }
 
 /// Transforms packets to make tailscale happen.
@@ -107,6 +117,13 @@ pub struct DataPlane {
     /// The way that each handshake kept by [`Endpoint::early_sources`] came: where it is answered while there is no
     /// route to its peer. At most as many as are kept, and those just answered or forgotten.
     early_ways: HashMap<NodePublicKey, Way>,
+    /// For each peer whose last handshake initiation found no way: that initiation, see
+    /// [`DataPlane::waiting_for_a_way`].
+    unrouted: HashMap<PeerId, Unrouted>,
+    /// When [`Subsystem::Unrouted`] is due, while there are any.
+    unrouted_next: Option<Handle<Subsystem>>,
+    /// Goes up when the peers in `unrouted` change.
+    unrouted_changes: u64,
 }
 
 /// An underlay, and an address on it.
@@ -131,6 +148,9 @@ impl DataPlane {
             peer_gc_next: None,
             early_next: None,
             early_ways: HashMap::new(),
+            unrouted: HashMap::new(),
+            unrouted_next: None,
+            unrouted_changes: 0,
         }
     }
 
@@ -203,11 +223,118 @@ impl DataPlane {
     /// A handshake may have come before this node knew the peer that sent it. If the peer is there now,
     /// [`Self::process_events`] is due at once, and answers it: over the route to the peer, or, if there is none
     /// yet, where the handshake came from, as one that comes now would be.
+    ///
+    /// A handshake that found no way to its peer is sent as soon as there is one, see [`Self::waiting_for_a_way`].
     pub fn peers_or_routes_changed(&mut self) {
         if self.early_next.is_none() && !self.answerable_early_peers().is_empty() {
             let now = TimeRange::new_around(Instant::now(), Duration::ZERO);
             self.early_next = Some(self.events.add(now, Subsystem::EarlyHandshakes));
         }
+        self.schedule_unrouted();
+    }
+
+    /// The peers whose last handshake initiation found no way to them: traffic for them waits, and the initiation is
+    /// sent once there is a way (brianmacy/tailscale-rs#65). Each goes when that is done, when the tunnel has given
+    /// up on or replaced that initiation, or when it is older than [`ts_tunnel::HANDSHAKE_RETRY_TIMEOUT`].
+    pub fn waiting_for_a_way(&self) -> impl Iterator<Item = PeerId> + '_ {
+        self.unrouted.keys().copied()
+    }
+
+    /// A number that goes up when [`Self::waiting_for_a_way`] changes. Cheap to ask.
+    pub fn waiting_for_a_way_version(&self) -> u64 {
+        self.unrouted_changes
+    }
+
+    /// Whether there is a way to `peer`.
+    fn has_way(&self, peer: &PeerId) -> bool {
+        self.ur_out.table.contains_key(peer) || self.ur_out.handshake_retries.contains_key(peer)
+    }
+
+    /// Routes what goes to peers. Without a way to a peer, its packets are dropped, but its last handshake
+    /// initiation is kept for when there is one; one that goes out replaces it.
+    fn route_to_peers(
+        &mut self,
+        batches: impl IntoIterator<Item = (PeerId, Vec<PacketMut>)>,
+    ) -> underlay_router::outbound::Result {
+        let now = Instant::now();
+        let mut routed = Vec::new();
+        let mut kept = false;
+        for (peer, packets) in batches {
+            let initiation = packets
+                .iter()
+                .rev()
+                .find(|packet| ts_tunnel::is_handshake_initiation(packet.as_ref()));
+            if self.has_way(&peer) {
+                if initiation.is_some() && self.unrouted.remove(&peer).is_some() {
+                    self.unrouted_changes += 1;
+                }
+                routed.push((peer, packets));
+                continue;
+            }
+            tracing::debug!(
+                peer_id = %peer,
+                n_packets = packets.len(),
+                handshake = initiation.is_some(),
+                "no way to the peer yet, dropping its packets"
+            );
+            if let Some(packet) = initiation {
+                let packet = packet.clone();
+                if self
+                    .unrouted
+                    .insert(peer, Unrouted { at: now, packet })
+                    .is_none()
+                {
+                    self.unrouted_changes += 1;
+                }
+                kept = true;
+            }
+        }
+        if kept {
+            self.schedule_unrouted();
+        }
+        self.ur_out.route(routed)
+    }
+
+    /// Schedules [`Subsystem::Unrouted`]: at once if there is a way to a peer now, or else when the first kept
+    /// initiation gets too old.
+    fn schedule_unrouted(&mut self) {
+        let now = Instant::now();
+        let due = if self.unrouted.keys().any(|peer| self.has_way(peer)) {
+            Some(now)
+        } else {
+            let first = self.unrouted.values().map(|kept| kept.at).min();
+            first.map(|at| at + ts_tunnel::HANDSHAKE_RETRY_TIMEOUT)
+        };
+        self.unrouted_next = due.map(|at| {
+            let at = TimeRange::new_around(at.max(now), Duration::ZERO);
+            self.events.add(at, Subsystem::Unrouted)
+        });
+    }
+
+    /// Sends the kept initiations to the peers that have a way now, and forgets those that are too old or no longer
+    /// waited for. The same message, not a new initiation: it never got out, and the tunnel still waits for its answer.
+    fn send_unrouted(&mut self, now: Instant, to_peers: &mut HashMap<PeerId, Vec<PacketMut>>) {
+        let before = self.unrouted.len();
+        for (peer, kept) in core::mem::take(&mut self.unrouted) {
+            let awaited = self
+                .wireguard
+                .awaits_answer_to(ts_tunnel::PeerId(peer.0), kept.packet.as_ref());
+            if !awaited || now >= kept.at + ts_tunnel::HANDSHAKE_RETRY_TIMEOUT {
+                tracing::debug!(peer_id = %peer, awaited, "a handshake that found no way to the peer is forgotten");
+                continue;
+            }
+            if !self.has_way(&peer) {
+                self.unrouted.insert(peer, kept);
+                continue;
+            }
+            tracing::debug!(peer_id = %peer, "there is a way to the peer now: sending the handshake that found none");
+            self.active_peers.insert(peer, now);
+            to_peers.entry(peer).or_default().push(kept.packet);
+        }
+        if self.unrouted.len() != before {
+            self.unrouted_changes += 1;
+        }
+        self.schedule_unrouted();
     }
 
     /// The peers whose early handshake can be answered now, with the way that it came for those without a route.
@@ -347,7 +474,7 @@ impl DataPlane {
 
     /// Where what the tunnel sends goes: the packets that are ready, and the data to seal.
     fn send_result(
-        &self,
+        &mut self,
         sent: ts_tunnel::SendResult,
     ) -> (underlay_router::outbound::Result, Vec<Sealing>) {
         let ts_tunnel::SendResult {
@@ -355,9 +482,7 @@ impl DataPlane {
             sealing,
         } = sent;
 
-        let to_peers = self
-            .ur_out
-            .route(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)));
+        let to_peers = self.route_to_peers(encrypted.into_iter().map(|(k, v)| (PeerId(k.0), v)));
         // Data goes only where the peer's route is: handshakes alone are sent twice.
         let sealing = sealing
             .into_iter()
@@ -585,14 +710,17 @@ impl DataPlane {
         let to_local = self.or_in.route(to_local);
         // A peer may be known before the way to it is: it gets its answer where it sent from.
         let routes = &self.ur_out.table;
-        let to_peers = self.ur_out.route(to_peers.filter_map(|(id, packets)| {
-            if routes.contains_key(&id) {
-                return Some((id, packets));
-            }
-            tracing::debug!(peer_id = %id, "no route to the peer yet, answering where it sent from");
-            to_source.extend(packets);
-            None
-        }));
+        let to_peers: Vec<_> = to_peers
+            .filter_map(|(id, packets)| {
+                if routes.contains_key(&id) {
+                    return Some((id, packets));
+                }
+                tracing::debug!(peer_id = %id, "no route to the peer yet, answering where it sent from");
+                to_source.extend(packets);
+                None
+            })
+            .collect();
+        let to_peers = self.route_to_peers(to_peers);
 
         self.ensure_events(now);
 
@@ -656,6 +784,10 @@ impl DataPlane {
                         .collect();
                     self.early_ways.retain(|key, _| kept.contains(key));
                 }
+                Subsystem::Unrouted => {
+                    self.unrouted_next = None;
+                    self.send_unrouted(now, &mut to_peers);
+                }
             }
         }
 
@@ -681,7 +813,7 @@ impl DataPlane {
             self.peer_gc_next = None;
         }
 
-        let mut to_peers = self.ur_out.route(to_peers);
+        let mut to_peers = self.route_to_peers(to_peers);
         for (way, packets) in back {
             to_peers.entry(way).or_default().extend(packets);
         }

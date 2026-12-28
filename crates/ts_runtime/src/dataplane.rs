@@ -14,7 +14,7 @@ use kameo::{
 };
 use ts_dataplane::async_tokio::{
     ActivePeers, Arrivals, Backpressure, DiscoBatch, FromOverlay, Rx, Space, StunBatch, ToOverlay,
-    ToUnderlay, Tx,
+    ToUnderlay, Tx, WaitingForAWay,
 };
 use ts_disco_protocol::{Packet, Ping, Plaintext, Pong};
 use ts_keys::{DiscoPublicKey, NodePublicKey};
@@ -345,6 +345,10 @@ impl BusMessage for ActivePeers {
     const WAITING: Waiting = Waiting::Merge;
 }
 
+impl BusMessage for WaitingForAWay {
+    const WAITING: Waiting = Waiting::Merge;
+}
+
 struct StunInternal((StunBatch, Space));
 
 impl kameo::Actor for DataplaneActor {
@@ -363,6 +367,11 @@ impl kameo::Actor for DataplaneActor {
 
         slf.attach_stream(
             tokio_stream::wrappers::WatchStream::new(active_peers),
+            (),
+            (),
+        );
+        slf.attach_stream(
+            tokio_stream::wrappers::WatchStream::new(dataplane.waiting_for_a_way().await),
             (),
             (),
         );
@@ -591,6 +600,25 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
         tracing::debug!(active_peers = ?peers, "new active_peers");
 
         self.env.publish(peers).await.unwrap();
+    }
+}
+
+impl Message<StreamMessage<WaitingForAWay, (), ()>> for DataplaneActor {
+    type Reply = ();
+
+    /// Tells the path discovery which peers' traffic waits for a way to them.
+    async fn handle(
+        &mut self,
+        msg: StreamMessage<WaitingForAWay, (), ()>,
+        _ctx: &mut Context<Self, Self::Reply>,
+    ) {
+        let StreamMessage::Next(waiting) = msg else {
+            return;
+        };
+        tracing::debug!(peers = ?waiting.0, "peers waiting for a way");
+        if let Err(error) = self.env.publish(waiting).await {
+            tracing::debug!(%error, "publishing the peers waiting for a way");
+        }
     }
 }
 
