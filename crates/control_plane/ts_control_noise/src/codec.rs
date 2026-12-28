@@ -257,6 +257,19 @@ mod test {
         assert_eq!(decoded.as_ref(), TEST_PAYLOAD);
     }
 
+    /// A record has room for its tag: one shorter is refused, and doesn't panic.
+    #[test]
+    fn a_record_shorter_than_its_tag_is_refused() {
+        for len in 0..AEAD_OVERHEAD as u16 {
+            let (_, mut decrypt_codec) = rand_codec_pair();
+            let mut buf = BytesMut::from(&[MessageType::Record as u8][..]);
+            buf.put_u16(len);
+            buf.put_bytes(0, len.into());
+            let error = decrypt_codec.decode(&mut buf).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "len {len}");
+        }
+    }
+
     static RUNTIME: LazyLock<tokio::runtime::Runtime> =
         LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
 
