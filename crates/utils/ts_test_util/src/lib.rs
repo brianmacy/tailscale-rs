@@ -1,5 +1,7 @@
 #![doc = include_str!("../README.md")]
 
+pub mod fuzz;
+
 /// Check whether an environment variable is truthy (case-insensitive: `1`, `on`, `true`,
 /// `yes`).
 pub fn env_var_is_truthy(var_name: &str) -> bool {

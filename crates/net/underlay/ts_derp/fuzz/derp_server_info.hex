@@ -1,0 +1,7 @@
+# Inputs for the fuzz target `fuzz_derp_server_info` (src/client/fuzz_test.rs): the JSON of a server's info, in hex,
+# which the test seals for us.
+# Add each input that a target ever failed on.
+# Empty, not JSON, and numbers out of range.
+7b7d
+00
+7b2276657273696f6e223a39393939393939393939397d

@@ -424,6 +424,9 @@ where
 }
 
 #[cfg(test)]
+mod fuzz_test;
+
+#[cfg(test)]
 mod tests {
     use tokio::io::AsyncWriteExt;
 

@@ -27,6 +27,7 @@ zerocopy = { workspace = true, features = ["std"] }
 
 proptest.workspace = true
 rand.workspace = true
+ts_test_util.workspace = true
 
 [lints]
 workspace = true

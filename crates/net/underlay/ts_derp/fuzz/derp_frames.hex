@@ -1,0 +1,11 @@
+# Inputs for the fuzz target `fuzz_derp_frames` (src/client/fuzz_test.rs): what a DERP server sends, in hex.
+# Add each input that a target ever failed on.
+# A header cut short, a length past MAX_FRAME_LEN, and a frame of an unknown type.
+1200
+05ffffffff
+7f00000000
+# A RecvPacket shorter than its key, and a PeerGone with no reason.
+050000000401020304
+08000000200101010101010101010101010101010101010101010101010101010101010101
+# Health that isn't UTF-8.
+1400000003ff fe fd

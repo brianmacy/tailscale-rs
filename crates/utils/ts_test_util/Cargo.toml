@@ -12,6 +12,8 @@ publish = false
 rust-version.workspace = true
 
 [dependencies]
+hex.workspace = true
+rand.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,16 @@
+# Inputs for the fuzz target `fuzz_disco_message` (src/fuzz_test.rs): one message per line, in hex: its type, its
+# version, then the message, which the test seals for us.
+# Add each input that a target ever failed on.
+# Each type with nothing in it, and an unknown one.
+0100
+0200
+0300
+0700
+0900
+ff00
+# A version we don't know.
+0301
+# CallMeMaybe with half an endpoint.
+0300000000000000000000ffffc0000201
+# CallMeMaybeVia with keys and lifetimes and part of an address.
+0700010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101000000000000000700abcdef000000000000001e000000000000012c00000000000000000000ffffc000
