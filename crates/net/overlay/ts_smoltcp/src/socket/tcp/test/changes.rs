@@ -640,22 +640,24 @@ fn data_without_memory_is_dropped_and_comes_again() {
     assert_eq!((s.recv_queue(), memory.dropped()), (8000, dropped));
 }
 
-/// A write that found no memory is due again before long, and goes on once there is some.
+/// A write that found no memory says so, and the memory tells when it's worth trying again.
 #[test]
-fn a_write_without_memory_goes_on_later() {
+fn a_write_without_memory_goes_on_once_some_is_back() {
     let memory = BufferMemory::new(6000);
     let mut other = growing(4096, 4096, &memory);
     let mut s = growing(4096, 4096, &memory);
     arrive(&mut other, 0, 0, 1000);
+    assert!(!s.waits_for_memory());
     assert_eq!(s.send_slice(&[0; 3000]).unwrap(), 0);
+    let returns = memory.returns();
     sent(&mut s, 0);
-    let PollAt::Time(retry) = s.socket.poll_at(&mut s.cx) else {
-        panic!("nothing is due");
-    };
-    assert!(retry <= Instant::from_millis(100), "{retry}");
+    assert!(s.waits_for_memory());
+    assert_eq!(memory.returns(), returns);
 
     drop(other);
+    assert_ne!(memory.returns(), returns);
     assert_eq!(s.send_slice(&[0; 3000]).unwrap(), 3000);
+    assert!(!s.waits_for_memory());
 }
 
 /// If memory is scarce, a buffer gives back what it has as soon as it's empty, so that others needn't wait for it.

@@ -11,6 +11,8 @@ Put changes for the upcoming release here!
   busy one less. (Part of #37)
 - Changed (`ts_netstack_smoltcp`): a connection without anything to do costs nothing while others are busy. Each packet
   used to go past all sockets, and each was asked for packets and for its next timer. (Part of #37)
+- Changed (`ts_netstack_smoltcp`): a write that found none of the memory that all connections share goes on as soon as
+  another gives some back, not up to 100 ms later. (Part of #37)
 - Added (tests): a fuzz target for the JSON of one netmap message, with its length put in front by the test, as the
   stream target's inputs mostly broke the length and so barely reached the JSON. (#35)
 - Fixed (`ts_keys`): a key string of the right length in bytes with a character of more than one byte in it, in a

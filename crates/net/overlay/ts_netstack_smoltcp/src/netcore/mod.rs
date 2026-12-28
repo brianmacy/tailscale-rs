@@ -209,7 +209,11 @@ impl Netstack {
 
     /// When the netstack's own timers are due, which need no room in the device.
     fn own_poll_at(&self) -> Option<smoltcp::time::Instant> {
-        let own = [self.next_tcp_abort(), self.next_connect_timeout()];
+        // Memory may have come back after the commands were last tried.
+        let memory = self
+            .may_have_memory()
+            .then_some(smoltcp::time::Instant::ZERO);
+        let own = [self.next_tcp_abort(), self.next_connect_timeout(), memory];
         own.into_iter().flatten().min()
     }
 
@@ -601,6 +605,12 @@ impl Netstack {
                 // e.g. pending TCP or UDP sends, which we may be able to complete + send now.
                 self.pump_waiters();
 
+                Poll::Ready(true)
+            }
+            // A socket may have given back memory without a packet, and whoever waits for this one has set its timer
+            // before that.
+            PollResult::None if self.may_have_memory() => {
+                self.pump_waiters();
                 Poll::Ready(true)
             }
             PollResult::None => Poll::Ready(false),

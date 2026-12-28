@@ -594,9 +594,8 @@ pub struct Socket<'a> {
     window_end: Option<TcpSeqNumber>,
     /// Set if the buffers grow.
     buffers: Option<Buffers>,
-    /// Whether a write found no memory, and when it can try again.
+    /// Whether the last write found no memory.
     wants_memory: bool,
-    retry_at: Option<Instant>,
     /// The sending window scaling factor advertised to remotes which support RFC 1323.
     /// It is zero if the window <= 64KiB and/or the remote does not support it.
     remote_win_shift: u8,
@@ -720,7 +719,6 @@ impl<'a> Socket<'a> {
             window_end: None,
             buffers: None,
             wants_memory: false,
-            retry_at: None,
             remote_win_len: 0,
             remote_win_shift: rx_cap_log2.saturating_sub(16) as u8,
             remote_win_scale: None,
@@ -1165,7 +1163,6 @@ impl<'a> Socket<'a> {
         }
         self.window_end = None;
         self.wants_memory = false;
-        self.retry_at = None;
         self.remote_sacked.clear();
         self.recovery = None;
         self.reorders = false;
@@ -1665,6 +1662,12 @@ impl<'a> Socket<'a> {
     /// This function otherwise behaves identically to [recv_slice](#method.recv_slice).
     pub fn peek_slice(&mut self, data: &mut [u8]) -> Result<usize, RecvError> {
         Ok(self.rx_buffer.read_allocated(0, data))
+    }
+
+    /// Return whether the last write found less memory than it needs. No waker tells when there is some: the write has to
+    /// be tried again after [`BufferMemory::returns`] has changed.
+    pub fn waits_for_memory(&self) -> bool {
+        self.wants_memory
     }
 
     /// Return the amount of octets queued in the transmit buffer.
@@ -3224,11 +3227,6 @@ impl<'a> Socket<'a> {
                     &mut self.tx_buffer,
                 );
             }
-            self.retry_at = if mem::take(&mut self.wants_memory) {
-                Some(cx.now() + buffers::RETRY)
-            } else {
-                self.retry_at.filter(|at| cx.now() < *at)
-            };
         }
 
         if self.remote_last_ts.is_none() {
@@ -3758,9 +3756,7 @@ impl<'a> Socket<'a> {
             };
 
             let review_at = self.buffers.as_ref().and_then(|b| b.review_at(cx.now()));
-            let wants_memory = self.wants_memory.then(|| cx.now() + buffers::RETRY);
-            let retry_at = self.retry_at.or(wants_memory);
-            let memory_poll_at = match review_at.into_iter().chain(retry_at).min() {
+            let memory_poll_at = match review_at {
                 Some(at) => PollAt::Time(at),
                 None => PollAt::Ingress,
             };

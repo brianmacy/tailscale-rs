@@ -49,9 +49,6 @@ const FAR: Duration = Duration::from_millis(10);
 /// See [`FAR`].
 const FAR_FOR: Duration = Duration::from_secs(10);
 
-/// How long a write waits before it asks for memory again.
-pub(super) const RETRY: Duration = Duration::from_millis(100);
-
 /// The memory that the buffers of any number of sockets may take together. Clones share it.
 #[derive(Debug, Clone)]
 pub struct BufferMemory(Arc<Shared>);
@@ -61,6 +58,7 @@ struct Shared {
     limit: usize,
     free: AtomicUsize,
     dropped: AtomicUsize,
+    returns: AtomicUsize,
     /// The remotes that have connections. Only locked to look one up, when a connection begins.
     peers: Mutex<BTreeMap<IpAddress, Weak<Peer>>>,
 }
@@ -81,6 +79,7 @@ impl BufferMemory {
             limit,
             free: AtomicUsize::new(limit),
             dropped: AtomicUsize::new(0),
+            returns: AtomicUsize::new(0),
             peers: Mutex::default(),
         }))
     }
@@ -107,6 +106,12 @@ impl BufferMemory {
         // If one peer has all that is taken, this is its room.
         let least_room = free.saturating_sub(limit - free);
         least_room < limit / SCARCE_PART && before.min(limit) - free.min(before) >= limit / SCARCER_PART
+    }
+
+    /// Return a number that changes whenever a buffer gives memory back. After that, a write that found none may find
+    /// some: see [`Socket::waits_for_memory`](super::Socket::waits_for_memory).
+    pub fn returns(&self) -> usize {
+        self.0.returns.load(Ordering::Relaxed)
     }
 
     pub(crate) fn free(&self) -> usize {
@@ -200,6 +205,9 @@ impl Account {
             peer.used.fetch_sub(size, Ordering::Relaxed);
         }
         self.memory.0.free.fetch_add(size, Ordering::Relaxed);
+        if size > 0 {
+            self.memory.0.returns.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Sets the remote. The connection has `taken` octets by now.
