@@ -163,6 +163,10 @@ impl Decoder for Codec<Rx> {
         let mut body = src.split_to(len);
 
         match header.typ {
+            MessageType::Record if body.len() < AEAD_OVERHEAD => {
+                tracing::error!(len, "control message shorter than its tag");
+                Err(ErrorKind::InvalidData.into())
+            }
             MessageType::Record => {
                 let nonce = self.next_nonce();
                 let tag = body.split_off(body.len() - AEAD_OVERHEAD);
