@@ -2,6 +2,7 @@ use alloc::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
     task::Wake,
+    vec::Vec,
 };
 use core::task::Waker;
 
@@ -20,12 +21,18 @@ pub(super) struct BlockedOnSockets {
     /// Where the sockets that changed are told, and where they arrive.
     changed_tx: flume::Sender<SocketHandle>,
     changed: flume::Receiver<SocketHandle>,
+    /// Those whose writes found no memory, the longest waiting first.
+    without_memory: Vec<SocketHandle>,
+    /// [`BufferMemory::returns`](tcp_socket::BufferMemory::returns) when the first of them was tried.
+    returns: usize,
 }
 
 struct Blocked {
     /// Tells that the socket has changed.
     waker: Waker,
     commands: VecDeque<Request>,
+    /// Whether it is among those without memory.
+    without_memory: bool,
 }
 
 struct SocketWaker {
@@ -51,6 +58,8 @@ impl Default for BlockedOnSockets {
             sockets: BTreeMap::new(),
             changed_tx,
             changed,
+            without_memory: Vec::new(),
+            returns: 0,
         }
     }
 }
@@ -74,6 +83,7 @@ impl BlockedOnSockets {
                 changed: self.changed_tx.clone(),
             })),
             commands: VecDeque::new(),
+            without_memory: false,
         });
         // An idle socket may have many callers that gave up, one after another.
         blocked
@@ -81,6 +91,35 @@ impl BlockedOnSockets {
             .retain(|it| it.complete_if_channel_dropped || !it.resp.is_disconnected());
         blocked.commands.push_back(request);
         &blocked.waker
+    }
+
+    /// Has the socket's commands tried again once others give memory back, which its waker doesn't tell. They have done
+    /// so `returns` times.
+    fn wait_for_memory(&mut self, handle: SocketHandle, returns: usize) {
+        let Some(blocked) = self.sockets.get_mut(&handle) else {
+            return;
+        };
+        if self.without_memory.is_empty() {
+            self.returns = returns;
+        }
+        if !core::mem::replace(&mut blocked.without_memory, true) {
+            self.without_memory.push(handle);
+        }
+    }
+
+    /// Whether memory came back that a command waits for.
+    pub fn may_have_memory(&self, returns: usize) -> bool {
+        !self.without_memory.is_empty() && self.returns != returns
+    }
+
+    /// Has the commands tried again that wait for memory.
+    fn memory_came_back(&mut self) {
+        for handle in core::mem::take(&mut self.without_memory) {
+            if let Some(blocked) = self.sockets.get_mut(&handle) {
+                blocked.without_memory = false;
+                self.changed_tx.send(handle).ok();
+            }
+        }
     }
 
     /// How many commands wait for the socket.
@@ -119,10 +158,15 @@ impl Netstack {
             }};
         }
         match &request.command {
-            Command::TcpStream(command) => wake_with!(
-                tcp_socket::Socket,
-                matches!(command, tcp::stream::Command::Recv { .. })
-            ),
+            Command::TcpStream(command) => {
+                let receives = matches!(command, tcp::stream::Command::Recv { .. });
+                wake_with!(tcp_socket::Socket, receives);
+                let socket = self.socket_set.get::<tcp_socket::Socket>(handle);
+                if !receives && socket.waits_for_memory() {
+                    let returns = self.tcp_memory.returns();
+                    self.blocked_on_sockets.wait_for_memory(handle, returns);
+                }
+            }
             Command::Udp(command) => {
                 wake_with!(
                     udp_socket::Socket,
@@ -156,9 +200,18 @@ impl Netstack {
             self.process_one_cmd(request);
         }
 
+        if self.may_have_memory() {
+            self.blocked_on_sockets.memory_came_back();
+        }
         while let Ok(handle) = self.blocked_on_sockets.changed.try_recv() {
             self.pump_socket(handle);
         }
+    }
+
+    /// Whether a command waits for memory and some came back.
+    pub(super) fn may_have_memory(&self) -> bool {
+        self.blocked_on_sockets
+            .may_have_memory(self.tcp_memory.returns())
     }
 
     fn pump_socket(&mut self, handle: SocketHandle) {
