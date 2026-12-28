@@ -1,0 +1,83 @@
+//! A handshake may come before this node knows the peer, or the way to it: each is told by control, at a time of its
+//! own. Its answer goes out as soon as both are there, and not only when the peer sends it again after 5 s (#63).
+
+use std::{collections::HashMap, time::Instant};
+
+use ts_dataplane::DataPlane;
+use ts_packet::PacketMut;
+use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
+use ts_tunnel::{NodeKeyPair, PeerConfig};
+
+const PEER: PeerId = PeerId(1);
+
+/// A node, another that sends it a handshake, and that.
+fn node_and_handshake() -> (DataPlane, NodeKeyPair, PacketMut) {
+    let (key, peer_key) = (NodeKeyPair::random(), NodeKeyPair::random());
+    let node = DataPlane::new(key.clone());
+    let mut peer = DataPlane::new(peer_key.clone());
+    let id = ts_tunnel::PeerId(PEER.0);
+    peer.wireguard
+        .upsert_peer(PeerConfig::new(id, key.public, [0; 32]));
+    let data = PacketMut::from(vec![0; 16]);
+    let sent = peer.wireguard.send(Instant::now(), [(id, vec![data])]);
+    let handshake = sent.to_peers.into_values().flatten().next().unwrap();
+    (node, peer_key, handshake)
+}
+
+fn learn_peer(node: &mut DataPlane, key: &NodeKeyPair) {
+    let config = PeerConfig::new(ts_tunnel::PeerId(PEER.0), key.public, [0; 32]);
+    node.wireguard.upsert_peer(config);
+    node.peers_or_routes_changed();
+}
+
+fn learn_route(node: &mut DataPlane, to: &DynEndpoint) {
+    node.set_underlay_routes(HashMap::from([(PEER, (transport(), to.clone()))]));
+    node.peers_or_routes_changed();
+}
+
+fn transport() -> UnderlayTransportId {
+    0.into()
+}
+
+/// What the node sends now of its own accord.
+fn sent(node: &mut DataPlane) -> usize {
+    if node.next_event().is_none_or(|at| at > Instant::now()) {
+        return 0;
+    }
+    node.process_events().values().map(Vec::len).sum()
+}
+
+#[test]
+fn a_handshake_before_the_peer_is_known_is_answered_once_it_is() {
+    for route_first in [false, true] {
+        let (mut node, key, handshake) = node_and_handshake();
+        let from = DynEndpoint::derp(key.public);
+        let result = node.process_inbound(&from, [handshake]);
+        assert!(result.to_peers.is_empty() && result.to_source.is_empty());
+
+        if route_first {
+            learn_route(&mut node, &from);
+        } else {
+            learn_peer(&mut node, &key);
+        }
+        assert_eq!(sent(&mut node), 0, "it can't be answered yet");
+        if route_first {
+            learn_peer(&mut node, &key);
+        } else {
+            learn_route(&mut node, &from);
+        }
+        assert_eq!(sent(&mut node), 1, "route first: {route_first}");
+        // Only once.
+        learn_route(&mut node, &from);
+        assert_eq!(sent(&mut node), 0);
+    }
+}
+
+#[test]
+fn a_handshake_before_the_way_is_known_is_answered_where_it_came_from() {
+    let (mut node, key, handshake) = node_and_handshake();
+    learn_peer(&mut node, &key);
+    let from = DynEndpoint::derp(key.public);
+    let result = node.process_inbound(&from, [handshake]);
+    assert_eq!(result.to_source.len(), 1);
+}

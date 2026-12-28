@@ -122,6 +122,11 @@ impl ReceivedHandshake {
         })
     }
 
+    /// Whether the peer sent this after `other`, by the peer's clock.
+    pub fn is_newer_than(&self, other: &Self) -> bool {
+        self.timestamp > other.timestamp
+    }
+
     /// Return the peer's static public key.
     pub fn peer_static(&self) -> NodePublicKey {
         let key = match &self.noise {

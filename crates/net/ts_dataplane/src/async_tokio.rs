@@ -1177,6 +1177,9 @@ impl DerefMut for Inner<'_> {
 
 impl Drop for Inner<'_> {
     fn drop(&mut self) {
+        if self.changed {
+            self.core.sync.peers_or_routes_changed();
+        }
         self.core.publish(self.arrivals, self.departures);
         // Routes or peers may have changed, which the sessions version doesn't tell.
         if self.changed {

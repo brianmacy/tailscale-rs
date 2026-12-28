@@ -61,6 +61,28 @@ async fn cut_off_after_restart(new_port: bool, told: bool) -> Duration {
     cut_off
 }
 
+/// Control tells two nodes of each other one after the other. What the first sends before the second knows it is
+/// answered as soon as it does, not when the first repeats its handshake after 5 s (#63).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_that_hears_of_us_later_answers_at_once() {
+    let relay = Relay::default();
+    let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+    let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+    b.echo().await;
+    a.knows(&b);
+    let sock = a.bind(999).await;
+    for _ in 0..5 {
+        sock.send_to((b.address(), ECHO_PORT).into(), b"early")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    b.knows(&a);
+    until_answered(&a, &b, Duration::from_secs(1)).await;
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
 /// A direct path stays when DERP goes away: nothing about keeping it needs DERP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_direct_path_outlives_derp() {
