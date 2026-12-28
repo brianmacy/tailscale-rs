@@ -576,9 +576,11 @@ impl DirectActor {
         if let Some(repair) = self.repairs.get_mut(&addr) {
             repair.used = Instant::now();
             if let Some(sock) = repair.socket() {
+                udp::called();
                 return match sock.send(buf).await {
                     // About an earlier packet. The shared socket does not hear of that at all.
                     Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                        udp::called();
                         sock.send(buf).await.map(|_| ())
                     }
                     result => result.map(|_| ()),
@@ -588,6 +590,7 @@ impl DirectActor {
         let Some(sock) = self.sock(addr.is_ipv4()) else {
             return Err(ErrorKind::AddrNotAvailable.into());
         };
+        udp::called();
         sock.send_to(buf, addr).await.map(|_| ())
     }
 
@@ -1005,6 +1008,7 @@ impl DirectActor {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         };
 
+        udp::called();
         sock.send_to(&buf, ep).await.map(|_| ())
     }
 }
@@ -1374,6 +1378,7 @@ async fn send(
                 }
             };
             for pkt in rest {
+                udp::called();
                 match sock.send_to(pkt, addr).await {
                     Ok(_) => {}
                     Err(error)

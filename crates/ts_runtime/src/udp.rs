@@ -296,7 +296,7 @@ thread_local! {
 
 /// Counts a system call that sends or receives datagrams, for the tests that hold the path to its budget (#35).
 /// Nothing outside tests.
-fn called() {
+pub(crate) fn called() {
     #[cfg(test)]
     CALLS.with(|n| n.set(n.get() + 1));
 }
@@ -455,9 +455,11 @@ impl Batch {
         }
         let to = to.map(socket2::SockAddr::from);
         let to = to.as_ref();
+        // Up to where packets go apart, as a train of them was refused as too long.
+        let mut apart = 0;
         while start < packets.len() {
             let rest = &packets[start..];
-            let train = if self.gso.load(Relaxed) {
+            let train = if self.gso.load(Relaxed) && start >= apart {
                 linux::joinable(rest, linux::MOST)
             } else {
                 1
@@ -468,7 +470,9 @@ impl Batch {
                     .map(|()| train)
             } else {
                 // Until the next run of same-sized packets, or all of them without GSO.
-                let alone = if self.gso.load(Relaxed) {
+                let alone = if start < apart {
+                    apart - start
+                } else if self.gso.load(Relaxed) {
                     (1..rest.len())
                         .find(|&i| linux::joinable(&rest[i..], linux::MOST) > 1)
                         .unwrap_or(rest.len())
@@ -483,6 +487,11 @@ impl Batch {
                     sent.store(start, Relaxed);
                 }
                 // Before Linux 5.3, a card that can't compute checksums refuses GSO.
+                // Too long for the path as a train, which can't be sent in fragments as datagrams alone can: these
+                // go apart, and only those that are too long then too are dropped (#35).
+                Err(error) if train > 1 && error.raw_os_error() == Some(libc::EMSGSIZE) => {
+                    apart = start + train;
+                }
                 Err(error) if train > 1 && error.raw_os_error() == Some(libc::EIO) => {
                     self.gso.store(false, Relaxed);
                     GSO_REFUSED.fetch_add(1, Relaxed);
@@ -509,11 +518,13 @@ impl Batch {
 
     /// Sends `packets` from a socket that is connected to their address, in batches as [`Self::send`] does: on
     /// Linux with GSO or `sendmmsg`; with the `apple-private-batching` feature on macOS, up to [`apple::MOST`] per
-    /// call, which the system then sends as one list; elsewhere one per call. An error that a connected socket reports about an earlier datagram, that nobody listened, ends nothing.
-    /// Nor does one about this datagram or this moment, which no other socket would mend: a datagram too long for
-    /// the path is dropped, and the rest go; with the interface's queue full, the rest of the batch is dropped, as
-    /// the system drops what comes to a full queue (see [`GivenUp`]). It says how many were dropped. On another
-    /// error, it says how many it sent before. `sent` tells how many have gone so far, or were given up.
+    /// call, which the system then sends as one list; elsewhere one per call.
+    ///
+    /// An error that a connected socket reports about an earlier datagram, that nobody listened, ends nothing. Nor
+    /// does one about this datagram or this moment, which no other socket would mend: a datagram too long for the
+    /// path is dropped, and the rest go; with the interface's queue full, the rest of the batch is dropped, as the
+    /// system drops what comes to a full queue (see [`GivenUp`]). It says how many were dropped. On another error,
+    /// it says how many it sent before. `sent` tells how many have gone so far, or were given up.
     pub async fn send_connected(
         &self,
         sock: &UdpSocket,
@@ -1147,6 +1158,166 @@ mod tests {
         }
     }
 
+    /// That nobody listened, which the system reports about an earlier datagram, loses nothing of the batch in which
+    /// it is told: with GSO the system refuses the whole train, which the first of it is sent again alone and the rest
+    /// as a train after it. Someone listens at the address again before the batch, and gets all of it, in order.
+    #[tokio::test]
+    async fn a_refused_train_is_sent_whole() {
+        let localhost = IpAddr::from([127, 0, 0, 1]);
+        for (name, make) in ways() {
+            let sender = bind(localhost, 0).unwrap();
+            let first = bind(localhost, 0).unwrap();
+            let to = first.local_addr().unwrap();
+            sender.connect(to).await.unwrap();
+            let out = make(&sender);
+            drop(first);
+            // Nobody listens: the system hears so and tells it at the next send.
+            sender.send(&[0; 100]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let receiver = bind(to.ip(), to.port()).unwrap();
+            let packets = (0..32u16)
+                .map(|i| i.to_be_bytes().repeat(600))
+                .collect::<Vec<_>>();
+            let told = Default::default();
+            let dropped = out.send_connected(&sender, &packets, &told).await;
+            assert_eq!(
+                dropped.map_err(|(at, e)| (at, e.to_string())),
+                Ok(0),
+                "{name}"
+            );
+            assert_eq!(told.into_inner(), packets.len(), "{name}");
+            let mut buf = [0; 2000];
+            for (i, packet) in packets.iter().enumerate() {
+                let n = arrives(&receiver, receiver.recv(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&buf[..n], &packet[..], "{name}: datagram {i}");
+            }
+        }
+    }
+
+    /// The ways to send that this system has, as [`budgets`] has them.
+    fn ways() -> Vec<Way> {
+        budgets()
+            .into_iter()
+            .map(|(name, make, _, _)| (name, make))
+            .collect()
+    }
+
+    /// A train too long for the path, on a loopback of 1280 bytes in a network namespace of the test's own, loses
+    /// no more than the same datagrams sent one at a time, as a socket of a peer's own sent them before it sent in
+    /// batches, and the batch goes on. Here the system sends a datagram that is too long in fragments, but refuses
+    /// a train of them for GSO. Linux only; the test runs itself again under `unshare -rn`, which needs no
+    /// privileges.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_train_too_long_for_the_path_loses_no_more_than_alone() {
+        const NAME: &str = "udp::tests::a_train_too_long_for_the_path_loses_no_more_than_alone";
+        if std::env::var_os("TS_UDP_OWN_NETNS").is_none() {
+            let run = std::process::Command::new("unshare")
+                .arg("-rn")
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+                .env("TS_UDP_OWN_NETNS", "1")
+                .output()
+                .expect("unshare runs");
+            let out = String::from_utf8_lossy(&run.stdout).into_owned()
+                + &String::from_utf8_lossy(&run.stderr);
+            assert!(
+                run.status.success() && out.contains("1 passed"),
+                "in a namespace of its own:\n{out}"
+            );
+            return;
+        }
+        loopback_with_mtu(1280);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let localhost = IpAddr::from([127, 0, 0, 1]);
+            // 8 that fit, 8 that are too long for 1280 bytes with the headers, and 8 that fit.
+            let packets = (0..24u16)
+                .map(|i| {
+                    i.to_be_bytes()
+                        .repeat(if (8..16).contains(&i) { 700 } else { 600 })
+                })
+                .collect::<Vec<_>>();
+            let mut results = vec![];
+            for (name, make) in ways() {
+                let (sender, receiver) = (bind(localhost, 0).unwrap(), bind(localhost, 0).unwrap());
+                sender
+                    .connect(receiver.local_addr().unwrap())
+                    .await
+                    .unwrap();
+                let out = make(&sender);
+                let told = Default::default();
+                let dropped = out.send_connected(&sender, &packets, &told).await;
+                let dropped = dropped.map_err(|(at, e)| (at, e.to_string()));
+                assert_eq!(told.into_inner(), packets.len(), "{name}");
+                // What arrives, whole, by number.
+                let mut arrived = vec![];
+                let mut buf = [0; 2000];
+                let wait = std::time::Duration::from_millis(200);
+                while let Ok(got) = tokio::time::timeout(wait, receiver.recv(&mut buf)).await {
+                    let n = got.unwrap();
+                    let i = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+                    assert_eq!(&buf[..n], &packets[i][..], "{name}: datagram {i}");
+                    arrived.push(i);
+                }
+                eprintln!("{name}: {dropped:?}, arrived {arrived:?}");
+                results.push((name, dropped, arrived));
+            }
+            let (_, alone_dropped, alone) = results
+                .last()
+                .cloned()
+                .expect("one at a time is the last way");
+            assert!(
+                (0..8).chain(16..24).all(|i| alone.contains(&i)),
+                "one at a time: those that fit arrive: {alone:?}"
+            );
+            for (name, dropped, arrived) in results {
+                assert_eq!(
+                    (&dropped, &arrived),
+                    (&alone_dropped, &alone),
+                    "{name}, as one at a time"
+                );
+            }
+        });
+    }
+
+    /// Brings this namespace's loopback up with `mtu`, as `ip link set lo mtu ... up` does.
+    #[cfg(target_os = "linux")]
+    fn loopback_with_mtu(mtu: i32) {
+        // SAFETY: a socket for the ioctls, closed when `fd` drops.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: `fd` is a socket that nothing else owns.
+        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        // SAFETY: an all-zero `ifreq` is valid: no name, no value.
+        let mut req: libc::ifreq = unsafe { core::mem::zeroed() };
+        for (to, from) in req.ifr_name.iter_mut().zip(b"lo") {
+            *to = *from as libc::c_char;
+        }
+        req.ifr_ifru.ifru_mtu = mtu;
+        // SAFETY: `req` names an interface and holds an MTU, as SIOCSIFMTU reads.
+        let set =
+            unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&fd), libc::SIOCSIFMTU, &req) };
+        assert_eq!(set, 0, "the MTU: {}", io::Error::last_os_error());
+        req.ifr_ifru.ifru_flags =
+            (libc::IFF_UP | libc::IFF_LOOPBACK | libc::IFF_RUNNING) as libc::c_short;
+        // SAFETY: `req` names an interface and holds its flags, as SIOCSIFFLAGS reads.
+        let set = unsafe {
+            libc::ioctl(
+                std::os::fd::AsRawFd::as_raw_fd(&fd),
+                libc::SIOCSIFFLAGS,
+                &req,
+            )
+        };
+        assert_eq!(set, 0, "up: {}", io::Error::last_os_error());
+    }
+
     /// A datagram too long for the path is dropped, and the socket goes on with the rest: no other socket could
     /// send it either. Before, any error closed a busy address's socket of its own (#41).
     #[tokio::test]
@@ -1771,6 +1942,9 @@ mod tests {
         budgets
     }
 
+    /// A way to send, by name.
+    type Way = (&'static str, fn(&UdpSocket) -> Batch);
+
     /// A way to send and receive, and the most calls that a batch takes to send and to receive.
     type Budget = (&'static str, fn(&UdpSocket) -> Batch, usize, usize);
 
@@ -1865,5 +2039,54 @@ mod tests {
                 assert_eq!(slabs.copied, 0, "{name}: copied on arrival");
             }
         }
+    }
+
+    /// Every system call on a socket that sends or receives datagrams, in this file and in `direct.rs`, outside
+    /// their tests, is counted: `called()` comes in the 3 lines before it, so that a call added without it fails
+    /// here rather than going past the budgets unseen. It reads the source, so it knows calls only by their shape:
+    /// a method of a variable named `sock`, or the system's own functions. A socket under another name isn't seen.
+    #[test]
+    fn every_system_call_on_a_socket_is_counted() {
+        const CALLS: &[&str] = &[
+            "sock.send(",
+            "sock.send_to(",
+            "sock.try_send(",
+            "sock.try_send_to(",
+            "sock.recv(",
+            "sock.recv_from(",
+            "sock.try_recv(",
+            "sock.try_recv_from(",
+            "libc::sendmsg(",
+            "libc::sendmmsg(",
+            "libc::recvmsg(",
+            "libc::recvmmsg(",
+            "sendmsg_x(sock",
+            "state.recv(",
+        ];
+        let mut found = 0;
+        for (file, source) in [
+            ("udp.rs", include_str!("udp.rs")),
+            ("direct.rs", include_str!("direct.rs")),
+        ] {
+            let code = source.split("\nmod tests {").next().unwrap();
+            let lines = code.lines().collect::<Vec<_>>();
+            for (i, line) in lines.iter().enumerate() {
+                if line.trim_start().starts_with("//")
+                    || !CALLS.iter().any(|call| line.contains(call))
+                {
+                    continue;
+                }
+                found += 1;
+                let before = &lines[i.saturating_sub(3)..i];
+                assert!(
+                    before.iter().any(|line| line.contains("called();")),
+                    "{file}:{}: a system call that isn't counted: {}",
+                    i + 1,
+                    line.trim()
+                );
+            }
+        }
+        // Catches a change of shape that this test would no longer see.
+        assert!(found >= 12, "only {found} calls found");
     }
 }
