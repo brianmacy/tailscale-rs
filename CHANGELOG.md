@@ -24,20 +24,24 @@ Put changes for the upcoming release here!
   reads again. The silence takes two minutes of the job. (#35)
 - Fixed (`ts_runtime`): a node that stopped could panic in its path discoverer, which published its last paths after
   the node's bus was gone. (#35)
-- Speed: these changes were measured against 0.8.0+brianmacy.36 on an exit node, with 1 and 4 clients sending,
-  receiving and both, 4 rounds of each in turn: throughput is 1 % lower on average and 2.2 % at most, and ping's
-  99th percentile is level or lower. It holds its speed; it isn't faster.
-- Changed (`ts_runtime`): on macOS, a peer address that we send 1 MiB within a second, or that sends us as much,
-  gets a UDP socket of its own, connected to it, on the shared port (at most 16), which the system handles with
-  less work. The sending task sends from it, and from a repaired address's own socket, in batches, where the actor
-  sent the repaired ones a packet at a time. What a busy peer sends us then fills its own socket's buffer, not the
-  shared one, where everyone else's packets come. It is closed when idle, on a receive error or a send error other
-  than those below, and when the network or the shared socket changes. Through the tunnel on one Mac, TCP is 1.4 to 1.8 times as fast and a UDP flood 1.8 to 2.2
-  times, with less CPU per byte and nothing lost. `recvmsg_x` on these sockets was no faster, and isn't used.
-  Received bytes are counted for at most 256 addresses a second, and an address that we send much to gets a socket
-  before one that only sends to us. Receiving counts as use, so a peer that only sends to us keeps its socket. A
-  datagram too long (`EMSGSIZE`) or a full interface queue (`ENOBUFS`) drops datagrams but keeps the socket. Measured
-  on the loopback only; a real network interface hasn't been. See ADR 0006. (#41)
+- Speed, measured against 0.8.0+brianmacy.36 on one Apple silicon Mac, medians, "delay" being ping's 99th percentile
+  under full load. Between two nodes of our own, 10 rounds each with 1 and 4 connections, one way and both ways: on
+  macOS with `apple-private-batching` 1.8 to 2.5 times the throughput with 36 to 44 % less delay, and without it 1.6 to
+  1.9 times with 17 to 41 % less; on Linux arm64 12 to 35 % more throughput with 4 to 15 % more delay. As an exit
+  node on Linux arm64, 3 rounds each with 1 and 4 clients sending, receiving and both: throughput within 1.3 % either
+  way, processor time per byte up to 1.4 % more, and delay from 22 % less to 8 % more. Not measured: amd64, and a
+  real network between two machines.
+- Changed (`ts_runtime`): on macOS, a peer address that we send 1 MiB within a second, or that sends us as much, gets a
+  UDP socket of its own, connected to it, on the shared port (at most 16), which the system handles with less work. The
+  sending task sends from it, and from a repaired address's own socket, in batches, where the actor sent the repaired
+  ones a packet at a time. What a busy peer sends us then fills its own socket's buffer, not the shared one, where
+  everyone else's packets come. It is closed when idle, on a receive error or a send error other than those below, and
+  when the network or the shared socket changes. Through the tunnel on one Mac, TCP is 1.4 to 1.8 times as fast and a
+  UDP flood 1.8 to 2.2 times, with less CPU per byte and nothing lost. `recvmsg_x` on these sockets was no faster, and
+  isn't used. Received bytes are counted for at most 256 addresses a second, and an address that we send much to gets a
+  socket before one that only sends to us. Receiving counts as use, so a peer that only sends to us keeps its socket. A
+  datagram too long (`EMSGSIZE`) or a full interface queue (`ENOBUFS`) drops datagrams but keeps the socket. Measured on
+  the loopback only; a real network interface hasn't been. See ADR 0006. (#41)
 - Added (`ts_runtime`): tests that hold a batch to fixed counts that don't depend on the machine, in the normal
   test job: system calls to send and to receive 64 datagrams with each way that the system offers (GSO and GRO,
   `sendmmsg` and `recvmmsg`, `sendmsg_x`, one at a time), from a shared and from a connected socket, with no
@@ -67,26 +71,26 @@ Put changes for the upcoming release here!
   `PeerRelay { server, vni }`, as Go's `PeerStatus.PeerRelay`, where `Device::peer_paths` reported such a path as
   DERP; a `match` that names every case needs one more. `PeerPath::from_endpoint` makes one from an endpoint. Between
   two relay paths, the server's address counts as a direct path's does, as in Go. (#38)
-- Added (`ts_control`, `ts_disco_protocol`, `ts_transport`, `ts_dataplane`, `ts_runtime`): paths through peer
-  relays, the client side of Tailscale's UDP relay servers, ported from Go. While a peer has no trusted direct path,
-  the nodes that the packet filter lets relay for us (`tailscale.com/cap/relay-target`) are asked over DERP for an
-  endpoint, at most every 30 s; the peer is offered it over DERP, both bind to it, and once a ping through it is
-  answered it is used, unless a direct path comes, which always wins. Data and disco go in a Geneve header written
-  into the packet's headroom and stripped by advancing past it, so nothing is copied. Go's limits hold: 10 pings and
-  30 s per handshake, one retry of an allocation after 3 s, given up after 10 s; offers only from known peers, over
-  DERP. Ours, as Go has none: a peer's offers have at most 8 handshakes under way at once, and of an endpoint's
-  addresses, unspecified, multicast, broadcast, port 0 and repeated ones are skipped and at most 32 get a bind. It
-  wakes at the next retry, timeout or end of a handshake, and not at all while nothing is under way. Tested against Tailscale's own relay server (`tools/go-relay`, which needs Go). Being a relay is not
-  supported. See ADR 0009. (#38)
+- Added (`ts_control`, `ts_disco_protocol`, `ts_transport`, `ts_dataplane`, `ts_runtime`): paths through peer relays,
+  the client side of Tailscale's UDP relay servers, ported from Go. While a peer has no trusted direct path, the nodes
+  that the packet filter lets relay for us (`tailscale.com/cap/relay-target`) are asked over DERP for an endpoint, at
+  most every 30 s; the peer is offered it over DERP, both bind to it, and once a ping through it is answered it is used,
+  unless a direct path comes, which always wins. Data and disco go in a Geneve header written into the packet's headroom
+  and stripped by advancing past it, so nothing is copied. Go's limits hold: 10 pings and 30 s per handshake, one retry
+  of an allocation after 3 s, given up after 10 s; offers only from known peers, over DERP. Ours, as Go has none: a
+  peer's offers have at most 8 handshakes under way at once, and of an endpoint's addresses, unspecified, multicast,
+  broadcast, port 0 and repeated ones are skipped and at most 32 get a bind. It wakes at the next retry, timeout or end
+  of a handshake, and not at all while nothing is under way. Tested against Tailscale's own relay server
+  (`tools/go-relay`, which needs Go). Being a relay is not supported. See ADR 0009. (#38)
 
 - Fixed (`ts_runtime`): after a network change, a stall of the process longer than the 3 s wait for the DERP
   server's answer could end a connection that had already answered: the timer and the answer were both there, and
   whichever came first decided. The connection now reads on for 100 ms once the wait is over, and is given up only
   if the answer still isn't there. (#43)
-- Added (`tailscale`, `ts_dataplane`, `ts_runtime`): `DroppedPackets::in_socket` counts the datagrams that the system dropped in a
-  direct UDP socket's receive buffer before they were read, as when the dataplane was behind and the reader waited for
-  it. Read on Linux with `SO_MEMINFO`, after a batch that waited and otherwise at most every 100 ms; other systems
-  don't tell, and it stays 0 there. (#46)
+- Added (`tailscale`, `ts_dataplane`, `ts_runtime`): `DroppedPackets::in_socket` counts the datagrams that the system
+  dropped in a direct UDP socket's receive buffer before they were read, as when the dataplane was behind and the reader
+  waited for it. Read on Linux with `SO_MEMINFO`, after a batch that waited and otherwise at most every 100 ms; other
+  systems don't tell, and it stays 0 there. (#46)
 - Changed (`ts_dataplane`, `ts_runtime`): changes that leave the packet path as it was no longer hold it up.
   A peer that only goes online or offline publishes no routes or source filter again, and takes no lock in the
   dataplane; WireGuard's peers are compared, and read from the store before the lock is taken; a look through
@@ -183,24 +187,24 @@ Put changes for the upcoming release here!
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): while the pipe between the netstack and the device was full, the netstack
   woke about every millisecond, or in `run_blocking` without a pause, to send what there was no room for. It now waits
   for room; commands and its own timers still wake it. (#60)
-- Fixed (`tailscale`, `ts_netstack_smoltcp`): a TCP connection of the netstack could stand still for good, until the peer
-  counted as gone, when data was lost just as the peer's receive buffer was full. The netstack then had no timer to
+- Fixed (`tailscale`, `ts_netstack_smoltcp`): a TCP connection of the netstack could stand still for good, until the
+  peer counted as gone, when data was lost just as the peer's receive buffer was full. The netstack then had no timer to
   send it again, or asked for room with empty packets, which nobody has to answer. (#62)
 - Changed (`tailscale`, `ts_netstack_smoltcp`): a read from a TCP connection of the netstack gives all that has arrived.
   Before, it stopped at the end of the ring buffer, and the rest took another request. (#32)
 - Changed (`tailscale`, `ts_dataplane`, `ts_netstack_smoltcp`): what the netstack sends counts until the socket has it,
-  and only as much as is sent in 250 µs on Linux, or 500 µs elsewhere, may be on its way through the node. The rest waits
-  in the buffers of the TCP connections, where it is in nobody else's way. Against 0.8.0+brianmacy.36, and together with
-  the growing buffers, TCP between two near nodes is 18 % faster on average on Linux, but the slowest 1 % of the pings
-  meanwhile took 5 to 12 % longer. On macOS it is 6 % faster, and they took from 33 % less to 3 % longer. The pipe out of
-  the netstack holds `PIPE_OUT_LIMIT` packets, and `WakingPipe::bounded_each` makes one with a limit for each way. See
-  docs/adr/0008-little-waits-in-the-node.md. (#32)
+  and only as much as is sent in 250 µs on Linux, or 500 µs elsewhere, may be on its way through the node. The rest
+  waits in the buffers of the TCP connections, where it is in nobody else's way. Against 0.8.0+brianmacy.36, and
+  together with the growing buffers, TCP between two near nodes is 18 % faster on average on Linux, but the slowest 1 %
+  of the pings meanwhile took 5 to 12 % longer. On macOS it is 6 % faster, and they took from 33 % less to 3 % longer.
+  The pipe out of the netstack holds `PIPE_OUT_LIMIT` packets, and `WakingPipe::bounded_each` makes one with a limit for
+  each way. See docs/adr/0008-little-waits-in-the-node.md. (#32)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): the netstack handled packets with the time from before it waited for them,
   so round trips were measured too short, down to a few µs. Buffers hardly grew then, and far peers looked near: 64 MiB
   over a round trip of 50 ms took 12 to 19 s, and now take 1.3 s. `Netstack::wait_io_async` takes a clock instead of a
   time. (#32)
-- Fixed (`ts_netstack_smoltcp`): a peer whose data arrived all at once could be taken for one that is near, whose buffers
-  don't grow. (#32)
+- Fixed (`ts_netstack_smoltcp`): a peer whose data arrived all at once could be taken for one that is near, whose
+  buffers don't grow. (#32)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when a peer was away, as in sleep, for a minute or more while a TCP
   connection of the netstack had something to send to it, the connection stood still for up to another minute after the
   peer was back, until the retransmission timer expired. It now goes on as soon as the peer is heard from. (#48)
@@ -267,18 +271,19 @@ Put changes for the upcoming release here!
 - Changed (`tailscale`, `ts_netstack_smoltcp`): TCP connections of the netstack slow down when packets are lost (CUBIC,
   RFC 9438), and send only those again (selective ACKs), as those of Go's netstack do. Before, a sender kept a full
   window under way whatever got lost: over a link of 10 Mbit/s with a queue shorter than that, up to 74 % of its packets
-  were dropped and at most 0.12 Mbit/s arrived. Now 6.5 to 9.6 Mbit/s do, and about 1 % are dropped at most. If a few packets are
-  lost at random, not because a queue is full, a connection can be slower than before, as with other systems' CUBIC. This
-  takes a changed copy of smoltcp, `ts_smoltcp`.
+  were dropped and at most 0.12 Mbit/s arrived. Now 6.5 to 9.6 Mbit/s do, and about 1 % are dropped at most. If a few
+  packets are lost at random, not because a queue is full, a connection can be slower than before, as with other
+  systems' CUBIC. This takes a changed copy of smoltcp, `ts_smoltcp`.
 - Changed (`tailscale`, `ts_netstack_smoltcp`): the buffers of the netstack's TCP connections grow while a connection
-  needs it, from 64 KiB (80 KiB on Linux) up to 4 MiB each. Before, 64 KiB for each round trip was the most: 25 Mbit/s at 20 ms and
-  10 Mbit/s at 50 ms, where a link of 100 Mbit/s now carries 92 and 94. They take memory only while there is data in
-  them, and all together 32 MiB at most (`Config::tcp`: `receive_buffer_max`, `send_buffer_max`, `buffer_memory`;
-  `Netstack::tcp_memory` tells what is used, and how many segments found none and were dropped). When the application
-  reads nothing for 10 to 20 s, a connection's limit goes back to where it began. To and from a peer with a round trip
-  below 1 ms they don't grow, as more would mostly wait in queues and make the ping longer. `Config::tcp_buffer_size`
-  of the netstack is 64 KiB by default, and 80 KiB on Linux, rather than 16. The connections with one peer get half of the 32 MiB at most, so that it can't
-  keep the others from working. See docs/adr/0007-tcp-buffers.md. (#32)
+  needs it, from 64 KiB (80 KiB on Linux) up to 4 MiB each. Before, 64 KiB for each round trip was the most: 25 Mbit/s
+  at 20 ms and 10 Mbit/s at 50 ms, where a link of 100 Mbit/s now carries 92 and 94. They take memory only while there
+  is data in them, and all together 32 MiB at most (`Config::tcp`: `receive_buffer_max`, `send_buffer_max`,
+  `buffer_memory`; `Netstack::tcp_memory` tells what is used, and how many segments found none and were dropped). When
+  the application reads nothing for 10 to 20 s, a connection's limit goes back to where it began. To and from a peer
+  with a round trip below 1 ms they don't grow, as more would mostly wait in queues and make the ping longer.
+  `Config::tcp_buffer_size` of the netstack is 64 KiB by default, and 80 KiB on Linux, rather than 16. The connections
+  with one peer get half of the 32 MiB at most, so that it can't keep the others from working. See
+  docs/adr/0007-tcp-buffers.md. (#32)
 - Fixed (`tailscale`, `ts_netstack_smoltcp`): when the last data of a TCP connection of the netstack and its end came in
   one packet, but the data went beyond the window, the end was taken without the data, and the application read a clean
   end with bytes missing. Now the end counts only once all data before it is there.
@@ -305,8 +310,8 @@ Put changes for the upcoming release here!
   per call (`sendmmsg`) instead of one per call. A network card that refuses GSO turns it off for that socket,
   with a warning and a count (`udp::GSO_REFUSED`), and the datagrams go apart.
 - Added (Rust API): `PacketSender::buffer`, `send_packets` and `send_packets_or_drop`, and
-  `PacketReceiver::recv_packets`, pass batches of `tailscale::PacketMut` without copying them. A buffer has room in front
-  and behind, so it is sealed where it is; a TUN device can read into it (`bytes::BufMut`) and take its own header
+  `PacketReceiver::recv_packets`, pass batches of `tailscale::PacketMut` without copying them. A buffer has room in
+  front and behind, so it is sealed where it is; a TUN device can read into it (`bytes::BufMut`) and take its own header
   off the front. `send` and `recv` still take and give byte slices and `Vec`s, and copy once.
 - Added (`ts_packet`): `PacketMut::with_room` and `PacketMut::for_tunnel` make a packet with room in front and behind in
   one buffer, so that a header goes in front without moving it (`grow_front`, `extend_front_from_slice`) and
@@ -360,13 +365,13 @@ Put changes for the upcoming release here!
 - Changed (`ts_runtime`, Linux): the direct path's sockets get 7 MB buffers past `net.core.rmem_max` and `wmem_max`
   where the process may (`CAP_NET_ADMIN`, as an exit node running as root), as Go does. Fewer datagrams are lost when
   a burst arrives while the node is busy.
-- Fixed (`ts_runtime`, `ts_dataplane`): a packet tunnel or netstack that sent faster than the UDP socket could had
-  most of its packets encrypted and then dropped, without a count; on macOS, a UDP flood between two nodes lost 76 %.
-  The dataplane now takes packets from overlays only while the direct UDP path has room, so the sender waits instead.
-  DERP is never waited for: what doesn't fit is dropped, as in Go, so a slow DERP server can't hold up other peers. A
-  path without room that has taken nothing for 50 ms is passed over until it takes something. Sending one batch may take 1 s on the direct path and 5 s to a
-  DERP server, which then reconnects. A UDP flood is as fast as before; netstack TCP is 2–3 % slower
-  (docs/adr/0002-backpressure-and-drop-counts.md).
+- Fixed (`ts_runtime`, `ts_dataplane`): a packet tunnel or netstack that sent faster than the UDP socket could had most
+  of its packets encrypted and then dropped, without a count; on macOS, a UDP flood between two nodes lost 76 %. The
+  dataplane now takes packets from overlays only while the direct UDP path has room, so the sender waits instead. DERP
+  is never waited for: what doesn't fit is dropped, as in Go, so a slow DERP server can't hold up other peers. A path
+  without room that has taken nothing for 50 ms is passed over until it takes something. Sending one batch may take 1 s
+  on the direct path and 5 s to a DERP server, which then reconnects. A UDP flood is as fast as before; netstack TCP is
+  2–3 % slower (docs/adr/0002-backpressure-and-drop-counts.md).
 - Added (`ts_runtime`): `dataplane::DroppedPackets`, through `Runtime`, counts the packets dropped since the node
   started: those an underlay or overlay didn't take in time, disco and STUN packets, and packets for a peer without a
   WireGuard session beyond the 32 that wait for its handshake (`ts_tunnel::Endpoint::dropped_without_session`).
@@ -457,11 +462,11 @@ Put changes for the upcoming release here!
   Peers accept it if the node was signed with its Tailnet Lock key as the rotation key, so no signing node is needed.
 - Added (Rust API, ts_runtime): `TailnetLockState::public_key` is this node's Tailnet Lock key, for a signing node to
   sign it with (`tailscale lock sign nodekey:... tlpub:...`).
-- Added (Rust API, ts_runtime, ts_tka): the node checks Tailnet Lock signatures. It takes the chain of the lock's updates
-  from control and keeps it in step, in `Config::tailnet_lock_dir` if set, and leaves out every peer without a good
-  signature from a trusted key, or whose key a rotation replaced, logging each. Control can turn the lock off only with a
-  secret that the chain accepts. `Device::tailnet_lock_status` gives the trusted keys, the head, the peers left out,
-  and whether this node's own key is unsigned. Signing and managing the lock is not supported.
+- Added (Rust API, ts_runtime, ts_tka): the node checks Tailnet Lock signatures. It takes the chain of the lock's
+  updates from control and keeps it in step, in `Config::tailnet_lock_dir` if set, and leaves out every peer without a
+  good signature from a trusted key, or whose key a rotation replaced, logging each. Control can turn the lock off only
+  with a secret that the chain accepts. `Device::tailnet_lock_status` gives the trusted keys, the head, the peers left
+  out, and whether this node's own key is unsigned. Signing and managing the lock is not supported.
 - Fixed (ts_runtime, ts_control): a peer that control marks `UnsignedPeerAPIOnly`, which Go's Tailnet Lock lets in
   unsigned to reach the PeerAPI, is left out like any other unsigned peer, and the status lists it as
   "unsigned, may reach only the PeerAPI" (brianmacy/tailscale-rs#20, #27). This node lets no unsigned peer reach its
@@ -478,11 +483,11 @@ Put changes for the upcoming release here!
   `StateUpdate` implements `Default`.
 - Fixed (ts_tka): when Tailnet Lock is turned off, only the chain's own files are removed from its directory, and the
   directory only if nothing else is left in it.
-- Fixed (ts_dataplane): the packet filter lets in before its rules only packets of a flow that this node sent, tracked by
-  protocol, addresses and ports: TCP as well as UDP and SCTP, echo replies to its requests, ICMP errors about a packet it
-  sent, and later fragments of a packet whose first fragment got in. Before, as in Go, every TCP segment but a first SYN,
-  every ICMP reply and error and every later fragment got in, whatever its destination, so a peer could send them
-  through an exit node or subnet router to anywhere. 16384 flows are remembered.
+- Fixed (ts_dataplane): the packet filter lets in before its rules only packets of a flow that this node sent, tracked
+  by protocol, addresses and ports: TCP as well as UDP and SCTP, echo replies to its requests, ICMP errors about a
+  packet it sent, and later fragments of a packet whose first fragment got in. Before, as in Go, every TCP segment but a
+  first SYN, every ICMP reply and error and every later fragment got in, whatever its destination, so a peer could send
+  them through an exit node or subnet router to anywhere. 16384 flows are remembered.
 - Fixed (Rust API, ts_runtime): signing out ends a sign-in in every state, also before control has answered, and has
   control expire the node key also while a sign-in URL or an admin's approval is pending, as Go's `TryLogout` does.
   If control can't be reached, the sign-in is still over and signing out again tries again.
@@ -643,7 +648,8 @@ Put changes for the upcoming release here!
   reached: directly at an address, or through a DERP region (`PeerPath`), as Go's status shows.
 - Added (Rust API): `tailscale::POST_QUANTUM_ONLY` says whether the classical handshake was left out
   (it is, unless `classical-fallback` is on), so that an embedder can refuse to build with it.
-- Added (Rust API): `Device::peers` lists every peer with its status, addresses and routes; `NodeStatus` and `NodeLastSeen` are re-exported to read the status.
+- Added (Rust API): `Device::peers` lists every peer with its status, addresses and routes; `NodeStatus` and
+  `NodeLastSeen` are re-exported to read the status.
 - Added (ts_control, tailscale): `Node::os`, `Node::os_version` and `Node::app`, from what each node says about
   itself in its Hostinfo.
 - Changed (ts_runtime): UDP sockets ask for 7 MB receive and send buffers, as Go does. The system's
