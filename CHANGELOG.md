@@ -59,7 +59,8 @@ Put changes for the upcoming release here!
 - Removed (`ts_runtime`): the reader of a direct socket no longer stops waiting for the dataplane while the
   socket's buffer is half full, a change made earlier in this release. For new peers and pings during a flood, it
   made no difference: on Linux, 12 of 40 new peers needed a second handshake during a flood of 750,000 packets/s
-  with it and 10 of 40 without; on macOS, another peer's pings during a flood were answered in 1 to 3 ms either way. (#45)
+  with it and 10 of 40 without; on macOS, another peer's pings during a flood were answered in 1 to 3 ms either
+  way. (#45)
 - Added (tests, `ts_runtime`): two nodes transfer 1 MiB over the slowest path that we support, 1 Mbit/s with a
   round trip of 1 s and a queue of a round trip, while one asks the other for an echo every 250 ms: directly, and
   through a DERP server that each node reaches over a TCP connection on such a link, with the node's own DERP

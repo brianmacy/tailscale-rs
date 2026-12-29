@@ -31,11 +31,11 @@ receiver on the TUN.
   has, checking each chunk's size before taking it, so that nothing taken is dropped for lack of room. What a
   lane counts (the sealed packets, with 128 bytes each) is more than what they open to.
 - **Back to the socket.** The direct UDP path's reader hands its batches over with `Arrivals::receive_waiting`:
-  handshakes, disco and STUN go to their queues first, and data waits while its peer's lane is full. A lane
-  then holds 2.25 MiB (`WAITING_LANE`), not 4 MiB; see "The room of a reader that waits" below. The reader waits as
-  long as room is freed at least every 50 ms (`HELD_WAIT`); only after a wait that long without any is the rest of the batch
-  dropped and counted (`from_underlay`). Meanwhile the system's socket buffer takes what comes, as in Go.
-  DERP and the netstack drop as before: a relay's task also sends, and must not wait on the way in.
+  handshakes, disco and STUN go to their queues first, and data waits while its peer's lane is full. A lane then holds
+  2.25 MiB (`WAITING_LANE`), not 4 MiB; see "The room of a reader that waits" below. The reader waits as long as room
+  is freed at least every 50 ms (`HELD_WAIT`); only after a wait that long without any is the rest of the batch
+  dropped and counted (`from_underlay`). Meanwhile the system's socket buffer takes what comes, as in Go. DERP and the
+  netstack drop as before: a relay's task also sends, and must not wait on the way in.
 - **A receiver that is never read, or is gone.** One that takes nothing for `STALLED` (50 ms) is passed over
   until it takes again, as a stuck underlay is: what is for it is dropped and counted in `to_overlay`, and the
   others go on. One that is dropped is skipped at once, and what is for it counted there too. So neither can hold
@@ -73,7 +73,28 @@ receiver on the TUN.
   | 4 MiB while the socket's buffer is half full, else 512 KiB | 11.06, 11.13, 11.02 | 0 |
 
   So it is 2.25 MiB, without a look at the socket. All lanes together still take at most 16 MiB (`LANES_LIMIT`)
-  beyond the 128 KiB that each peer always has.
+  beyond the 128 KiB (`LANE_BASE`) that each peer always has, however many peers flood. Apart from that, a socket's
+  reader has at most one read in hand, and a socket receives into at most 4 slabs of 2 MiB; while all of them are held
+  by what waits, it copies. With 8 slabs, processor time per byte was the same within about 1 %, so it is still 4.
+- **The others, when many flood.** With 2.25 MiB, 7 flooding peers fill the 16 MiB; with 512 KiB, it took 32. A peer
+  still has its 128 KiB, about 100 packets, but it shares the socket with the flood, and what overflows there may be
+  its own. While the node keeps up with 16 floods, that costs nobody anything: with a socket buffer of 208 KiB on
+  Linux, all of 80 new peers connected with their first handshake. A faster flood costs some of them a second one. For
+  a peer with a session, it was measured on macOS (release, Apple M1 Max): 16 peers flood, and another sends a packet
+  every 10 ms, 400 in a run. While the tunnel keeps up, all arrive, half of them within 0.1 ms, whatever the room.
+  With a tunnel that pauses for 500 µs after each batch:
+
+  | Room | Runs | Lost of the calm peer's | Its median delay, by run |
+  |---|---|---|---|
+  | drops while the socket's buffer is half full, up to 4 MiB | 5 | 0 | 1.1 to 1.8 s |
+  | 512 KiB | 10 | 3 % (one run of ten) | 8 to 680 ms |
+  | 1 MiB | 5 | 7 % | 8 ms to 2.1 s |
+  | 2.25 MiB | 10 | 10 % (0 to 28 %) | 7 to 8 ms |
+  | 2.25 MiB, all lanes together 48 MiB | 5 | 31 % | 10 ms to 1.4 s |
+  | 4 MiB while the socket's buffer is half full, else 512 KiB | 5 | 69 % | 7 to 8 ms in three runs, 2.4 s in one |
+
+  So a calm peer loses some there, but what arrives comes soon, and neither a smaller room nor a higher limit is better
+  in both.
 - **Woken, not polled.** At first the held inbound task looked again every 1 ms (`RECHECK`, as the outbound task
   does for underlays; 1 to 2 ms with Tokio's timer). A queue is held from 768 KiB on, which a TUN device's writer
   takes in 1.5 ms at 4 Gbit/s, and in 0.6 ms at 10: it ran dry meanwhile. Measured with
@@ -96,7 +117,8 @@ receiver on the TUN.
 - What isn't taken now waits in the system's socket buffer, and if that overflows, the system drops it, and
   `DroppedPackets` doesn't see it. On Linux, `SO_RXQ_OVFL` would count it; not done yet.
 - One peer that sends more than the cores open holds up the others behind it in the same socket, as in Go,
-  where before its lane dropped its excess and the others' packets went on.
+  where before its lane dropped its excess and the others' packets went on. How much, see "The others, when many
+  flood" above.
 - The netstack doesn't wait: smoltcp's queues are its own, and a slow application shouldn't hold up a packet
   tunnel's traffic.
 
