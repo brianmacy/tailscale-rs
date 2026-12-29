@@ -28,6 +28,11 @@ Put changes for the upcoming release here!
   against, it says so and measures nothing. A limit is set once about ten pushes have shown the spread. CPU time
   counts what the work costs, not how long packets wait: it catches costs, not longer pings. A first calibration on
   Linux, the same build in both places: medians 1.019 and 1.011, rounds from 0.994 to 1.087. (#35)
+- Fixed (`ts_dataplane`): a node whose cores were busy lost much of a UDP flood in its socket's buffer. The socket's
+  reader waited for room in the peer's lane, which held 512 KiB, less than one large read (2 MiB with GRO), and the
+  socket overflowed meanwhile. A lane now has room for one large read, 2.25 MiB, for a reader that waits. On Linux
+  arm64, with the sender of the flood on the exit node's cores, 17 to 18 % of the datagrams were lost there before
+  and none now, and the node passed on 11.1 instead of 9.1 Gbit/s. All lanes together keep their limit.
 - Fixed (`ts_dataplane`): packets for a tunnel that was slow but still took some were dropped. The inbound task rightly
   waited for it, but the socket's reader gave up after 50 ms without room in the peer's lane: with a batch read every
   40 ms, 272 of 3,000 packets were lost. It now waits for as long as the tunnel takes packets at least every 50 ms.
@@ -74,9 +79,10 @@ Put changes for the upcoming release here!
   how many depends on the machine. Its peers use the hybrid handshake that the node uses with them, so it also
   passes with `classical-fallback`, which makes the classical one the default for a new `PeerConfig`. (#45)
 - Removed (`ts_runtime`): the reader of a direct socket no longer stops waiting for the dataplane while the
-  socket's buffer is half full, a change made earlier in this release. Measured again, it made no difference: on
-  Linux, 12 of 40 new peers needed a second handshake during a flood of 750,000 packets/s with it and 10 of 40
-  without; on macOS, another peer's pings during a flood were answered in 1 to 3 ms either way. (#45)
+  socket's buffer is half full, a change made earlier in this release. For new peers and pings during a flood, it
+  made no difference: on Linux, 12 of 40 new peers needed a second handshake during a flood of 750,000 packets/s
+  with it and 10 of 40 without; on macOS, another peer's pings during a flood were answered in 1 to 3 ms either
+  way. (#45)
 - Added (tests, `ts_runtime`): two nodes transfer 1 MiB over the slowest path that we support, 1 Mbit/s with a
   round trip of 1 s and a queue of a round trip, while one asks the other for an echo every 250 ms: directly, and
   through a DERP server that each node reaches over a TCP connection on such a link, with the node's own DERP
@@ -368,8 +374,8 @@ Put changes for the upcoming release here!
   meanwhile, as in Go. A receiver that takes nothing for 50 ms is passed over, and what is for it is dropped and
   counted in `DroppedPackets::to_overlay`, until it takes again; one that is dropped holds up nothing, and what is
   for it is counted there too. Handshakes, disco and STUN go on meanwhile, and so does sending. A packet tunnel's
-  queue holds 1 MiB rather than 4 MiB, and a peer's lane 512 KiB for the direct path rather than 4 MiB, as what
-  waits there is ping. The netstack and DERP drop as before. See ADR 0005.
+  queue holds 1 MiB rather than 4 MiB, as what waits there is ping, and a peer's lane 2.25 MiB for the direct path
+  rather than 4 MiB, one large read. The netstack and DERP drop as before. See ADR 0005.
 - Changed (`tailscale`, `ts_netstack_smoltcp`): TCP connections of the netstack slow down when packets are lost (CUBIC,
   RFC 9438), and send only those again (selective ACKs), as those of Go's netstack do. Before, a sender kept a full
   window under way whatever got lost: over a link of 10 Mbit/s with a queue shorter than that, up to 74 % of its packets

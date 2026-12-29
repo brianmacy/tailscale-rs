@@ -335,6 +335,8 @@ forward!(
     dataplane::GetPeerHealth,
     dataplane::PeerHealthChanges,
 );
+#[cfg(test)]
+forward!(DataplaneActor, dataplane::GetDataplane);
 pub use dataplane::PeerHealth;
 pub use path_discoverer::PeerPath;
 forward!(home_region::HomeRegion, home_region::GetNetworkReport);
