@@ -8,6 +8,16 @@ Put changes for the upcoming release here!
 
 ### New in 0.8.0+brianmacy.38
 
+- Fixed (`ts_runtime`): on a Mac whose firewall blocks all incoming connections, a transfer stopped after about 1 MiB
+  when the peer's packets came from an address that we didn't send to, as when each side takes another way to the
+  other, and went on only once the path was given up 6.5 s later. Since 0.8.0+brianmacy.37, an address that sent much
+  got a socket of its own, which the system then gave its packets to; but it takes what comes to a socket only as
+  answers to what that socket sent there, and this one had sent nothing. Now an address that only sends to us gets
+  no socket of its own, and one that we send to gets it with an empty datagram sent first, before the socket takes
+  the address's packets; our receivers and Go's drop it. What such a peer floods us with stays in the shared socket's
+  buffer, as before 0.8.0+brianmacy.37. (#67)
+- Added (tests, `ts_runtime`): the TCP throughput measurement fails when the transfer moves nothing for 2 s, and
+  says where each node's path and queues stand, instead of reporting 0.00 Gbit/s after its time ran out. (#67)
 - Fixed (`ts_dataplane`): as a Tokio runtime with several workers shut down, `DataPlane::run` could panic with "the
   inbound dataplane task stopped: task N was cancelled". It now waits to be dropped, like the runtime's other tasks.
 - Added (tests, `ts_runtime`): how long pings to one peer wait beside a flood to another through the same packet
