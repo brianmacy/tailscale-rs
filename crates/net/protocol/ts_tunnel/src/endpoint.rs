@@ -397,7 +397,7 @@ impl Peer {
             self.held_from(endpoint, now);
             Vec::new()
         } else {
-            self.queue.drain()
+            self.take_waiting(endpoint)
         };
         let keepalive = packets.is_empty();
         if keepalive {
@@ -460,7 +460,7 @@ impl Peer {
             self.held_from(endpoint, now);
             return;
         }
-        let packets = self.queue.drain();
+        let packets = self.take_waiting(endpoint);
         if packets.is_empty() {
             return;
         }
@@ -562,7 +562,7 @@ impl Peer {
             Err(TimeoutError::WrongHandshakeState) => {}
             Err(TimeoutError::HandshakeTimeout) => {
                 tracing::warn!("timeout while waiting for handshake response");
-                self.queue.clear();
+                self.drop_waiting_for_session();
                 self.health.handshake_failed = Some(now);
                 endpoint.health_changes.add();
             }
@@ -596,7 +596,7 @@ impl Peer {
         self.handshake.cleanup_expired(now);
         // We may have packets queued that were waiting on session confirmation from the initiator.
         if !self.handshake.is_active() {
-            self.queue.clear();
+            self.drop_waiting_for_session();
         }
     }
 
@@ -718,6 +718,27 @@ impl Peer {
         }
     }
 
+    /// Takes what is in the queue, whether it waited for a session or for a way.
+    fn take_waiting(&mut self, endpoint: &EndpointState) -> Vec<PacketMut> {
+        self.no_longer_held(endpoint);
+        self.queue.drain()
+    }
+
+    /// Nothing waits for a way any more: the peer may be sent to without the endpoint again.
+    fn no_longer_held(&mut self, endpoint: &EndpointState) {
+        if self.held_since.take().is_some() {
+            endpoint.held_changes.add();
+            endpoint.sessions_changes.add();
+        }
+    }
+
+    /// Drops what waits for a session that won't come. What waits for a way has its own time, see [`Self::release`].
+    fn drop_waiting_for_session(&mut self) {
+        if self.held_since.is_none() {
+            self.queue.clear();
+        }
+    }
+
     /// Sends what waited for a way, now that there is one; or drops it, counted, once it waited
     /// [`HANDSHAKE_RETRY_TIMEOUT`]: as long as a handshake initiation waits.
     fn release(&mut self, endpoint: &mut EndpointState, now: Instant, out: &mut impl QueueToPeer) {
@@ -726,17 +747,14 @@ impl Peer {
         };
         if now >= since + HANDSHAKE_RETRY_TIMEOUT {
             tracing::debug!(peer_id = ?self.config.id, "no way to the peer in time: what waited is dropped");
-            self.held_since = None;
-            endpoint.held_changes.add();
+            self.no_longer_held(endpoint);
             self.queue.clear();
             return;
         }
         if self.no_way {
             return;
         }
-        self.held_since = None;
-        endpoint.held_changes.add();
-        let mut packets = self.queue.drain();
+        let mut packets = self.take_waiting(endpoint);
         tracing::debug!(peer_id = ?self.config.id, n_packets = packets.len(), "a way to the peer: what waited goes");
         if self.session.send(&mut packets, now).is_ok() {
             self.data_sent(&mut endpoint.scheduler, now);
@@ -752,6 +770,11 @@ impl Peer {
         if !cfg!(debug_assertions) {
             return;
         }
+        assert!(
+            self.held_since.is_none() || !self.queue.is_empty(),
+            "peer {:?}: waits for a way with nothing to send",
+            self.config.id
+        );
         if !self.queue.is_empty() && self.held_since.is_none() {
             assert!(
                 !self.session.is_active(now),
@@ -947,6 +970,7 @@ impl Endpoint {
         }
         peer.shutdown();
         self.state.sessions_changes.add();
+        peer.no_longer_held(&self.state);
         peer.queue.clear();
         self.removed_dropped += peer.queue.dropped();
         let key = peer.config.key;
@@ -2990,6 +3014,58 @@ mod tests {
         assert!(p.a.held().next().is_none());
         p.recv_at_b(t.at(4));
         p.assert_received_at_b([packet(2), packet(3)]);
+    }
+
+    /// Once what waited for a way has gone, the peer can be sent to without the endpoint again, and those who do
+    /// so are told: otherwise its data would go the slow way until the next session (#63).
+    #[test]
+    fn a_sender_is_there_again_once_what_waited_has_gone() {
+        for released_at in [4, 9] {
+            let (mut p, t) = connected();
+            p.a.set_ways(|_| false);
+            p.send_from_a(t.at(3), [packet(2)]);
+            p.a.set_ways(|_| true);
+            assert_eq!(
+                p.a.fast_senders(t.at(4)).count(),
+                0,
+                "what waits goes first"
+            );
+
+            let version = p.a.sessions_version();
+            p.a.release_held(PeerId(1), t.at(released_at));
+            assert_ne!(p.a.sessions_version(), version, "asked again");
+            assert_eq!(p.a.fast_senders(t.at(released_at)).count(), 1);
+        }
+    }
+
+    /// What waits for a way, only its own time ends: not the end of an old session, nor that of a handshake. And
+    /// what waits after that has its own time (#63).
+    #[test]
+    fn only_its_own_time_ends_what_waits_for_a_way() {
+        let (mut p, t) = connected();
+        let peer = PeerId(1);
+        p.a.set_ways(|_| false);
+        p.send_from_a(t.at(3), [packet(2)]);
+        p.a.peers.get_mut(&peer).unwrap().cleanup_expired(t.at(4));
+        assert_eq!(p.a.held().collect::<Vec<_>>(), [(peer, t.at(3))]);
+        p.a.set_ways(|_| true);
+        p.a_to_b.extend(
+            p.a.release_held(peer, t.at(4))
+                .to_peers
+                .into_values()
+                .flatten(),
+        );
+        p.recv_at_b(t.at(4));
+        p.assert_received_at_b([packet(2)]);
+
+        p.a.set_ways(|_| false);
+        p.send_from_a(t.at(20), [packet(3)]);
+        assert_eq!(p.a.held().collect::<Vec<_>>(), [(peer, t.at(20))]);
+
+        let version = p.a.held_version();
+        p.a.remove_peer(peer);
+        assert!(p.a.held().next().is_none());
+        assert_ne!(p.a.held_version(), version, "no longer waits");
     }
 
     /// Replaces an endpoint with one that has the same keys, but knows of no session.
