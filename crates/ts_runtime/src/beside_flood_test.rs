@@ -4,9 +4,12 @@
 //! pings wait for there is what a sparse flow waits behind a download. A measurement, to run in release mode:
 //!
 //! `cargo test --release -p ts_runtime --lib -- --ignored --nocapture pings_beside_a_flood`
+//!
+//! Through DERP, each node reaches the server over a link of 50 Mbit/s, 10 ms one way, with its own DERP client,
+//! and the flood and the pings share that client's queue and connection.
 
 use std::{
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,7 +23,9 @@ use ts_packet::PacketMut;
 
 use crate::{
     NewPacketTunnel, Runtime,
+    direct::{DirectActor, OnlyFrom},
     path_discoverer::{PeerPath, PeerPaths},
+    slow_link::{Slow, SlowDerp},
     test_node::{ECHO_PORT, Relay, TestNode, free_port},
 };
 
@@ -76,13 +81,43 @@ async fn pings_beside_a_flood() {
     let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
     let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
     let c = TestNode::start(3, NodeState::generate(), free_port().await, &relay).await;
+    measure(&a, &b, &c, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement; run it in release mode"]
+async fn pings_beside_a_flood_through_derp() {
+    let derp = SlowDerp::default();
+    let link = Slow {
+        rate: 50_000_000 / 8,
+        one_way: Duration::from_millis(10),
+        // As much as a router holds: 50 ms at the rate.
+        queue: 50_000_000 / 8 / 20,
+    };
+    let nobody: SocketAddr = ([192, 0, 2, 1], 9).into();
+    let mut nodes = vec![];
+    for id in 1..=3 {
+        let node = TestNode::start_alone(id, NodeState::generate(), free_port().await).await;
+        derp.connect(&node, link).await;
+        let env = node.env().await;
+        env.ask::<DirectActor, _>(None, OnlyFrom(nobody), true)
+            .await
+            .unwrap();
+        nodes.push(node);
+    }
+    measure(&nodes[0], &nodes[1], &nodes[2], false).await;
+    println!("the DERP links lost {}", derp.lost());
+}
+
+/// Pings C from A, without and beside a flood from A to B, over `direct` paths or else through DERP.
+async fn measure(a: &TestNode, b: &TestNode, c: &TestNode, direct: bool) {
     a.send(&json!({
         "Node": a.describe(),
         "Peers": [b.describe(), c.describe()],
         "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}]}],
     }));
-    b.knows(&a);
-    c.knows(&a);
+    b.knows(a);
+    c.knows(a);
     let _echo = c.echo().await;
     let (a_id, a_up, mut a_down) = a.runtime.ask(NewPacketTunnel).await.unwrap();
     let (_, _b_up, mut b_down) = b.runtime.ask(NewPacketTunnel).await.unwrap();
@@ -108,14 +143,17 @@ async fn pings_beside_a_flood() {
             .await
             .is_ok_and(|packets| packets.is_some());
         let paths = a.runtime.ask(PeerPaths).await.unwrap();
-        let direct = paths
+        let directs = paths
             .iter()
             .filter(|(_, path)| matches!(path, PeerPath::Direct(_)))
             .count();
-        if answered && direct == 2 {
+        if answered && directs == if direct { 2 } else { 0 } {
             break;
         }
-        assert!(Instant::now() < deadline, "no direct paths: {paths:?}");
+        assert!(
+            Instant::now() < deadline,
+            "not the paths asked for: {paths:?}"
+        );
     }
     while let Ok(Some(_)) = tokio::time::timeout(Duration::from_millis(200), a_down.recv()).await {}
 
@@ -178,7 +216,7 @@ async fn pings_beside_a_flood() {
         flooded as f64 / (took + Duration::from_millis(500)).as_secs_f64()
     );
     drain.abort();
-    for node in [&a, &b, &c] {
+    for node in [a, b, c] {
         Runtime::stop(&node.runtime).await;
     }
 }
