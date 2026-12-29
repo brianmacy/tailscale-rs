@@ -32,8 +32,8 @@ receiver on the TUN.
   lane counts (the sealed packets, with 128 bytes each) is more than what they open to.
 - **Back to the socket.** The direct UDP path's reader hands its batches over with `Arrivals::receive_waiting`:
   handshakes, disco and STUN go to their queues first, and data waits while its peer's lane is full. A lane
-  then holds 512 KiB (`WAITING_LANE`), not 4 MiB, as what waits there is ping. The reader waits as long as room
-  is freed at least every 50 ms (`HELD_WAIT`); only after a wait that long without any is the rest of the batch
+  then holds 2.25 MiB (`WAITING_LANE`), not 4 MiB; see "The room of a reader that waits" below. The reader waits as
+  long as room is freed at least every 50 ms (`HELD_WAIT`); only after a wait that long without any is the rest of the batch
   dropped and counted (`from_underlay`). Meanwhile the system's socket buffer takes what comes, as in Go.
   DERP and the netstack drop as before: a relay's task also sends, and must not wait on the way in.
 - **A receiver that is never read, or is gone.** One that takes nothing for `STALLED` (50 ms) is passed over
@@ -58,6 +58,22 @@ receiver on the TUN.
   30 % of the flood with no drop counted by us, in the receiving socket's buffer while its reader waited. So a
   queue too short for a hiccup moves the loss where it isn't counted. 1 MiB is 4 ms at 2 Gbit/s.
 
+- **The room of a reader that waits.** At first a lane held 512 KiB for it, as what waits there is ping. But what has no
+  room there waits in the socket's buffer instead, which is no shorter way, and one large read is 2 MiB with GRO: the
+  reader stood with the rest of it in hand while the socket overflowed. Measured with taillightd as the exit node, one
+  client sending UDP with GSO, on Linux arm64 with the flood's sender on the exit node's four cores, 3 rounds taking
+  turns:
+
+  | Room | Passed on, Gbit/s | Lost in the socket |
+  |---|---|---|
+  | 512 KiB | 9.32, 8.84, 9.19 | 17.9, 17.6, 17.2 % |
+  | 2.25 MiB, one large read | 11.05, 11.05, 11.32 | 0 |
+  | 4 MiB | 11.07, 10.94, 11.27 | 0 |
+  | 4 MiB after a full batch, else 512 KiB | 11.08, 10.89, 10.92 | 0 |
+  | 4 MiB while the socket's buffer is half full, else 512 KiB | 11.06, 11.13, 11.02 | 0 |
+
+  So it is 2.25 MiB, without a look at the socket. All lanes together still take at most 16 MiB (`LANES_LIMIT`)
+  beyond the 128 KiB that each peer always has.
 - **Woken, not polled.** At first the held inbound task looked again every 1 ms (`RECHECK`, as the outbound task
   does for underlays; 1 to 2 ms with Tokio's timer). A queue is held from 768 KiB on, which a TUN device's writer
   takes in 1.5 ms at 4 Gbit/s, and in 0.6 ms at 10: it ran dry meanwhile. Measured with

@@ -11,6 +11,8 @@
 //! ```sh
 //! cargo test --release -p ts_runtime --lib -- --ignored --nocapture a_new_peer_connects_during_a_full_flood
 //! ```
+//!
+//! Another test sends from one of the peers while the node's dataplane stands still, and all of it arrives.
 
 use std::{
     net::{Ipv4Addr, SocketAddr, UdpSocket},
@@ -28,7 +30,8 @@ use ts_packet::PacketMut;
 use ts_tunnel::{Endpoint, PeerConfig, PeerId, Source};
 
 use crate::{
-    dataplane::DroppedPackets,
+    NewPacketTunnel,
+    dataplane::{DroppedPackets, GetDataplane},
     disco::Disco,
     flood_test::{self, ONE_FLOOD},
     test_node::{Relay, TestNode, free_port},
@@ -457,4 +460,51 @@ async fn a_new_peer_connects_during_a_full_flood() {
             "{took:?} and {started} handshakes"
         );
     }
+}
+
+/// How many packets [`Peer::data`] makes that one large read can bring: with their WireGuard headers nearly the
+/// 2 MiB that a call takes with GRO.
+const ONE_READ: usize = 1_600;
+
+/// While the dataplane stands still, for longer than the socket's reader waits for room, a peer sends what one
+/// large read can bring. The reader has room for all of it in the peer's lane: it doesn't stand with what it read in
+/// hand while more comes to a socket that nobody reads, and nothing is lost there or dropped by us.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_read_has_room_while_the_dataplane_stands_still() {
+    let _one = ONE_FLOOD.lock().await;
+    let Setup {
+        node,
+        at,
+        to,
+        mut flooders,
+        _relay,
+        ..
+    } = set_up().await;
+    let (_, _up, mut tunnel) = node.runtime.ask(NewPacketTunnel).await.unwrap();
+    let dataplane = node.runtime.ask(GetDataplane).await.unwrap();
+    let mut peer = flooders.remove(0);
+
+    let held = dataplane.inner().await;
+    let data = peer.data(to, ONE_READ);
+    let sealed = peer.wireguard.send(Instant::now(), [(NODE, data)]).to_peers;
+    let sealed: Vec<_> = sealed.into_values().flatten().collect();
+    assert_eq!(sealed.len(), ONE_READ);
+    // A few at a time, so that the smallest buffer that a system gives holds them until they are read.
+    for some in sealed.chunks(16) {
+        for packet in some {
+            peer.sock.send_to(packet.as_ref(), at).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held);
+
+    let mut arrived = 0;
+    while arrived < ONE_READ
+        && let Ok(Some(packets)) = tokio::time::timeout(Duration::from_secs(2), tunnel.recv()).await
+    {
+        arrived += packets.len();
+    }
+    let dropped = node.runtime.ask(DroppedPackets).await.unwrap().0;
+    assert_eq!(arrived, ONE_READ, "{dropped:?}");
 }

@@ -50,10 +50,12 @@ pub(crate) const LANES_LIMIT: usize = 16 << 20;
 pub(crate) const LANE_BASE: usize = 128 << 10;
 
 /// What a lane may have before a receiving task that [waits][Arrivals::receive_waiting] waits for room in it.
-/// Enough for a chunk on each of a dozen cores, and that what an overlay takes is refilled at once; what comes
-/// meanwhile waits in the system's socket, as in Go. Less than [`LANE_LIMIT`], for those that drop: what
-/// waits here is ping.
-pub(crate) const WAITING_LANE: usize = 512 << 10;
+/// It holds one large read from a socket, up to 2 MiB with GRO, with 128 bytes more for each packet: with less, the
+/// reader stands with the rest in hand, and the socket overflows meanwhile. At 512 KiB, 17 % of a UDP flood was
+/// lost there on a machine whose cores were busy. What comes beyond it waits in the system's socket, as in Go. It is
+/// less than [`LANE_LIMIT`], for those that drop, as the slabs that a socket receives into, see `ts_packet::Slabs`,
+/// should not all be held by what waits here.
+pub(crate) const WAITING_LANE: usize = (2 << 20) + (256 << 10);
 
 /// The longest that a receiving task waits for room in a lane while none is freed: then the inbound task is
 /// stuck, and what doesn't fit is dropped. As long as room is freed, it waits, as the socket's reader does in
@@ -476,8 +478,8 @@ impl Arrivals {
 
     /// As [`Self::receive`], but data for which its lane has no room waits for it, as long as room is freed
     /// at least every 50 ms, or an overlay that holds up the lanes takes packets that often; only what doesn't fit
-    /// after a wait that long is dropped. A lane has room for 512 KiB then. The handshakes, disco and STUN of the
-    /// batch go on first. So when the cores that open packets, or an overlay that is waited for (see
+    /// after a wait that long is dropped. A lane has room for 2.25 MiB then, one large read. The handshakes, disco
+    /// and STUN of the batch go on first. So when the cores that open packets, or an overlay that is waited for (see
     /// [`DataPlane::new_overlay_queues`][crate::async_tokio::DataPlane::new_overlay_queues]), are behind, the
     /// socket's reader waits, and the system's buffer takes what comes meanwhile, rather than packets that were
     /// read being dropped. One peer that sends more than the cores open holds up the others behind it in the

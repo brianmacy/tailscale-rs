@@ -813,6 +813,19 @@ impl Message<HasWireguardPeer> for DataplaneActor {
     }
 }
 
+/// Asks for the dataplane itself, as for a test that holds it up.
+#[cfg(test)]
+pub struct GetDataplane;
+
+#[cfg(test)]
+impl Message<GetDataplane> for DataplaneActor {
+    type Reply = Arc<ts_dataplane::async_tokio::DataPlane>;
+
+    async fn handle(&mut self, _: GetDataplane, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        self.dataplane.clone()
+    }
+}
+
 /// Asks which addresses the dataplane takes for this node's own.
 #[cfg(test)]
 struct OwnAddresses;
