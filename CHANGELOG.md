@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (tests, `ts_runtime`): how long pings take while control sends a full netmap of 1,000 peers every
+  500 ms, against without, an ignored measurement. On a Mac, over 3 rounds of 10 s: p99 2.0 to 2.5 ms without,
+  1.6 to 4.2 ms with, and no ping lost. (#36)
 - Changed (`ts_runtime`): the peers' routes are made before the dataplane's lock is taken, and only put in place
   under it; the outbound table is shared with the route updater, not copied. With 1,000 peers the lock is held
   75 µs instead of 133 µs for new routes (medians on a Mac). A peer that only goes online or offline still sends
