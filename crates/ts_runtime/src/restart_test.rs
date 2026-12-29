@@ -149,7 +149,6 @@ async fn a_single_reply_reaches_a_peer_that_we_heard_of_late_without_derp() {
         answer.is_ok(),
         "B's one reply didn't reach A in {took:?}; B heard A after {heard:?}"
     );
-    println!("B heard A after {heard:?}; its reply came {took:?} later");
     Runtime::stop(&a.runtime).await;
     Runtime::stop(&b.runtime).await;
 }

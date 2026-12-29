@@ -264,15 +264,20 @@ impl Peer {
             self.hold(endpoint, packets, now);
             return;
         }
-        if let Some(since) = self.held_since {
-            // A way came, and this comes before its event: what waited goes first, sealed with this in order, unless
-            // it waited too long.
-            if now < since + HANDSHAKE_RETRY_TIMEOUT {
-                self.hold(endpoint, packets, now);
-                self.release(endpoint, now, out);
+        if self.held_since.is_some() {
+            // A way came, and this comes before its event: what waited goes first, unless it waited too long, and
+            // this is sealed after it here, so that it can't overtake it. Released before, so that a full batch
+            // doesn't push out what waited.
+            self.release(endpoint, now, out);
+            if has_data && self.queue.is_empty() && self.session.send(&mut packets, now).is_ok() {
+                self.data_sent(&mut endpoint.scheduler, now);
+                if self.handshake_on_next_send {
+                    self.restart_handshake(endpoint, now, out);
+                }
+                out.queue_to_peer(self.config.id, packets);
+                self.maybe_start_handshake(endpoint, now, out);
                 return;
             }
-            self.release(endpoint, now, out);
         }
 
         match self.session.reserve(core::mem::take(&mut packets), now) {
@@ -3014,6 +3019,38 @@ mod tests {
         assert!(p.a.held().next().is_none());
         p.recv_at_b(t.at(4));
         p.assert_received_at_b([packet(2), packet(3)]);
+    }
+
+    /// A full batch sent once there is a way, before what waited is released, pushes none of it out and goes after
+    /// it; and then the peer can be sent to without the endpoint again, with no other change (#63).
+    #[test]
+    fn data_sent_when_a_way_comes_goes_after_what_waited_and_the_fast_path_returns() {
+        let (mut p, t) = connected();
+        let peer = PeerId(1);
+        p.a.set_ways(|_| false);
+        p.send_from_a(t.at(3), [packet(2), packet(3)]);
+        assert!(p.a.peers[&peer].sender(t.at(3)).is_none());
+        p.a.set_ways(|_| true);
+        let version = p.a.sessions_version();
+        assert!(
+            p.a.peers[&peer].sender(t.at(3)).is_none(),
+            "not before what waited goes"
+        );
+
+        // As many as the queue holds.
+        let batch: Vec<_> = (4..4 + 32).collect();
+        p.send_from_a(t.at(4), batch.iter().map(|&n| packet(n)));
+        assert!(p.a.held().next().is_none());
+        assert_eq!(p.a.dropped_without_session(), 0);
+        p.recv_at_b(t.at(4));
+        let all: Vec<_> = (2..4 + 32).map(packet).collect();
+        p.assert_received_at_b(all);
+
+        assert!(
+            p.a.sessions_version() > version,
+            "the fast path is published again"
+        );
+        assert!(p.a.peers[&peer].sender(t.at(4)).is_some());
     }
 
     /// Once what waited for a way has gone, the peer can be sent to without the endpoint again, and those who do

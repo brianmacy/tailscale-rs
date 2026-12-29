@@ -81,7 +81,8 @@ Put changes for the upcoming release here!
   word until a route came: a reply sent only once, such as a DNS answer, was lost. Such data now waits, unsealed, in
   the queue that holds data during a handshake, with its limits and in order, and the peer counts as waiting for a
   way; it goes as soon as there is a route, or is dropped after 5 s, as a handshake that found no way is, and counted
-  in `DroppedPackets::without_session`. Nothing but the answer to the handshake goes where it came from.
+  in `DroppedPackets::without_session`. Nothing but the answer to the handshake goes where it came from. When a
+  route goes away for a moment, up to 32 packets per peer now wait up to 5 s for it, where they were dropped.
   `Endpoint::set_ways`, `held` and `release_held` are new. Taillight's tests of the whole path found it: the fork's
   tests checked the answer, not the data after it, and the runtime's gave each node DERP. (#63)
 - Added (tests, `ts_runtime`): four new peers connect, one after the other, while 16 others flood the node with
