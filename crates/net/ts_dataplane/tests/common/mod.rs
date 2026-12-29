@@ -108,16 +108,18 @@ pub fn connected() -> (DataPlane, DataPlane, DynEndpoint) {
     let mut slabs = Slabs::new(256 << 10, 4);
     for _ in 0..4 {
         let sent = to_b(&mut a, vec![packet(&mut slabs, 0)]);
-        let back = b.process_inbound(&from_a, sent);
+        let back = b.process_inbound(0.into(), &from_a, sent);
         let answer: Vec<_> = back.to_peers.into_values().flatten().collect();
-        let back = a.process_inbound(&from_b, answer);
+        let back = a.process_inbound(0.into(), &from_b, answer);
         if !back.to_local.is_empty() {
             break;
         }
     }
     let sent = to_b(&mut a, vec![packet(&mut slabs, 0)]);
     assert!(
-        !b.process_inbound(&from_a, sent).to_local.is_empty(),
+        !b.process_inbound(0.into(), &from_a, sent)
+            .to_local
+            .is_empty(),
         "no session"
     );
     (a, b, from_a)

@@ -3,12 +3,16 @@
 //! runtime's clock and timers, WireGuard, the dataplane and the netstack. The cases are those that went wrong lately:
 //! buffers that didn't grow over a far link, silence of two minutes, and loss while a receiver's buffer is full.
 //! The seed of each link is printed; `TS_LINK_SEED` runs a case again with another.
+//!
+//! The slowest path that we support, 1 Mbit/s with a round trip of 1 s (#44), runs over a [`slow_link`](crate::slow_link)
+//! instead, direct and through a DERP server that each node reaches over such a link (#35).
 
 use core::time::Duration;
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -23,7 +27,8 @@ use ts_netstack_smoltcp::{CreateSocket, netsock::TcpStream};
 use crate::{
     GetChannel,
     direct::{DirectActor, OnlyFrom},
-    test_node::{Link, Relay, TestNode, free_port},
+    slow_link::{Slow, SlowDerp, UdpLink},
+    test_node::{ECHO_PORT, Link, Relay, TestNode, free_port},
 };
 
 /// Where the random numbers of a link begin: `TS_LINK_SEED`, or the case's own.
@@ -282,4 +287,145 @@ async fn loss_while_the_receivers_buffer_is_full() {
         took < Duration::from_secs(5),
         "{took:?} to go on after the loss"
     );
+}
+
+/// The slowest path that we support (#44): 1 Mbit/s with a round trip of 1 s, and a queue as large as what the
+/// path carries in a round trip. `parts` hops make up the round trip, each with as much of it.
+fn slowest(parts: u32) -> Slow {
+    let rate = 125_000;
+    Slow {
+        rate,
+        one_way: Duration::from_millis(500) / parts,
+        queue: rate as usize,
+    }
+}
+
+/// How much [`over_the_slowest`] sends: at 1 Mbit/s, 8 s.
+const SLOW_SIZE: usize = 1 << 20;
+
+/// Sends [`SLOW_SIZE`] from `a` to `b` over a new TCP connection, and meanwhile asks `b` for an echo every
+/// 250 ms. Says how long the transfer took from its first write, and how long each echo took, if it came.
+async fn over_the_slowest(a: &TestNode, b: &TestNode) -> (Duration, Vec<Option<Duration>>) {
+    let _alone = TIMED.lock().await;
+    let _echo = b.echo().await;
+    let (near, mut far) = connect(a, b, 80, 2000).await;
+    let pings = Arc::new(a.bind(1000).await);
+    let sent = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let took = Arc::new(Mutex::new(HashMap::<usize, Duration>::new()));
+    let answers = {
+        let (pings, sent, took) = (pings.clone(), sent.clone(), took.clone());
+        tokio::spawn(async move {
+            let mut buf = [0; 8];
+            while let Ok((_, 8)) = pings.recv_from(&mut buf).await {
+                let n = u64::from_be_bytes(buf) as usize;
+                let at = sent.lock().unwrap()[n];
+                took.lock().unwrap().insert(n, at.elapsed());
+            }
+        })
+    };
+
+    let started = Instant::now();
+    let writing = tokio::spawn(write(near, SLOW_SIZE, Default::default()));
+    let reading = read(&mut far, SLOW_SIZE);
+    let echo = (b.address(), ECHO_PORT).into();
+    let asking = async {
+        let mut n = 0u64;
+        loop {
+            sent.lock().unwrap().push(Instant::now());
+            pings.send_to(echo, &n.to_be_bytes()).await.unwrap();
+            n += 1;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::select! {
+        () = reading => {}
+        never = asking => match never {},
+    }
+    let transfer = started.elapsed();
+    writing.await.unwrap();
+    // The last answers are under way for up to a round trip and the queue.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    answers.abort();
+    let took = took.lock().unwrap();
+    let echoes = (0..sent.lock().unwrap().len())
+        .map(|n| took.get(&n).copied())
+        .collect();
+    (transfer, echoes)
+}
+
+/// The least that a transfer over the slowest path must reach, of its 1 Mbit/s. Measured on a Mac: 0.54 Mbit/s
+/// direct when the link loses nothing, and 0.40 to 0.42 when TCP's slow start overshoots the queue and the link
+/// drops 8 datagrams, which take a recovery of about 5 s at a round trip of 1 s; 0.65 through DERP. What this
+/// catches is a path that stalls, as one did when a batch was given up after 1 s in all.
+const SLOWEST_AT_LEAST: f64 = 0.35;
+
+/// Prints and checks what [`over_the_slowest`] found: [`SLOWEST_AT_LEAST`], and the echoes fast, as they
+/// wait behind no more than the queue.
+fn check_the_slowest(path: &str, transfer: Duration, echoes: &[Option<Duration>], lost: u64) {
+    let mbit = SLOW_SIZE as f64 * 8.0 / transfer.as_secs_f64() / 1e6;
+    let mut came = echoes.iter().flatten().copied().collect::<Vec<_>>();
+    came.sort();
+    let median = came.get(came.len() / 2).copied();
+    let worst = came.last().copied();
+    let missing = echoes.len() - came.len();
+    eprintln!(
+        "{path} at 1 Mbit/s, 1 s round trip: {SLOW_SIZE} bytes in {transfer:?}, {mbit:.2} Mbit/s; \
+         {} echoes, {missing} missing, median {median:?}, worst {worst:?}; the link lost {lost}",
+        echoes.len()
+    );
+    assert!(mbit > SLOWEST_AT_LEAST, "{path}: {mbit:.2} Mbit/s");
+    assert!(
+        missing * 10 <= echoes.len(),
+        "{path}: {missing} of {} echoes missing",
+        echoes.len()
+    );
+    assert!(
+        median < Some(Duration::from_millis(2500)),
+        "{path}: echoes took {median:?}"
+    );
+}
+
+/// A direct path at 1 Mbit/s with a round trip of 1 s: a transfer uses the link, and echoes beside it get
+/// through, as nothing on the way takes the slow socket for a stuck one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_slowest_direct_path() {
+    let (a, b) = (
+        TestNode::start_alone(1, NodeState::generate(), free_port().await).await,
+        TestNode::start_alone(2, NodeState::generate(), free_port().await).await,
+    );
+    let link = UdpLink::start(slowest(1), a.port, b.port).await;
+    for (node, peer, from) in [(&a, &b, link.for_a), (&b, &a, link.for_b)] {
+        let env = node.env().await;
+        env.ask::<DirectActor, _>(None, OnlyFrom(from), true)
+            .await
+            .unwrap();
+        let mut described = peer.describe();
+        described["Endpoints"] = serde_json::json!([from.to_string()]);
+        node.knows_described(described, 0..=u16::MAX);
+    }
+    let (transfer, echoes) = over_the_slowest(&a, &b).await;
+    check_the_slowest("direct", transfer, &echoes, link.lost());
+}
+
+/// The same through DERP, each node 250 ms from the server: the node's own DERP client, with its queue and its
+/// limits, sends over a TCP connection that starts slowly and takes a round trip for each step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_slowest_path_through_derp() {
+    let derp = SlowDerp::default();
+    let (a, b) = (
+        TestNode::start_alone(1, NodeState::generate(), free_port().await).await,
+        TestNode::start_alone(2, NodeState::generate(), free_port().await).await,
+    );
+    let nobody: SocketAddr = ([192, 0, 2, 1], 9).into();
+    for node in [&a, &b] {
+        derp.connect(node, slowest(2)).await;
+        let env = node.env().await;
+        env.ask::<DirectActor, _>(None, OnlyFrom(nobody), true)
+            .await
+            .unwrap();
+    }
+    a.knows(&b);
+    b.knows(&a);
+    let (transfer, echoes) = over_the_slowest(&a, &b).await;
+    check_the_slowest("through DERP", transfer, &echoes, derp.lost());
 }

@@ -852,6 +852,8 @@ impl Endpoint {
         peer.handshake.at_clock_floor =
             last_seen.is_none_or(|last_seen| last_seen < self.clock_floor);
         self.peers.insert(id, peer);
+        // Its key is among the peers' now, which those who send without the lock must learn.
+        self.state.sessions_changes.add();
     }
 
     fn take_peer(&mut self, id: PeerId) -> Option<PeerConfig> {
@@ -966,6 +968,20 @@ impl Endpoint {
             // It isn't sent to without the endpoint any more.
             self.state.sessions_changes.add();
         }
+    }
+
+    /// Whether `initiation` is the last handshake initiation sent to `peer`, and its answer is still waited for:
+    /// sending it again then is no new handshake, only the same message once more.
+    pub fn awaits_answer_to(&self, peer: PeerId, initiation: &[u8]) -> bool {
+        if !crate::messages::is_handshake_initiation(initiation) {
+            return false;
+        }
+        let Ok((header, _)) = HandshakeHeader::try_ref_from_prefix(initiation) else {
+            return false;
+        };
+        self.peers
+            .get(&peer)
+            .is_some_and(|peer| peer.handshake.awaits_answer_to(header.sender_id))
     }
 
     /// Send packets to peers, sealed at once.
@@ -1151,6 +1167,12 @@ impl Endpoint {
             .filter_map(|key| self.state.ids.get_by_nodekey(key))
     }
 
+    /// The keys that sent a handshake before they were peers, and where each came from: for an answer to go back
+    /// there while there is no other way to the peer, as for a handshake that comes once it is a peer.
+    pub fn early_sources(&self) -> impl Iterator<Item = (&NodePublicKey, Source)> + '_ {
+        self.early.sources()
+    }
+
     /// Answers the last handshake of a peer that came before it was a peer, if that was so lately that the peer still
     /// waits for the answer. It is checked as one that comes now.
     ///
@@ -1250,9 +1272,10 @@ impl Endpoint {
         self.state.scheduler.next_dispatch_range()
     }
 
-    /// A number that changes whenever a session begins or ends, a peer goes, or a handshake starts or stops
-    /// waiting for the next data, so whenever [`Self::recv_keys`] or [`Self::fast_senders`] may give something
-    /// else but for time passing. Cheap: to tell whether they must be asked again.
+    /// A number that changes whenever a session begins or ends, a peer comes or goes, or a handshake starts or
+    /// stops waiting for the next data, so whenever [`Self::recv_keys`], [`Self::fast_senders`] or
+    /// [`Self::peer_keys`] may give something else but for time passing. Cheap: to tell whether they must be
+    /// asked again.
     pub fn sessions_version(&self) -> u64 {
         self.state.sessions_changes.count()
     }

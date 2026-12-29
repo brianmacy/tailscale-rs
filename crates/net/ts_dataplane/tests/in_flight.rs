@@ -65,7 +65,7 @@ fn data_opened_for_a_peer_that_went_or_was_rekeyed_is_dropped() {
         let packets = (0..8).map(|i| packet(&mut slabs, i)).collect();
         let sealed = to_b(&mut a, packets);
 
-        let mut later = b.process_inbound_later(&from_a, sealed);
+        let mut later = b.process_inbound_later(0.into(), &from_a, sealed);
         let jobs = core::mem::take(&mut later.received.opening);
         assert!(!jobs.is_empty());
         match change {

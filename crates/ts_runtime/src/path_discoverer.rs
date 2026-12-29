@@ -31,6 +31,11 @@
 //! When the trust runs out, the path is withdrawn, so that traffic goes through DERP again until
 //! another one is found.
 //!
+//! While traffic waits because there is no way at all to the peer, neither a path nor DERP, the probes go sooner
+//! (brianmacy/tailscale-rs#65): after `FIRST_PAUSE`, then after pauses that double up to `PROBE_PERIOD`, and from
+//! anew when something new is learned of the peer or of this node's own addresses. The dataplane says whose
+//! traffic waits ([`WaitingForAWay`]): those whose last handshake found no way. Each peer's actor has its own timer.
+//!
 //! [`PathDiscoverer`] logs one line whenever a peer starts to be reached in another way, under [`LOG_TARGET`].
 
 use std::{
@@ -49,7 +54,7 @@ use kameo::{
 use kameo_actors::scheduler::{SetInterval, SetTimeout};
 use smol_str::SmolStr;
 use tokio::time::{Instant, MissedTickBehavior};
-use ts_dataplane::async_tokio::ActivePeers;
+use ts_dataplane::async_tokio::{ActivePeers, WaitingForAWay};
 use ts_disco_protocol::{CallMeMaybe, Ping, Pong};
 use ts_keys::DiscoPublicKey;
 use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
@@ -352,6 +357,11 @@ type TxId = [u8; 12];
 
 const PROBE_PERIOD: Duration = Duration::from_millis(5_000);
 
+/// The first pause before probing again while traffic waits for a way to the peer. Each next one is twice as long,
+/// until `PROBE_PERIOD`, when the usual rounds take over. Go has no such rounds: there, a packet with no direct
+/// path goes over DERP, and its pings go at most every 5 s.
+const FIRST_PAUSE: Duration = Duration::from_millis(250);
+
 /// A best path that takes no longer than this isn't searched to be bettered. As in Go (`goodEnoughLatency`).
 const GOOD_ENOUGH: Duration = Duration::from_millis(5);
 
@@ -458,6 +468,18 @@ struct PeerPd {
     disco_received: u64,
     /// When paths through peer relays were last asked for.
     relay_searched: Option<Instant>,
+
+    /// Whether the peer's traffic waits for a way to it, as the dataplane says.
+    waits: bool,
+    /// When it last stopped waiting. The dataplane forgets a handshake after 5 s, just before the tunnel repeats
+    /// it: a wait that ends so briefly goes on.
+    waited_until: Option<Instant>,
+    /// While probes go sooner because the traffic waits: the next pause, and which timer is the live one.
+    sooner: Option<Sooner>,
+    /// Counts the timers set for [`ProbeSoon`], so that only the last one counts.
+    sooner_timers: u64,
+    /// How many rounds of probes went out, for the tests.
+    rounds: u64,
 
     /// Lookup from transaction id to the endpoint to which it corresponds, and when the ping was sent.
     ///
@@ -593,8 +615,11 @@ impl PeerPd {
 
         self.probing_since.get_or_insert_with(Instant::now);
         self.probed_all = Some(Instant::now());
+        self.rounds += 1;
 
-        self.tx_lookup.clear();
+        // A pong to an earlier round may still come: rounds go sooner than PROBE_PERIOD while traffic waits.
+        self.tx_lookup
+            .retain(|_, (_, sent)| sent.elapsed() < PROBE_PERIOD);
         // If there is none, not before the first probes had time for an answer.
         let probing = self.probing_since.map_or(Duration::ZERO, |at| at.elapsed());
         if self.best.is_some() || probing >= PROBE_PERIOD / 2 {
@@ -729,6 +754,96 @@ impl PeerPd {
     }
 }
 
+/// The sooner probes while traffic waits for a way to the peer, see [`FIRST_PAUSE`].
+#[derive(Clone, Copy)]
+struct Sooner {
+    /// The pause before the next round.
+    pause: Duration,
+    /// When the next round goes.
+    at: Instant,
+}
+
+/// Time for a sooner round of probes, from the timer with this number.
+#[derive(Clone, Copy)]
+struct ProbeSoon(u64);
+
+impl PeerPd {
+    /// Probes sooner while traffic waits and there is no way to the peer: a round at once, and the pauses from the
+    /// first again, if `anew` or not yet. Not sooner than [`FIRST_PAUSE`] after the last round of any kind, however
+    /// often something new comes, and a round already due by then isn't put off.
+    async fn probe_sooner(&mut self, anew: bool, slf: &ActorRef<Self>) {
+        if !self.waits || self.best.is_some() {
+            self.sooner = None;
+            return;
+        }
+        if self.sooner.is_some() && !anew {
+            return;
+        }
+        let now = Instant::now();
+        let at = self
+            .probed_all
+            .map_or(now, |last| (last + FIRST_PAUSE).max(now));
+        let at = self.sooner.map_or(at, |sooner| sooner.at.min(at));
+        self.set_sooner_timer(FIRST_PAUSE, at, slf).await;
+    }
+
+    /// Sets the timer for the next sooner round at `at`, with `pause` before the one after.
+    async fn set_sooner_timer(&mut self, pause: Duration, at: Instant, slf: &ActorRef<Self>) {
+        self.sooner = Some(Sooner { pause, at });
+        self.sooner_timers += 1;
+        let after = at.saturating_duration_since(Instant::now());
+        let timer = SetTimeout::new(slf.downgrade(), after, ProbeSoon(self.sooner_timers));
+        if let Err(error) = self.env.scheduler.tell(timer).await {
+            tracing::error!(%error, "scheduling a sooner probe");
+        }
+    }
+}
+
+impl Message<ProbeSoon> for PeerPd {
+    type Reply = ();
+
+    async fn handle(&mut self, timer: ProbeSoon, ctx: &mut Context<Self, Self::Reply>) {
+        if timer.0 != self.sooner_timers {
+            return;
+        }
+        let Some(sooner) = self.sooner.take() else {
+            return;
+        };
+        if !self.waits || self.best.is_some() {
+            return;
+        }
+        tracing::trace!(peer_id = ?self.peer_id, next = ?sooner.pause, "no way to the peer and traffic waits: probing sooner");
+        self.start_probes().await;
+        // Up to the usual rounds, which go on meanwhile.
+        if sooner.pause < PROBE_PERIOD {
+            let at = Instant::now() + sooner.pause;
+            self.set_sooner_timer(sooner.pause * 2, at, ctx.actor_ref())
+                .await;
+        }
+    }
+}
+
+impl Message<WaitingForAWay> for PeerPd {
+    type Reply = ();
+
+    async fn handle(&mut self, waiting: WaitingForAWay, ctx: &mut Context<Self, Self::Reply>) {
+        let waits = waiting.0.contains(&self.peer_id);
+        let now = Instant::now();
+        if self.waits && !waits {
+            self.waited_until = Some(now);
+        }
+        let began = waits
+            && !self.waits
+            && self
+                .waited_until
+                .is_none_or(|until| now - until >= PROBE_PERIOD);
+        self.waits = waits;
+        if began || !waits {
+            self.probe_sooner(began, ctx.actor_ref()).await;
+        }
+    }
+}
+
 /// Periodic maintenance message triggering probes.
 #[derive(Clone, Copy)]
 struct ScheduleProbe;
@@ -752,6 +867,7 @@ impl kameo::Actor for PeerPd {
         // Disco messages come from the `PathDiscoverer`, only those of this peer.
         env.subscribe::<Arc<PeerState>>(&slf).await?;
         env.subscribe::<NewEndpoints>(&slf).await?;
+        env.subscribe::<WaitingForAWay>(&slf).await?;
         // Few: only the peer's own count.
         env.subscribe::<crate::relay_manager::RelayPathFound>(&slf)
             .await?;
@@ -780,6 +896,11 @@ impl kameo::Actor for PeerPd {
             probed_all: None,
             disco_received: 0,
             relay_searched: None,
+            waits: false,
+            waited_until: None,
+            sooner: None,
+            sooner_timers: 0,
+            rounds: 0,
             best: None,
             heartbeats: Default::default(),
             this_node_endpoints: Default::default(),
@@ -903,7 +1024,7 @@ const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("single-peer path discov
 impl Message<Arc<PeerState>> for PeerPd {
     type Reply = ();
 
-    async fn handle(&mut self, state: Arc<PeerState>, _: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, state: Arc<PeerState>, ctx: &mut Context<Self, Self::Reply>) {
         // if this peer was deleted from the netmap, let removal from ActivePeers handle killing
         // this actor, otherwise control flow to PathDiscoverer may get confused. we can wipe out
         // our endpoints and stop doing anything because that doesn't interfere.
@@ -958,18 +1079,23 @@ impl Message<Arc<PeerState>> for PeerPd {
         if self.probing_since.is_none() {
             self.start_probes().await;
         }
+        if state.upserts.contains(&self.peer_id) {
+            self.probe_sooner(true, ctx.actor_ref()).await;
+        }
     }
 }
 
 impl Message<NewEndpoints> for PeerPd {
     type Reply = ();
 
-    async fn handle(&mut self, msg: NewEndpoints, _ctx: &mut Context<Self, Self::Reply>) {
+    /// They change with the network, too.
+    async fn handle(&mut self, msg: NewEndpoints, ctx: &mut Context<Self, Self::Reply>) {
         self.this_node_endpoints = msg.0;
 
         if self.probing_since.is_none() {
             self.start_probes().await;
         }
+        self.probe_sooner(true, ctx.actor_ref()).await;
     }
 }
 
@@ -1492,6 +1618,168 @@ mod tests {
         let found = setup.path.wait_for(Option::is_some);
         let found = tokio::time::timeout(PROBE_PERIOD * 4, found).await;
         assert!(found.expect("no new path").is_ok());
+    }
+
+    /// Tells the discovery whose traffic waits for a way.
+    async fn waits(env: &Env, peers: impl IntoIterator<Item = PeerId>) {
+        let waiting = WaitingForAWay(Arc::new(peers.into_iter().collect()));
+        env.publish(waiting).await.unwrap();
+    }
+
+    /// How many pings went out in a minute to a peer that never answers, with and without waiting traffic.
+    async fn pings_in_a_minute(traffic_waits: bool) -> usize {
+        let mut setup = start_at(ADDRESS, false).await;
+        if traffic_waits {
+            waits(&setup.env, [PEER]).await;
+        }
+        let minute = Duration::from_secs(60);
+        tokio::time::sleep(minute).await;
+        let mut pings = 0;
+        while let Ok(ping) = setup.pings.try_recv() {
+            pings += usize::from(ping);
+        }
+        pings
+    }
+
+    /// While traffic waits and there is no way, a few rounds go sooner, and then the usual pace again
+    /// (brianmacy/tailscale-rs#65).
+    #[tokio::test(start_paused = true)]
+    async fn probes_go_sooner_only_while_traffic_waits() {
+        let usual = (Duration::from_secs(60).as_millis() / PROBE_PERIOD.as_millis()) as usize;
+        let without = pings_in_a_minute(false).await;
+        assert!(
+            without <= usual + 1,
+            "{without} pings without waiting traffic"
+        );
+        let with = pings_in_a_minute(true).await;
+        // A round at once, then after pauses of 250 ms, 500 ms, 1 s, 2 s and 4 s; then the usual rounds alone.
+        assert!(
+            with > without,
+            "{with} pings with waiting traffic, {without} without"
+        );
+        assert!(with <= usual + 7, "{with} pings with waiting traffic");
+    }
+
+    /// The dataplane forgets the waiting handshake after 5 s, and the tunnel's next one waits again at once: that
+    /// doesn't start the sooner rounds again, and neither do changes of other peers.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_that_goes_on_starts_the_sooner_rounds_once() {
+        let mut setup = start_at(ADDRESS, false).await;
+        let minute = Duration::from_secs(60);
+        let start = Instant::now();
+        let other = PeerId(2);
+        while start.elapsed() < minute {
+            waits(&setup.env, [PEER]).await;
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            waits(&setup.env, [PEER, other]).await;
+            tokio::time::sleep(Duration::from_millis(2_400)).await;
+            waits(&setup.env, []).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let mut pings = 0;
+        while let Ok(ping) = setup.pings.try_recv() {
+            pings += usize::from(ping);
+        }
+        let usual = (minute.as_millis() / PROBE_PERIOD.as_millis()) as usize;
+        assert!(pings <= usual + 7, "{pings} pings");
+    }
+
+    /// The peer ignores our first ping, as it doesn't know us yet; it is reached long before the next usual round.
+    #[tokio::test(start_paused = true)]
+    async fn a_first_ping_that_is_ignored_is_repeated_soon_while_traffic_waits() {
+        for traffic_waits in [true, false] {
+            let setup = start_at(ADDRESS, false).await;
+            if traffic_waits {
+                waits(&setup.env, [PEER]).await;
+            }
+            let start = Instant::now();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            setup.reachable.send_replace(true);
+            let mut path = setup.path;
+            let found = tokio::time::timeout(PROBE_PERIOD * 2, path.wait_for(Option::is_some));
+            found.await.expect("no path").unwrap();
+            let took = start.elapsed();
+            if traffic_waits {
+                assert!(took < Duration::from_millis(500), "{took:?}");
+            } else {
+                assert!(took >= PROBE_PERIOD, "{took:?} without waiting traffic");
+            }
+        }
+    }
+
+    /// Something new of the peer starts the sooner rounds from the first pause again, but never more often than it.
+    #[tokio::test(start_paused = true)]
+    async fn news_start_the_sooner_rounds_again() {
+        let mut setup = start_at(ADDRESS, false).await;
+        waits(&setup.env, [PEER]).await;
+        // The sooner rounds are over.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        while setup.pings.try_recv().is_ok() {}
+
+        let change = PeerState {
+            upserts: [PEER].into(),
+            ..Default::default()
+        };
+        // Far more news than rounds.
+        for _ in 0..100 {
+            setup.env.publish(Arc::new(change.clone())).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut pings = 0;
+        while let Ok(ping) = setup.pings.try_recv() {
+            pings += usize::from(ping);
+        }
+        // One second of news: a round every 250 ms at most, and the usual one; PeerState probes once more by itself
+        // only before the first round.
+        assert!((2..=6).contains(&pings), "{pings} pings");
+    }
+
+    /// With a thousand peers that never answer and whose traffic waits, each has its own few rounds.
+    #[tokio::test(start_paused = true)]
+    async fn a_thousand_waiting_peers_are_probed_within_bounds() {
+        const PEERS: u32 = 1_000;
+        let mut setup = start_at(ADDRESS, false).await;
+        let ids: Vec<PeerId> = (1..=PEERS).map(PeerId).collect();
+        let mut txn = setup
+            .env
+            .kv_store()
+            .begin_transaction(crate::peer_tracker::KV_OWNER);
+        for &id in &ids[1..] {
+            let mut node = test_util::node(1);
+            node.hostname = format!("peer{}", id.0);
+            node.stable_id = ts_control::StableNodeId(format!("n{}", id.0));
+            // The test's peer reads the pings with its key.
+            node.disco_key = Some(setup.keys.borrow().public);
+            node.underlay_addresses = vec![ADDRESS.parse().unwrap()];
+            node.derp_region = Some(RegionId(1.try_into().unwrap()));
+            txn.Peers.insert(id, node);
+        }
+        txn.commit().unwrap();
+        setup
+            .env
+            .publish(Arc::new(PeerState::default()))
+            .await
+            .unwrap();
+        setup
+            .env
+            .publish::<ActivePeers>(Arc::new(ids.iter().copied().collect()))
+            .await
+            .unwrap();
+        waits(&setup.env, ids.iter().copied()).await;
+
+        let minute = Duration::from_secs(60);
+        tokio::time::sleep(minute).await;
+        let mut pings = 0;
+        while let Ok(ping) = setup.pings.try_recv() {
+            pings += usize::from(ping);
+        }
+        let usual = (minute.as_millis() / PROBE_PERIOD.as_millis()) as usize;
+        let per_peer = pings as f64 / PEERS as f64;
+        assert!(pings > PEERS as usize * usual, "{per_peer} pings per peer");
+        assert!(
+            pings <= PEERS as usize * (usual + 7),
+            "{per_peer} pings per peer"
+        );
     }
 
     /// How many disco messages a peer's actor was given.

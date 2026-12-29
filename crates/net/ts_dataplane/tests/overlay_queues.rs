@@ -21,6 +21,10 @@ use ts_dataplane::async_tokio::{Arrivals, Backpressure, Rx, ToOverlay, ToUnderla
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
 
+/// From when on a pause of a tunnel's reader may have had it passed over: that is after 50 ms, less what a busy
+/// machine takes between looking at the clock and at the queue.
+const PAUSED: Duration = Duration::from_millis(40);
+
 /// A UDP packet from `src` to `dst` from port `port`, about 1200 bytes, numbered `seq`.
 fn flow_packet(src: &Node, dst: &Node, port: u16, seq: u32) -> PacketMut {
     let (IpAddr::V4(s), IpAddr::V4(d)) = (src.addr.addr(), dst.addr.addr()) else {
@@ -43,7 +47,8 @@ fn flow_of(packet: &PacketMut) -> (u16, u32) {
 }
 
 /// Hands what a node sends to `to` as a socket's reading task does when the dataplane may hold it up: each
-/// batch waits while A's tunnel is behind. Counts what it handed over.
+/// batch waits while A's tunnel is behind. What comes meanwhile waits in between, as on the network and in the
+/// system's socket: the sender is another machine, whose own socket goes on. Counts what it handed over.
 fn forward_waiting(
     mut sent: Rx<ToUnderlay>,
     me: ts_tunnel::NodePublicKey,
@@ -52,8 +57,16 @@ fn forward_waiting(
     handed: Arc<AtomicUsize>,
 ) {
     let me = DynEndpoint::derp(me);
+    let (network, mut socket) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some((_, packets)) = sent.recv().await {
+            if network.send(packets).is_err() {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(packets) = socket.recv().await {
             let n = packets.len();
             to.receive_waiting((underlay, me.clone(), packets))
                 .await
@@ -125,12 +138,23 @@ async fn tunnel(queues: usize, backpressure: Backpressure) -> Tunnel {
 
 /// Reads `rx` slowly, a batch and then a pause, until nothing comes for a while; returns the flows and numbers.
 async fn read_slowly(rx: &mut Rx<ToOverlay>, pause: Duration) -> Vec<(u16, u32)> {
-    let mut got = vec![];
+    read_timed(rx, pause, Instant::now()).await.0
+}
+
+/// As [`read_slowly`], and returns the longest time as well that nothing was taken, from `since` to the last batch.
+async fn read_timed(
+    rx: &mut Rx<ToOverlay>,
+    pause: Duration,
+    since: Instant,
+) -> (Vec<(u16, u32)>, Duration) {
+    let (mut got, mut last, mut longest) = (vec![], since, Duration::ZERO);
     while let Ok(Some(batch)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+        longest = longest.max(last.elapsed());
+        last = Instant::now();
         got.extend(batch.iter().map(flow_of));
         tokio::time::sleep(pause).await;
     }
-    got
+    (got, longest)
 }
 
 /// Sends `n` packets of flow `port` from B to A, in batches of 64, waiting for room as an overlay does.
@@ -146,10 +170,15 @@ async fn send(t: &Tunnel, port: u16, first: u32, n: u32) {
 /// B sends far more than all the queues on the way hold, about 12 MB, while A's tunnel is read slowly. With
 /// `Wait`, nothing is dropped, and all of it arrives in order; with `Drop`, as for the netstack, the dataplane
 /// drops what the tunnel has no room for, as it did for every tunnel before.
+///
+/// A busy machine may keep the reader itself from running for longer than `STALLED` (50 ms), and then it is rightly
+/// passed over: such a round proves nothing and is run again. A loss without such a pause fails at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tunnel_that_is_behind_loses_nothing() {
     const N: u32 = 10_000;
-    for backpressure in [Backpressure::Wait, Backpressure::Drop] {
+    let mut paused = 0;
+    let mut rounds = vec![Backpressure::Drop, Backpressure::Wait];
+    while let Some(backpressure) = rounds.pop() {
         let mut t = tunnel(1, backpressure).await;
         let before_b = t.b.dp.dropped().await;
         let sender = {
@@ -168,14 +197,27 @@ async fn a_tunnel_that_is_behind_loses_nothing() {
                 }
             })
         };
-        let got = read_slowly(&mut t.queues[0], Duration::from_millis(1)).await;
+        let since = Instant::now();
+        let (got, longest) = read_timed(&mut t.queues[0], Duration::from_millis(1), since).await;
         sender.await.unwrap();
         let a = t.a.dp.dropped().await;
         let b = t.b.dp.dropped().await;
         match backpressure {
             Backpressure::Wait => {
-                assert_eq!(a.to_overlay, 0, "dropped for the tunnel");
-                assert_eq!(a.from_underlay, 0, "dropped in the lanes");
+                if a.to_overlay + a.from_underlay > 0 && longest >= PAUSED {
+                    paused += 1;
+                    assert!(paused < 10, "this machine pauses the reader every time");
+                    rounds.push(backpressure);
+                    continue;
+                }
+                assert_eq!(
+                    a.to_overlay, 0,
+                    "dropped for the tunnel, whose reader paused for {longest:?} at most"
+                );
+                assert_eq!(
+                    a.from_underlay, 0,
+                    "dropped in the lanes; the tunnel's reader paused for {longest:?} at most"
+                );
                 assert_eq!(
                     b.to_underlay - before_b.to_underlay,
                     0,
@@ -196,6 +238,46 @@ async fn a_tunnel_that_is_behind_loses_nothing() {
             }
         }
     }
+}
+
+/// A tunnel that takes a batch every 25 ms is slow, not stuck: the inbound task waits for more room than one batch
+/// frees, so longer than 50 ms in all, and the socket's reader must wait as long, rather than drop. A round in which
+/// the machine kept the tunnel's reader from running for long is run again, as above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tunnel_that_takes_a_little_at_a_time_loses_nothing() {
+    const N: u32 = 3000;
+    for _ in 0..10 {
+        let mut t = tunnel(1, Backpressure::Wait).await;
+        let batches: Vec<Vec<PacketMut>> = (0..N)
+            .step_by(64)
+            .map(|start| {
+                (start..(start + 64).min(N))
+                    .map(|seq| flow_packet(&t.b, &t.a, 7, seq))
+                    .collect()
+            })
+            .collect();
+        let (up, id) = (t.b.up.clone(), t.b.overlay_id);
+        let since = Instant::now();
+        let sender = tokio::spawn(async move {
+            for batch in batches {
+                up.send((id, batch)).await.unwrap();
+            }
+        });
+        let (got, longest) = read_timed(&mut t.queues[0], Duration::from_millis(25), since).await;
+        sender.await.unwrap();
+        let dropped = t.a.dp.dropped().await;
+        if dropped.to_overlay + dropped.from_underlay > 0 && longest >= PAUSED {
+            continue;
+        }
+        let expected: Vec<_> = (0..N).map(|seq| (7, seq)).collect();
+        assert!(
+            got == expected,
+            "{} of {N} arrived, or out of order; dropped {dropped:?}; the reader paused for {longest:?} at most",
+            got.len()
+        );
+        return;
+    }
+    panic!("this machine pauses the reader every time");
 }
 
 /// The flows of `ports`, sent one packet each with all queues read, by the queue they came to.

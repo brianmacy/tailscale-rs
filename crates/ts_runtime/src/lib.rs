@@ -18,12 +18,14 @@ use crate::{
 };
 
 mod backoff;
+#[cfg(test)]
+mod beside_flood_test;
 /// Control runner.
 pub mod control_runner;
 #[cfg(test)]
 mod counting_alloc;
-#[cfg(all(test, target_os = "macos"))]
-mod crowded_socket_test;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod cpu_gate_test;
 mod dataplane;
 mod direct;
 mod disco;
@@ -34,13 +36,19 @@ mod exit_dns;
 mod expiry;
 #[cfg(test)]
 mod flood_test;
+#[cfg(test)]
+mod handshake_flood_test;
 mod home_region;
 #[cfg(target_os = "linux")]
 mod host_watch;
 mod kv;
 mod multiderp;
+#[cfg(test)]
+mod netmap_ping_test;
 mod netmon;
 mod netstack_actor;
+#[cfg(test)]
+mod no_addresses_test;
 mod outbox;
 #[cfg(test)]
 mod packet_tunnel_test;
@@ -66,6 +74,8 @@ mod retained_bus;
 mod route_updater;
 #[cfg(test)]
 mod sim_link_test;
+#[cfg(test)]
+mod slow_link;
 mod src_filter;
 #[cfg(test)]
 mod stranger_test;
@@ -325,6 +335,8 @@ forward!(
     dataplane::GetPeerHealth,
     dataplane::PeerHealthChanges,
 );
+#[cfg(test)]
+forward!(DataplaneActor, dataplane::GetDataplane);
 pub use dataplane::PeerHealth;
 pub use path_discoverer::PeerPath;
 forward!(home_region::HomeRegion, home_region::GetNetworkReport);

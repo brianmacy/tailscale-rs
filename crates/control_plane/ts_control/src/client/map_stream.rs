@@ -150,6 +150,59 @@ pub struct StateUpdate {
 /// The largest map response that we accept. As in Go (`maxCompressedMapResponseSize`).
 const MAX_MAP_RESPONSE_SIZE: u32 = 256 << 20;
 
+/// The largest map response once unpacked from zstd, as in Go (`maxDecodedMapResponseSize`), so that a small
+/// message can't unpack into memory without end.
+const MAX_UNPACKED_SIZE: usize = 1 << 30;
+
+/// The largest window that a zstd frame may ask for. The decoder takes memory for it as soon as it reads the
+/// frame's header, so a frame of a few bytes may not claim more. Go's encoder uses 8 MiB, and a frame that holds
+/// its whole content in one window only up to that size.
+const MAX_WINDOW_SIZE: u64 = 64 << 20;
+
+/// How a zstd frame begins. A JSON message can't: it begins with `{` or white space.
+const ZSTD_MAGIC: [u8; 4] = 0xFD2F_B528_u32.to_le_bytes();
+
+/// A message as control sends it: zstd frames, which we ask for as Go does, or JSON from a server that doesn't
+/// compress. Unpacked to at most `limit` bytes, with windows of at most [`MAX_WINDOW_SIZE`]; beyond that, or in a
+/// broken frame, it is an error.
+fn unpack(message: BytesMut, limit: usize) -> std::io::Result<Bytes> {
+    if !message.starts_with(&ZSTD_MAGIC) {
+        return Ok(message.freeze());
+    }
+    use std::io::Read;
+    let mut rest = &message[..];
+    let mut unpacked = Vec::new();
+    while !rest.is_empty() {
+        let frame = ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+            &mut rest,
+            MAX_WINDOW_SIZE,
+        );
+        let frame = match frame {
+            Ok(frame) => frame,
+            // A frame of other data, which a decoder skips.
+            Err(ruzstd::decoding::errors::FrameDecoderError::ReadFrameHeaderError(
+                ruzstd::decoding::errors::ReadFrameHeaderError::SkipFrame { length, .. },
+            )) => {
+                rest = usize::try_from(length)
+                    .ok()
+                    .and_then(|length| rest.get(length..))
+                    .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+                continue;
+            }
+            Err(error) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        };
+        let room = limit - unpacked.len();
+        frame.take(room as u64 + 1).read_to_end(&mut unpacked)?;
+        if unpacked.len() > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the message unpacks to more than we accept",
+            ));
+        }
+    }
+    Ok(unpacked.into())
+}
+
 /// Read a message of `len` bytes. The memory for it grows with what arrives, and control may neither go silent in
 /// between nor take longer than [`MESSAGE_LIMIT`].
 async fn read_body(reader: impl AsyncRead + Unpin, len: usize) -> std::io::Result<BytesMut> {
@@ -192,6 +245,12 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
             .await
             .inspect_err(|e| {
                 tracing::error!(error = %e, "could not read netmap");
+            })
+            .ok()?;
+
+        let buf = unpack(buf, MAX_UNPACKED_SIZE)
+            .inspect_err(|e| {
+                tracing::error!(error = %e, "could not unpack netmap");
             })
             .ok()?;
 
@@ -551,6 +610,94 @@ mod test {
         };
         assert!(update.is_none());
         assert_eq!(start.elapsed(), MESSAGE_LIMIT);
+    }
+
+    const NETMAP: &[u8] = include_bytes!("../../../ts_control_serde/tests/data/map_response.json");
+    /// [`NETMAP`] as Go compresses it (`zstdframe.AppendEncode`, with its defaults), as control may send it.
+    const NETMAP_ZSTD: &[u8] =
+        include_bytes!("../../../ts_control_serde/tests/data/map_response.json.zst");
+
+    fn prefixed(message: &[u8]) -> Vec<u8> {
+        let mut out = (message.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(message);
+        out
+    }
+
+    fn compressed(json: &[u8]) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(json, ruzstd::encoding::CompressionLevel::Fastest)
+    }
+
+    /// A netmap compressed by Go, or by another encoder, unpacks to the JSON sent, and reads as the same netmap
+    /// sent plain, one after the other in a stream.
+    #[tokio::test]
+    async fn a_compressed_netmap_reads_as_the_plain_one() {
+        for message in [NETMAP_ZSTD.to_vec(), compressed(NETMAP)] {
+            let unpacked = unpack(BytesMut::from(&message[..]), MAX_UNPACKED_SIZE).unwrap();
+            assert_eq!(&unpacked[..], NETMAP);
+        }
+        let stream = [
+            prefixed(NETMAP_ZSTD),
+            prefixed(NETMAP),
+            prefixed(&compressed(NETMAP)),
+        ]
+        .concat();
+        let updates: Vec<_> = map_stream(stream.as_slice()).collect().await;
+        assert_eq!(updates.len(), 3);
+        for update in updates {
+            assert!(update.peer_update.is_some() && update.derp.is_some());
+        }
+    }
+
+    /// A message may hold several frames, and frames of other data that a decoder skips.
+    #[test]
+    fn frames_are_read_one_after_the_other() {
+        let (first, second) = NETMAP.split_at(NETMAP.len() / 2);
+        let skipped = [
+            &0x184D_2A50_u32.to_le_bytes()[..],
+            &3_u32.to_le_bytes(),
+            b"abc",
+        ]
+        .concat();
+        let message = [compressed(first), skipped, compressed(second)].concat();
+        let unpacked = unpack(BytesMut::from(&message[..]), MAX_UNPACKED_SIZE).unwrap();
+        assert_eq!(&unpacked[..], NETMAP);
+    }
+
+    /// What unpacks to more than the limit is refused, however small it is on the wire.
+    #[test]
+    fn a_message_that_unpacks_to_more_than_the_limit_is_refused() {
+        let zeros = vec![0; 1 << 20];
+        let message = BytesMut::from(&compressed(&zeros)[..]);
+        assert!(message.len() < 1 << 12, "{}", message.len());
+        assert_eq!(unpack(message.clone(), 1 << 20).unwrap().len(), 1 << 20);
+        let error = unpack(message, (1 << 20) - 1).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    /// A frame that asks for a larger window than we allow is refused before anything is unpacked.
+    #[test]
+    fn a_frame_with_a_larger_window_than_allowed_is_refused() {
+        // A frame of one empty raw block, with a window of 2^(10 + exponent) bytes: 64 and 128 MiB.
+        let frame = |exponent: u8| {
+            let frame = [&ZSTD_MAGIC[..], &[0x00, exponent << 3], &[0x01, 0x00, 0x00]].concat();
+            unpack(BytesMut::from(&frame[..]), MAX_UNPACKED_SIZE)
+        };
+        assert_eq!(1 << (10 + 16), MAX_WINDOW_SIZE);
+        assert!(frame(16).is_ok());
+        assert!(frame(17).is_err());
+    }
+
+    /// A broken frame ends the stream, without a panic, as broken JSON does.
+    #[tokio::test]
+    async fn a_broken_frame_ends_the_stream() {
+        let keep_alive = prefixed(br#"{"KeepAlive":true}"#);
+        let cut = prefixed(&NETMAP_ZSTD[..NETMAP_ZSTD.len() / 2]);
+        let mut flipped = NETMAP_ZSTD.to_vec();
+        flipped[100] ^= 0xff;
+        for broken in [cut, prefixed(&flipped), prefixed(&ZSTD_MAGIC)] {
+            let stream = [keep_alive.clone(), broken, keep_alive.clone()].concat();
+            assert_eq!(map_stream(stream.as_slice()).count().await, 1);
+        }
     }
 
     fn frame(json: &str) -> Vec<u8> {

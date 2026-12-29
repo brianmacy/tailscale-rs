@@ -107,6 +107,11 @@ pub type StunBatch = (
 /// path discovery.
 pub type ActivePeers = Arc<HashSet<PeerId>>;
 
+/// The peers whose last handshake found no way to them, see [`crate::DataPlane::waiting_for_a_way`]: traffic waits
+/// for a way to them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WaitingForAWay(pub Arc<HashSet<PeerId>>);
+
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
     core_state: Mutex<CoreState>,
@@ -184,6 +189,10 @@ struct CoreState {
     peer_activity_out: watch::Sender<ActivePeers>,
     /// [`crate::DataPlane::health_version`], for who waits for it to change.
     health_out: watch::Sender<u64>,
+    /// [`crate::DataPlane::waiting_for_a_way`], for who watches it.
+    waiting_out: watch::Sender<WaitingForAWay>,
+    /// The [`crate::DataPlane::waiting_for_a_way_version`] that `waiting_out` has.
+    published_waiting: u64,
 
     /// The timer event that the outbound task waits for, as it last read it.
     sleeping_until: Option<std::time::Instant>,
@@ -212,6 +221,14 @@ impl CoreState {
         if self.published_health != health {
             self.health_out.send_replace(health);
             self.published_health = health;
+        }
+
+        let waiting = self.sync.waiting_for_a_way_version();
+        if self.published_waiting != waiting {
+            let peers = self.sync.waiting_for_a_way().collect();
+            self.waiting_out
+                .send_replace(WaitingForAWay(Arc::new(peers)));
+            self.published_waiting = waiting;
         }
     }
 
@@ -473,6 +490,8 @@ impl DataPlane {
                 peer_activity_out: peer_tx,
                 health_out: watch::Sender::new(0),
                 published_health: 0,
+                waiting_out: watch::Sender::new(Default::default()),
+                published_waiting: 0,
                 sleeping_until: None,
                 published_sessions: None,
                 overlay_transports: Default::default(),
@@ -945,7 +964,7 @@ impl DataPlane {
         let active_peer_count = core.sync.active_peers.len();
 
         if let Some((underlay_id, ep, packets)) = received {
-            let mut later = core.sync.process_inbound_later(&ep, packets);
+            let mut later = core.sync.process_inbound_later(underlay_id, &ep, packets);
             let jobs = core::mem::take(&mut later.received.opening);
             // Handshakes, disco and STUN go on at once; the data, once it is opened.
             let result = core.sync.finish_inbound(later, []);
@@ -976,6 +995,9 @@ impl DataPlane {
         }
         drop(core);
         in_state.held = room.err();
+        if let Some(until) = in_state.held {
+            shared.hold(until);
+        }
         let room = room.unwrap_or(0);
 
         // Opened, here or elsewhere, in each lane's order, and grouped by where it came from: one batch to an
@@ -1125,9 +1147,21 @@ impl DataPlane {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How many times the routes of the packet path were published anew, as [`Self::tables_made`].
+    pub fn routes_published(&self) -> usize {
+        self.departures
+            .route_tables
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// A number that changes with [`crate::DataPlane::health_version`].
     pub async fn health_changes(&self) -> watch::Receiver<u64> {
         self.core_state.lock().await.health_out.subscribe()
+    }
+
+    /// The peers whose handshake waits for a way to them, as [`crate::DataPlane::waiting_for_a_way`] changes.
+    pub async fn waiting_for_a_way(&self) -> watch::Receiver<WaitingForAWay> {
+        self.core_state.lock().await.waiting_out.subscribe()
     }
 
     /// Get a mutable reference to the inner [`crate::DataPlane`].
@@ -1180,12 +1214,15 @@ impl Drop for Inner<'_> {
         if self.changed {
             self.core.sync.peers_or_routes_changed();
         }
+        // The peers' table again only if WireGuard's sessions or peers changed, which its version tells.
         self.core.publish(self.arrivals, self.departures);
-        // Routes or peers may have changed, which the sessions version doesn't tell.
-        if self.changed {
+        // The routes again only if they are not those published: a change to another field publishes nothing.
+        if self.changed
+            && !self
+                .departures
+                .has_routes(&self.core.sync.or_out, &self.core.sync.ur_out)
+        {
             self.core.publish_routes(self.departures);
-            self.departures
-                .publish_peers(&self.core.sync, std::time::Instant::now(), true);
         }
         self.core.wake_if_sooner(self.events_changed);
     }
@@ -1429,17 +1466,38 @@ mod tests {
     use super::*;
 
     /// A look through `inner()` publishes nothing again: on a large tailnet that would hold the lock for long.
-    /// A change does.
+    /// A change publishes what it changed, and only that: the routes, or the peers' table.
     #[tokio::test]
     async fn only_a_change_publishes_the_tables_again() {
         let (dp, ..) = DataPlane::new(NodeKeyPair::random());
         // The first look publishes the sessions that there are at first.
         drop(dp.inner().await);
-        let made = dp.tables_made();
+        let published = || (dp.tables_made(), dp.routes_published());
+        let (peers, routes) = published();
         assert!(dp.inner().await.own_addresses().is_empty());
-        assert_eq!(dp.tables_made(), made, "only looked");
+        assert_eq!(published(), (peers, routes), "only looked");
+
         dp.inner().await.or_out.swap(Default::default());
-        assert_eq!(dp.tables_made(), made + 1, "changed");
+        assert_eq!(published(), (peers, routes + 1), "new routes");
+
+        dp.inner().await.peer_api = vec![ep().as_udp().unwrap()];
+        let same = dp.inner().await.ur_out.table.clone();
+        dp.inner().await.ur_out.table = same;
+        assert_eq!(
+            published(),
+            (peers, routes + 1),
+            "nothing that is published"
+        );
+
+        dp.inner()
+            .await
+            .wireguard
+            .upsert_peer(ts_tunnel::PeerConfig::new(
+                ts_tunnel::PeerId(1),
+                NodeKeyPair::random().public,
+                [0; 32],
+            ));
+        assert_eq!(published(), (peers + 1, routes + 1), "a new peer");
     }
 
     fn packet() -> PacketMut {

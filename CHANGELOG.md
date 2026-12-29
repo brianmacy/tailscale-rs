@@ -6,13 +6,6 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
-- Changed (`ts_netstack_smoltcp`): a command that waits for a socket, such as a read of a connection without data, is
-  tried again only when that socket has changed, not after each packet for any of them. So idle connections slow a
-  busy one less. (Part of #37)
-- Changed (`ts_netstack_smoltcp`): a connection without anything to do costs nothing while others are busy. Each packet
-  used to go past all sockets, and each was asked for packets and for its next timer. (Part of #37)
-- Changed (`ts_netstack_smoltcp`): a write that found none of the memory that all connections share goes on as soon as
-  another gives some back, not up to 100 ms later. (Part of #37)
 - Changed (`tailscale`, `ts_netstack_smoltcp`): a UDP socket holds 256 KiB or 512 datagrams in each direction by
   default, before 4 KiB or 32, which was three full datagrams. It takes memory for them only once they wait, so an idle
   socket takes less than before. `DroppedPackets::udp_sockets` counts those that still find no room, which nothing told
@@ -24,6 +17,114 @@ Put changes for the upcoming release here!
   its thread waited until there was a gap. It now takes 64 packets at most before it answers them. The output of
   `IoPoller` tells whether it stopped for that, and `poll_device_ingress_async` returns how many packets it took.
   (Part of #37)
+
+### New in 0.8.0+brianmacy.38
+
+- Added (tests, `ts_runtime`): how long pings to one peer wait beside a flood to another through the same packet
+  tunnel, an ignored measurement. Over 3 rounds, release builds: on a Mac the median goes from 0.4-0.6 ms to 16-17 ms
+  and p99 to 23-27 ms; on Linux from 0.6 ms to 3.3-3.5 ms and p99 to 4.6-9 ms. That is the time for the queues in
+  series before the socket to empty, about 8.5 MiB, at what each system sends. (#44)
+- Fixed (tests, `ts_runtime`): the test of a peer's relay offers read the addresses' sockets one after the other, 100
+  ms each, so that a bind that came later than that counted at the wrong address. It now waits for each bind that is
+  due, and then checks that no other came. (#38)
+- Fixed (tests, `ts_runtime`): the flood test for new peers failed on Linux about 3 times in 10, on a 208 KiB socket
+  buffer. Each failure had the system drop 160,000 to 1,400,000 datagrams in the node's socket during the flood that
+  was meant to be one the node reads; passing runs had at most 5,000. Two causes: each flooding thread sent all of
+  its peers' batches at once, about 512 datagrams against the 90 that such a buffer holds, and the rate measured in
+  2 s didn't hold for the rest of the test on a machine that others share. The flood now sends one batch at a time,
+  slows down each time the system drops datagrams in the socket, and must stay above a quarter of its rate. A newcomer
+  whose first handshake needed another still fails the test, unless the system dropped datagrams meanwhile; then
+  another takes its place. 20 of 20 on Linux with 208 KiB and on macOS. (#45)
+- Added (CI): a speed gate, `speed-gate.yml`, that reports and doesn't block yet. It builds the pushed commit and
+  the one main had before it (or a pull request's merge base) in release mode, and runs a fixed flood of 1,000,000
+  packets between two nodes with each in turns: base, head, base again, five rounds. It writes the CPU time per
+  packet, the median of head/base and of base/base, and both spreads to the job summary; without a commit to compare
+  against, it says so and measures nothing. A limit is set once about ten pushes have shown the spread. CPU time
+  counts what the work costs, not how long packets wait: it catches costs, not longer pings. A first calibration on
+  Linux, the same build in both places: medians 1.019 and 1.011, rounds from 0.994 to 1.087. (#35)
+- Fixed (`ts_dataplane`): a node whose cores were busy lost much of a UDP flood in its socket's buffer. The socket's
+  reader waited for room in the peer's lane, which held 512 KiB, less than one large read (2 MiB with GRO), and the
+  socket overflowed meanwhile. A lane now has room for one large read, 2.25 MiB, for a reader that waits. On Linux
+  arm64, with the sender of the flood on the exit node's cores, 17 to 18 % of the datagrams were lost there before
+  and none now, and the node passed on 11.1 instead of 9.1 Gbit/s. All lanes together keep their limit.
+- Fixed (`ts_dataplane`): packets for a tunnel that was slow but still took some were dropped. The inbound task rightly
+  waited for it, but the socket's reader gave up after 50 ms without room in the peer's lane: with a batch read every
+  40 ms, 272 of 3,000 packets were lost. It now waits for as long as the tunnel takes packets at least every 50 ms.
+- Added (`ts_runtime`): a warning, once, when the system grants a UDP buffer of less than half the 7 MiB that we ask
+  for, with the setting that limits it (`net.core.rmem_max` or `wmem_max` on Linux, `kern.ipc.maxsockbuf` on
+  macOS). Measured during a flood of 750,000 packets/s: with 7 MiB, as taillightd gets it with `CAP_NET_ADMIN` and
+  macOS gives it, no handshake of a new peer was lost; with the 208 KiB that Linux grants by default without it
+  (416 KiB with its bookkeeping), 10 to 12 of 40 newcomers needed a second handshake. A reader that held what had no
+  room in a peer's lane rather than waiting for it showed no difference with 7 MiB and is not part of this release.
+  (#45)
+- Added (tests, `ts_runtime`): how long pings take while control sends a full netmap of 1,000 peers every
+  500 ms, against without, an ignored measurement. On a Mac, over 3 rounds of 10 s: p99 2.0 to 2.5 ms without,
+  1.6 to 4.2 ms with, and no ping lost. (#36)
+- Changed (`ts_runtime`): the peers' routes are made before the dataplane's lock is taken, and only put in place
+  under it; the outbound table is shared with the route updater, not copied. With 1,000 peers the lock is held
+  75 µs instead of 133 µs for new routes (medians on a Mac). A peer that only goes online or offline still sends
+  no routes. (#36)
+- Changed (`ts_dataplane`): a change through `DataPlane::inner()` publishes only what it changed: the routes if
+  they differ from those published, the peers' table only if WireGuard's sessions or peers changed. Before, any
+  change published both again. The outbound overlay table is shared rather than copied when it is published, and
+  `Router::set` takes one made beside the path. With 1,000 peers the lock is held 22 µs instead of 70 µs for a
+  change to another field, and 42 µs instead of 90 µs for one peer's new key (medians on a Mac).
+  `DataPlane::routes_published` counts the routes' publications. `ts_tunnel`'s `sessions_version` now also
+  changes when a peer is added. (#36)
+- Changed (`ts_control`): netmaps are asked for compressed with zstd, as Go asks, and unpacked with `ruzstd`;
+  a server that sends them plain is still read. A netmap of 1,000 peers is 145 KB on the wire instead of 972 KB,
+  and unpacking it takes 1.6 ms, against 2.8 ms to parse its JSON. A message may be no larger on the wire than
+  before (256 MiB), may unpack to no more than 1 GiB, as in Go, which is checked while it unpacks, and a frame may
+  ask for a window of no more than 64 MiB, which the decoder takes as soon as it reads the frame's header; Go's
+  encoder uses 8 MiB. A broken frame ends the stream, as broken JSON does. The netmap fuzz tests have a target
+  for compressed messages. (#36)
+- Added (tests, `ts_dataplane`): how long the dataplane's lock is held with 1,000 peers, an ignored measurement.
+  On a Mac, the medians: 0.8 ms for WireGuard's peers of a first netmap, 0.12 to 0.17 ms for all the routes,
+  0.09 ms for one peer's key, and 0.07 ms for any other change, which publishes all again. (#36)
+- Fixed (`ts_dataplane`): a handshake kept from before its peer was known was answered only once there was a route to
+  the peer as well, so a peer without a home DERP and without a direct path yet waited for its own retry, 5 s later,
+  while a handshake that came after control named it was answered at once where it came from. A kept one is now
+  answered in the same way, once and with the same limits. `DataPlane::process_inbound` and `process_inbound_later`
+  take the underlay that the packets came from, to answer there. (#63)
+- Added (tests, `ts_runtime`): four new peers connect, one after the other, while 16 others flood the node with
+  data at 70 % of what the node reads on the machine that runs the test, measured first; each must get its session
+  with its first handshake. The flood as fast as the peers send is an ignored test to run by hand: faster than the
+  node reads, the system drops datagrams in the socket's buffer before they are read, handshakes among them, and
+  how many depends on the machine. Its peers use the hybrid handshake that the node uses with them, so it also
+  passes with `classical-fallback`, which makes the classical one the default for a new `PeerConfig`. (#45)
+- Removed (`ts_runtime`): the reader of a direct socket no longer stops waiting for the dataplane while the
+  socket's buffer is half full, a change made earlier in this release. For new peers and pings during a flood, it
+  made no difference: on Linux, 12 of 40 new peers needed a second handshake during a flood of 750,000 packets/s
+  with it and 10 of 40 without; on macOS, another peer's pings during a flood were answered in 1 to 3 ms either
+  way. (#45)
+- Added (tests, `ts_runtime`): two nodes transfer 1 MiB over the slowest path that we support, 1 Mbit/s with a
+  round trip of 1 s and a queue of a round trip, while one asks the other for an echo every 250 ms: directly, and
+  through a DERP server that each node reaches over a TCP connection on such a link, with the node's own DERP
+  client, its queue and its limits. The transfer must reach 0.35 Mbit/s (0.54 direct and 0.65 through DERP when
+  nothing is lost; 0.40 direct when slow start overshoots the queue), at most a tenth of the echoes may go missing,
+  and their median must stay under 2.5 s. (#44, #35)
+- Fixed (`ts_runtime`, `ts_dataplane`, `ts_tunnel`): with no way at all to a peer yet, neither a direct path nor DERP,
+  the first handshake was dropped, and a peer that ignored our first ping because control had not named us to it yet
+  was pinged again only 5 s later: the first contact took 5.5 to 11 s. While a peer's traffic waits for a way, its
+  probes now go again after 250 ms, then after pauses that double up to 4 s, and from 250 ms again when something
+  new is learned of the peer or of this node's addresses; never more often than every 250 ms, and without waiting
+  traffic at the usual pace of one round every 5 s. The handshake that found no way is kept, the newest of each
+  peer, and sent as it is once there is a way, if the tunnel still waits for its answer and it is younger than 5 s:
+  the same initiation, not a new one, as it never got out. A dropped handshake is logged. Go has no such rounds: a
+  packet with no direct path goes over DERP there, its pings go with traffic at most every 5 s per address, and one
+  with no way at all is dropped. Here, too, a peer with DERP is a peer with a way, and nothing changes for it; the
+  case is the start, before the DERP connection is up, and a tailnet or test without DERP. A peer that sends disco
+  before it is known is still ignored. (#65)
+- Added (tests, `ts_runtime`): a node that control sends without addresses passes nothing to or from a peer, and
+  once control sends them, a datagram goes both ways on the same connection to control. Going back from this
+  version to one before .36, which reports no OS, is untested. (#59)
+- Changed (`ts_netstack_smoltcp`): a command that waits for a socket, such as a read of a connection without data, is
+  tried again only when that socket has changed, not after each packet for any of them. So idle connections slow a
+  busy one less. (Part of #37)
+- Changed (`ts_netstack_smoltcp`): a connection without anything to do costs nothing while others are busy. Each packet
+  used to go past all sockets, and each was asked for packets and for its next timer. (Part of #37)
+- Changed (`ts_netstack_smoltcp`): a write that found none of the memory that all connections share goes on as soon as
+  another gives some back, not up to 100 ms later. (Part of #37)
 - Added (tests): a fuzz target for the JSON of one netmap message, with its length put in front by the test, as the
   stream target's inputs mostly broke the length and so barely reached the JSON. (#35)
 - Fixed (`ts_keys`): a key string of the right length in bytes with a character of more than one byte in it, in a
@@ -33,6 +134,8 @@ Put changes for the upcoming release here!
   the peer repeated it. It is now kept for up to 5 s and answered as soon as control has named the peer; nothing is
   answered before, and at most 16 are kept, so that a stranger with one address can't push out others' handshakes. A
   peer that is known before the way to it gets its answer where it sent from; before, that was dropped too. (#63)
+### In 0.8.0+brianmacy.37 and the fork's tags before it
+
 - Added (tests, `ts_test_util::fuzz`): fuzz targets that run as plain tests on stable Rust, in the normal test job.
   Each gets a committed corpus, seeds made from real messages, and 20,000 inputs mutated from them with a printed
   seed; `TS_FUZZ_SEED` and `TS_FUZZ_COUNT` run another or a longer search. They cover a datagram from the underlay
@@ -148,12 +251,6 @@ Put changes for the upcoming release here!
   in all, which at 1 Mbit/s was about 90 full packets. Packets that go through the direct actor, as to a repaired
   address, go in pieces of at most 1 s each, so that the actor gets to its disco answers, rebinding and repairs
   between them. (#44)
-- Fixed (`ts_runtime`): a peer that flooded a node faster than it took the packets could have the system drop the
-  others' handshakes and path probes in the node's full socket, as the reader waited for the dataplane meanwhile.
-  It now waits only while the socket's buffer is less than half full, read on Linux with `SO_MEMINFO` and on macOS
-  with `FIONREAD`; beyond that, the data that has no room is dropped and counted, and handshakes, disco and STUN go
-  on as always first. During such a flood, pings of another peer were answered in about 70 ms instead of 150 to
-  195 ms, and none was lost. (#45)
 - Changed (`ts_dataplane`): pings and the acknowledgements of other flows no longer wait behind bulk data in the
   dataplane's queues. The queue from the overlays and those to the underlays have a small express side, which is
   taken from first. From the overlays, ICMP and TCP without data go there (not FIN or RST, so none overtakes its own
@@ -293,8 +390,8 @@ Put changes for the upcoming release here!
   meanwhile, as in Go. A receiver that takes nothing for 50 ms is passed over, and what is for it is dropped and
   counted in `DroppedPackets::to_overlay`, until it takes again; one that is dropped holds up nothing, and what is
   for it is counted there too. Handshakes, disco and STUN go on meanwhile, and so does sending. A packet tunnel's
-  queue holds 1 MiB rather than 4 MiB, and a peer's lane 512 KiB for the direct path rather than 4 MiB, as what
-  waits there is ping. The netstack and DERP drop as before. See ADR 0005.
+  queue holds 1 MiB rather than 4 MiB, as what waits there is ping, and a peer's lane 2.25 MiB for the direct path
+  rather than 4 MiB, one large read. The netstack and DERP drop as before. See ADR 0005.
 - Changed (`tailscale`, `ts_netstack_smoltcp`): TCP connections of the netstack slow down when packets are lost (CUBIC,
   RFC 9438), and send only those again (selective ACKs), as those of Go's netstack do. Before, a sender kept a full
   window under way whatever got lost: over a link of 10 Mbit/s with a queue shorter than that, up to 74 % of its packets

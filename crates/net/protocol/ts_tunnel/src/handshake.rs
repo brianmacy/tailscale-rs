@@ -155,7 +155,8 @@ struct SentHandshake {
     initiations: u32,
 }
 
-pub(crate) const HANDSHAKE_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an initiation waits for its answer before the next one is sent: WireGuard's `REKEY_TIMEOUT`.
+pub const HANDSHAKE_RETRY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const HANDSHAKE_FAILURE_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The handshake state for a peer.
@@ -230,6 +231,13 @@ impl Handshake {
             since: sent.since,
             initiations: sent.initiations,
         })
+    }
+
+    /// Whether the initiation with `sender_id` is the last one we sent, and its answer is still waited for.
+    pub fn awaits_answer_to(&self, sender_id: SessionId) -> bool {
+        self.initiated
+            .as_ref()
+            .is_some_and(|sent| sent.responder_to_initiator_handle.id() == sender_id)
     }
 
     /// Report whether a handshake in flight may still complete by itself.

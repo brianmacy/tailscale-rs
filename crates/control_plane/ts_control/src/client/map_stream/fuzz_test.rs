@@ -1,5 +1,6 @@
 //! Fuzz target (#35) for the netmap stream from control: length-prefixed JSON, read into state updates with their
-//! peers, packet filter, capability grants and messages. See `ts_test_util::fuzz`.
+//! peers, packet filter, capability grants and messages, and the same compressed with zstd (#36). See
+//! `ts_test_util::fuzz`.
 
 use futures_util::StreamExt;
 
@@ -88,6 +89,52 @@ fn fuzz_map_response() {
         COUNT,
         |json| read(&runtime, &prefixed(json)),
     );
+}
+
+/// The messages compressed: by Go as control does, for the netmap, and by another encoder for all of them.
+fn compressed_messages() -> Vec<Vec<u8>> {
+    let mut compressed: Vec<_> = messages()
+        .iter()
+        .map(|json| {
+            ruzstd::encoding::compress_to_vec(
+                json.as_slice(),
+                ruzstd::encoding::CompressionLevel::Fastest,
+            )
+        })
+        .collect();
+    compressed.push(
+        include_bytes!("../../../../ts_control_serde/tests/data/map_response.json.zst").to_vec(),
+    );
+    compressed
+}
+
+/// One message compressed with zstd, with its length put in front by the test, so that the changes reach the
+/// decoder and the JSON that it unpacks.
+#[test]
+fn fuzz_map_response_zstd() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    ts_test_util::fuzz::run(
+        "map_response_zstd",
+        include_str!("../../../fuzz/map_response_zstd.hex"),
+        &compressed_messages(),
+        COUNT,
+        |compressed| read(&runtime, &prefixed(compressed)),
+    );
+}
+
+#[test]
+fn each_compressed_message_is_an_update() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("a runtime");
+    for (i, compressed) in compressed_messages().iter().enumerate() {
+        let updates = runtime.block_on(map_stream(prefixed(compressed).as_slice()).count());
+        assert_eq!(updates, 1, "compressed message {i}");
+    }
 }
 
 #[test]

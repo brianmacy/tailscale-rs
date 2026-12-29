@@ -46,7 +46,52 @@ fn new_socket(ipv6: bool) -> io::Result<Socket> {
             tracing::warn!(direction, size = BUFFER_SIZE, %error, "the UDP buffer keeps the system's size, which is slower");
         }
     }
+    // A small buffer loses bursts, handshakes among them, while the reader is away for a moment: say so, once.
+    static TOLD: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
+    for (i, (direction, granted, setting)) in far_smaller_buffers(&sock).into_iter().enumerate() {
+        TOLD[i].call_once(|| {
+            tracing::warn!(
+                direction,
+                asked = BUFFER_SIZE,
+                granted,
+                setting,
+                "the system grants a much smaller UDP buffer than asked for, which loses bursts; raise the setting"
+            );
+        });
+    }
     Ok(sock)
+}
+
+/// The buffers of `sock` that the system made less than half of [`BUFFER_SIZE`], with what it granted and the
+/// system's setting that limits it. Reading a size that fails counts as granting none.
+fn far_smaller_buffers(sock: &Socket) -> Vec<(&'static str, usize, &'static str)> {
+    let (receive, send) = if cfg!(target_os = "linux") {
+        ("net.core.rmem_max", "net.core.wmem_max")
+    } else {
+        ("kern.ipc.maxsockbuf", "kern.ipc.maxsockbuf")
+    };
+    [
+        ("receive", sock.recv_buffer_size(), receive),
+        ("send", sock.send_buffer_size(), send),
+    ]
+    .into_iter()
+    .filter_map(|(direction, reported, setting)| {
+        let reported = match reported {
+            Ok(reported) => reported,
+            Err(error) => {
+                tracing::warn!(direction, %error, "the UDP buffer's size can't be read");
+                0
+            }
+        };
+        // Linux reports twice what it grants, the room for its bookkeeping.
+        let granted = if cfg!(target_os = "linux") {
+            reported / 2
+        } else {
+            reported
+        };
+        (granted < BUFFER_SIZE / 2).then_some((direction, granted, setting))
+    })
+    .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -162,40 +207,6 @@ pub fn dropped_in_buffer(sock: &UdpSocket) -> Option<u32> {
 #[cfg(not(target_os = "linux"))]
 pub fn dropped_in_buffer(_: &UdpSocket) -> Option<u32> {
     None
-}
-
-/// Whether the socket's receive buffer is at least half full, as when what comes is read more slowly: then the
-/// system may soon drop what comes next, whatever it is. `false` where it can't be told.
-#[cfg(target_os = "linux")]
-pub fn buffer_half_full(sock: &UdpSocket) -> bool {
-    // Both with what the kernel adds to each datagram: the limit is twice what was asked.
-    meminfo(sock).is_some_and(|info| {
-        let held = u64::from(info[libc::SK_MEMINFO_RMEM_ALLOC as usize]);
-        held * 2 >= u64::from(info[libc::SK_MEMINFO_RCVBUF as usize])
-    })
-}
-
-/// Whether the socket's receive buffer is at least half full, as when what comes is read more slowly: then the
-/// system may soon drop what comes next, whatever it is. `false` where it can't be told.
-#[cfg(target_os = "macos")]
-pub fn buffer_half_full(sock: &UdpSocket) -> bool {
-    use std::os::fd::AsRawFd;
-
-    let Ok(limit) = socket2::SockRef::from(sock).recv_buffer_size() else {
-        return false;
-    };
-    // The bytes of all datagrams that wait.
-    let mut held: libc::c_int = 0;
-    // SAFETY: the descriptor stays open while `sock` is borrowed, and the call writes one `c_int`, to a local
-    // variable of that type.
-    let result = unsafe { libc::ioctl(sock.as_raw_fd(), libc::FIONREAD, &raw mut held) };
-    result == 0 && usize::try_from(held).is_ok_and(|held| held * 2 >= limit)
-}
-
-/// Other systems don't tell.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn buffer_half_full(_: &UdpSocket) -> bool {
-    false
 }
 
 /// What the system dropped in one socket's receive buffer, read now and then: see [`dropped_in_buffer`].
@@ -1394,21 +1405,6 @@ mod tests {
         assert_eq!(drops.since(&sock, true), 0, "counted again");
     }
 
-    /// A buffer that fills up says so before the system drops, and not once it is read.
-    #[tokio::test]
-    async fn a_buffer_says_when_it_is_half_full() {
-        let sock = small_socket();
-        assert!(!buffer_half_full(&sock), "empty");
-        send_each(&sock, &[&[1u8; 1000][..]]).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!buffer_half_full(&sock), "one datagram");
-        send_each(&sock, &[&[1u8; 1000][..]; 200]).await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(buffer_half_full(&sock), "filled");
-        assert!(read_all(&sock) > 1);
-        assert!(!buffer_half_full(&sock), "read");
-    }
-
     /// A socket that is read as fast as it is sent to drops nothing, and until [`BufferDrops::EVERY`] has
     /// passed, it isn't asked unless the reader waited.
     #[tokio::test]
@@ -1845,6 +1841,35 @@ mod tests {
         assert_eq!(linux::joinable(&sized(&[1200; 10]), 1), 1);
         // No more than the system takes at once.
         assert_eq!(linux::joinable(&sized(&[1200; 64]), 64), 54);
+    }
+
+    /// A buffer that the system makes far smaller than asked for is noticed, and one that it grants whole is not.
+    #[test]
+    fn a_far_smaller_buffer_is_noticed() {
+        let small = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        small.set_recv_buffer_size(4096).unwrap();
+        small.set_send_buffer_size(4096).unwrap();
+        let noticed: Vec<_> = far_smaller_buffers(&small)
+            .into_iter()
+            .map(|(direction, ..)| direction)
+            .collect();
+        assert_eq!(noticed, ["receive", "send"]);
+
+        let probe = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        probe.set_recv_buffer_size(BUFFER_SIZE).ok();
+        let whole = if cfg!(target_os = "linux") {
+            probe.recv_buffer_size().unwrap() / 2
+        } else {
+            probe.recv_buffer_size().unwrap()
+        } >= BUFFER_SIZE;
+        let sock = new_socket(false).unwrap();
+        let receive = far_smaller_buffers(&sock)
+            .into_iter()
+            .find(|(direction, ..)| *direction == "receive");
+        // Where the system grants it to anybody, as macOS does: with CAP_NET_ADMIN, Linux may grant it to us alone.
+        if whole {
+            assert_eq!(receive, None);
+        }
     }
 
     /// Our sockets get buffers as large as the system gives a socket that asks for `BUFFER_SIZE`, and that is

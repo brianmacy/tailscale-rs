@@ -1,0 +1,14 @@
+# Inputs for the fuzz target `fuzz_map_response_zstd` (src/client/map_stream/fuzz_test.rs): one message from control,
+# compressed with zstd, in hex, without its length, which the test puts in front.
+# Add each input that a target ever failed on.
+# The magic number alone, and a frame header cut short.
+28b52ffd
+28b52ffd00
+# A frame that asks for a window of 128 MiB, more than we allow, and one of 64 MiB with an empty last block.
+28b52ffd0088010000
+28b52ffd0080010000
+# A skippable frame whose length goes past the end, and one that fits, with nothing after it.
+502a4d18ffffffff
+502a4d1801000000ff
+# An empty frame with a content size of 1 GiB, which it doesn't hold.
+28b52ffda000000040010000

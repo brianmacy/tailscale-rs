@@ -462,6 +462,58 @@ impl Runner {
     }
 }
 
+/// Carries a node's packets for region 1 over `client`, a connection to a DERP server that a test made, as
+/// [`Uniderp`] does once it has dialed: with the same queue and the same limits. Ends with the connection.
+#[cfg(test)]
+pub(crate) async fn connect_for_test(
+    env: &Env,
+    client: ts_derp::Client<impl AsyncRead + AsyncWrite + Send + 'static>,
+) -> tokio::task::JoinHandle<Result<(), ts_derp::Error>> {
+    let region_id = RegionId(1.try_into().unwrap());
+    let (transport_id, from_dataplane, to_dataplane) = env
+        .ask::<DataplaneActor, _>(
+            Option::<SmolStr>::None,
+            NewUnderlayTransport {
+                backpressure: ts_dataplane::async_tokio::Backpressure::Drop,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    env.ask::<Multiderp, _>(
+        None,
+        SetRegionTransportId(region_id, Some(transport_id)),
+        true,
+    )
+    .await
+    .unwrap();
+    let info = ts_derp::RegionInfo {
+        name: "Test".into(),
+        code: "test".into(),
+        no_measure_no_home: false,
+    };
+    let mut runner = Runner {
+        region_id,
+        region: DerpRegion {
+            info,
+            servers: vec![],
+        },
+        transport_id,
+        // Home, so that it is never closed for want of traffic.
+        home_derp_rx: watch::channel(true).1,
+        to_dataplane,
+        keys: env.keys.node_keys.clone(),
+        queue: Arc::new(Mutex::new(SendQueue::new(from_dataplane))),
+        last_frame: Default::default(),
+        network: env.network.clone(),
+    };
+    tokio::spawn(async move {
+        let network = runner.network.clone();
+        let mut changes = network.changes();
+        runner.run_transport(client, &mut changes).await
+    })
+}
+
 async fn option_timeout(duration: Option<Instant>) {
     match duration {
         Some(dur) => tokio::time::sleep_until(dur).await,

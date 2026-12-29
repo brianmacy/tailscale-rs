@@ -287,6 +287,11 @@ pub enum Message<'packet> {
     CookieReply(&'packet CookieReply),
 }
 
+/// Whether a packet is a handshake initiation, by its type and size.
+pub fn is_handshake_initiation(packet: &[u8]) -> bool {
+    matches!(Message::try_from(packet), Ok(Message::HandshakeInitiation))
+}
+
 /// The receiver id of a packet if it is transport data, the message that carries the data of a session. It
 /// reads only the header, so it is cheap: whether the rest is authentic is for the session's key to say.
 pub fn data_receiver(packet: &[u8]) -> Option<u32> {

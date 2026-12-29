@@ -53,7 +53,7 @@ edition = "2024"
 license = "BSD-3-Clause"
 publish = true
 # Upstream's version, then the number of our release on top of it. Tagged with the same name.
-version = "0.8.0+brianmacy.37"
+version = "0.8.0+brianmacy.38"
 repository = "https://github.com/tailscale/tailscale-rs"
 
 # This disagrees with the README's stated MSRV. That's intentional: this field causes cargo to error
@@ -99,6 +99,9 @@ rand = "0.10"
 reqwest = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# zstd, only to unpack what control sends: pure Rust, without the checksum feature, as the encrypted channel and
+# JSON already check it.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 serde_with = "3"
 smallvec = "1.15"
 spin = { version = "0.9", default-features = false }
