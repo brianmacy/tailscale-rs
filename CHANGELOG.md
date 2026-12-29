@@ -14,6 +14,11 @@ Put changes for the upcoming release here!
   ms of queue, through its own DERP client. On a Mac and on Linux alike, over 3 rounds: median 50-58 ms alone, 202
   ms beside the flood, p99 203-206 ms. The pings wait behind the flood in the client's queue, which keeps up to 100
   ms of it, first come, first served, for every peer that the server reaches, and in the link's own queue. (#44)
+- Changed (tests, `ts_runtime`): the measurement of pings beside a flood pings with UDP, as a game, a call or DNS
+  does, and with ICMP, which goes ahead of bulk data; C answers both from its own packet tunnel, and B counts what
+  arrives. On a Mac, direct: UDP median 17 ms beside the flood, ICMP 2.3 ms (0.7 and 0.8 alone), at 3.6 Gbit/s to
+  B. The bytes wait in the queue from the overlays (4 MiB, full) and, on the Mac, in the one to the socket (about 3
+  MiB); on Linux that one is about empty. (#44)
 - Fixed (tests, `ts_runtime`): the DERP server of the tests over slow links answers a node's pings. A node asks for
   one after a change of its network and connects again without it, so a node that nobody sent anything gave its
   connection up 3 s after it started; the server lost all that came for it then, a flood included.
