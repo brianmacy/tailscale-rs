@@ -26,7 +26,7 @@ const ROUNDS: usize = 50;
 
 /// What the runtime sends the dataplane for its peers' routes (`PeerRouteUpdate`), made beside the path.
 struct Routes {
-    overlay_out: ts_bart::Table<outbound::RouteAction>,
+    overlay_out: std::sync::Arc<ts_bart::Table<outbound::RouteAction>>,
     underlay: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,
     addresses: HashMap<SocketAddr, ts_tunnel::PeerId>,
 }
@@ -53,7 +53,7 @@ fn routes(peers: &[(PeerId, NodeKeyPair)], underlay: UnderlayTransportId) -> Rou
         addresses.insert(endpoint, ts_tunnel::PeerId(id.0));
     }
     Routes {
-        overlay_out,
+        overlay_out: overlay_out.into(),
         underlay: routes,
         addresses,
     }
@@ -89,8 +89,7 @@ async fn lock_time_with_a_thousand_peers() {
         let (underlay, _sent, _arrivals) = dp.new_underlay_transport(Backpressure::Wait).await;
         let routes = routes(&peers, underlay);
 
-        // The first netmap: WireGuard's peers, as `apply_peers` gives them, then the routes, as a
-        // `PeerRouteUpdate` does, its tables cloned under the lock.
+        // The first netmap: WireGuard's peers, as `apply_peers` gives them, then the routes.
         first_peers.push(
             held(&dp, |dp| {
                 for (id, key) in &peers {
@@ -103,15 +102,24 @@ async fn lock_time_with_a_thousand_peers() {
             })
             .await,
         );
-        let route_update = |dp: &mut ts_dataplane::DataPlane| {
-            dp.or_out.swap(routes.overlay_out.clone());
-            dp.set_underlay_routes(routes.underlay.clone());
-            dp.ur_out.handshake_retries = routes.underlay.clone();
-            dp.wireguard.set_peer_addresses(routes.addresses.clone());
+        // As a `PeerRouteUpdate` does: its tables made before the lock, and put in place under it.
+        let route_update = || {
+            let (overlay, underlay, retries, addresses) = (
+                routes.overlay_out.clone(),
+                routes.underlay.clone(),
+                routes.underlay.clone(),
+                routes.addresses.clone(),
+            );
+            move |dp: &mut ts_dataplane::DataPlane| {
+                dp.or_out.set(overlay);
+                dp.set_underlay_routes(underlay);
+                dp.ur_out.handshake_retries = retries;
+                dp.wireguard.set_peer_addresses(addresses);
+            }
         };
-        first_routes.push(held(&dp, route_update).await);
+        first_routes.push(held(&dp, route_update()).await);
         // Any later change to one peer's way, which sends all the routes again.
-        all_routes.push(held(&dp, route_update).await);
+        all_routes.push(held(&dp, route_update()).await);
         // One peer with a new key.
         let (id, _) = peers[PEERS as usize / 2];
         let key = NodeKeyPair::random().public;

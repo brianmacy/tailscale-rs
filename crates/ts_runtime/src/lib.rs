@@ -39,6 +39,8 @@ mod home_region;
 mod host_watch;
 mod kv;
 mod multiderp;
+#[cfg(test)]
+mod netmap_ping_test;
 mod netmon;
 mod netstack_actor;
 #[cfg(test)]

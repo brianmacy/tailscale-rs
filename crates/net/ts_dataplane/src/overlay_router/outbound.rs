@@ -1,6 +1,9 @@
 //! Outbound overlay routing, for originating from the local device.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+};
 
 use ts_bart::{RoutingTable, Table};
 use ts_packet::PacketMut;
@@ -24,10 +27,10 @@ pub enum RouteAction {
     Loopback(OverlayTransportId),
 }
 
-/// Routes packets that originate from the local device.
+/// Routes packets that originate from the local device. Cloned, it shares its table.
 #[derive(Default, Clone)]
 pub struct Router {
-    table: Table<RouteAction>,
+    table: Arc<Table<RouteAction>>,
 }
 
 /// The result of routing a batch of packets.
@@ -81,8 +84,18 @@ impl Router {
     /// Replaces the router's current routes with the provided ones.
     ///
     /// Returns the previous set of routes.
-    pub fn swap(&mut self, routes: Table<RouteAction>) -> Table<RouteAction> {
+    pub fn swap(&mut self, routes: Table<RouteAction>) -> Arc<Table<RouteAction>> {
+        self.set(Arc::new(routes))
+    }
+
+    /// As [`Self::swap`], with routes that were made beside the path, so that nothing is copied here.
+    pub fn set(&mut self, routes: Arc<Table<RouteAction>>) -> Arc<Table<RouteAction>> {
         std::mem::replace(&mut self.table, routes)
+    }
+
+    /// Whether `other` has the same routes: the same table, not only equal ones.
+    pub fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.table, &other.table)
     }
 }
 

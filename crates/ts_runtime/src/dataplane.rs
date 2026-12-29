@@ -627,19 +627,28 @@ impl Message<PeerRouteUpdate> for DataplaneActor {
 
     async fn handle(&mut self, msg: PeerRouteUpdate, _ctx: &mut Context<Self, Self::Reply>) {
         tracing::trace!("applying peer route update");
+        self.apply_routes(&msg.inner).await;
+    }
+}
+
+impl DataplaneActor {
+    /// Puts the peers' routes in place. They are made before the dataplane's lock, which packets wait for, so
+    /// that under it they are only swapped in; the overlay table is shared, not copied.
+    async fn apply_routes(&self, routes: &crate::route_updater::PeerRoutesInner) {
+        let overlay = routes.overlay_out_routes.clone();
+        let underlay = routes.underlay_routes.clone();
+        let retries = routes.handshake_retry_routes.clone();
+        let addresses = routes
+            .peer_addresses
+            .iter()
+            .map(|(address, id)| (*address, ts_tunnel::PeerId(id.0)))
+            .collect();
 
         let dp = &mut *self.dataplane.inner().await;
-        dp.or_out.swap(msg.inner.overlay_out_routes.clone());
-
-        dp.set_underlay_routes(msg.inner.underlay_routes.clone());
-        dp.ur_out.handshake_retries = msg.inner.handshake_retry_routes.clone();
-        dp.wireguard.set_peer_addresses(
-            msg.inner
-                .peer_addresses
-                .iter()
-                .map(|(address, id)| (*address, ts_tunnel::PeerId(id.0)))
-                .collect(),
-        );
+        dp.or_out.set(overlay);
+        dp.set_underlay_routes(underlay);
+        dp.ur_out.handshake_retries = retries;
+        dp.wireguard.set_peer_addresses(addresses);
     }
 }
 
@@ -917,6 +926,55 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         assert_eq!(String::from_utf8_lossy(&LOG.lock().unwrap()), "");
+    }
+
+    /// The peers' routes are put in place as they were made: the same routes again publish nothing, which they
+    /// would if they were copied on their way in.
+    #[tokio::test]
+    async fn the_routes_are_taken_as_they_were_made() {
+        use ts_bart::RoutingTable;
+
+        let env = Env::new(NodeState::generate());
+        let (dataplane, ..) = ts_dataplane::async_tokio::DataPlane::new(env.keys.node_keys.clone());
+        let dataplane = Arc::new(dataplane);
+        let actor = DataplaneActor {
+            run: crate::task::OwnedTask::none(),
+            dataplane: dataplane.clone(),
+            env: env.clone(),
+            disco_keys: HashMap::new(),
+            given: HashMap::new(),
+            peer_api_port: None,
+            self_addresses: Vec::new(),
+            challenges: Vec::new(),
+            relay_servers: Default::default(),
+        };
+        let mut overlay = ts_bart::Table::default();
+        overlay.insert(
+            "100.64.0.2/32".parse().unwrap(),
+            ts_dataplane::overlay_router::outbound::RouteAction::Wireguard(ts_transport::PeerId(1)),
+        );
+        let routes = crate::route_updater::PeerRoutesInner {
+            overlay_out_routes: Arc::new(overlay),
+            underlay_routes: [(
+                ts_transport::PeerId(1),
+                (
+                    ts_transport::UnderlayTransportId::from(1),
+                    ts_transport::DynEndpoint::udp("192.0.2.2:41641".parse().unwrap()),
+                ),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        drop(dataplane.inner().await);
+        let published = dataplane.routes_published();
+        actor.apply_routes(&routes).await;
+        assert_eq!(dataplane.routes_published(), published + 1, "new routes");
+        actor.apply_routes(&routes).await;
+        assert_eq!(
+            dataplane.routes_published(),
+            published + 1,
+            "the same again"
+        );
     }
 
     fn peer_with_disco_key(id: u8, expired: bool) -> (ts_control::Node, DiscoPublicKey) {

@@ -852,6 +852,8 @@ impl Endpoint {
         peer.handshake.at_clock_floor =
             last_seen.is_none_or(|last_seen| last_seen < self.clock_floor);
         self.peers.insert(id, peer);
+        // Its key is among the peers' now, which those who send without the lock must learn.
+        self.state.sessions_changes.add();
     }
 
     fn take_peer(&mut self, id: PeerId) -> Option<PeerConfig> {
@@ -1270,9 +1272,10 @@ impl Endpoint {
         self.state.scheduler.next_dispatch_range()
     }
 
-    /// A number that changes whenever a session begins or ends, a peer goes, or a handshake starts or stops
-    /// waiting for the next data, so whenever [`Self::recv_keys`] or [`Self::fast_senders`] may give something
-    /// else but for time passing. Cheap: to tell whether they must be asked again.
+    /// A number that changes whenever a session begins or ends, a peer comes or goes, or a handshake starts or
+    /// stops waiting for the next data, so whenever [`Self::recv_keys`], [`Self::fast_senders`] or
+    /// [`Self::peer_keys`] may give something else but for time passing. Cheap: to tell whether they must be
+    /// asked again.
     pub fn sessions_version(&self) -> u64 {
         self.state.sessions_changes.count()
     }
