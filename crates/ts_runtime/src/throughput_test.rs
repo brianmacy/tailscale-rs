@@ -4,17 +4,24 @@
 
 use std::{
     net::Ipv4Addr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
 use ts_keys::NodeState;
 use ts_netstack_smoltcp::CreateSocket;
 use ts_packet::PacketMut;
 
 use crate::{
     GetChannel, NewPacketTunnel, Runtime,
-    dataplane::DroppedPackets,
+    dataplane::{DroppedPackets, GetDataplane},
     path_discoverer::{PeerPath, PeerPaths},
     test_node::{ECHO_PORT, Relay, TestNode, free_port},
 };
@@ -197,6 +204,23 @@ async fn a_flood_waits_rather_than_being_dropped() {
     );
 }
 
+/// How long a transfer may move nothing before it counts as stuck.
+const STALL: Duration = Duration::from_secs(2);
+
+/// What a node knows of its peers' paths, and what its dataplane holds and has dropped: for a transfer that is
+/// stuck.
+async fn where_it_stands(node: &TestNode) -> String {
+    let dataplane = node.runtime.ask(GetDataplane).await.unwrap();
+    let paths = node.runtime.ask(PeerPaths).await.unwrap();
+    format!(
+        "paths {paths:?}; waiting for a way {:?}; sessions known {}; bytes in lanes {}; dropped {:?}",
+        *dataplane.waiting_for_a_way().await.borrow(),
+        dataplane.sessions_known(),
+        dataplane.bytes_in_lanes(),
+        dataplane.dropped().await,
+    )
+}
+
 /// How fast one TCP connection between two nodes' netstacks goes over a direct UDP path on this machine, and
 /// what the dataplane drops meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -213,19 +237,24 @@ async fn tcp_throughput() {
         .tcp_listen((b.address(), PORT).into())
         .await
         .unwrap();
-    let receiver = tokio::spawn(async move {
-        let mut stream = listener.accept().await.unwrap();
-        let mut buf = vec![0; 1 << 16];
-        let (mut bytes, mut start) = (0usize, None);
-        loop {
-            let n = stream.read(&mut buf).await.unwrap();
-            if n == 0 {
-                break;
+    let received = Arc::new(AtomicUsize::new(0));
+    let receiver = tokio::spawn({
+        let received = received.clone();
+        async move {
+            let mut stream = listener.accept().await.unwrap();
+            let mut buf = vec![0; 1 << 16];
+            let (mut bytes, mut start) = (0usize, None);
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                start.get_or_insert_with(Instant::now);
+                bytes += n;
+                received.store(bytes, Ordering::Relaxed);
             }
-            start.get_or_insert_with(Instant::now);
-            bytes += n;
+            (bytes, start.unwrap().elapsed())
         }
-        (bytes, start.unwrap().elapsed())
     });
 
     // Until the peers have found their direct path, which the pings start.
@@ -255,8 +284,20 @@ async fn tcp_throughput() {
 
     let chunk = vec![7u8; 1 << 16];
     let start = Instant::now();
+    let mut written = 0;
     while start.elapsed() < MEASURE {
-        stream.write_all(&chunk).await.unwrap();
+        // A transfer that moves nothing for that long is a fault, not a slow figure: say where it stands.
+        if timeout(STALL, stream.write_all(&chunk)).await.is_err() {
+            let received = received.load(Ordering::Relaxed);
+            panic!(
+                "the transfer moved nothing for {STALL:?}, {:?} after it began: {written} bytes written, \
+                 {received} received\nsender: {}\nreceiver: {}",
+                start.elapsed(),
+                where_it_stands(&a).await,
+                where_it_stands(&b).await,
+            );
+        }
+        written += chunk.len();
     }
     stream.shutdown().await.unwrap();
     let (bytes, took) = receiver.await.unwrap();
