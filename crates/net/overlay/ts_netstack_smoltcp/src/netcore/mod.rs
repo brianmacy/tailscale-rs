@@ -34,7 +34,7 @@ pub use command::{
     Channel, ChannelClosedError, Command, Error, HasChannel, InternalErrorKind, Reply, Request,
     Response, raw, request, request_blocking, request_nonblocking, stack_control, tcp, udp,
 };
-pub use config::{Config, TcpOptions};
+pub use config::{Config, TcpOptions, UDP_BUFFER_SIZE, UDP_MESSAGE_COUNT};
 pub use pipe::{Pipe, PipeDev};
 pub use socket_impl::tcp::ListenerHandle as TcpListenerHandle;
 pub use stack_control_impl::NetstackControl;
@@ -92,6 +92,8 @@ pub struct Netstack {
 
     /// Received data that came back, by where it was, for the next ones who want to receive.
     unread: BTreeMap<smoltcp::iface::SocketHandle, BTreeMap<Position, Response>>,
+    /// How many datagrams were dropped by sockets that are gone.
+    dropped_before: u64,
     /// How many commands were tried so far, those tried again included.
     dispatched: u64,
 
@@ -182,6 +184,7 @@ impl Netstack {
             returns,
             returned,
             unread: Default::default(),
+            dropped_before: 0,
             dispatched: 0,
             tcp_memory: smoltcp::socket::tcp::BufferMemory::new(ns_config.tcp.buffer_memory),
             config: ns_config,
@@ -210,6 +213,16 @@ impl Netstack {
             limit: self.tcp_memory.limit(),
             dropped: self.tcp_memory.dropped(),
         }
+    }
+
+    /// Report how many datagrams were dropped so far because the buffer of their UDP or raw socket was full, those of
+    /// sockets that are closed by now included.
+    pub fn dropped_datagrams(&self) -> u64 {
+        let sockets = self.socket_set.iter();
+        self.dropped_before
+            + sockets
+                .map(|(_, socket)| unread::dropped(socket))
+                .sum::<u64>()
     }
 
     /// Report the next time the netstack should be polled.

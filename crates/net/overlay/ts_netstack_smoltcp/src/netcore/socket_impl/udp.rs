@@ -2,7 +2,12 @@ use alloc::{vec, vec::Vec};
 use core::net::SocketAddr;
 
 use bytes::{Buf, Bytes, BytesMut};
-use smoltcp::{iface::SocketHandle, socket::udp, wire::IpVersion};
+use smoltcp::{
+    config::FRAGMENTATION_BUFFER_SIZE,
+    iface::SocketHandle,
+    socket::udp,
+    wire::{IPV4_HEADER_LEN, IPV6_HEADER_LEN, IpVersion, UDP_HEADER_LEN},
+};
 
 use crate::{
     netcore,
@@ -43,9 +48,10 @@ impl netcore::Netstack {
             }
             UdpCommand::Send { endpoint, buf } => {
                 let handle = handle.unwrap();
+                let most = self.largest_datagram(endpoint);
 
                 let sock = self.socket_set.get_mut::<udp::Socket>(handle);
-                if let Err(error) = check_send(sock, endpoint, buf.len()) {
+                if let Err(error) = check_send(sock, endpoint, buf.len(), most) {
                     return Response::Error(error);
                 }
 
@@ -70,9 +76,10 @@ impl netcore::Netstack {
                 segment,
             } => {
                 let handle = handle.unwrap();
+                let most = self.largest_datagram(endpoint);
 
                 let sock = self.socket_set.get_mut::<udp::Socket>(handle);
-                if let Err(error) = check_send(sock, endpoint, segment.get().min(buf.len())) {
+                if let Err(error) = check_send(sock, endpoint, segment.get().min(buf.len()), most) {
                     return Response::Error(error);
                 }
 
@@ -177,16 +184,35 @@ impl netcore::Netstack {
         }
     }
 
+    /// The most that one datagram can carry. A longer one would be dropped on its way out: IPv4 packets are sent in
+    /// fragments if they fit the buffer for that, IPv6 packets never are.
+    fn largest_datagram(&self, endpoint: SocketAddr) -> usize {
+        let packet = match endpoint {
+            SocketAddr::V4(_) => self.config.mtu.max(FRAGMENTATION_BUFFER_SIZE),
+            SocketAddr::V6(_) => self.config.mtu,
+        };
+        let (header, length) = match endpoint {
+            // The length in an IPv4 header counts the header too.
+            SocketAddr::V4(_) => (IPV4_HEADER_LEN, usize::from(u16::MAX)),
+            SocketAddr::V6(_) => (IPV6_HEADER_LEN, usize::from(u16::MAX) + IPV6_HEADER_LEN),
+        };
+        packet.min(length).saturating_sub(header + UDP_HEADER_LEN)
+    }
+
     fn udp_buffer(&self) -> udp::PacketBuffer<'static> {
-        udp::PacketBuffer::new(
-            vec![udp::PacketMetadata::EMPTY; self.config.udp_message_count],
-            vec![0; self.config.udp_buffer_size],
-        )
+        udp::PacketBuffer::new(vec![], vec![])
+            .growing(self.config.udp_message_count, self.config.udp_buffer_size)
     }
 }
 
-/// Checks that `sock` can send messages of up to `len` bytes to `endpoint`, at least once it has room.
-fn check_send(sock: &udp::Socket<'_>, endpoint: SocketAddr, len: usize) -> Result<(), Error> {
+/// Checks that `sock` can send messages of up to `len` bytes to `endpoint`, at least once it has room, if a datagram
+/// can carry `most`.
+fn check_send(
+    sock: &udp::Socket<'_>,
+    endpoint: SocketAddr,
+    len: usize,
+    most: usize,
+) -> Result<(), Error> {
     let sock_is_v4 = sock
         .endpoint()
         .addr
@@ -196,12 +222,9 @@ fn check_send(sock: &udp::Socket<'_>, endpoint: SocketAddr, len: usize) -> Resul
         return Err(Error::wrong_ip_version());
     }
 
-    if len > sock.payload_send_capacity() {
-        tracing::error!(
-            len,
-            socket_capacity = sock.payload_send_capacity(),
-            "requested message size overflows socket capacity",
-        );
+    let most = most.min(sock.payload_send_capacity());
+    if len > most {
+        tracing::error!(len, most, "the message is too long to be sent");
 
         return Err(Error::big_packet());
     }

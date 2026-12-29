@@ -13,6 +13,13 @@ Put changes for the upcoming release here!
   used to go past all sockets, and each was asked for packets and for its next timer. (Part of #37)
 - Changed (`ts_netstack_smoltcp`): a write that found none of the memory that all connections share goes on as soon as
   another gives some back, not up to 100 ms later. (Part of #37)
+- Changed (`tailscale`, `ts_netstack_smoltcp`): a UDP socket holds 256 KiB or 512 datagrams in each direction by
+  default, before 4 KiB or 32, which was three full datagrams. It takes memory for them only once they wait, so an idle
+  socket takes less than before. `DroppedPackets::udp_sockets` counts those that still find no room, which nothing told
+  before. (Part of #37)
+- Fixed (`tailscale`, `ts_netstack_smoltcp`): sending a datagram that is too long for the netstack returns the error
+  `BigPacket`: more than 1,472 bytes over IPv4, or 1,232 over IPv6 (with the default MTU). Up to 4 KiB, it was dropped
+  without a word. (Part of #37)
 - Fixed (`ts_netstack_smoltcp`): while packets came faster than the stack took them, reads, writes and other tasks on
   its thread waited until there was a gap. It now takes 64 packets at most before it answers them. The output of
   `IoPoller` tells whether it stopped for that, and `poll_device_ingress_async` returns how many packets it took.

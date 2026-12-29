@@ -26,6 +26,9 @@ pub enum Command {
 
     /// Read how much memory the buffers of the TCP sockets have.
     ReadTcpMemory,
+
+    /// Count the datagrams that were dropped.
+    CountDropped,
 }
 
 /// Responses to stack control [`Command`]s.
@@ -36,6 +39,10 @@ pub enum Response {
 
     /// How much memory the buffers have. See [`Netstack::tcp_memory`](crate::netcore::Netstack::tcp_memory).
     TcpMemory(TcpMemory),
+
+    /// How many datagrams were dropped. See
+    /// [`Netstack::dropped_datagrams`](crate::netcore::Netstack::dropped_datagrams).
+    Dropped(u64),
 }
 
 impl From<Response> for command::Response {

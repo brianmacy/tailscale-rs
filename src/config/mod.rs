@@ -73,11 +73,13 @@ pub struct Config {
 
     /// Bytes of buffer for each direction of each UDP socket.
     ///
-    /// Datagrams that arrive while the buffer is full are dropped, so raise this and
-    /// [`udp_message_count`](Config::udp_message_count) together for high-bandwidth traffic.
+    /// Datagrams that arrive while the buffer is full are dropped, and counted in
+    /// [`DroppedPackets::udp_sockets`](crate::DroppedPackets::udp_sockets). The default of 256 KiB holds 200 full ones.
+    /// Raise this and [`udp_message_count`](Config::udp_message_count) together if that is too few. A buffer takes memory
+    /// only once datagrams wait in it, and keeps that until its socket is closed.
     pub udp_buffer_size: usize,
 
-    /// Datagrams each direction of each UDP socket can hold.
+    /// Datagrams each direction of each UDP socket can hold, 512 by default.
     pub udp_message_count: usize,
 
     /// How the TCP connections of this device behave.
@@ -269,8 +271,8 @@ impl Default for Config {
             requested_tags: vec![],
             advertise_routes: vec![],
             ephemeral: false,
-            udp_buffer_size: 4 * 1024,
-            udp_message_count: 32,
+            udp_buffer_size: ts_netstack_smoltcp::netcore::UDP_BUFFER_SIZE,
+            udp_message_count: ts_netstack_smoltcp::netcore::UDP_MESSAGE_COUNT,
             tcp: Default::default(),
             udp_port: 0,
             port_mapping: false,

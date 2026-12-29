@@ -357,6 +357,15 @@ fn with_socket(config: netcore::Config) -> (Netstack, UdpSocket, PipeDev, Pipe) 
     (stack, socket, dev, phy)
 }
 
+/// A socket with it has room for three full datagrams.
+fn little_room() -> netcore::Config {
+    netcore::Config {
+        udp_buffer_size: 4096,
+        udp_message_count: 32,
+        ..Default::default()
+    }
+}
+
 /// The contents of the datagrams that the stack sent.
 fn sent(phy: &Pipe) -> Vec<Bytes> {
     phy.rx.try_iter().map(|packet| packet.slice(28..)).collect()
@@ -365,7 +374,7 @@ fn sent(phy: &Pipe) -> Vec<Bytes> {
 /// Many datagrams are sent with one request, in order, even if the socket has room for few of them: the rest waits.
 #[test]
 fn many_are_sent_with_one_request() {
-    let (mut stack, socket, mut dev, phy) = with_socket(Default::default());
+    let (mut stack, socket, mut dev, phy) = with_socket(little_room());
     let contents: Bytes = (0..40_500u32).map(|n| n as u8 ^ (n >> 8) as u8).collect();
 
     let mut send = Box::pin(socket.send_many(AT.into(), contents.clone(), 1000));
@@ -384,7 +393,7 @@ fn many_are_sent_with_one_request() {
 /// What others send on the same socket doesn't wait until all of a large batch has been sent.
 #[test]
 fn many_leave_room_for_others() {
-    let (mut stack, socket, mut dev, phy) = with_socket(Default::default());
+    let (mut stack, socket, mut dev, phy) = with_socket(little_room());
     let mut many = Box::pin(socket.send_many(AT.into(), vec![1; 100_000].into(), 1000));
     assert!((&mut many).now_or_never().is_none());
     stack.process_cmds();
@@ -425,6 +434,50 @@ fn many_that_cannot_be_sent_are_refused() {
     }
     stack.poll_device_io(Instant::ZERO, &mut dev);
     assert_eq!(sent(&phy), [vec![0; 100]]);
+}
+
+/// A datagram that the stack would drop on its way out is refused, however much room the socket has. The longest one
+/// that it can send leaves, in fragments with IPv4.
+#[test]
+fn what_is_too_long_to_be_sent_is_refused() {
+    for (at, most) in [
+        // The buffer for fragments holds 1,500 bytes.
+        (SocketAddr::from(AT), 1500 - 28),
+        ("[::1]:1000".parse().unwrap(), 1280 - 48),
+    ] {
+        let config = netcore::Config {
+            loopback: true,
+            ..Default::default()
+        };
+        let mut stack = Netstack::new(config, Instant::ZERO);
+        let channel = stack.command_channel();
+        let mut bind = Box::pin(channel.udp_bind(at));
+        assert!((&mut bind).now_or_never().is_none());
+        stack.process_cmds();
+        let socket = bind.now_or_never().expect("it answers").unwrap();
+        let mut dev = smoltcp::phy::Loopback::new(Medium::Ip);
+
+        for (len, expected) in [
+            (most + 1, Err(Error::big_packet())),
+            (100_000, Err(Error::big_packet())),
+            (most, Ok(())),
+        ] {
+            let data = vec![7; len];
+            let mut send = Box::pin(socket.send_to(at, &data));
+            assert!((&mut send).now_or_never().is_none());
+            stack.process_cmds();
+            let result = send.now_or_never().expect("it is answered");
+            assert_eq!(result, expected, "{len} bytes to {at}");
+        }
+        for _ in 0..3 {
+            stack.poll_device_io(Instant::ZERO, &mut dev);
+        }
+        let mut recv = Box::pin(socket.recv_from_bytes());
+        assert!((&mut recv).now_or_never().is_none());
+        stack.process_cmds();
+        let (_, received) = recv.now_or_never().expect("it arrived").unwrap();
+        assert_eq!(received, vec![7; most]);
+    }
 }
 
 /// All that have arrived are received with one request, up to a limit, and none is lost if the caller gives up.
@@ -537,4 +590,63 @@ fn many_who_give_up_lose_nothing() {
         received.extend(packets.iter().map(|(_, buf)| buf[0]));
     }
     assert_eq!(received, [0, 1, 2, 3]);
+}
+
+/// Datagrams that arrive together wait for a reader that isn't the fastest. Those that find no room are counted, also
+/// after their socket is gone.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn a_burst_of_datagrams_waits_for_its_reader() {
+    use netcore::NetstackControl;
+
+    let near = SocketAddr::from(([127, 0, 0, 1], 1000));
+    let config = netcore::Config {
+        loopback: true,
+        ..Default::default()
+    };
+    let (stack, mut pipe) = ts_netstack_smoltcp::piped(config);
+    let channel = stack.command_channel();
+    let _stack = stack.spawn_tokio();
+    // What the stack sends comes back to it, and nothing is lost on the way.
+    tokio::spawn(async move {
+        while let Some(packet) = pipe.rx.recv_async().await {
+            pipe.tx.send_packet_async(packet).await;
+        }
+    });
+    let socket = channel.udp_bind(near).await.unwrap();
+    let sender = channel
+        .udp_bind(([127, 0, 0, 1], 2000).into())
+        .await
+        .unwrap();
+
+    let burst = async |count: u32| {
+        for number in 0..count {
+            let mut payload = [0; 1200];
+            payload[..4].copy_from_slice(&number.to_be_bytes());
+            sender.send_to(near, &payload).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let receive = async || {
+        let mut numbers = vec![];
+        while let Ok(received) =
+            tokio::time::timeout(Duration::from_millis(200), socket.recv_from_bytes()).await
+        {
+            let (_, payload) = received.unwrap();
+            numbers.push(u32::from_be_bytes(payload[..4].try_into().unwrap()));
+        }
+        numbers
+    };
+
+    burst(150).await;
+    assert_eq!(receive().await, (0..150).collect::<Vec<_>>());
+    assert_eq!(channel.dropped_datagrams().await.unwrap(), 0);
+
+    burst(1000).await;
+    let received = receive().await.len();
+    assert!(received < 1000, "there is a limit");
+    let missing = 1000 - received as u64;
+    assert_eq!(channel.dropped_datagrams().await.unwrap(), missing);
+    drop(socket);
+    assert_eq!(channel.dropped_datagrams().await.unwrap(), missing);
 }
