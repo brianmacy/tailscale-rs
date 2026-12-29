@@ -9,6 +9,12 @@ Put changes for the upcoming release here!
 - Fixed (`ts_dataplane`): packets for a tunnel that was slow but still took some were dropped. The inbound task rightly
   waited for it, but the socket's reader gave up after 50 ms without room in the peer's lane: with a batch read every
   40 ms, 272 of 3,000 packets were lost. It now waits for as long as the tunnel takes packets at least every 50 ms.
+- Added (`ts_runtime`): a warning, once, when the system grants a UDP buffer of less than half the 7 MiB that we ask
+  for, with the setting that limits it (`net.core.rmem_max` or `wmem_max` on Linux, `kern.ipc.maxsockbuf` on
+  macOS). Measured during a flood of 750,000 packets/s: with 7 MiB, as taillightd gets it with `CAP_NET_ADMIN` and
+  macOS gives it, no handshake of a new peer was lost; with the 208 KiB that Linux grants by default without it
+  (416 KiB with its bookkeeping), 10 to 12 of 40 newcomers needed a second handshake. A reader that held what had no room in a peer's lane rather than
+  waiting for it showed no difference with 7 MiB and is not part of this release. (#45)
 - Fixed (`ts_dataplane`): a handshake kept from before its peer was known was answered only once there was a route to
   the peer as well, so a peer without a home DERP and without a direct path yet waited for its own retry, 5 s later,
   while a handshake that came after control named it was answered at once where it came from. A kept one is now
