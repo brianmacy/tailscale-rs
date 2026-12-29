@@ -24,6 +24,8 @@ mod beside_flood_test;
 pub mod control_runner;
 #[cfg(test)]
 mod counting_alloc;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod cpu_gate_test;
 mod dataplane;
 mod direct;
 mod disco;

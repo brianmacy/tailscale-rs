@@ -1,0 +1,123 @@
+# The speed gate (#35): CPU time per packet of this commit against the one before it, both built here in release
+# mode, run in turns. CPU time counts what the work costs, not how long packets waited: it catches costs, not
+# longer pings; those the bench of each tag measures.
+#
+# It only reports for now: each run also measures the base against itself, and writes both to the job summary.
+# Once about ten ordinary pushes have shown that spread, a limit is set below (`--limit`), and only then may it
+# fail a run. The base is what main had before a push, or the merge base of a pull request; without one, it says
+# so and measures nothing.
+name: speed-gate
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'tools/speed-gate/**'
+      - '.github/workflows/speed-gate.yml'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'tools/speed-gate/**'
+      - '.github/workflows/speed-gate.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # How many packets each measurement sends, and how many rounds of base, head and base again.
+  TS_GATE_PACKETS: "1000000"
+  ROUNDS: "5"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  speed-gate:
+    name: speed gate (reports only)
+    runs-on: ubuntu-latest
+    # Two release builds of ts_runtime's tests, and 15 measurements of a few seconds each.
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The commit to compare against
+        id: base
+        env:
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |-
+          if [ -n "$PR_BASE" ]; then
+            base=$(git merge-base HEAD "$PR_BASE" || true)
+            from="the merge base with $PR_BASE"
+          else
+            base=$BEFORE
+            from="what main had before the push"
+          fi
+          if [ -z "$base" ] || [ -z "${base//0/}" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "::warning::No commit to compare against ($from: '${base}'): nothing measured."
+            {
+              echo "## Speed gate: skipped"
+              echo
+              echo "No commit to compare against ($from: \`${base}\`), so nothing was measured."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Comparing against $base, $from."
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+      - name: Check out the base beside it, with this commit's measurement
+        if: steps.base.outputs.skip == 'false'
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+        run: |-
+          git worktree add --detach ../base "$BASE"
+          cp crates/ts_runtime/src/cpu_gate_test.rs ../base/crates/ts_runtime/src/
+          if ! grep -q '^mod cpu_gate_test;' ../base/crates/ts_runtime/src/lib.rs; then
+            printf '\n#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]\nmod cpu_gate_test;\n' \
+              >> ../base/crates/ts_runtime/src/lib.rs
+          fi
+      - name: Install Rust (rust-toolchain.toml, of each)
+        if: steps.base.outputs.skip == 'false'
+        run: |-
+          rustup toolchain install
+          (cd ../base && rustup toolchain install)
+      - name: Build both (release)
+        if: steps.base.outputs.skip == 'false'
+        run: |-
+          binary() {
+            (cd "$1" && cargo test --release --locked -p ts_runtime --lib --no-run --message-format=json) \
+              | python3 -c 'import json, sys
+          for line in sys.stdin:
+              message = json.loads(line)
+              if message.get("executable") and message["target"]["name"] == "ts_runtime":
+                  print(message["executable"])'
+          }
+          head=$(binary .)
+          base=$(binary ../base)
+          if [ -z "$head" ] || [ -z "$base" ]; then
+            echo "::error::A build gave no test binary: head '$head', base '$base'."
+            exit 1
+          fi
+          echo "HEAD_BIN=$head" >> "$GITHUB_ENV"
+          echo "BASE_BIN=$base" >> "$GITHUB_ENV"
+      - name: Measure, in turns
+        if: steps.base.outputs.skip == 'false'
+        run: python3 tools/speed-gate/gate.py --base "$BASE_BIN" --head "$HEAD_BIN" --rounds "$ROUNDS"
