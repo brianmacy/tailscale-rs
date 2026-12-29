@@ -976,6 +976,9 @@ impl DataPlane {
         }
         drop(core);
         in_state.held = room.err();
+        if let Some(until) = in_state.held {
+            shared.hold(until);
+        }
         let room = room.unwrap_or(0);
 
         // Opened, here or elsewhere, in each lane's order, and grouped by where it came from: one batch to an
