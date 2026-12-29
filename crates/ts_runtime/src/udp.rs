@@ -1851,7 +1851,7 @@ mod tests {
         small.set_send_buffer_size(4096).unwrap();
         let noticed: Vec<_> = far_smaller_buffers(&small)
             .into_iter()
-            .map(|(direction, _, _)| direction)
+            .map(|(direction, ..)| direction)
             .collect();
         assert_eq!(noticed, ["receive", "send"]);
 
@@ -1865,7 +1865,7 @@ mod tests {
         let sock = new_socket(false).unwrap();
         let receive = far_smaller_buffers(&sock)
             .into_iter()
-            .find(|(direction, _, _)| *direction == "receive");
+            .find(|(direction, ..)| *direction == "receive");
         // Where the system grants it to anybody, as macOS does: with CAP_NET_ADMIN, Linux may grant it to us alone.
         if whole {
             assert_eq!(receive, None);
