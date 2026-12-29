@@ -2909,16 +2909,28 @@ mod tests {
             };
             let mut strangers = vec![];
             for _ in 0..=MAX_BUSY {
-                let stranger = local_peer().await;
-                setup.direct.ask(busy(&stranger, false)).await.unwrap();
-                strangers.push(stranger);
+                strangers.push(local_peer().await);
             }
+            // Again if the actor's own first look at idle sockets, as it starts, comes in between: it forgets them.
+            let all_wait = async {
+                loop {
+                    for stranger in &strangers {
+                        setup.direct.ask(busy(stranger, false)).await.unwrap();
+                    }
+                    let paths = current(&setup.direct.ask(Sending).await.unwrap());
+                    assert!(paths.waiting.len() <= MAX_BUSY);
+                    if paths.waiting.len() == MAX_BUSY {
+                        break paths;
+                    }
+                }
+            };
+            let paths = tokio::time::timeout(ARRIVAL, all_wait).await.unwrap();
             assert!(setup.direct.ask(BusyOpen).await.unwrap().is_empty());
-            let paths = current(&setup.direct.ask(Sending).await.unwrap());
-            assert_eq!(paths.waiting.len(), MAX_BUSY);
 
-            let peer = strangers.first().unwrap();
-            assert!(paths.waiting.contains(&addr(peer)));
+            let mut waiting = strangers
+                .iter()
+                .filter(|s| paths.waiting.contains(&addr(s)));
+            let peer = waiting.next().unwrap();
             let tx = sender(&setup).await;
             let port = flood(&tx, peer, 1).await;
             busy_are(&setup, &[addr(peer)]).await;

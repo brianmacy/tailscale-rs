@@ -273,6 +273,7 @@ pub fn connect_from(shared: &UdpSocket, peer: SocketAddr) -> io::Result<UdpSocke
     // first, and before it is connected: once it is, a flood from the peer reaches it before a send could (#67).
     // Empty, which our receivers and Go's drop as shorter than any message. Never to a stranger: each caller opens
     // one only for an address that we send to.
+    called();
     sock.send_to(&[], &peer.into())?;
 
     // If a socket to the same peer was closed a moment ago, on another thread's watch the system may still

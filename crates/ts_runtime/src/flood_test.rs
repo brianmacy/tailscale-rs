@@ -50,6 +50,10 @@ async fn answers(sock: &UdpSocket, node: SocketAddr, peer: &DiscoKeyPair, us: &N
         let mut buf = [0; 2048];
         loop {
             let (len, _) = sock.recv_from(&mut buf).await.unwrap();
+            if len == 0 {
+                // What a socket that the node opens for this address alone sends first, on a Mac.
+                continue;
+            }
             let packet = Packet::from_encrypted_bytes_mut(&mut buf[..len]).unwrap();
             let packet = packet.decrypt_in_place(&peer.private).unwrap();
             // The node also pings us, to see whether we are here.
