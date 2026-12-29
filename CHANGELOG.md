@@ -6,6 +6,13 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_control`): netmaps are asked for compressed with zstd, as Go asks, and unpacked with `ruzstd`;
+  a server that sends them plain is still read. A netmap of 1,000 peers is 145 KB on the wire instead of 972 KB,
+  and unpacking it takes 1.6 ms, against 2.8 ms to parse its JSON. A message may be no larger on the wire than
+  before (256 MiB), may unpack to no more than 1 GiB, as in Go, which is checked while it unpacks, and a frame may
+  ask for a window of no more than 64 MiB, which the decoder takes as soon as it reads the frame's header; Go's
+  encoder uses 8 MiB. A broken frame ends the stream, as broken JSON does. The netmap fuzz tests have a target
+  for compressed messages. (#36)
 - Fixed (`ts_dataplane`): a handshake kept from before its peer was known was answered only once there was a route to
   the peer as well, so a peer without a home DERP and without a direct path yet waited for its own retry, 5 s later,
   while a handshake that came after control named it was answered at once where it came from. A kept one is now

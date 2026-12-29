@@ -39,6 +39,7 @@ jiff = { workspace = true, features = ["std"] }
 lazy_static.workspace = true
 pin-project-lite.workspace = true
 rand.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

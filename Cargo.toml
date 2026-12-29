@@ -99,6 +99,9 @@ rand = "0.10"
 reqwest = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# zstd, only to unpack what control sends: pure Rust, without the checksum feature, as the encrypted channel and
+# JSON already check it.
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 serde_with = "3"
 smallvec = "1.15"
 spin = { version = "0.9", default-features = false }
