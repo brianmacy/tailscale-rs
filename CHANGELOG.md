@@ -13,6 +13,9 @@ Put changes for the upcoming release here!
   ask for a window of no more than 64 MiB, which the decoder takes as soon as it reads the frame's header; Go's
   encoder uses 8 MiB. A broken frame ends the stream, as broken JSON does. The netmap fuzz tests have a target
   for compressed messages. (#36)
+- Added (tests, `ts_dataplane`): how long the dataplane's lock is held with 1,000 peers, an ignored measurement.
+  On a Mac, the medians: 0.8 ms for WireGuard's peers of a first netmap, 0.12 to 0.17 ms for all the routes,
+  0.09 ms for one peer's key, and 0.07 ms for any other change, which publishes all again. (#36)
 - Fixed (`ts_dataplane`): a handshake kept from before its peer was known was answered only once there was a route to
   the peer as well, so a peer without a home DERP and without a direct path yet waited for its own retry, 5 s later,
   while a handshake that came after control named it was answered at once where it came from. A kept one is now
