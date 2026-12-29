@@ -104,6 +104,11 @@ struct Peer {
     /// last was: each waits twice as long as the one before.
     stale_restarts: u32,
     stale_restart_at: Option<Instant>,
+    /// Whether there is no way to the peer, see [`Endpoint::set_ways`]: its data waits in `queue`, unsealed, rather
+    /// than being sealed for nowhere.
+    no_way: bool,
+    /// Since when data has waited in `queue` with a session that could seal it, for lack of a way.
+    held_since: Option<Instant>,
 }
 
 /// The longest wait between handshakes started in place of a refused one while a session is live:
@@ -128,6 +133,8 @@ impl From<PeerConfig> for Peer {
             unknown_sessions_until: Instant::now() + SESSION_LIFETIME,
             unknown_session_handshake: None,
             unknown_session_since: None,
+            no_way: false,
+            held_since: None,
             answer_at_source: false,
             stale_restarts: 0,
             stale_restart_at: None,
@@ -210,7 +217,7 @@ impl Peer {
     /// started or for data to go with it. What [`Self::send`] does besides then waits for
     /// [`Self::sent_later`].
     fn sender(&self, now: Instant) -> Option<(Sender, Until)> {
-        if !self.queue.is_empty() || self.handshake_on_next_send {
+        if !self.queue.is_empty() || self.handshake_on_next_send || self.no_way {
             return None;
         }
         self.session.sender(now)
@@ -248,6 +255,25 @@ impl Peer {
     ) {
         self.check_invariants(now);
         let has_data = !packets.is_empty();
+
+        if has_data && self.no_way && (self.held_since.is_some() || self.session.is_active(now)) {
+            tracing::trace!(
+                n_packets = packets.len(),
+                "no way to the peer: its data waits"
+            );
+            self.hold(endpoint, packets, now);
+            return;
+        }
+        if let Some(since) = self.held_since {
+            // A way came, and this comes before its event: what waited goes first, sealed with this in order, unless
+            // it waited too long.
+            if now < since + HANDSHAKE_RETRY_TIMEOUT {
+                self.hold(endpoint, packets, now);
+                self.release(endpoint, now, out);
+                return;
+            }
+            self.release(endpoint, now, out);
+        }
 
         match self.session.reserve(core::mem::take(&mut packets), now) {
             Ok(job) => {
@@ -366,7 +392,13 @@ impl Peer {
         self.unknown_sessions_until = now + SESSION_LIFETIME;
         self.session
             .activate(endpoint, self.config.id, session, now);
-        let mut packets = self.queue.drain();
+        let mut packets = if self.no_way {
+            // What waits for the session waits for a way as well; the keepalive alone confirms the session.
+            self.held_from(endpoint, now);
+            Vec::new()
+        } else {
+            self.queue.drain()
+        };
         let keepalive = packets.is_empty();
         if keepalive {
             // Initiator must transmit one packet to confirm session. If there are none queued,
@@ -424,6 +456,10 @@ impl Peer {
 
         self.session
             .activate(endpoint, self.config.id, session, now);
+        if self.no_way {
+            self.held_from(endpoint, now);
+            return;
+        }
         let packets = self.queue.drain();
         if packets.is_empty() {
             return;
@@ -667,11 +703,56 @@ impl Peer {
         out.queue_to_peer(self.config.id, [packet]);
     }
 
+    /// Keeps `packets` for when there is a way to the peer: unsealed, in the queue that holds data during a
+    /// handshake, with its limits.
+    fn hold(&mut self, endpoint: &EndpointState, packets: Vec<PacketMut>, now: Instant) {
+        self.queue.append(packets);
+        self.held_from(endpoint, now);
+    }
+
+    /// Notes that what is in the queue now waits for a way, not for a session, if it does.
+    fn held_from(&mut self, endpoint: &EndpointState, now: Instant) {
+        if self.held_since.is_none() && !self.queue.is_empty() {
+            self.held_since = Some(now);
+            endpoint.held_changes.add();
+        }
+    }
+
+    /// Sends what waited for a way, now that there is one; or drops it, counted, once it waited
+    /// [`HANDSHAKE_RETRY_TIMEOUT`]: as long as a handshake initiation waits.
+    fn release(&mut self, endpoint: &mut EndpointState, now: Instant, out: &mut impl QueueToPeer) {
+        let Some(since) = self.held_since else {
+            return;
+        };
+        if now >= since + HANDSHAKE_RETRY_TIMEOUT {
+            tracing::debug!(peer_id = ?self.config.id, "no way to the peer in time: what waited is dropped");
+            self.held_since = None;
+            endpoint.held_changes.add();
+            self.queue.clear();
+            return;
+        }
+        if self.no_way {
+            return;
+        }
+        self.held_since = None;
+        endpoint.held_changes.add();
+        let mut packets = self.queue.drain();
+        tracing::debug!(peer_id = ?self.config.id, n_packets = packets.len(), "a way to the peer: what waited goes");
+        if self.session.send(&mut packets, now).is_ok() {
+            self.data_sent(&mut endpoint.scheduler, now);
+            out.queue_to_peer(self.config.id, packets);
+            return;
+        }
+        // The session ended meanwhile: they wait for a new one, as data does.
+        self.queue.append(packets);
+        self.maybe_start_handshake(endpoint, now, out);
+    }
+
     fn check_invariants(&self, now: Instant) {
         if !cfg!(debug_assertions) {
             return;
         }
-        if !self.queue.is_empty() {
+        if !self.queue.is_empty() && self.held_since.is_none() {
             assert!(
                 !self.session.is_active(now),
                 "peer {:?}: packets in queue with active session",
@@ -723,6 +804,8 @@ pub struct EndpointState {
     pub scheduler: Scheduler<Event>,
     /// How often sessions began or ended, or peers went; see [`Endpoint::sessions_version`].
     pub sessions_changes: Changes,
+    /// Goes up when the peers whose data waits for a way change, see [`Endpoint::held`].
+    pub held_changes: Changes,
     /// How often a peer's health changed; see [`Endpoint::health_version`].
     pub health_changes: Changes,
 }
@@ -739,6 +822,7 @@ impl From<NodeKeyPair> for EndpointState {
             timestamps: TAI64NClock::default(),
             scheduler: Scheduler::default(),
             sessions_changes: Changes::default(),
+            held_changes: Changes::default(),
             health_changes: Changes::default(),
         }
     }
@@ -887,9 +971,9 @@ impl Endpoint {
         Some(peer.config)
     }
 
-    /// How many packets for peers were dropped so far as they had no session: those that didn't fit
-    /// into a peer's queue while its handshake was going on, and those in it when the handshake
-    /// failed or the peer was removed.
+    /// How many packets for peers were dropped so far as they had no session, or no way to the peer: those that
+    /// didn't fit into a peer's queue while its handshake was going on or while it waited for a way, and those in it
+    /// when the handshake failed, no way came in time (see [`Self::set_ways`]) or the peer was removed.
     pub fn dropped_without_session(&self) -> u64 {
         self.removed_dropped + self.peers.values().map(|p| p.queue.dropped()).sum::<u64>()
     }
@@ -1317,6 +1401,42 @@ impl Endpoint {
             let (sender, until) = peer.sender(now)?;
             Some((*id, peer.config.key, sender, until))
         })
+    }
+
+    /// Tells which peers there is a way to, a path or DERP. Data for a peer without one, that a session could seal,
+    /// waits unsealed, in the queue that holds data during a handshake and with its limits, rather than being sealed
+    /// for nowhere: see [`Self::held`] and [`Self::release_held`]. Every peer has a way until this says otherwise.
+    pub fn set_ways(&mut self, has_way: impl Fn(PeerId) -> bool) {
+        for (id, peer) in &mut self.peers {
+            let no_way = !has_way(*id);
+            if peer.no_way != no_way {
+                peer.no_way = no_way;
+                // Sending without the endpoint starts or stops: see `Peer::sender`.
+                self.state.sessions_changes.add();
+            }
+        }
+    }
+
+    /// The peers whose data waits for a way, see [`Self::set_ways`], and since when.
+    pub fn held(&self) -> impl Iterator<Item = (PeerId, Instant)> + '_ {
+        self.peers
+            .iter()
+            .filter_map(|(id, peer)| Some((*id, peer.held_since?)))
+    }
+
+    /// A number that goes up when [`Self::held`] changes. Cheap to ask.
+    pub fn held_version(&self) -> u64 {
+        self.state.held_changes.count()
+    }
+
+    /// Sends the data that waited for a way to `peer`, if there is one now, sealed; or, once it has waited
+    /// [`HANDSHAKE_RETRY_TIMEOUT`], drops it, counted in [`Self::dropped_without_session`].
+    pub fn release_held(&mut self, peer: PeerId, now: Instant) -> EventResult {
+        let mut out = EventResult::default();
+        if let Some(p) = self.peers.get_mut(&peer) {
+            p.release(&mut self.state, now, &mut out);
+        }
+        out
     }
 
     /// What [`Self::send`] does besides reserving nonces, for data that was sent to `peer` with what
@@ -2821,6 +2941,55 @@ mod tests {
         p.recv_at_b(t.at(3));
         p.assert_received_at_b([packet(1)]);
         (p, t)
+    }
+
+    /// Data for a peer without a way waits unsealed, even with a session, and goes once there is a way; after an
+    /// initiation's time it is dropped instead, counted. Taking the way away is noted before data is sent (#63).
+    #[test]
+    fn data_without_a_way_waits_for_one_in_time() {
+        let (mut p, t) = connected();
+        let peer = PeerId(1);
+        for (released_at, arrives) in [(4, true), (9, false)] {
+            let (mut p, _) = connected();
+            p.a.set_ways(|_| false);
+            let before = p.a.dropped_without_session();
+            p.send_from_a(t.at(3), [packet(2)]);
+            assert_no_packets(&p.a_to_b);
+            assert_eq!(p.a.held().collect::<Vec<_>>(), [(peer, t.at(3))]);
+            assert!(
+                p.a.peers[&peer].sender(t.at(3)).is_none(),
+                "not without the endpoint either"
+            );
+            assert!(
+                p.a.release_held(peer, t.at(4)).to_peers.is_empty(),
+                "no way yet"
+            );
+
+            p.a.set_ways(|_| true);
+            let sent = p.a.release_held(peer, t.at(released_at));
+            assert!(p.a.held().next().is_none());
+            let sent: Vec<_> = sent.to_peers.into_values().flatten().collect();
+            assert_eq!(sent.is_empty(), !arrives, "released at {released_at}");
+            assert_eq!(p.a.dropped_without_session() - before, u64::from(!arrives));
+            if arrives {
+                p.a_to_b.extend(sent);
+                p.recv_at_b(t.at(released_at));
+                p.assert_received_at_b([packet(2)]);
+            }
+        }
+        // With a way, nothing waits.
+        p.send_from_a(t.at(3), [packet(2)]);
+        assert!(p.a.held().next().is_none());
+
+        // Data sent once there is a way, before what waited is released, goes after it.
+        let (mut p, _) = connected();
+        p.a.set_ways(|_| false);
+        p.send_from_a(t.at(3), [packet(2)]);
+        p.a.set_ways(|_| true);
+        p.send_from_a(t.at(4), [packet(3)]);
+        assert!(p.a.held().next().is_none());
+        p.recv_at_b(t.at(4));
+        p.assert_received_at_b([packet(2), packet(3)]);
     }
 
     /// Replaces an endpoint with one that has the same keys, but knows of no session.

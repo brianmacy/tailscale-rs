@@ -108,6 +108,52 @@ async fn a_peer_that_hears_of_us_later_is_reached_soon_without_derp() {
     Runtime::stop(&b.runtime).await;
 }
 
+/// The same, with a reply that B sends once, as a DNS answer: A sends until B has its packet. B answers A's
+/// handshake where it came from before B has a way to A, so the session is up first: the reply waits for the path
+/// rather than being dropped (#63).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_reply_reaches_a_peer_that_we_heard_of_late_without_derp() {
+    let a = TestNode::start_alone(1, NodeState::generate(), free_port().await).await;
+    let b = TestNode::start_alone(2, NodeState::generate(), free_port().await).await;
+    let (a_sock, b_sock) = (a.bind(999).await, b.bind(ECHO_PORT).await);
+    let to_b: SocketAddr = (b.address(), ECHO_PORT).into();
+    a.knows(&b);
+    let start = Instant::now();
+    a_sock.send_to(to_b, b"early").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    b.knows(&a);
+    let (from, _) = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(got) = timeout(Duration::from_millis(200), b_sock.recv_from_bytes()).await {
+                break got.unwrap();
+            }
+            a_sock.send_to(to_b, b"again").await.unwrap();
+        }
+    })
+    .await
+    .expect("A's packets reach B");
+    let heard = start.elapsed();
+
+    b_sock.send_to(from, b"reply").await.unwrap();
+    let answer = timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, payload) = a_sock.recv_from_bytes().await.unwrap();
+            if payload.as_ref() == b"reply" {
+                break;
+            }
+        }
+    })
+    .await;
+    let took = start.elapsed() - heard;
+    assert!(
+        answer.is_ok(),
+        "B's one reply didn't reach A in {took:?}; B heard A after {heard:?}"
+    );
+    println!("B heard A after {heard:?}; its reply came {took:?} later");
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
 /// A direct path stays when DERP goes away: nothing about keeping it needs DERP.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_direct_path_outlives_derp() {

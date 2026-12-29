@@ -26,12 +26,23 @@ pub fn net(text: &str) -> IpNet {
 
 /// A dataplane as `me`, with one peer: `them`, through UNDERLAY.
 pub fn node(key: NodeKeyPair, me: IpNet, them: IpNet, their_key: &NodeKeyPair) -> DataPlane {
-    let mut dp = DataPlane::new(key);
+    let mut dp = node_before_peer(key, me, them, their_key);
     dp.wireguard.upsert_peer(ts_tunnel::PeerConfig::new(
         ts_tunnel::PeerId(PEER.0),
         their_key.public,
         [0u8; 32],
     ));
+    dp
+}
+
+/// The same before the tunnel knows the peer, as when control told of the peer's addresses but not yet of its key.
+pub fn node_before_peer(
+    key: NodeKeyPair,
+    me: IpNet,
+    them: IpNet,
+    their_key: &NodeKeyPair,
+) -> DataPlane {
+    let mut dp = DataPlane::new(key);
     let (mut out, mut src, mut inb) = (
         ts_bart::Table::default(),
         ts_bart::Table::default(),
@@ -72,8 +83,16 @@ pub fn packet(slabs: &mut Slabs, i: u16) -> PacketMut {
 
 /// The same, of `len` bytes, at least 30.
 pub fn sized(slabs: &mut Slabs, i: u16, len: usize) -> PacketMut {
-    let (src, dst): (IpAddr, IpAddr) =
-        ("100.64.0.1".parse().unwrap(), "100.64.0.2".parse().unwrap());
+    between(slabs, i, len, "100.64.0.1", "100.64.0.2")
+}
+
+/// A UDP packet of 1280 bytes from B to A, numbered.
+pub fn packet_to_a(slabs: &mut Slabs, i: u16) -> PacketMut {
+    between(slabs, i, 1280, "100.64.0.2", "100.64.0.1")
+}
+
+fn between(slabs: &mut Slabs, i: u16, len: usize, src: &str, dst: &str) -> PacketMut {
+    let (src, dst): (IpAddr, IpAddr) = (src.parse().unwrap(), dst.parse().unwrap());
     let (IpAddr::V4(src), IpAddr::V4(dst)) = (src, dst) else {
         unreachable!()
     };

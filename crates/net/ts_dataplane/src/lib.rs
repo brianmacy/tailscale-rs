@@ -124,6 +124,8 @@ pub struct DataPlane {
     unrouted_next: Option<Handle<Subsystem>>,
     /// Goes up when the peers in `unrouted` change.
     unrouted_changes: u64,
+    /// The tunnel's [`ts_tunnel::Endpoint::held_version`] when [`Subsystem::Unrouted`] was last scheduled.
+    scheduled_held: u64,
 }
 
 /// An underlay, and an address on it.
@@ -150,6 +152,7 @@ impl DataPlane {
             early_ways: HashMap::new(),
             unrouted: HashMap::new(),
             unrouted_next: None,
+            scheduled_held: 0,
             unrouted_changes: 0,
         }
     }
@@ -216,6 +219,15 @@ impl DataPlane {
         });
         self.path_changes += u64::from(is_news);
         self.ur_out.table = routes;
+        self.note_ways();
+    }
+
+    /// Tells the tunnel which peers have a way, a route: data for those without one waits there, unsealed, until
+    /// [`Self::send_unrouted`] sends it, rather than being sealed for nowhere (brianmacy/tailscale-rs#63).
+    fn note_ways(&mut self) {
+        let table = &self.ur_out.table;
+        self.wireguard
+            .set_ways(|id| table.contains_key(&PeerId(id.0)));
     }
 
     /// To be called after changing the peers of [`Self::wireguard`] or the routes to them.
@@ -226,6 +238,7 @@ impl DataPlane {
     ///
     /// A handshake that found no way to its peer is sent as soon as there is one, see [`Self::waiting_for_a_way`].
     pub fn peers_or_routes_changed(&mut self) {
+        self.note_ways();
         if self.early_next.is_none() && !self.answerable_early_peers().is_empty() {
             let now = TimeRange::new_around(Instant::now(), Duration::ZERO);
             self.early_next = Some(self.events.add(now, Subsystem::EarlyHandshakes));
@@ -236,13 +249,18 @@ impl DataPlane {
     /// The peers whose last handshake initiation found no way to them: traffic for them waits, and the initiation is
     /// sent once there is a way (brianmacy/tailscale-rs#65). Each goes when that is done, when the tunnel has given
     /// up on or replaced that initiation, or when it is older than [`ts_tunnel::HANDSHAKE_RETRY_TIMEOUT`].
+    ///
+    /// So are the peers whose data waits for a way, with a session that could seal it: as one whose handshake was
+    /// answered where it came from before there was a route (#63).
     pub fn waiting_for_a_way(&self) -> impl Iterator<Item = PeerId> + '_ {
-        self.unrouted.keys().copied()
+        let held = self.wireguard.held().map(|(id, _)| PeerId(id.0));
+        let held = held.filter(|peer| !self.unrouted.contains_key(peer));
+        self.unrouted.keys().copied().chain(held)
     }
 
     /// A number that goes up when [`Self::waiting_for_a_way`] changes. Cheap to ask.
     pub fn waiting_for_a_way_version(&self) -> u64 {
-        self.unrouted_changes
+        self.unrouted_changes + self.wireguard.held_version()
     }
 
     /// Whether there is a way to `peer`.
@@ -299,12 +317,20 @@ impl DataPlane {
     /// initiation gets too old.
     fn schedule_unrouted(&mut self) {
         let now = Instant::now();
-        let due = if self.unrouted.keys().any(|peer| self.has_way(peer)) {
+        let routes = &self.ur_out.table;
+        let mut held = self.wireguard.held();
+        let due = if self.unrouted.keys().any(|peer| self.has_way(peer))
+            || held.any(|(id, _)| routes.contains_key(&PeerId(id.0)))
+        {
             Some(now)
         } else {
-            let first = self.unrouted.values().map(|kept| kept.at).min();
+            let kept = self.unrouted.values().map(|kept| kept.at);
+            let first = kept
+                .chain(self.wireguard.held().map(|(_, since)| since))
+                .min();
             first.map(|at| at + ts_tunnel::HANDSHAKE_RETRY_TIMEOUT)
         };
+        self.scheduled_held = self.wireguard.held_version();
         self.unrouted_next = due.map(|at| {
             let at = TimeRange::new_around(at.max(now), Duration::ZERO);
             self.events.add(at, Subsystem::Unrouted)
@@ -313,7 +339,17 @@ impl DataPlane {
 
     /// Sends the kept initiations to the peers that have a way now, and forgets those that are too old or no longer
     /// waited for. The same message, not a new initiation: it never got out, and the tunnel still waits for its answer.
+    ///
+    /// The same for data that waits for a way, see [`Self::note_ways`]: it goes, sealed now, after the initiation.
     fn send_unrouted(&mut self, now: Instant, to_peers: &mut HashMap<PeerId, Vec<PacketMut>>) {
+        let held: Vec<ts_tunnel::PeerId> = self.wireguard.held().map(|(id, _)| id).collect();
+        let mut released = Vec::with_capacity(held.len());
+        for id in held {
+            for (id, packets) in self.wireguard.release_held(id, now).to_peers {
+                self.active_peers.insert(PeerId(id.0), now);
+                released.push((PeerId(id.0), packets));
+            }
+        }
         let before = self.unrouted.len();
         for (peer, kept) in core::mem::take(&mut self.unrouted) {
             let awaited = self
@@ -330,6 +366,9 @@ impl DataPlane {
             tracing::debug!(peer_id = %peer, "there is a way to the peer now: sending the handshake that found none");
             self.active_peers.insert(peer, now);
             to_peers.entry(peer).or_default().push(kept.packet);
+        }
+        for (peer, packets) in released {
+            to_peers.entry(peer).or_default().extend(packets);
         }
         if self.unrouted.len() != before {
             self.unrouted_changes += 1;
@@ -823,6 +862,10 @@ impl DataPlane {
     }
 
     fn ensure_events(&mut self, now: Instant) {
+        // Data began or stopped to wait for a way: it goes when one comes, or is dropped in time.
+        if self.wireguard.held_version() != self.scheduled_held {
+            self.schedule_unrouted();
+        }
         self.ensure_wg();
         self.ensure_peer_gc(now);
     }

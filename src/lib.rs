@@ -886,8 +886,8 @@ pub struct DroppedPackets {
     pub disco: u64,
     /// Answers of STUN servers, with which the device learns its public address. They are asked again.
     pub stun: u64,
-    /// Packets for peers that had no WireGuard session yet: beyond the few that wait for its handshake, and those when
-    /// the handshake failed.
+    /// Packets for peers that had no WireGuard session yet, or no way to the peer: beyond the few that wait for its
+    /// handshake or a way, and those when the handshake failed or no way came in time.
     pub without_session: u64,
     /// Datagrams from peers that the system dropped in a direct UDP socket's buffer before the device read them, as
     /// when it was behind. Only Linux tells: elsewhere this stays 0. Datagrams that the system had joined into one
