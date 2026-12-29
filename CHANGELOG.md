@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (tests, `ts_runtime`): how long pings to one peer wait beside a flood to another through the same packet
+  tunnel, an ignored measurement. Over 3 rounds, release builds: on a Mac the median goes from 0.4-0.6 ms to 16-17 ms
+  and p99 to 23-27 ms; on Linux from 0.6 ms to 3.3-3.5 ms and p99 to 4.6-9 ms. That is the time for the queues in
+  series before the socket to empty, about 8.5 MiB, at what each system sends. (#44)
 - Fixed (tests, `ts_runtime`): the test of a peer's relay offers read the addresses' sockets one after the other, 100
   ms each, so that a bind that came later than that counted at the wrong address. It now waits for each bind that is
   due, and then checks that no other came. (#38)

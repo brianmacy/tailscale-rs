@@ -18,6 +18,8 @@ use crate::{
 };
 
 mod backoff;
+#[cfg(test)]
+mod beside_flood_test;
 /// Control runner.
 pub mod control_runner;
 #[cfg(test)]
