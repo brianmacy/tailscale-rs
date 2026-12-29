@@ -30,6 +30,8 @@ impl<'a> MapRequestBuilder<'a> {
                 disco_key: key_state.disco_keys.public,
 
                 host_info: Some(HostInfo::default()),
+                // As Go asks; a server that doesn't compress sends JSON, which is read too.
+                compress: "zstd",
                 ..Default::default()
             },
         }

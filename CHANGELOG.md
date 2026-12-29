@@ -13,8 +13,19 @@ Put changes for the upcoming release here!
   for, with the setting that limits it (`net.core.rmem_max` or `wmem_max` on Linux, `kern.ipc.maxsockbuf` on
   macOS). Measured during a flood of 750,000 packets/s: with 7 MiB, as taillightd gets it with `CAP_NET_ADMIN` and
   macOS gives it, no handshake of a new peer was lost; with the 208 KiB that Linux grants by default without it
-  (416 KiB with its bookkeeping), 10 to 12 of 40 newcomers needed a second handshake. A reader that held what had no room in a peer's lane rather than
-  waiting for it showed no difference with 7 MiB and is not part of this release. (#45)
+  (416 KiB with its bookkeeping), 10 to 12 of 40 newcomers needed a second handshake. A reader that held what had no
+  room in a peer's lane rather than waiting for it showed no difference with 7 MiB and is not part of this release.
+  (#45)
+- Changed (`ts_control`): netmaps are asked for compressed with zstd, as Go asks, and unpacked with `ruzstd`;
+  a server that sends them plain is still read. A netmap of 1,000 peers is 145 KB on the wire instead of 972 KB,
+  and unpacking it takes 1.6 ms, against 2.8 ms to parse its JSON. A message may be no larger on the wire than
+  before (256 MiB), may unpack to no more than 1 GiB, as in Go, which is checked while it unpacks, and a frame may
+  ask for a window of no more than 64 MiB, which the decoder takes as soon as it reads the frame's header; Go's
+  encoder uses 8 MiB. A broken frame ends the stream, as broken JSON does. The netmap fuzz tests have a target
+  for compressed messages. (#36)
+- Added (tests, `ts_dataplane`): how long the dataplane's lock is held with 1,000 peers, an ignored measurement.
+  On a Mac, the medians: 0.8 ms for WireGuard's peers of a first netmap, 0.12 to 0.17 ms for all the routes,
+  0.09 ms for one peer's key, and 0.07 ms for any other change, which publishes all again. (#36)
 - Fixed (`ts_dataplane`): a handshake kept from before its peer was known was answered only once there was a route to
   the peer as well, so a peer without a home DERP and without a direct path yet waited for its own retry, 5 s later,
   while a handshake that came after control named it was answered at once where it came from. A kept one is now
