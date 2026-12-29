@@ -6,6 +6,9 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (tests, `ts_runtime`): the test of a peer's relay offers read the addresses' sockets one after the other, 100
+  ms each, so that a bind that came later than that counted at the wrong address. It now waits for each bind that is
+  due, and then checks that no other came. (#38)
 - Fixed (tests, `ts_runtime`): the flood test for new peers failed on Linux about 3 times in 10, on a 208 KiB socket
   buffer. Each failure had the system drop 160,000 to 1,400,000 datagrams in the node's socket during the flood that
   was meant to be one the node reads; passing runs had at most 5,000. Two causes: each flooding thread sent all of
