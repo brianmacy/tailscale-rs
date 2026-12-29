@@ -6,6 +6,14 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (tests, `ts_runtime`): the flood test for new peers failed on Linux about 3 times in 10, on a 208 KiB socket
+  buffer. Each failure had the system drop 160,000 to 1,400,000 datagrams in the node's socket during the flood that
+  was meant to be one the node reads; passing runs had at most 5,000. Two causes: each flooding thread sent all of
+  its peers' batches at once, about 512 datagrams against the 90 that such a buffer holds, and the rate measured in
+  2 s didn't hold for the rest of the test on a machine that others share. The flood now sends one batch at a time,
+  slows down each time the system drops datagrams in the socket, and must stay above a quarter of its rate. A newcomer
+  whose first handshake needed another still fails the test, unless the system dropped datagrams meanwhile; then
+  another takes its place. 20 of 20 on Linux with 208 KiB and on macOS. (#45)
 - Fixed (`ts_dataplane`): packets for a tunnel that was slow but still took some were dropped. The inbound task rightly
   waited for it, but the socket's reader gave up after 50 ms without room in the peer's lane: with a batch read every
   40 ms, 272 of 3,000 packets were lost. It now waits for as long as the tunnel takes packets at least every 50 ms.

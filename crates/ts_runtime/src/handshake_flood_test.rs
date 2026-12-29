@@ -3,10 +3,19 @@
 //! node gets what 16 peers would send it, sealed for it. They flood from two threads, as the other floods do;
 //! `TS_FLOOD_THREADS` sets another number, for a harder flood on a large machine.
 //!
-//! The test that runs always floods at a rate that the node reads, measured first on the machine that runs it:
-//! then what the system drops in the socket's buffer doesn't decide it, and our queues do. Faster than the node
-//! reads, the system drops datagrams in that buffer before they are read, handshakes among them, whatever we do
-//! after the read: that flood is an ignored test, to measure a machine with:
+//! The test that runs always floods at a rate that the node reads, measured first on the machine that runs it and
+//! then kept there. Each time the system drops datagrams in the node's socket, the flood slows down, and within a
+//! second it is back at 70 % of what was measured; below a quarter of that on average, it is no flood, and the
+//! test fails. Each thread sends at most one peer's batch at once: a socket buffer of 208 KiB, Linux's default, holds
+//! about 90 datagrams of the flood, and a larger burst would fill it whatever the rate. A machine that others
+//! share reads at another rate from one second to the next.
+//!
+//! A newcomer whose first handshake needs another one fails the test, unless the system dropped datagrams in the
+//! socket meanwhile: then the handshake may have been among them, which is not our queues, and another newcomer
+//! takes its place. macOS doesn't tell what it drops, so there every newcomer counts.
+//!
+//! Faster than the node reads, the system drops datagrams in that buffer before they are read, handshakes among
+//! them, whatever we do after the read: that flood is an ignored test, to measure a machine with:
 //!
 //! ```sh
 //! cargo test --release -p ts_runtime --lib -- --ignored --nocapture a_new_peer_connects_during_a_full_flood
@@ -36,8 +45,10 @@ use crate::{
 
 /// How many peers flood.
 const FLOODERS: u8 = 16;
-/// How many new peers connect, one after the other, during the flood.
-const NEWCOMERS: u8 = 4;
+/// How many new peers connect, one after the other, during the flood, and count.
+const NEWCOMERS: usize = 4;
+/// How many new peers may try: those whose handshake the system may have dropped in the socket don't count.
+const MAY_TRY: u8 = 12;
 /// The node, as the peers know it.
 const NODE: PeerId = PeerId(1);
 /// What a peer waits for the answer to a handshake before it sends another one, as WireGuard does.
@@ -53,6 +64,35 @@ const SINK: u16 = 9;
 const MEASURE: Duration = Duration::from_secs(2);
 /// The share of what the node reads that the test floods with, for room to spare: the node reads all of it.
 const SHARE: f64 = 0.7;
+/// How far behind its rate a flooding thread may make up at once.
+const SLACK: Duration = Duration::from_millis(1);
+/// How often the flood's rate is set again from what the system dropped in the node's socket.
+const PACE: Duration = Duration::from_millis(100);
+/// How much slower the flood goes after the system dropped datagrams, and how much faster after it dropped none.
+const SLOWER: f64 = 0.7;
+const FASTER: f64 = 1.2;
+/// The least share of [`SHARE`] that the paced flood keeps on average. Measured on Linux, in a container whose
+/// host others share: 40 to 100 %, a quarter of that the least seen; it catches a pacer that slows down for good,
+/// as one that read drops of the full flood after it did, at 3 to 9 %.
+const AT_LEAST: f64 = 0.25;
+
+/// A new peer's handshake during a flood.
+#[derive(Debug)]
+struct Attempt {
+    took: Duration,
+    /// How many handshakes it sent.
+    sent: usize,
+    /// What the system dropped in the node's socket while the first handshake waited for its answer.
+    dropped: u64,
+}
+
+impl Attempt {
+    /// Whether it tells something of our queues: its first handshake was answered, or else the system dropped
+    /// nothing in the socket meanwhile, and so the handshake was lost after the node read it.
+    fn counts(&self) -> bool {
+        self.sent == 1 || self.dropped == 0
+    }
+}
 
 /// A peer that the test plays: its keys, its socket, and its WireGuard.
 struct Peer {
@@ -168,13 +208,17 @@ impl Peer {
         }
     }
 
-    /// Makes a session with the node, and says how long it took and how many handshakes it sent.
+    /// Makes a session with the node, and says how long it took and how many handshakes it sent. `dropped` is
+    /// what the system has dropped in the node's socket so far, as last seen.
     fn handshake(
         &mut self,
         node: SocketAddr,
         to: Ipv4Addr,
         give_up: Duration,
-    ) -> (Duration, usize) {
+        dropped: &AtomicU64,
+    ) -> Attempt {
+        let dropped_before = dropped.load(Ordering::Relaxed);
+        let mut dropped_first = None;
         let start = Instant::now();
         let first = self.data(to, 1);
         let mut sent = self.wireguard.send(start, [(NODE, first)]).to_peers;
@@ -188,6 +232,9 @@ impl Peer {
             let due = self.wireguard.dispatch_events(now).to_peers;
             for (_, packets) in due {
                 started += self.send(node, packets);
+            }
+            if started > 1 && dropped_first.is_none() {
+                dropped_first = Some(dropped.load(Ordering::Relaxed) - dropped_before);
             }
             let Ok((len, from)) = self.sock.recv_from(&mut buf) else {
                 continue;
@@ -206,7 +253,11 @@ impl Peer {
                 started += self.send(node, packets);
             }
             if kind == 2 {
-                return (start.elapsed(), started);
+                return Attempt {
+                    took: start.elapsed(),
+                    sent: started,
+                    dropped: dropped_first.unwrap_or(0),
+                };
             }
         }
         panic!(
@@ -220,6 +271,8 @@ impl Peer {
 struct Flood {
     stop: Arc<AtomicBool>,
     sent: Arc<AtomicU64>,
+    /// The packets per second that all threads together send at most, as an `f64`'s bits, if there is a limit.
+    rate: Option<Arc<AtomicU64>>,
     threads: Vec<std::thread::JoinHandle<Vec<Peer>>>,
 }
 
@@ -228,6 +281,7 @@ impl Flood {
     fn start(mut flooders: Vec<Peer>, at: SocketAddr, to: Ipv4Addr, rate: Option<f64>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let sent = Arc::new(AtomicU64::new(0));
+        let rate = rate.map(|rate| Arc::new(AtomicU64::new(rate.to_bits())));
         let threads = std::env::var("TS_FLOOD_THREADS").map_or(flood_test::flooders(), |threads| {
             threads.parse().expect("TS_FLOOD_THREADS is a number")
         });
@@ -235,16 +289,16 @@ impl Flood {
         let mut handles = vec![];
         while !flooders.is_empty() {
             let mut mine: Vec<_> = flooders.drain(..per_thread.min(flooders.len())).collect();
-            let (stop, sent) = (stop.clone(), sent.clone());
-            let rate = rate.map(|rate| rate / threads as f64);
+            let (stop, sent, rate) = (stop.clone(), sent.clone(), rate.clone());
             for peer in &mine {
                 peer.sock.set_nonblocking(true).unwrap();
             }
             handles.push(std::thread::spawn(move || {
-                let started = Instant::now();
-                let mut mine_sent = 0_u64;
+                // When what was sent so far is due, at the rate.
+                let mut due = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     for peer in &mut mine {
+                        let mut mine_sent = 0_u64;
                         peer.pong_all(at);
                         let data = peer.data(to, BATCH);
                         let now = Instant::now();
@@ -255,12 +309,17 @@ impl Flood {
                             sent.fetch_add(packets.len() as u64, Ordering::Relaxed);
                             peer.send(at, packets);
                         }
-                    }
-                    // Not ahead of the rate: what was sent is due by then.
-                    if let Some(rate) = rate {
-                        let due = Duration::from_secs_f64(mine_sent as f64 / rate);
-                        if let Some(ahead) = due.checked_sub(started.elapsed()) {
-                            std::thread::sleep(ahead);
+                        // After each batch, not ahead of the rate, and making up for at most [`SLACK`] behind
+                        // it: a burst larger than that would fill a small socket buffer, whatever the rate.
+                        if let Some(rate) = &rate {
+                            let rate =
+                                f64::from_bits(rate.load(Ordering::Relaxed)) / threads as f64;
+                            due += Duration::from_secs_f64(mine_sent as f64 / rate);
+                            let now = Instant::now();
+                            match due.checked_duration_since(now) {
+                                Some(ahead) => std::thread::sleep(ahead),
+                                None => due = due.max(now - SLACK.min(now.duration_since(due))),
+                            }
                         }
                     }
                 }
@@ -270,7 +329,22 @@ impl Flood {
         Self {
             stop,
             sent,
+            rate,
             threads: handles,
+        }
+    }
+
+    /// The packets per second that it sends at most.
+    fn rate(&self) -> f64 {
+        self.rate.as_ref().map_or(f64::INFINITY, |rate| {
+            f64::from_bits(rate.load(Ordering::Relaxed))
+        })
+    }
+
+    /// Sends at most `rate` packets per second from now, if it has a limit.
+    fn set_rate(&self, rate: f64) {
+        if let Some(limit) = &self.rate {
+            limit.store(rate.to_bits(), Ordering::Relaxed);
         }
     }
 
@@ -318,7 +392,7 @@ async fn set_up() -> Setup {
     let flooders: Vec<_> = (2..2 + FLOODERS).map(|id| Peer::new(id, &us)).collect();
     let calm = Peer::new(2 + FLOODERS, &us);
     let newcomers: Vec<_> = (3 + FLOODERS..)
-        .take(NEWCOMERS.into())
+        .take(MAY_TRY.into())
         .map(|id| Peer::new(id, &us))
         .collect();
     let peers: Vec<_> = flooders
@@ -339,9 +413,13 @@ async fn set_up() -> Setup {
         let mut calm = calm;
         let setup: Vec<_> = flooders
             .iter_mut()
-            .map(|peer| peer.handshake(at, to, Duration::from_secs(20)))
+            .map(|peer| {
+                let attempt = peer.handshake(at, to, Duration::from_secs(20), &AtomicU64::new(0));
+                (attempt.took, attempt.sent)
+            })
             .collect();
-        let calm = calm.handshake(at, to, Duration::from_secs(20));
+        let calm = calm.handshake(at, to, Duration::from_secs(20), &AtomicU64::new(0));
+        let calm = (calm.took, calm.sent);
         (flooders, setup, calm)
     })
     .await
@@ -357,25 +435,57 @@ async fn set_up() -> Setup {
     }
 }
 
-/// Connects the newcomers one after the other during `flood`, and says what each took, and the flood's rate.
+/// Connects newcomers one after the other during `flood`, until [`NEWCOMERS`] of them count, and says what each
+/// took, and the flood's rate. `dropped` is what the system has dropped in the node's socket so far, as last seen.
 async fn newcomers_during(
     flood: &Flood,
     newcomers: Vec<Peer>,
     at: SocketAddr,
     to: Ipv4Addr,
-) -> (f64, Vec<(Duration, usize)>) {
+    dropped: Arc<AtomicU64>,
+) -> (f64, Vec<Attempt>) {
     let started = Instant::now();
     let flooded_from = flood.sent();
-    let results = tokio::task::spawn_blocking(move || {
-        newcomers
-            .into_iter()
-            .map(|mut peer| peer.handshake(at, to, RETRY * 3))
-            .collect::<Vec<_>>()
+    let attempts = tokio::task::spawn_blocking(move || {
+        let mut attempts: Vec<Attempt> = vec![];
+        for mut peer in newcomers {
+            if attempts.iter().filter(|attempt| attempt.counts()).count() == NEWCOMERS {
+                break;
+            }
+            attempts.push(peer.handshake(at, to, RETRY * 3, &dropped));
+        }
+        attempts
     })
     .await
     .unwrap();
     let rate = (flood.sent() - flooded_from) as f64 / started.elapsed().as_secs_f64();
-    (rate, results)
+    (rate, attempts)
+}
+
+/// Keeps `flood` at a rate that the node reads: slower each time the system dropped datagrams in the node's
+/// socket since the last look, and back up slowly to `most`. Notes in `dropped` what it saw dropped so far.
+async fn pace(
+    flood: &Flood,
+    most: f64,
+    dropped: &AtomicU64,
+    slowed: &AtomicU64,
+    in_socket: impl AsyncFn() -> u64,
+) {
+    let mut seen = in_socket().await;
+    dropped.store(seen, Ordering::Relaxed);
+    loop {
+        tokio::time::sleep(PACE).await;
+        let now = in_socket().await;
+        let rate = if now > seen {
+            slowed.fetch_add(1, Ordering::Relaxed);
+            flood.rate() * SLOWER
+        } else {
+            (flood.rate() * FASTER).min(most)
+        };
+        flood.set_rate(rate);
+        dropped.store(now, Ordering::Relaxed);
+        seen = now;
+    }
 }
 
 /// During a flood at a rate that the node reads, each newcomer gets its session with its first handshake.
@@ -412,20 +522,43 @@ async fn a_new_peer_connects_during_a_flood() {
         "the peers sent {sent:.0} packets/s and the node read {reads:.0}: the flood is {rate:.0}"
     );
 
-    let flood = Flood::start(flooders, at, to, Some(rate));
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let (rate, results) = newcomers_during(&flood, newcomers, at, to).await;
+    // What the system dropped of the full flood, it tells as the node reads what follows: not the next flood's.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let most = rate;
+    let (flood, paced_from) = (Flood::start(flooders, at, to, Some(rate)), Instant::now());
+    let (dropped, slowed) = (Arc::new(AtomicU64::new(0)), AtomicU64::new(0));
+    let newcomers = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        newcomers_during(&flood, newcomers, at, to, dropped.clone()).await
+    };
+    let (rate, attempts) = tokio::select! {
+        done = newcomers => done,
+        () = pace(&flood, rate, &dropped, &slowed, in_socket) => unreachable!(),
+    };
+    let paced = flood.sent() as f64 / paced_from.elapsed().as_secs_f64();
     drop(flood);
+    let slowed = slowed.into_inner();
     println!(
-        "during a flood of {rate:.0} packets/s from {FLOODERS} peers, newcomers took (time, \
-         handshakes sent): {results:?}"
+        "during a flood of {rate:.0} packets/s from {FLOODERS} peers, {paced:.0} since it began, slowed {slowed} \
+         times, newcomers took: {attempts:?}"
     );
-    for (took, started) in results {
+    // Still a flood since it began: at least [`AT_LEAST`] of the rate that it was meant to be.
+    assert!(
+        paced > most * AT_LEAST,
+        "the flood was {paced:.0} packets/s of {most:.0}: it slowed {slowed} times for what the system dropped"
+    );
+    for attempt in attempts.iter().filter(|attempt| attempt.counts()) {
         assert!(
-            took < AT_MOST && started == 1,
-            "{took:?} and {started} handshakes"
+            attempt.took < AT_MOST && attempt.sent == 1,
+            "a handshake lost after the node read it: {attempt:?}"
         );
     }
+    assert_eq!(
+        attempts.iter().filter(|attempt| attempt.counts()).count(),
+        NEWCOMERS,
+        "the system dropped datagrams in the socket during every other first handshake: the flood is faster than \
+         the node reads"
+    );
 }
 
 /// During a flood as fast as the peers send, each newcomer gets its session in [`AT_MOST`], with at most two
@@ -445,16 +578,14 @@ async fn a_new_peer_connects_during_a_full_flood() {
     } = set_up().await;
     let flood = Flood::start(flooders, at, to, None);
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let (rate, results) = newcomers_during(&flood, newcomers, at, to).await;
+    // What the system drops doesn't excuse a handshake here: each newcomer counts.
+    let unseen = Arc::new(AtomicU64::new(0));
+    let (rate, attempts) = newcomers_during(&flood, newcomers, at, to, unseen).await;
     drop(flood);
     println!(
-        "during a flood of {rate:.0} packets/s from {FLOODERS} peers, newcomers took (time, \
-         handshakes sent): {results:?}"
+        "during a flood of {rate:.0} packets/s from {FLOODERS} peers, newcomers took: {attempts:?}"
     );
-    for (took, started) in results {
-        assert!(
-            took < AT_MOST && started <= 2,
-            "{took:?} and {started} handshakes"
-        );
+    for attempt in attempts {
+        assert!(attempt.took < AT_MOST && attempt.sent <= 2, "{attempt:?}");
     }
 }
