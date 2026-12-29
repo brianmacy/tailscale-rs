@@ -1,10 +1,13 @@
 //! A handshake may come before this node knows the peer, or the way to it: each is told by control, at a time of its
 //! own. Its answer goes out as soon as both are there, and not only when the peer sends it again after 5 s (#63).
 
+mod common;
+
 use std::{collections::HashMap, time::Instant};
 
+use common::{UNDERLAY, net, node, node_before_peer, packet, packet_to_a};
 use ts_dataplane::DataPlane;
-use ts_packet::PacketMut;
+use ts_packet::{PacketMut, Slabs};
 use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
 use ts_tunnel::{NodeKeyPair, PeerConfig};
 
@@ -123,4 +126,120 @@ fn a_copy_of_an_early_handshake_from_elsewhere_changes_nothing() {
     assert!(result.to_peers.is_empty() && result.to_source.is_empty());
     learn_peer(&mut node, &key);
     assert_eq!(sent(&mut node), [((transport(), from), 1)]);
+}
+
+/// A, which knows B but has no route to it yet, has answered B's handshake where it came from, and the session is up.
+fn answered_without_a_route() -> (DataPlane, DataPlane, DynEndpoint, DynEndpoint, Slabs) {
+    let (a_key, b_key) = (NodeKeyPair::random(), NodeKeyPair::random());
+    let (a_net, b_net) = (net("100.64.0.1/32"), net("100.64.0.2/32"));
+    let mut a = node_before_peer(a_key.clone(), a_net, b_net, &b_key);
+    a.set_underlay_routes(HashMap::new());
+    let mut b = node(b_key.clone(), b_net, a_net, &a_key);
+    let (from_b, to_a) = (
+        DynEndpoint::udp(([192, 0, 2, 7], 41641).into()),
+        DynEndpoint::udp(([192, 0, 2, 1], 41641).into()),
+    );
+    let mut slabs = Slabs::new(256 << 10, 4);
+
+    // B's packet for A starts B's handshake, which comes before A knows B.
+    let handshake = flat(
+        b.process_outbound(vec![packet_to_a(&mut slabs, 0)])
+            .to_peers,
+    );
+    assert!(
+        a.process_inbound(UNDERLAY, &from_b, handshake)
+            .to_source
+            .is_empty()
+    );
+    learn_peer(&mut a, &b_key);
+    assert!(a.next_event().is_some_and(|at| at <= Instant::now()));
+    let answer = a.process_events();
+    assert_eq!(
+        ways(&answer),
+        std::slice::from_ref(&from_b),
+        "A answers where the handshake came from"
+    );
+
+    // The answer brings B's packet to A.
+    let data = flat(b.process_inbound(UNDERLAY, &to_a, flat(answer)).to_peers);
+    let got = a.process_inbound(UNDERLAY, &from_b, data);
+    assert_eq!(count(&got.to_local), 1, "B's packet arrives");
+    assert!(got.to_source.is_empty() && got.to_peers.is_empty());
+    (a, b, from_b, to_a, slabs)
+}
+
+fn flat(sent: ts_dataplane::underlay_router::outbound::Result) -> Vec<PacketMut> {
+    sent.into_values().flatten().collect()
+}
+
+fn ways(sent: &ts_dataplane::underlay_router::outbound::Result) -> Vec<DynEndpoint> {
+    sent.keys().map(|(_, ep)| ep.clone()).collect()
+}
+
+fn count<K>(packets: &HashMap<K, Vec<PacketMut>>) -> usize {
+    packets.values().map(Vec::len).sum()
+}
+
+/// The numbers of the packets from A that B lets through, as `common::packet` numbers them.
+fn numbers(got: ts_dataplane::InboundResult) -> Vec<u16> {
+    let packets = got.to_local.into_values().flatten();
+    packets
+        .map(|p| {
+            let payload = &p.as_ref()[28..30];
+            u16::from_be_bytes([payload[0], payload[1]])
+        })
+        .collect()
+}
+
+/// A's reply to B, with no route yet, waits rather than being sealed for nowhere: nothing goes to where B's
+/// packets came from, B counts as waiting for a way, and once the route comes the reply goes, once, ahead of
+/// what A sends after it. Before, it was dropped without a word, and a reply sent only once was lost (#63).
+#[test]
+fn data_for_a_peer_without_a_route_waits_for_one() {
+    let (mut a, mut b, _from_b, to_a, mut slabs) = answered_without_a_route();
+
+    let out = a.process_outbound(vec![packet(&mut slabs, 1)]);
+    assert!(out.to_peers.is_empty(), "nothing goes without a way");
+    assert_eq!(a.waiting_for_a_way().collect::<Vec<_>>(), [PEER]);
+    let out = a.process_outbound(vec![packet(&mut slabs, 2)]);
+    assert!(out.to_peers.is_empty());
+    assert!(a.next_event().is_none_or(|at| at > Instant::now()) || a.process_events().is_empty());
+
+    let route = DynEndpoint::udp(([192, 0, 2, 8], 41641).into());
+    a.set_underlay_routes(HashMap::from([(PEER, (UNDERLAY, route.clone()))]));
+    a.peers_or_routes_changed();
+    assert!(
+        a.next_event().is_some_and(|at| at <= Instant::now()),
+        "at once"
+    );
+    let sent = a.process_events();
+    assert_eq!(ways(&sent), [route], "over the route");
+    let later = a.process_outbound(vec![packet(&mut slabs, 3)]).to_peers;
+    let mut all = flat(sent);
+    all.extend(flat(later));
+    assert_eq!(
+        numbers(b.process_inbound(UNDERLAY, &to_a, all)),
+        [1, 2, 3],
+        "once, in order"
+    );
+    assert!(a.waiting_for_a_way().next().is_none());
+    assert!(
+        a.next_event().is_none_or(|at| at > Instant::now()) || flat(a.process_events()).is_empty()
+    );
+}
+
+/// As many wait as for a handshake, the last ones, and what doesn't fit is counted.
+#[test]
+fn data_that_waits_for_a_way_is_bounded_and_counted() {
+    let (mut a, mut b, _from_b, to_a, mut slabs) = answered_without_a_route();
+    let before = a.wireguard.dropped_without_session();
+    let packets = (1..=40).map(|i| packet(&mut slabs, i)).collect();
+    assert!(a.process_outbound(packets).to_peers.is_empty());
+    assert_eq!(a.wireguard.dropped_without_session() - before, 8);
+
+    let route = DynEndpoint::udp(([192, 0, 2, 8], 41641).into());
+    a.set_underlay_routes(HashMap::from([(PEER, (UNDERLAY, route))]));
+    a.peers_or_routes_changed();
+    let got = numbers(b.process_inbound(UNDERLAY, &to_a, flat(a.process_events())));
+    assert_eq!(got, (9..=40).collect::<Vec<_>>());
 }

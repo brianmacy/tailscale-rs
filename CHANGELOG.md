@@ -76,6 +76,14 @@ Put changes for the upcoming release here!
   while a handshake that came after control named it was answered at once where it came from. A kept one is now
   answered in the same way, once and with the same limits. `DataPlane::process_inbound` and `process_inbound_later`
   take the underlay that the packets came from, to answer there. (#63)
+- Fixed (`ts_tunnel`, `ts_dataplane`): answering a handshake where it came from, before there was a route to the
+  peer, brought the session up first, and the data that the node sent the peer then was sealed and dropped without a
+  word until a route came: a reply sent only once, such as a DNS answer, was lost. Such data now waits, unsealed, in
+  the queue that holds data during a handshake, with its limits and in order, and the peer counts as waiting for a
+  way; it goes as soon as there is a route, or is dropped after 5 s, as a handshake that found no way is, and counted
+  in `DroppedPackets::without_session`. Nothing but the answer to the handshake goes where it came from.
+  `Endpoint::set_ways`, `held` and `release_held` are new. Taillight's tests of the whole path found it: the fork's
+  tests checked the answer, not the data after it, and the runtime's gave each node DERP. (#63)
 - Added (tests, `ts_runtime`): four new peers connect, one after the other, while 16 others flood the node with
   data at 70 % of what the node reads on the machine that runs the test, measured first; each must get its session
   with its first handshake. The flood as fast as the peers send is an ignored test to run by hand: faster than the

@@ -160,8 +160,8 @@ pub struct DroppedPackets {
     pub disco: u64,
     /// STUN answers.
     pub stun: u64,
-    /// Packets for peers that had no WireGuard session yet: beyond the few that wait for its handshake,
-    /// and those when the handshake failed.
+    /// Packets for peers that had no WireGuard session yet, or no way to the peer: beyond the few that wait for
+    /// its handshake or a way, and those when the handshake failed or no way came in time.
     pub without_session: u64,
     /// Datagrams that the system dropped in a direct UDP socket's receive buffer, before they were read: as
     /// when the dataplane was behind and the socket's reader waited for it. Only Linux tells: elsewhere this
