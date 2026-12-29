@@ -127,6 +127,10 @@ These are features that we currently implement:
       managing the lock is done with Go's `tailscale lock`). Set `Config::tailnet_lock_dir`, or a locked
       tailnet leaves out every peer that needs a signature. A node signed with its own Tailnet Lock key as
       the rotation key (`TailnetLockState::public_key`) keeps its signature when its node key changes.
+    - Optionally, the last network map kept in a file (`Config::kept_netmap_file`, off by default): a node that
+      starts again reaches its peers before control answers, and while control can't be reached, for up to a day
+      after control was last heard. The cost: a peer that control removed meanwhile can reach the node until
+      control's first map, and without control for up to that day.
 - Language support
     - Rust API
     - C, Elixir, and Python bindings

@@ -106,6 +106,16 @@ pub struct Config {
     /// default), the node can't keep the chain past a restart, after which it would trust whatever
     /// control sends then, so it leaves out every peer that needs a signature.
     pub tailnet_lock_dir: Option<std::path::PathBuf>,
+
+    /// The file in which the node keeps the last network map from control (`None`, the default: none). With it, a
+    /// restarted node reaches its peers and lets them in by the kept map before control answers, and while control
+    /// can't be reached, for up to a day after control was last heard. It goes through the same checks as a map from
+    /// control: expired node keys, Tailnet Lock signatures and the packet filter. It holds no private key.
+    ///
+    /// The cost: a peer that control removed while the node was down can reach the node until control's first map,
+    /// and while control can't be reached, for up to that day. Signing out, a refused registration or a new node key
+    /// removes the file.
+    pub kept_netmap_file: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -244,6 +254,7 @@ impl From<&Config> for ts_control::Config {
             ephemeral: value.ephemeral,
             old_node_key: value.old_node_key,
             tailnet_lock_dir: value.tailnet_lock_dir.clone(),
+            kept_netmap_file: value.kept_netmap_file.clone(),
         }
     }
 }
@@ -276,6 +287,7 @@ impl Default for Config {
             port_mapping: false,
             old_node_key: None,
             tailnet_lock_dir: None,
+            kept_netmap_file: None,
         }
     }
 }

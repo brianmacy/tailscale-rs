@@ -37,6 +37,9 @@ mod handshake_flood_test;
 mod home_region;
 #[cfg(target_os = "linux")]
 mod host_watch;
+mod kept_map;
+#[cfg(test)]
+mod kept_map_test;
 mod kv;
 mod multiderp;
 #[cfg(test)]

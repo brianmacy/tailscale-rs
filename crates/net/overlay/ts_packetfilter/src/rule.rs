@@ -12,6 +12,7 @@ pub type Ruleset = Vec<Rule>;
 ///
 /// Conjunctive: `src` _and_ `protos` _and_ `dst` must match for this rule to accept a
 /// packet. For ICMP, only `src` and the IPs of `dst` must (see [`PacketInfo::is_icmp`]).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Rule {
     /// Sender info this rule applies to.
@@ -44,6 +45,7 @@ impl Rule {
 /// Matcher for the source of a given packet.
 ///
 /// Disjunctive: either `pfxs` or `caps` may match for this matcher to accept a packet.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct SrcMatch {
     /// The IP prefixes to match for this rule.
@@ -75,6 +77,7 @@ impl SrcMatch {
 ///
 /// Conjunctive: _all_ of `protos`, `ports`, and `ips` must match for this matcher to
 /// accept a packet.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DstMatch {
     /// The range of ports this match applies to.

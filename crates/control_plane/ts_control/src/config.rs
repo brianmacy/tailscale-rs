@@ -89,6 +89,12 @@ pub struct Config {
     /// on a tailnet that uses Tailnet Lock, every peer that needs a signature is left out.
     #[serde(default)]
     pub tailnet_lock_dir: Option<std::path::PathBuf>,
+
+    /// The file in which this node keeps the last network map from control, to start from it before control
+    /// answers, and while control can't be reached, for up to a day after control was last heard. `None`, the
+    /// default, keeps none. A peer that control removed meanwhile can reach the node until control's first map.
+    #[serde(default)]
+    pub kept_netmap_file: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -202,6 +208,7 @@ impl Default for Config {
             ephemeral: false,
             old_node_key: None,
             tailnet_lock_dir: None,
+            kept_netmap_file: None,
         }
     }
 }

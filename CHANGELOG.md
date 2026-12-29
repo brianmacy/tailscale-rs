@@ -6,6 +6,17 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (`tailscale`, `ts_runtime`): `Config::kept_netmap_file`, off by default. With it, the node keeps the last
+  network map from control in that file (JSON, mode 0600, written in one piece, at most every 10 s), with no private
+  key. A node that starts again uses it before control answers, and while control can't be reached, for up to 24 h
+  after control last sent a map or a keepalive; a clock that went back counts as too old. The kept map goes through
+  the same checks as one from control (node key expiry, ours and the peers', Tailnet Lock signatures, the packet
+  filter; without a filter nothing is let in), and control's first map replaces it in whole. A file of another node
+  key, machine key or control server is removed; one of another version, damaged, not ours or open to others is
+  logged and not used. Signing out, a refused registration or a new node key removes it. The cost: a peer that
+  control removed meanwhile can reach the node until control's first map, and without control for up to 24 h. In a
+  test, a restarted node was reached 0.4 s after its start with its control server not answering. The parser is a
+  fuzz target (`fuzz_kept_map`).
 - Fixed (`ts_dataplane`): packets for a tunnel that was slow but still took some were dropped. The inbound task rightly
   waited for it, but the socket's reader gave up after 50 ms without room in the peer's lane: with a batch read every
   40 ms, 272 of 3,000 packets were lost. It now waits for as long as the tunnel takes packets at least every 50 ms.

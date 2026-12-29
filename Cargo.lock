@@ -6009,6 +6009,7 @@ version = "0.8.0+brianmacy.37"
 dependencies = [
  "hashbrown 0.17.2",
  "ipnet",
+ "serde",
  "static_assertions",
  "tracing",
 ]
@@ -6095,6 +6096,7 @@ dependencies = [
  "quinn-udp",
  "rand 0.10.4",
  "rustix",
+ "serde",
  "serde_json",
  "smallvec",
  "smol_str",
@@ -6128,6 +6130,7 @@ dependencies = [
  "ts_packetfilter",
  "ts_packetfilter_state",
  "ts_portmapper",
+ "ts_test_util",
  "ts_tka",
  "ts_transport",
  "ts_tunnel",

@@ -853,6 +853,7 @@ mod tests {
         assert!(actor.ask(OwnAddresses).await.unwrap().is_empty());
         actor
             .ask(Arc::new(ts_control::StateUpdate {
+                kept: false,
                 derp: None,
                 node: Some(node),
                 peer_update: None,
