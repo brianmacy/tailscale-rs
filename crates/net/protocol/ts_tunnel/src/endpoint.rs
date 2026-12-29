@@ -968,6 +968,20 @@ impl Endpoint {
         }
     }
 
+    /// Whether `initiation` is the last handshake initiation sent to `peer`, and its answer is still waited for:
+    /// sending it again then is no new handshake, only the same message once more.
+    pub fn awaits_answer_to(&self, peer: PeerId, initiation: &[u8]) -> bool {
+        if !crate::messages::is_handshake_initiation(initiation) {
+            return false;
+        }
+        let Ok((header, _)) = HandshakeHeader::try_ref_from_prefix(initiation) else {
+            return false;
+        };
+        self.peers
+            .get(&peer)
+            .is_some_and(|peer| peer.handshake.awaits_answer_to(header.sender_id))
+    }
+
     /// Send packets to peers, sealed at once.
     pub fn send(
         &mut self,

@@ -325,7 +325,8 @@ impl TestNode {
         node
     }
 
-    /// Starts node `id` without a relay, for a test that connects it to one of its own.
+    /// Starts node `id` without a relay, for a test that connects it to one of its own, or that has no DERP: then its
+    /// peers are reached only directly, once their paths are found.
     pub async fn start_alone(id: u8, keys: NodeState, port: u16) -> Self {
         let control = TestControl::start().await;
         let runtime = Runtime::spawn(Config {

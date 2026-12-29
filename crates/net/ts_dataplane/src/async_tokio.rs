@@ -107,6 +107,11 @@ pub type StunBatch = (
 /// path discovery.
 pub type ActivePeers = Arc<HashSet<PeerId>>;
 
+/// The peers whose last handshake found no way to them, see [`crate::DataPlane::waiting_for_a_way`]: traffic waits
+/// for a way to them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WaitingForAWay(pub Arc<HashSet<PeerId>>);
+
 /// Transforms packets to make tailscale happen.
 pub struct DataPlane {
     core_state: Mutex<CoreState>,
@@ -184,6 +189,10 @@ struct CoreState {
     peer_activity_out: watch::Sender<ActivePeers>,
     /// [`crate::DataPlane::health_version`], for who waits for it to change.
     health_out: watch::Sender<u64>,
+    /// [`crate::DataPlane::waiting_for_a_way`], for who watches it.
+    waiting_out: watch::Sender<WaitingForAWay>,
+    /// The [`crate::DataPlane::waiting_for_a_way_version`] that `waiting_out` has.
+    published_waiting: u64,
 
     /// The timer event that the outbound task waits for, as it last read it.
     sleeping_until: Option<std::time::Instant>,
@@ -212,6 +221,14 @@ impl CoreState {
         if self.published_health != health {
             self.health_out.send_replace(health);
             self.published_health = health;
+        }
+
+        let waiting = self.sync.waiting_for_a_way_version();
+        if self.published_waiting != waiting {
+            let peers = self.sync.waiting_for_a_way().collect();
+            self.waiting_out
+                .send_replace(WaitingForAWay(Arc::new(peers)));
+            self.published_waiting = waiting;
         }
     }
 
@@ -473,6 +490,8 @@ impl DataPlane {
                 peer_activity_out: peer_tx,
                 health_out: watch::Sender::new(0),
                 published_health: 0,
+                waiting_out: watch::Sender::new(Default::default()),
+                published_waiting: 0,
                 sleeping_until: None,
                 published_sessions: None,
                 overlay_transports: Default::default(),
@@ -1131,6 +1150,11 @@ impl DataPlane {
     /// A number that changes with [`crate::DataPlane::health_version`].
     pub async fn health_changes(&self) -> watch::Receiver<u64> {
         self.core_state.lock().await.health_out.subscribe()
+    }
+
+    /// The peers whose handshake waits for a way to them, as [`crate::DataPlane::waiting_for_a_way`] changes.
+    pub async fn waiting_for_a_way(&self) -> watch::Receiver<WaitingForAWay> {
+        self.core_state.lock().await.waiting_out.subscribe()
     }
 
     /// Get a mutable reference to the inner [`crate::DataPlane`].

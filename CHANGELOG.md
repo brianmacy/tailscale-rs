@@ -47,6 +47,18 @@ Put changes for the upcoming release here!
   client, its queue and its limits. The transfer must reach 0.35 Mbit/s (0.54 direct and 0.65 through DERP when
   nothing is lost; 0.40 direct when slow start overshoots the queue), at most a tenth of the echoes may go missing,
   and their median must stay under 2.5 s. (#44, #35)
+- Fixed (`ts_runtime`, `ts_dataplane`, `ts_tunnel`): with no way at all to a peer yet, neither a direct path nor DERP,
+  the first handshake was dropped, and a peer that ignored our first ping because control had not named us to it yet
+  was pinged again only 5 s later: the first contact took 5.5 to 11 s. While a peer's traffic waits for a way, its
+  probes now go again after 250 ms, then after pauses that double up to 4 s, and from 250 ms again when something
+  new is learned of the peer or of this node's addresses; never more often than every 250 ms, and without waiting
+  traffic at the usual pace of one round every 5 s. The handshake that found no way is kept, the newest of each
+  peer, and sent as it is once there is a way, if the tunnel still waits for its answer and it is younger than 5 s:
+  the same initiation, not a new one, as it never got out. A dropped handshake is logged. Go has no such rounds: a
+  packet with no direct path goes over DERP there, its pings go with traffic at most every 5 s per address, and one
+  with no way at all is dropped. Here, too, a peer with DERP is a peer with a way, and nothing changes for it; the
+  case is the start, before the DERP connection is up, and a tailnet or test without DERP. A peer that sends disco
+  before it is known is still ignored. (#65)
 - Added (tests, `ts_runtime`): a node that control sends without addresses passes nothing to or from a peer, and
   once control sends them, a datagram goes both ways on the same connection to control. Going back from this
   version to one before .36, which reports no OS, is untested. (#59)
