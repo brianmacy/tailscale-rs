@@ -51,6 +51,18 @@ pub use wake_device::AsyncWakeDevice;
 /// rapidly enough. Either is a problem; this value is a crude way of warning about it.
 pub(crate) const WARN_PENDING_CLOSES: usize = 10000;
 
+/// How much a netstack does in one turn, before it answers commands and lets other tasks run: it receives this many
+/// packets at most, and lets each socket send as often. A turn takes well under a millisecond.
+pub(crate) const TURN: usize = 64;
+
+/// What came of a turn.
+pub(crate) struct Turn {
+    /// Whether the state of a socket changed.
+    pub changed: bool,
+    /// Whether it ended at its limit, so that there may be more to do at once.
+    pub unfinished: bool,
+}
+
 /// The memory that the buffers of a netstack's TCP connections have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TcpMemory {
@@ -237,10 +249,13 @@ impl Netstack {
         Some(until(now, at))
     }
 
-    /// Process all commands available in the command queue.
+    /// Process all commands that are in the command queue now, but none that arrive meanwhile.
     #[tracing::instrument(skip_all)]
     pub fn process_cmds(&mut self) {
-        while let Some(cmd) = self.commands.try_recv() {
+        for _ in 0..self.commands.len() {
+            let Some(cmd) = self.commands.try_recv() else {
+                break;
+            };
             self.process_one_cmd(cmd);
         }
     }
@@ -392,19 +407,26 @@ impl Netstack {
     /// blocked socket commands.
     ///
     /// Returns whether there were any updates to socket state.
-    #[tracing::instrument(skip_all, fields(%now))]
     pub fn poll_device_io(
         &mut self,
         now: smoltcp::time::Instant,
         dev: &mut impl smoltcp::phy::Device,
     ) -> bool {
-        use smoltcp::iface::{PollIngressSingleResult, PollResult};
-
         // Goal of this function: complete all _synchronously_ available work given what is queued
         // in the underlying device and the netstack state. It may be a long time until this
         // function is called again, so leaving any available work for the next iteration could
         // potentially stall out sockets with I/O in flight until the next poll.
-        //
+        self.poll_device_turn(now, dev, usize::MAX).changed
+    }
+
+    /// As [`Self::poll_device_io`], but with at most `most` packets from `dev`, and as many rounds of sending.
+    #[tracing::instrument(skip_all, fields(%now))]
+    pub(crate) fn poll_device_turn(
+        &mut self,
+        now: smoltcp::time::Instant,
+        dev: &mut impl smoltcp::phy::Device,
+        most: usize,
+    ) -> Turn {
         // It requires a bit of care to determine when it's possible that the netstack made
         // progress and should try to communicate with the lower dev. Specifically, while (as of
         // smoltcp 0.12) packet egress does not itself perform loopback (outgoing packets are always
@@ -420,18 +442,25 @@ impl Netstack {
         // Only sockets that may have something to do are looked at for that.
 
         let mut changed = false;
+        let mut received = 0;
+        let mut rounds = 0;
 
         self.end_late_connects(now);
         self.drain_tcp_closes(now);
         self.pump_waiters();
 
-        'outer: loop {
+        let unfinished = 'outer: loop {
+            if received >= most || rounds >= most {
+                break true;
+            }
+            rounds += 1;
             let mut changed_this_iter = false;
 
             let span_ingress = tracing::trace_span!("ingress");
 
             span_ingress.in_scope(|| {
-                loop {
+                while received < most {
+                    received += 1;
                     match self
                         .iface
                         .poll_ingress_single(now, dev, &mut self.socket_set)
@@ -482,9 +511,10 @@ impl Netstack {
                     // ingressed and processed by any waiting sockets.
                     self.pump_waiters();
                 }
-                PollResult::None => break 'outer,
+                // The packets that are left may come without a limit, so they wait for the next turn.
+                PollResult::None => break 'outer received >= most,
             }
-        }
+        };
 
         // NOTE (dylan): changed is only set if one or more sockets sent or received packets. This
         //      means state transitions that don't involve packets, such as TIME_WAIT->CLOSED,
@@ -500,55 +530,33 @@ impl Netstack {
             self.drain_tcp_closes(now);
         }
 
-        changed
+        Turn {
+            changed,
+            unfinished,
+        }
     }
 
-    /// Poll the device for all synchronously-available packets and process them.
+    /// Poll the device for the packets that it has now, up to 64, and process them.
     ///
-    /// The return value indicates whether packets were consumed and if sockets made
-    /// progress:
-    ///
-    /// - `Poll::Pending`: no packets were processed because we were waiting for them to
-    ///   arrive from `dev.
-    /// - `Poll::Ready(false)`: we received packets but socket state did not make progress
-    /// - `Poll::Ready(true)`: we received packets and socket state _did_ make progress
-    ///
-    /// When this function returns, it is guaranteed that all packets currently available to
-    /// receive from `dev` have been processed.
+    /// Returns how many there were, or `Poll::Pending` if there was none. Unless it is pending, there may be more, for
+    /// which `dev` doesn't wake: call this again.
     #[tracing::instrument(skip_all, fields(%now), ret, level = "trace")]
     pub fn poll_device_ingress_async(
         &mut self,
         cx: &mut core::task::Context<'_>,
         now: smoltcp::time::Instant,
         mut dev: Pin<&mut (impl AsyncWakeDevice + smoltcp::phy::Device + Unpin)>,
-    ) -> Poll<bool> {
+    ) -> Poll<usize> {
         let mut changed = false;
-        let mut polled_successfully = false;
+        let mut received = 0;
 
-        loop {
-            match dev.as_mut().poll_rx(cx) {
-                Poll::Ready(()) => {
-                    polled_successfully = true;
-                }
-                Poll::Pending => {
-                    // If we get a pending now but we have already polled successfully, don't return
-                    // pending (we need to report that we made progress).
-                    return if polled_successfully {
-                        Poll::Ready(changed)
-                    } else {
-                        Poll::Pending
-                    };
-                }
-            }
-
+        while received < TURN && dev.as_mut().poll_rx(cx).is_ready() {
             let _span = tracing::trace_span!("poll_ingress_single").entered();
             match self
                 .iface
                 .poll_ingress_single(now, dev.as_mut().get_mut(), &mut self.socket_set)
             {
-                PollIngressSingleResult::None => {
-                    break;
-                }
+                PollIngressSingleResult::None => break,
                 PollIngressSingleResult::PacketProcessed => {}
                 PollIngressSingleResult::SocketStateChanged => {
                     changed = true;
@@ -556,6 +564,11 @@ impl Netstack {
                     tracing::trace!("socket state changed");
                 }
             }
+            received += 1;
+        }
+
+        if received == 0 {
+            return Poll::Pending;
         }
 
         if changed {
@@ -573,7 +586,7 @@ impl Netstack {
             self.pump_waiters();
         }
 
-        Poll::Ready(changed)
+        Poll::Ready(received)
     }
 
     /// Send all packets the netstack wants to transmit on the network.
@@ -633,8 +646,9 @@ impl Netstack {
 
     /// Attempt to send and receive packets on `dev`.
     ///
-    /// The future becomes ready when `dev` sends or receives packets on the network. All
-    /// synchronously-available network I/O is always performed.
+    /// The future becomes ready when `dev` sends or receives packets on the network. It stops after 64 packets from
+    /// there, and as many rounds in which each socket sends, and then returns `true`: there may be more to do at once,
+    /// but commands and other tasks should get their turn first.
     ///
     /// Assumes that alarms are handled separately. `clock` is asked for the time whenever the future
     /// is polled, as a packet can come long after it was made.
@@ -659,9 +673,8 @@ impl Netstack {
 /// A future that becomes ready when the contained `smoltcp::phy::Device` sends or receives
 /// packets on the network.
 ///
-/// The future always completes _all_ synchronously-available network I/O, i.e. it polls
-/// until `dev.poll_rx` and `dev.poll_tx` return `Poll::Pending`, and/or until the netstack
-/// reports that there are no more packets to be sent.
+/// When it is ready, there may be more to do, see [`Netstack::wait_io_async`]. While it is pending, there is not:
+/// `dev.poll_rx` returned `Poll::Pending`, and `dev.poll_tx` did too, or the netstack has no more packets to send.
 ///
 /// # Cancel safety
 ///
@@ -698,7 +711,7 @@ where
     D: AsyncWakeDevice + smoltcp::phy::Device + Unpin,
     C: FnMut() -> smoltcp::time::Instant + Unpin,
 {
-    type Output = ();
+    type Output = bool;
 
     #[tracing::instrument(skip_all, ret, level = "trace")]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -722,54 +735,27 @@ where
         stack.drain_tcp_closes(now);
         stack.pump_waiters();
 
-        let mut ingress_pending = false;
-        let mut egress_pending = false;
-        let mut progress_made = false;
+        let received = stack.poll_device_ingress_async(cx, now, dev.as_mut());
+        let mut progress_made = received.is_ready();
+        let mut unfinished = received == Poll::Ready(TURN);
+        if progress_made {
+            // What was received may call for an answer.
+            *egress_done = false;
+        }
 
-        while !(ingress_pending && (*egress_done || egress_pending)) {
-            tracing::trace_span!("poll_loop", ingress_pending, egress_done, egress_pending);
-
-            if !ingress_pending {
-                match stack.poll_device_ingress_async(cx, now, dev.as_mut()) {
-                    // `dev` doesn't have any packets to receive
-                    Poll::Pending => ingress_pending = true,
-                    // `dev` received packets but no sockets made progress. This means that
-                    // `dev` is completely drained, so polling ingress again should return
-                    // `Poll::Pending`.
-                    Poll::Ready(false) => {
-                        ingress_pending = true;
-                        egress_pending = false;
-                    }
-                    // We received packets and socket state was updated as a result. Reset
-                    // egress_pending as well to cover the possibility that successful receives
-                    // made transmit capacity available (loopback case).
-                    Poll::Ready(true) => {
-                        ingress_pending = false;
-                        egress_pending = false;
-                        progress_made = true;
-                    }
-                }
+        let mut rounds = 0;
+        while !*egress_done {
+            if rounds == TURN {
+                unfinished = true;
+                break;
             }
-
-            if !(*egress_done || egress_pending) {
-                match stack.poll_device_egress_async(cx, now, dev.as_mut()) {
-                    // `dev` isn't ready to accept transmits, don't bother trying egress again this
-                    // poll.
-                    Poll::Pending => egress_pending = true,
-                    // Not blocked, we just have no packets to send. Don't bother polling egress
-                    // again, we should not be able to make progress.
-                    Poll::Ready(false) => {
-                        *egress_done = true;
-                        egress_pending = false;
-                    }
-                    // We successfully sent packet(s). Reset ingress_pending as well to cover
-                    // possibility of synchronous loopback.
-                    Poll::Ready(true) => {
-                        egress_pending = false;
-                        ingress_pending = false;
-                        progress_made = true;
-                    }
-                }
+            rounds += 1;
+            match stack.poll_device_egress_async(cx, now, dev.as_mut()) {
+                // `dev` isn't ready to accept transmits, and wakes us once it is.
+                Poll::Pending => break,
+                // Not blocked, we just have no packets to send.
+                Poll::Ready(false) => *egress_done = true,
+                Poll::Ready(true) => progress_made = true,
             }
         }
 
@@ -777,7 +763,7 @@ where
             // See note in poll_device_io() about calling drain_tcp_closes() only when packets are
             // sent/received.
             stack.drain_tcp_closes(now);
-            Poll::Ready(())
+            Poll::Ready(unfinished)
         } else {
             Poll::Pending
         }

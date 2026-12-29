@@ -73,6 +73,10 @@ impl CommandQueue {
         request
     }
 
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
     pub fn try_recv(&self) -> Option<Request> {
         Some(Self::release(self.commands.try_recv().ok()?))
     }

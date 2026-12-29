@@ -13,6 +13,10 @@ Put changes for the upcoming release here!
   used to go past all sockets, and each was asked for packets and for its next timer. (Part of #37)
 - Changed (`ts_netstack_smoltcp`): a write that found none of the memory that all connections share goes on as soon as
   another gives some back, not up to 100 ms later. (Part of #37)
+- Fixed (`ts_netstack_smoltcp`): while packets came faster than the stack took them, reads, writes and other tasks on
+  its thread waited until there was a gap. It now takes 64 packets at most before it answers them. The output of
+  `IoPoller` tells whether it stopped for that, and `poll_device_ingress_async` returns how many packets it took.
+  (Part of #37)
 - Added (tests): a fuzz target for the JSON of one netmap message, with its length put in front by the test, as the
   stream target's inputs mostly broke the length and so barely reached the JSON. (#35)
 - Fixed (`ts_keys`): a key string of the right length in bytes with a character of more than one byte in it, in a

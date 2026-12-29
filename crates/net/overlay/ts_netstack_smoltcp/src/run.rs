@@ -1,4 +1,4 @@
-use core::time::Duration;
+use core::{future::poll_fn, task::Poll, time::Duration};
 
 use tracing::Instrument;
 
@@ -18,12 +18,16 @@ pub fn run_blocking(
         let now = now();
         let span = tracing::trace_span!("loop", %now, delay = tracing::field::Empty).entered();
 
-        netstack.poll_device_io(now, &mut *dev);
+        let turn = netstack.poll_device_turn(now, &mut *dev, netcore::TURN);
 
-        let delay = netstack
-            .poll_delay_on(now, dev)
-            .unwrap_or(Duration::MAX)
-            .min(poll_max_delay);
+        let delay = if turn.unfinished {
+            Duration::ZERO
+        } else {
+            netstack
+                .poll_delay_on(now, dev)
+                .unwrap_or(Duration::MAX)
+                .min(poll_max_delay)
+        };
 
         span.record("delay", tracing::field::debug(delay));
 
@@ -67,11 +71,17 @@ pub async fn run(
         tracing::trace!(parent: &span, "select");
 
         futures_util::select_biased![
-            _ = netstack.wait_io_async(&mut clock, dev)
+            unfinished = netstack.wait_io_async(&mut clock, dev)
                 .instrument(span.clone())
                 .fuse() =>
             {
                 tracing::trace!(parent: &span, "device wakeup");
+
+                // While packets keep coming, this branch is always the first one.
+                span.in_scope(|| netstack.process_cmds());
+                if unfinished {
+                    yield_now().await;
+                }
             },
             _ = option_timeout(sleep.clone(), delay).instrument(span.clone()).fuse() => {
                 tracing::trace!(parent: &span, "timeout wakeup");
@@ -94,6 +104,19 @@ pub async fn run(
             }
         ]
     }
+}
+
+/// Lets the other tasks of this thread run, and goes on right after them.
+async fn yield_now() {
+    let mut yielded = false;
+    poll_fn(|cx| {
+        if core::mem::replace(&mut yielded, true) {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 async fn option_timeout(sleep: impl AsyncFn(Duration), dur: Option<Duration>) {
