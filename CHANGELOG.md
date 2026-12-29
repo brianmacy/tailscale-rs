@@ -6,6 +6,13 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Added (CI): a speed gate, `speed-gate.yml`, that reports and doesn't block yet. It builds the pushed commit and
+  the one main had before it (or a pull request's merge base) in release mode, and runs a fixed flood of 1,000,000
+  packets between two nodes with each in turns: base, head, base again, five rounds. It writes the CPU time per
+  packet, the median of head/base and of base/base, and both spreads to the job summary; without a commit to compare
+  against, it says so and measures nothing. A limit is set once about ten pushes have shown the spread. CPU time
+  counts what the work costs, not how long packets wait: it catches costs, not longer pings. A first calibration on
+  Linux, the same build in both places: medians 1.019 and 1.011, rounds from 0.994 to 1.087. (#35)
 - Fixed (`ts_dataplane`): packets for a tunnel that was slow but still took some were dropped. The inbound task rightly
   waited for it, but the socket's reader gave up after 50 ms without room in the peer's lane: with a batch read every
   40 ms, 272 of 3,000 packets were lost. It now waits for as long as the tunnel takes packets at least every 50 ms.
