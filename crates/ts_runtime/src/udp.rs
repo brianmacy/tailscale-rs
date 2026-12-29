@@ -252,7 +252,7 @@ const CONNECT_TRIES: u32 = 8;
 const CONNECT_PAUSE: std::time::Duration = std::time::Duration::from_micros(250);
 
 /// Opens a socket for one peer on the port of a shared one. From then on, it gets the peer's packets, and
-/// the shared one all others.
+/// the shared one all others. Only for a peer that we send to: it sends the peer an empty datagram first.
 #[cfg(target_os = "macos")]
 pub fn connect_from(shared: &UdpSocket, peer: SocketAddr) -> io::Result<UdpSocket> {
     use socket2::SockRef;
@@ -267,6 +267,13 @@ pub fn connect_from(shared: &UdpSocket, peer: SocketAddr) -> io::Result<UdpSocke
     let bound = sock.bind(&SocketAddr::new(unspecified(local), local.port()).into());
     shared.set_reuse_port(false)?;
     bound?;
+
+    // A Mac that blocks all incoming connections takes what comes to a socket only as answers to what it sent
+    // there, and a socket that got anything from the peer before it sent there gets nothing at all. So it sends
+    // first, and before it is connected: once it is, a flood from the peer reaches it before a send could (#67).
+    // Empty, which our receivers and Go's drop as shorter than any message. Never to a stranger: each caller opens
+    // one only for an address that we send to.
+    sock.send_to(&[], &peer.into())?;
 
     // If a socket to the same peer was closed a moment ago, on another thread's watch the system may still
     // have it for some microseconds, and refuses a second one.
