@@ -655,7 +655,9 @@ impl DataPlane {
             result = &mut inbound => match result {
                 Ok(never) => match never {},
                 Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-                Err(error) => panic!("the inbound dataplane task stopped: {error}"),
+                // Only `_stop` and a runtime that shuts down cancel it. The latter drops this task, too, but may
+                // still be polling it on another worker.
+                Err(_cancelled) => core::future::pending().await,
             },
             never = self.run_outbound() => match never {},
         }
@@ -1563,6 +1565,28 @@ mod tests {
         assert_eq!(got.len(), 1);
         drop(busy);
         run.abort();
+    }
+
+    /// A runtime that shuts down may cancel the inbound task while another worker still polls `run`, which is no
+    /// error: it waits to be dropped, too.
+    #[test]
+    fn a_runtime_that_shuts_down_is_no_panic() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (dp, _disco, _stun, _peers) = DataPlane::new(NodeKeyPair::random());
+        let mut run = core::pin::pin!(Arc::new(dp).run());
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        {
+            let _on = runtime.enter();
+            assert!(run.as_mut().poll(&mut cx).is_pending());
+        }
+
+        // It waits until its tasks are cancelled.
+        drop(runtime);
+        assert!(run.as_mut().poll(&mut cx).is_pending());
     }
 
     /// A change that sets a timer sooner than the one that the outbound task sleeps until wakes it, compared

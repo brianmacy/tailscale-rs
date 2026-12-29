@@ -6,6 +6,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_dataplane`): as a Tokio runtime with several workers shut down, `DataPlane::run` could panic with "the
+  inbound dataplane task stopped: task N was cancelled". It now waits to be dropped, like the runtime's other tasks.
 - Changed (`tailscale`, `ts_netstack_smoltcp`): a UDP socket holds 256 KiB or 512 datagrams in each direction by
   default, before 4 KiB or 32, which was three full datagrams. It takes memory for them only once they wait, so an idle
   socket takes less than before. `DroppedPackets::udp_sockets` counts those that still find no room, which nothing told
