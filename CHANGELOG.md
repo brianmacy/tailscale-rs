@@ -14,6 +14,9 @@ Put changes for the upcoming release here!
   ms of queue, through its own DERP client. On a Mac and on Linux alike, over 3 rounds: median 50-58 ms alone, 202
   ms beside the flood, p99 203-206 ms. The pings wait behind the flood in the client's queue, which keeps up to 100
   ms of it, first come, first served, for every peer that the server reaches, and in the link's own queue. (#44)
+- Fixed (tests, `ts_runtime`): the DERP server of the tests over slow links answers a node's pings. A node asks for
+  one after a change of its network and connects again without it, so a node that nobody sent anything gave its
+  connection up 3 s after it started; the server lost all that came for it then, a flood included.
 - Fixed (tests, `ts_runtime`): the test of a peer's relay offers read the addresses' sockets one after the other, 100
   ms each, so that a bind that came later than that counted at the wrong address. It now waits for each bind that is
   due, and then checks that no other came. (#38)

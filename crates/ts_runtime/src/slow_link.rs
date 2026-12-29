@@ -20,7 +20,7 @@ use tokio::{
     sync::mpsc,
     time::Instant,
 };
-use ts_derp::frame::{RecvPacket, SendPacket};
+use ts_derp::frame::{Ping, Pong, RecvPacket, SendPacket};
 use ts_keys::NodePublicKey;
 
 use crate::{multiderp, test_derp, test_node::TestNode};
@@ -227,8 +227,14 @@ async fn carry_bytes(
 /// (`perClientSendQueueDepth`). What comes on top is lost.
 const PER_NODE: usize = 32;
 
-/// What the server sends a node: packets, with who sent them.
-type ToNode = mpsc::Sender<(NodePublicKey, Vec<u8>)>;
+/// What the server sends a node: packets, with who sent them, and answers to its pings.
+enum ToNodeFrame {
+    Packet(NodePublicKey, Vec<u8>),
+    Pong(Ping),
+}
+
+/// The way to what the server sends a node.
+type ToNode = mpsc::Sender<ToNodeFrame>;
 
 /// A DERP server that passes packets on between the nodes connected to it. Each reaches it over a [`stream`]
 /// of its own, through the node's own DERP client.
@@ -245,12 +251,18 @@ impl SlowDerp {
         let (near, far) = stream(slow);
         let (client, server) = test_derp::handshake(&node.keys.node_keys, near, far).await;
         let (mut frames, mut to_node) = server.split();
-        let (tx, mut rx) = mpsc::channel::<(NodePublicKey, Vec<u8>)>(PER_NODE);
-        self.nodes.lock().unwrap().insert(key, tx);
+        let (tx, mut rx) = mpsc::channel::<ToNodeFrame>(PER_NODE);
+        self.nodes.lock().unwrap().insert(key, tx.clone());
 
         tokio::spawn(async move {
-            while let Some((src, packet)) = rx.recv().await {
-                if to_node.send(&RecvPacket { src }, &packet).await.is_err() {
+            while let Some(frame) = rx.recv().await {
+                let sent = match frame {
+                    ToNodeFrame::Packet(src, packet) => {
+                        to_node.send(&RecvPacket { src }, &packet).await
+                    }
+                    ToNodeFrame::Pong(ping) => to_node.send(&Pong::from(ping), &[]).await,
+                };
+                if sent.is_err() {
                     return;
                 }
             }
@@ -258,11 +270,22 @@ impl SlowDerp {
         let server = self.clone();
         tokio::spawn(async move {
             while let Some(Ok(frame)) = frames.next().await {
+                // A node that has heard nothing for a while after a change of its network asks for a sign of
+                // life, and connects again without one, as a server that is gone would give none.
+                if let Some((&ping, _)) = frame.get().as_type::<Ping>() {
+                    if tx.send(ToNodeFrame::Pong(ping)).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 let Some((send, packet)) = frame.get().as_type::<SendPacket>() else {
                     continue;
                 };
                 let to = server.nodes.lock().unwrap().get(&send.dest).cloned();
-                let passed = to.is_some_and(|to| to.try_send((key, packet.to_vec())).is_ok());
+                let passed = to.is_some_and(|to| {
+                    to.try_send(ToNodeFrame::Packet(key, packet.to_vec()))
+                        .is_ok()
+                });
                 if !passed {
                     server.lost.fetch_add(1, Ordering::Relaxed);
                 }
