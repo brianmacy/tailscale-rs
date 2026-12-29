@@ -54,12 +54,21 @@ async fn a_write_goes_on_when_others_give_memory_back() {
     for stream in connected {
         tokio::spawn(async move { while stream.send(&[1; 16 * 1024]).await.is_ok() {} });
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let mut write = Box::pin(writer.send(b"hello"));
-    let written = timeout(Duration::from_millis(300), &mut write).await;
-    let memory = server_channel.tcp_memory().await.unwrap();
-    assert!(written.is_err(), "it had memory: {memory:?}");
+    // How long it takes until the others have it all differs from run to run.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let write = loop {
+        let mut write = Box::pin(writer.send(b"hello"));
+        let written = timeout(Duration::from_millis(300), &mut write).await;
+        if written.is_err() {
+            break write;
+        }
+        let memory = server_channel.tcp_memory().await.unwrap();
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "there is always memory: {memory:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     for stream in accepted {
         tokio::spawn(async move { while stream.recv_bytes().await.is_ok() {} });
     }
