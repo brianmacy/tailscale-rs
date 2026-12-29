@@ -39,6 +39,8 @@ pub(crate) struct Departures {
     pub(crate) sent_slow: AtomicUsize,
     /// How many times the peers were published. For tests.
     pub(crate) peer_tables: AtomicUsize,
+    /// How often the routes were published.
+    pub(crate) route_tables: AtomicUsize,
 }
 
 impl Departures {
@@ -56,11 +58,22 @@ impl Departures {
 
     /// Publishes the routes and the queues to the underlays anew, with the peers as they are.
     pub(crate) fn publish_routes(&self, routes: Routes) {
+        self.route_tables.fetch_add(1, Relaxed);
         let peers = self.load().peers.clone();
         self.store(Snapshot {
             routes: Arc::new(routes),
             peers,
         });
+    }
+
+    /// Whether these are the routes published: the same overlay table, and equal underlay routes.
+    pub(crate) fn has_routes(
+        &self,
+        overlay: &overlay_router::outbound::Router,
+        underlay: &underlay_router::outbound::Router,
+    ) -> bool {
+        let current = self.load();
+        current.routes.overlay.same_as(overlay) && current.routes.underlay == *underlay
     }
 
     /// Publishes the peers anew, with the routes as they are: if they `changed`, or the time of one of those

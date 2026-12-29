@@ -1125,6 +1125,13 @@ impl DataPlane {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How many times the routes of the packet path were published anew, as [`Self::tables_made`].
+    pub fn routes_published(&self) -> usize {
+        self.departures
+            .route_tables
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// A number that changes with [`crate::DataPlane::health_version`].
     pub async fn health_changes(&self) -> watch::Receiver<u64> {
         self.core_state.lock().await.health_out.subscribe()
@@ -1180,12 +1187,15 @@ impl Drop for Inner<'_> {
         if self.changed {
             self.core.sync.peers_or_routes_changed();
         }
+        // The peers' table again only if WireGuard's sessions or peers changed, which its version tells.
         self.core.publish(self.arrivals, self.departures);
-        // Routes or peers may have changed, which the sessions version doesn't tell.
-        if self.changed {
+        // The routes again only if they are not those published: a change to another field publishes nothing.
+        if self.changed
+            && !self
+                .departures
+                .has_routes(&self.core.sync.or_out, &self.core.sync.ur_out)
+        {
             self.core.publish_routes(self.departures);
-            self.departures
-                .publish_peers(&self.core.sync, std::time::Instant::now(), true);
         }
         self.core.wake_if_sooner(self.events_changed);
     }
@@ -1429,17 +1439,38 @@ mod tests {
     use super::*;
 
     /// A look through `inner()` publishes nothing again: on a large tailnet that would hold the lock for long.
-    /// A change does.
+    /// A change publishes what it changed, and only that: the routes, or the peers' table.
     #[tokio::test]
     async fn only_a_change_publishes_the_tables_again() {
         let (dp, ..) = DataPlane::new(NodeKeyPair::random());
         // The first look publishes the sessions that there are at first.
         drop(dp.inner().await);
-        let made = dp.tables_made();
+        let published = || (dp.tables_made(), dp.routes_published());
+        let (peers, routes) = published();
         assert!(dp.inner().await.own_addresses().is_empty());
-        assert_eq!(dp.tables_made(), made, "only looked");
+        assert_eq!(published(), (peers, routes), "only looked");
+
         dp.inner().await.or_out.swap(Default::default());
-        assert_eq!(dp.tables_made(), made + 1, "changed");
+        assert_eq!(published(), (peers, routes + 1), "new routes");
+
+        dp.inner().await.peer_api = vec![ep().as_udp().unwrap()];
+        let same = dp.inner().await.ur_out.table.clone();
+        dp.inner().await.ur_out.table = same;
+        assert_eq!(
+            published(),
+            (peers, routes + 1),
+            "nothing that is published"
+        );
+
+        dp.inner()
+            .await
+            .wireguard
+            .upsert_peer(ts_tunnel::PeerConfig::new(
+                ts_tunnel::PeerId(1),
+                NodeKeyPair::random().public,
+                [0; 32],
+            ));
+        assert_eq!(published(), (peers + 1, routes + 1), "a new peer");
     }
 
     fn packet() -> PacketMut {

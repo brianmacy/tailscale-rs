@@ -6,6 +6,13 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_dataplane`): a change through `DataPlane::inner()` publishes only what it changed: the routes if
+  they differ from those published, the peers' table only if WireGuard's sessions or peers changed. Before, any
+  change published both again. The outbound overlay table is shared rather than copied when it is published, and
+  `Router::set` takes one made beside the path. With 1,000 peers the lock is held 22 µs instead of 70 µs for a
+  change to another field, and 42 µs instead of 90 µs for one peer's new key (medians on a Mac).
+  `DataPlane::routes_published` counts the routes' publications. `ts_tunnel`'s `sessions_version` now also
+  changes when a peer is added. (#36)
 - Changed (`ts_control`): netmaps are asked for compressed with zstd, as Go asks, and unpacked with `ruzstd`;
   a server that sends them plain is still read. A netmap of 1,000 peers is 145 KB on the wire instead of 972 KB,
   and unpacking it takes 1.6 ms, against 2.8 ms to parse its JSON. A message may be no larger on the wire than
