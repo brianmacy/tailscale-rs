@@ -1,6 +1,6 @@
 # ts_smoltcp
 
-A copy of [smoltcp] 0.14.0 with changes to its TCP, for `ts_netstack_smoltcp`. It is in the workspace because
+A copy of [smoltcp] 0.14.0 with changes to its TCP and its set of sockets, for `ts_netstack_smoltcp`. It is in the workspace because
 `[patch.crates-io]` doesn't reach the applications that depend on us.
 
 - `src/` was copied whole, also what we don't use. It is left out of `rustfmt` and `clippy`, so everything that differs is
@@ -41,6 +41,17 @@ of its own):
   window, up to a limit for each connection. Their memory comes from a `BufferMemory` that all sockets share, is taken
   only when data comes, and goes back when a connection is idle or has ended. The window that the remote was offered is
   never taken back.
+
+What the changes to the interface and its set of sockets do (`src/iface/socket_set.rs`, with tests in
+`src/iface/interface/tests/sleeping.rs`):
+
+- Only sockets that may have something to do are asked for packets and for their next timer: those that someone got
+  mutable access to, those that got a packet, and those whose time has come. All are asked after the interface's
+  addresses or routes have changed. So a socket's `poll_at` has to tell of everything that its `dispatch` would do. In
+  builds with debug assertions, each poll checks that no socket was left alone that has something to do.
+- When the memory that TCP buffers share gets scarcer, all are asked once (`SocketSet::on_memory_use`), so that idle ones
+  give back what they don't use.
+- A packet is shown only to sockets of its protocol, and one of a TCP connection first to the socket that took the last.
 
 To take a newer smoltcp, apply that difference to its `src/`.
 

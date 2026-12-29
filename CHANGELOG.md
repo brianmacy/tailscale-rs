@@ -50,6 +50,13 @@ Put changes for the upcoming release here!
 - Added (tests, `ts_runtime`): a node that control sends without addresses passes nothing to or from a peer, and
   once control sends them, a datagram goes both ways on the same connection to control. Going back from this
   version to one before .36, which reports no OS, is untested. (#59)
+- Changed (`ts_netstack_smoltcp`): a command that waits for a socket, such as a read of a connection without data, is
+  tried again only when that socket has changed, not after each packet for any of them. So idle connections slow a
+  busy one less. (Part of #37)
+- Changed (`ts_netstack_smoltcp`): a connection without anything to do costs nothing while others are busy. Each packet
+  used to go past all sockets, and each was asked for packets and for its next timer. (Part of #37)
+- Changed (`ts_netstack_smoltcp`): a write that found none of the memory that all connections share goes on as soon as
+  another gives some back, not up to 100 ms later. (Part of #37)
 - Added (tests): a fuzz target for the JSON of one netmap message, with its length put in front by the test, as the
   stream target's inputs mostly broke the length and so barely reached the JSON. (#35)
 - Fixed (`ts_keys`): a key string of the right length in bytes with a character of more than one byte in it, in a

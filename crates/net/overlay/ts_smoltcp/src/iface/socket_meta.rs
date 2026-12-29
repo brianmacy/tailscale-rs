@@ -64,6 +64,11 @@ impl Meta {
         }
     }
 
+    /// Whether the socket waits for a neighbor, which it isn't told of.
+    pub(crate) fn waits_for_neighbor(&self) -> bool {
+        matches!(self.neighbor_state, NeighborState::Waiting { .. })
+    }
+
     pub(crate) fn egress_permitted<F>(&mut self, timestamp: Instant, has_neighbor: F) -> bool
     where
         F: Fn(IpAddress) -> bool,

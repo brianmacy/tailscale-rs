@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::socket::tcp::Socket;
+use crate::socket::{Kind, tcp::Socket};
 
 impl InterfaceInner {
     pub(crate) fn process_tcp<'frame>(
@@ -29,15 +29,31 @@ impl InterfaceInner {
             &self.caps.checksum
         ));
 
-        for tcp_socket in sockets
-            .items_mut()
-            .filter_map(|i| Socket::downcast_mut(&mut i.socket))
+        let flow = (
+            IpEndpoint::new(dst_addr, tcp_repr.dst_port),
+            IpEndpoint::new(src_addr, tcp_repr.src_port),
+        );
+        let mut accepts = |socket: &crate::socket::Socket| {
+            Socket::downcast(socket).is_some_and(|it| it.accepts(self, &ip_repr, &tcp_repr))
+        };
+        // A listener doesn't take these, so only the socket with this connection can.
+        let connected = tcp_repr.ack_number.is_some() || tcp_repr.control == TcpControl::Rst;
+        let mut index = None;
+        if connected {
+            index = sockets.find_flow(&flow, &mut accepts).map(|(index, _)| index);
+        }
+        let known = index.is_some();
+        if let Some((index, socket)) = match index {
+            // It was just accepted.
+            Some(index) => sockets.find_from(Kind::Tcp, index, |_| true),
+            None => sockets.find_from(Kind::Tcp, 0, accepts),
+        } && let Some(tcp_socket) = Socket::downcast_mut(socket)
         {
-            if tcp_socket.accepts(self, &ip_repr, &tcp_repr) {
-                return tcp_socket
-                    .process(self, &ip_repr, &tcp_repr)
-                    .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
+            let response = tcp_socket.process(self, &ip_repr, &tcp_repr);
+            if !known && tcp_socket.flow() == Some(flow) {
+                sockets.remember_flow(flow, index);
             }
+            return response.map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)));
         }
 
         if tcp_repr.control == TcpControl::Rst

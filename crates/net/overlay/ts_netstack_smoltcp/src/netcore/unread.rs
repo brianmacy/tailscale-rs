@@ -30,6 +30,7 @@ impl Netstack {
                     if let Some(handle) = handle.filter(|&handle| self.is_open(handle)) {
                         let unread = self.unread.entry(handle).or_default();
                         unread.insert(position, response);
+                        self.blocked_on_sockets.changed(handle);
                     }
                 }
                 Response::Udp(udp::Response::RecvMany(packets)) => {
@@ -44,6 +45,7 @@ impl Netstack {
                             };
                             unread.insert((read, first + i), packet.into());
                         }
+                        self.blocked_on_sockets.changed(handle);
                     }
                 }
                 Response::TcpStream(tcp::stream::Response::Connected { handle }) => {
@@ -144,8 +146,7 @@ impl Netstack {
     /// Drops a UDP or raw socket, with all that waits for it.
     pub(super) fn remove_socket(&mut self, handle: SocketHandle) {
         self.unread.remove(&handle);
-        self.blocked_commands
-            .retain(|request| request.handle != Some(handle));
+        self.blocked_on_sockets.remove(handle);
         self.socket_set.remove(handle);
     }
 }

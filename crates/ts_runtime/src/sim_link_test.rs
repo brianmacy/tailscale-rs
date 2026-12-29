@@ -171,6 +171,36 @@ async fn a_far_peer_gets_buffers_that_grow() {
     }
 }
 
+/// Over a link that loses one packet in 1,000 each way, a long transfer goes at least as fast as TCP should (#32).
+/// With steady loss `p`, TCP keeps about 1.22 / sqrt(p) segments on their way, 39 here, however fast the link: so
+/// say Mathis et al. (1997), and RFC 9438 of CUBIC at round trips this short. So 20 ms allow 19 Mbit/s and 50 ms
+/// 7.7. Where losses fall is chance: with this seed it takes 0.1 to 0.4 of that time, with some others up to 1.4,
+/// so they can fail. A window that begins anew after each loss takes 1.3 to 1.6 with this seed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_little_loss_leaves_the_speed_that_tcp_allows() {
+    const SIZE: usize = 16 << 20;
+    const LOSS: f64 = 0.001;
+    /// What a segment carries at the tunnel's MTU of 1280: less the headers of IPv4 and TCP.
+    const SEGMENT: f64 = 1240.0;
+    let _alone = TIMED.lock().await;
+    for rtt in [20, 50].map(Duration::from_millis) {
+        let link = Link {
+            loss: LOSS,
+            ..far(rtt)
+        };
+        let (relay, a, b) = pair(link).await;
+        let took = transfer(&a, &b, 80, SIZE).await;
+        let expected = rtt.mul_f64(SIZE as f64 / (SEGMENT * 1.22 / LOSS.sqrt()));
+        let (lost, _) = relay.lost_and_reordered();
+        eprintln!(
+            "{rtt:?}: {SIZE} bytes in {took:?}, {:.1} Mbit/s, with {lost} packets lost; TCP should take {expected:?}",
+            SIZE as f64 * 8.0 / took.as_secs_f64() / 1e6
+        );
+        assert!(lost > 0, "the link did what it should");
+        assert!(took < expected, "{rtt:?}: {took:?}, at most {expected:?}");
+    }
+}
+
 /// Over a link that loses and reorders 1 % each way, a transfer arrives whole and in order, and goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lossy_link_loses_no_data() {

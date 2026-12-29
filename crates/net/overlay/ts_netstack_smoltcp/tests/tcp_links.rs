@@ -664,6 +664,78 @@ fn one_peer_leaves_memory_for_another() {
     drop((accepted, writers));
 }
 
+/// A write that found no memory left goes on as soon as others give theirs back, though nothing happens on its own
+/// connection.
+#[test]
+fn a_write_without_memory_goes_on_once_there_is_some() {
+    const COUNT: u16 = 40;
+    let link = Link {
+        rate: 100_000_000,
+        rtt: Duration::from_millis(10),
+        queue: 1_280_000,
+        loss: 0.0,
+        seed: 0,
+    };
+    let mut simulation = Simulation::new(link, &Config::default());
+    let mut config = Config::default();
+    // Too little for the smallest buffer of each connection.
+    config.tcp.buffer_memory = 256 * 1024;
+    simulation.server = End::new("100.64.0.1", link, config);
+    let client = simulation.client.stack.command_channel();
+    let server = simulation.server.stack.command_channel();
+    let (listener, mut accepted, mut connected) = simulation.run(Box::pin(async move {
+        let listener = server.tcp_listen(TO).await.unwrap();
+        let (mut accepted, mut connected) = (vec![], vec![]);
+        for i in 0..=COUNT {
+            let from = SocketAddr::new(FROM.ip(), FROM.port() + i);
+            let (to, from) = futures_util::join!(listener.accept(), client.tcp_connect(from, TO));
+            accepted.push(to.unwrap());
+            connected.push(from.unwrap());
+        }
+        (listener, accepted, connected)
+    }));
+    let (writer, quiet) = (accepted.pop().unwrap(), connected.pop().unwrap());
+
+    // Nobody reads what the others get.
+    let fill = connected.into_iter().map(async |stream| {
+        loop {
+            stream.send(&[1; 16 * 1024]).await.unwrap();
+        }
+    });
+    let mut fill: Task<Vec<()>> = Box::pin(join_all(fill));
+    let filled = simulation.run_for(Duration::from_secs(5), &mut fill);
+    assert!(filled.is_none());
+    let mut write: Task<_> = Box::pin(async move {
+        assert_eq!(writer.send(b"hello").await.unwrap(), 5);
+        writer
+    });
+    let written = simulation.run_for(Duration::from_secs(1), &mut write);
+    let memory = simulation.server.stack.tcp_memory();
+    assert!(written.is_none(), "it had memory: {memory:?}");
+
+    let start = simulation.now;
+    let mut read: Task<Vec<()>> = Box::pin(join_all(accepted.into_iter().map(async |stream| {
+        loop {
+            stream.recv_bytes().await.unwrap();
+        }
+    })));
+    let mut both: Task<_> = Box::pin(async move {
+        let writer = match futures_util::future::select(&mut write, &mut read).await {
+            futures_util::future::Either::Left((writer, _)) => writer,
+            futures_util::future::Either::Right(_) => unreachable!("they read on"),
+        };
+        (writer, read)
+    });
+    let written = simulation.run_for(Duration::from_secs(10), &mut both);
+    let took = simulation.now - start;
+    let memory = simulation.server.stack.tcp_memory();
+    assert!(
+        written.is_some() && took < link.rtt,
+        "it took {took}, {memory:?}"
+    );
+    drop((listener, fill, quiet, written));
+}
+
 /// A connection that was busy and is idle now keeps no memory.
 #[test]
 fn an_idle_connection_keeps_no_memory() {

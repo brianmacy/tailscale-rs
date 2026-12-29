@@ -4,6 +4,8 @@ mod ipv4;
 mod ipv6;
 #[cfg(feature = "proto-sixlowpan")]
 mod sixlowpan;
+#[cfg(all(feature = "medium-ip", feature = "socket-tcp", feature = "proto-ipv4"))]
+mod sleeping;
 
 #[allow(unused)]
 use std::vec::Vec;

@@ -23,6 +23,14 @@ struct Args {
     /// Number of seconds to run the throughput test for.
     #[clap(short, long, default_value = "5.0")]
     run_seconds: f64,
+
+    /// Number of other connections, which wait for data all the time.
+    #[clap(long, default_value = "0")]
+    idle: u16,
+
+    /// The size of the largest packet, for example 1280 as in a tailnet. Without a limit by default.
+    #[clap(long, default_value_t = usize::MAX)]
+    mtu: usize,
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -34,7 +42,7 @@ async fn main() -> common::Result<()> {
         netcore::Config {
             tcp_buffer_size: TCP_SOCKET_BUF_SIZE,
             command_channel_capacity: Some(128),
-            mtu: usize::MAX,
+            mtu: args.mtu,
             ..Default::default()
         },
         Some(32),
@@ -50,6 +58,18 @@ async fn main() -> common::Result<()> {
         .await?;
 
     let mut recv_sock = accept_task.await??;
+    let idle_endpoint = |port| (common::netstack_endpoint().ip(), port).into();
+    let idle_listener = ch1.tcp_listen(idle_endpoint(9999)).await?;
+    for port in 0..args.idle {
+        let local = (common::netstack2_endpoint().ip(), 10_000 + port).into();
+        let (near, far) = tokio::join!(
+            ch2.tcp_connect(local, idle_endpoint(9999)),
+            idle_listener.accept()
+        );
+        for stream in [near?, far?] {
+            tokio::spawn(async move { stream.recv_bytes().await });
+        }
+    }
     tracing::trace!("ready");
 
     let jh = tokio::spawn(async move {

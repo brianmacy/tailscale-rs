@@ -640,22 +640,24 @@ fn data_without_memory_is_dropped_and_comes_again() {
     assert_eq!((s.recv_queue(), memory.dropped()), (8000, dropped));
 }
 
-/// A write that found no memory is due again before long, and goes on once there is some.
+/// A write that found no memory says so, and the memory tells when it's worth trying again.
 #[test]
-fn a_write_without_memory_goes_on_later() {
+fn a_write_without_memory_goes_on_once_some_is_back() {
     let memory = BufferMemory::new(6000);
     let mut other = growing(4096, 4096, &memory);
     let mut s = growing(4096, 4096, &memory);
     arrive(&mut other, 0, 0, 1000);
+    assert!(!s.waits_for_memory());
     assert_eq!(s.send_slice(&[0; 3000]).unwrap(), 0);
+    let returns = memory.returns();
     sent(&mut s, 0);
-    let PollAt::Time(retry) = s.socket.poll_at(&mut s.cx) else {
-        panic!("nothing is due");
-    };
-    assert!(retry <= Instant::from_millis(100), "{retry}");
+    assert!(s.waits_for_memory());
+    assert_eq!(memory.returns(), returns);
 
     drop(other);
+    assert_ne!(memory.returns(), returns);
     assert_eq!(s.send_slice(&[0; 3000]).unwrap(), 3000);
+    assert!(!s.waits_for_memory());
 }
 
 /// If memory is scarce, a buffer gives back what it has as soon as it's empty, so that others needn't wait for it.
@@ -897,6 +899,79 @@ fn one_ack_does_not_let_a_whole_window_go() {
         Instant::from_millis(100) < at && at < Instant::from_millis(103),
         "{at}"
     );
+}
+
+/// While much of a large window is sent again, and when that ends, no ACK lets more go than fits in 1 ms at the pace
+/// (#51). The remote is 50 ms away and ACKs every segment. Of the first window, one segment in ten is lost, also when
+/// it is sent again. So an ACK for one that was missing for long can open much of the window.
+#[test]
+fn the_pace_holds_for_an_ack_that_ends_a_long_gap() {
+    use rand::{RngExt, SeedableRng};
+    use std::collections::VecDeque;
+
+    /// 8 MiB in segments of 1240 octets.
+    const WINDOW: usize = 6765;
+    const SEGMENTS: usize = 3 * WINDOW;
+    const ONE_WAY: i64 = 50;
+    // Twice the window in a round trip of 100 ms, and the segment that is more than was left.
+    let limit = 2 * WINDOW / 100 + 1;
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+    let mut s = with_window(WINDOW, 100);
+    s.remote_win_scale = Some(8);
+    let mut arrived = vec![false; 20 * WINDOW];
+    let mut next = 0;
+    // One segment of each range that the remote told of last, the newest first.
+    let mut told: Vec<usize> = vec![];
+    // What arrives when: segments at the remote, and ACKs here.
+    let mut segments: VecDeque<(i64, usize)> = VecDeque::new();
+    let mut acks: VecDeque<(i64, usize, Vec<(usize, usize)>)> = VecDeque::new();
+    let (mut most, mut lost, mut again, mut newest) = (0, 0, 0, 0);
+    let mut time = 0;
+    while next < SEGMENTS {
+        assert!(time < 20_000, "{next} of {SEGMENTS} segments after 20 s");
+        let mut went = sent_whole(&mut s, time);
+        while acks.front().is_some_and(|(at, ..)| *at <= time) {
+            let (_, next, ranges) = acks.pop_front().unwrap();
+            ack(&mut s, time, next, &ranges);
+            let burst = sent_whole(&mut s, time);
+            most = most.max(burst.len());
+            went.extend(burst);
+        }
+        for segment in went {
+            again += usize::from(segment < newest);
+            newest = newest.max(segment + 1);
+            if segment < WINDOW && rng.random_bool(0.1) {
+                lost += 1;
+            } else {
+                segments.push_back((time + ONE_WAY, segment));
+            }
+        }
+        while segments.front().is_some_and(|(at, _)| *at <= time) {
+            let (_, segment) = segments.pop_front().unwrap();
+            arrived[segment] = true;
+            while arrived[next] {
+                next += 1;
+            }
+            told.insert(0, segment);
+            let mut ranges: Vec<(usize, usize)> = vec![];
+            told.retain(|&it| {
+                let is_new = it > next && !ranges.iter().any(|(a, b)| (*a..*b).contains(&it));
+                if is_new && ranges.len() < 3 {
+                    let start = (next..it).rev().find(|&i| !arrived[i]).unwrap() + 1;
+                    let end = (it..).find(|&i| !arrived[i]).unwrap();
+                    ranges.push((start, end));
+                    return true;
+                }
+                false
+            });
+            acks.push_back((time + ONE_WAY, next, ranges));
+        }
+        time += 1;
+    }
+    std::eprintln!("{most} segments at most for one ACK, {lost} lost, {again} sent again, {time} ms");
+    assert!(lost > WINDOW / 20 && again >= lost, "there was a recovery");
+    assert!(most <= limit, "one ACK let {most} segments go, at most {limit}");
 }
 
 /// Has the remote send a segment with data of its own, which ACKs nothing new.
