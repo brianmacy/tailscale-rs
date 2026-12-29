@@ -50,14 +50,16 @@ async fn a_write_goes_on_when_others_give_memory_back() {
         accepted.push(to.unwrap());
         connected.push(from.unwrap());
     }
-    let (writer, _quiet) = (accepted.pop().unwrap(), connected.pop());
+    let (writer, reader) = (accepted.pop().unwrap(), connected.pop().unwrap());
+    tokio::spawn(async move { while reader.recv_bytes().await.is_ok() {} });
     for stream in connected {
         tokio::spawn(async move { while stream.send(&[1; 16 * 1024]).await.is_ok() {} });
     }
-    // How long it takes until the others have it all differs from run to run.
+    // How long it takes until the others have it all differs from run to run. What they leave is too little for one of
+    // their packets, but a few octets would fit. So this writes as much as the smallest buffer holds.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let write = loop {
-        let mut write = Box::pin(writer.send(b"hello"));
+        let mut write = Box::pin(writer.send(&[2; 4096]));
         let written = timeout(Duration::from_millis(300), &mut write).await;
         if written.is_err() {
             break write;
@@ -75,5 +77,5 @@ async fn a_write_goes_on_when_others_give_memory_back() {
     let written = timeout(Duration::from_secs(5), write).await;
     let memory = server_channel.tcp_memory().await.unwrap();
     let written = written.unwrap_or_else(|_| panic!("it still waits: {memory:?}"));
-    assert_eq!(written.unwrap(), 5);
+    assert_eq!(written.unwrap(), 4096);
 }
