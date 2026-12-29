@@ -6,6 +6,8 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+### New in 0.8.0+brianmacy.38
+
 - Added (tests, `ts_runtime`): how long pings to one peer wait beside a flood to another through the same packet
   tunnel, an ignored measurement. Over 3 rounds, release builds: on a Mac the median goes from 0.4-0.6 ms to 16-17 ms
   and p99 to 23-27 ms; on Linux from 0.6 ms to 3.3-3.5 ms and p99 to 4.6-9 ms. That is the time for the queues in
@@ -120,6 +122,8 @@ Put changes for the upcoming release here!
   the peer repeated it. It is now kept for up to 5 s and answered as soon as control has named the peer; nothing is
   answered before, and at most 16 are kept, so that a stranger with one address can't push out others' handshakes. A
   peer that is known before the way to it gets its answer where it sent from; before, that was dropped too. (#63)
+### In 0.8.0+brianmacy.37 and the fork's tags before it
+
 - Added (tests, `ts_test_util::fuzz`): fuzz targets that run as plain tests on stable Rust, in the normal test job.
   Each gets a committed corpus, seeds made from real messages, and 20,000 inputs mutated from them with a printed
   seed; `TS_FUZZ_SEED` and `TS_FUZZ_COUNT` run another or a longer search. They cover a datagram from the underlay
