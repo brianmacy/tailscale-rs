@@ -136,11 +136,11 @@ impl RouteUpdater {
 
         // Also to those without an underlay route yet, as replies are accepted from nobody else.
         routes.in_use = routes_in_use(peers.iter(), &self.prefs).collect();
+        let mut overlay_out_routes = ts_bart::Table::default();
         for &(route, id) in &routes.in_use {
-            routes
-                .overlay_out_routes
-                .insert(route, OutboundRouteAction::Wireguard(id));
+            overlay_out_routes.insert(route, OutboundRouteAction::Wireguard(id));
         }
+        routes.overlay_out_routes = Arc::new(overlay_out_routes);
 
         routes
     }
@@ -226,7 +226,8 @@ pub struct PeerRoutesInner {
     pub handshake_retry_routes: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,
     /// The UDP addresses that each peer may send from: those in the netmap, and its direct path.
     pub peer_addresses: HashMap<SocketAddr, PeerId>,
-    pub overlay_out_routes: ts_bart::Table<OutboundRouteAction>,
+    /// Shared, so that the dataplane takes it without a copy.
+    pub overlay_out_routes: Arc<ts_bart::Table<OutboundRouteAction>>,
     /// The routes in `overlay_out_routes`, in the order they were inserted.
     pub in_use: Vec<(IpNet, PeerId)>,
 }

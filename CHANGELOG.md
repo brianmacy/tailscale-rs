@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Changed (`ts_runtime`): the peers' routes are made before the dataplane's lock is taken, and only put in place
+  under it; the outbound table is shared with the route updater, not copied. With 1,000 peers the lock is held
+  75 µs instead of 133 µs for new routes (medians on a Mac). A peer that only goes online or offline still sends
+  no routes. (#36)
 - Changed (`ts_dataplane`): a change through `DataPlane::inner()` publishes only what it changed: the routes if
   they differ from those published, the peers' table only if WireGuard's sessions or peers changed. Before, any
   change published both again. The outbound overlay table is shared rather than copied when it is published, and
