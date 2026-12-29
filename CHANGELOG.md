@@ -8,6 +8,8 @@ Put changes for the upcoming release here!
 
 ### New in 0.8.0+brianmacy.38
 
+- Fixed (`ts_dataplane`): as a Tokio runtime with several workers shut down, `DataPlane::run` could panic with "the
+  inbound dataplane task stopped: task N was cancelled". It now waits to be dropped, like the runtime's other tasks.
 - Added (tests, `ts_runtime`): how long pings to one peer wait beside a flood to another through the same packet
   tunnel, an ignored measurement. Over 3 rounds, release builds: on a Mac the median goes from 0.4-0.6 ms to 16-17 ms
   and p99 to 23-27 ms; on Linux from 0.6 ms to 3.3-3.5 ms and p99 to 4.6-9 ms. That is the time for the queues in
