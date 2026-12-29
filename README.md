@@ -130,7 +130,8 @@ These are features that we currently implement:
     - Optionally, the last network map kept in a file (`Config::kept_netmap_file`, off by default): a node that
       starts again reaches its peers before control answers, and while control can't be reached, for up to a day
       after control was last heard. The cost: a peer that control removed meanwhile can reach the node until
-      control's first map, and without control for up to that day.
+      control's first map, and without control for up to that day. `Device::kept_network_map` says whether it
+      runs on the kept map and how old it is.
 - Language support
     - Rust API
     - C, Elixir, and Python bindings

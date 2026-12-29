@@ -337,6 +337,7 @@ forward!(
 pub use dataplane::PeerHealth;
 pub use path_discoverer::PeerPath;
 forward!(home_region::HomeRegion, home_region::GetNetworkReport);
+pub use control_runner::KeptMapState;
 pub use home_region::{NetworkReport, RegionLatency};
 pub use tailnet_lock::{FilteredPeer, TailnetLockState, TrustedKey};
 #[doc(inline)]
@@ -356,6 +357,7 @@ forward!(
     control_runner::ControlConnection,
     control_runner::Logout,
     control_runner::ControlMessages,
+    control_runner::KeptNetworkMap,
 );
 forward!(packetfilter::PacketfilterUpdater, packetfilter::AllowsTcp);
 forward!(exit_dns::ExitDnsFilter, exit_dns::ExitNodeDnsAllows);

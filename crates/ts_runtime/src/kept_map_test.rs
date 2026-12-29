@@ -7,13 +7,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use jiff::SignedDuration;
 use serde_json::json;
 use tokio::time::timeout;
 use ts_keys::NodeState;
 
 use crate::{
-    Runtime,
-    control_runner::Logout,
+    KeptMapState, Runtime,
+    control_runner::{ControlRunner, KeptNetworkMap, Logout, SetClockAhead, TailnetLockStatus},
     test_node::{ECHO_PORT, Relay, TestNode, free_port},
 };
 
@@ -67,6 +68,27 @@ fn kept_file(dir: &tempfile::TempDir) -> PathBuf {
     dir.path().join("netmap.json")
 }
 
+async fn kept_map(node: &TestNode) -> Option<KeptMapState> {
+    node.runtime.ask(KeptNetworkMap).await.unwrap()
+}
+
+/// Stops `b` and starts it again from the kept map in `file`, with control not answering, until `a` reaches it.
+async fn started_again_on_the_kept_map(
+    a: &TestNode,
+    b: TestNode,
+    relay: &Relay,
+    file: &Path,
+) -> TestNode {
+    Runtime::stop(&b.runtime).await;
+    b.control.hold_sign_ins();
+    let b = b.start_again(relay, Some(file)).await;
+    b.echo().await;
+    answered_within(a, &b, Duration::from_secs(30))
+        .await
+        .expect("the kept map lets a in");
+    b
+}
+
 /// The exit node starts again while control can't be reached: its peers reach it by the kept map.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_node_started_again_is_reached_before_control_answers() {
@@ -87,6 +109,10 @@ async fn a_node_started_again_is_reached_before_control_answers() {
         1,
         "control sent b nothing new"
     );
+    let state = kept_map(&b).await.expect("b says it runs on the kept map");
+    let now = jiff::Timestamp::now();
+    assert!(state.heard < now && now - state.heard < SignedDuration::from_mins(1));
+    assert_eq!(state.until, state.heard + SignedDuration::from_hours(24));
 
     Runtime::stop(&a.runtime).await;
     Runtime::stop(&b.runtime).await;
@@ -105,6 +131,7 @@ async fn without_the_kept_map_a_node_waits_for_control() {
     let b = b.start_again(&relay, None).await;
     b.echo().await;
     assert_eq!(answered_within(&a, &b, Duration::from_secs(5)).await, None);
+    assert_eq!(kept_map(&b).await, None);
 
     Runtime::stop(&a.runtime).await;
     Runtime::stop(&b.runtime).await;
@@ -143,6 +170,117 @@ async fn signing_out_removes_the_kept_map() {
 
     b.runtime.ask(Logout).await.unwrap();
     assert!(!file.exists());
+
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
+/// A day after control was last heard, the node stops using the kept map while it runs: its peers and its packet
+/// filter go, and it says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_map_a_day_old_is_taken_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = kept_file(&dir);
+    let relay = Relay::default();
+    let (a, b) = two_nodes(&relay, &file).await;
+    let b = started_again_on_the_kept_map(&a, b, &relay, &file).await;
+
+    let env = b.env().await;
+    let almost = SignedDuration::from_hours(24) - SignedDuration::from_mins(1);
+    let ahead = env.ask::<ControlRunner, _>(None, SetClockAhead(almost), true);
+    ahead.await.unwrap();
+    assert!(kept_map(&b).await.is_some(), "still used a minute before");
+    answered_within(&a, &b, Duration::from_secs(5))
+        .await
+        .expect("still reached a minute before");
+
+    let ahead =
+        env.ask::<ControlRunner, _>(None, SetClockAhead(SignedDuration::from_hours(24)), true);
+    ahead.await.unwrap();
+    let start = Instant::now();
+    while kept_map(&b).await.is_some() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the kept map is still used"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(answered_within(&a, &b, Duration::from_secs(3)).await, None);
+
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
+/// The Tailnet Lock chain of Go's test vectors, and its key's secret.
+fn locked_chain() -> Vec<u8> {
+    let vectors: serde_json::Value = serde_json::from_str(include_str!(
+        "../../control_plane/ts_tka/tests/fixtures/go_vectors.json"
+    ))
+    .unwrap();
+    let genesis = vectors["inform"][0]["genesis"].as_str().unwrap();
+    let byte = |i| u8::from_str_radix(&genesis[i..i + 2], 16).unwrap();
+    (0..genesis.len()).step_by(2).map(byte).collect()
+}
+
+/// With Tailnet Lock on, a peer in the kept map whose signature doesn't check is left out after the start, as it
+/// is from control's map.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_peer_without_a_good_signature_is_not_reached() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = kept_file(&dir);
+    let relay = Relay::default();
+    let (a, b) = two_nodes(&relay, &file).await;
+
+    // The tailnet is locked, and a's key carries a signature that no trusted key made.
+    b.control.lock_tailnet(&locked_chain(), b"secret-one");
+    let mut peer = a.describe();
+    peer["KeySignature"] = json!(base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        [7u8; 64],
+    ));
+    peer["CapMap"] = json!({"https://tailscale.com/cap/tailnet-lock": []});
+    let since = std::time::SystemTime::now();
+    let mut node = b.describe();
+    node["CapMap"] = json!({"https://tailscale.com/cap/tailnet-lock": []});
+    b.send(&json!({
+        "Node": node,
+        "Peers": [peer],
+        "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}]}],
+        "TKAInfo": {"Head": b.control.tailnet_lock_head()},
+    }));
+    let left_out = async |node: &TestNode| {
+        let env = node.env().await;
+        let start = Instant::now();
+        loop {
+            let status = env.ask::<ControlRunner, _>(None, TailnetLockStatus, true);
+            let status = status.await.unwrap();
+            let filtered = status.filtered_peers.iter();
+            // With the chain at hand: left out for its signature, not for want of a chain.
+            if status.problem.is_none()
+                && filtered
+                    .into_iter()
+                    .any(|peer| peer.node_key == a.keys.node_keys.public)
+            {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "a is not left out: {status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    left_out(&b).await;
+    written(&file, since).await;
+    assert_eq!(answered_within(&a, &b, Duration::from_secs(2)).await, None);
+
+    Runtime::stop(&b.runtime).await;
+    b.control.hold_sign_ins();
+    let b = b.start_again(&relay, Some(&file)).await;
+    b.echo().await;
+    assert!(kept_map(&b).await.is_some(), "b runs on the kept map");
+    left_out(&b).await;
+    assert_eq!(answered_within(&a, &b, Duration::from_secs(5)).await, None);
 
     Runtime::stop(&a.runtime).await;
     Runtime::stop(&b.runtime).await;

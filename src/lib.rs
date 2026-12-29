@@ -184,7 +184,7 @@ pub use ts_runtime::POST_QUANTUM_ONLY;
 #[doc(hidden)]
 pub use ts_runtime::testing;
 #[doc(inline)]
-pub use ts_runtime::{FilteredPeer, TailnetLockState, TrustedKey};
+pub use ts_runtime::{FilteredPeer, KeptMapState, TailnetLockState, TrustedKey};
 #[doc(inline)]
 pub use ts_runtime::{NetworkReport, RegionId, RegionLatency};
 #[doc(inline)]
@@ -537,6 +537,17 @@ impl Device {
     pub async fn tailnet_lock_status(&self) -> Result<TailnetLockState, Error> {
         self.runtime()?
             .ask(ts_runtime::control_runner::TailnetLockStatus)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
+    /// The kept network map this device runs on, while it does: see [`Config::kept_netmap_file`]. It starts from
+    /// that map while control doesn't answer, until control's first map replaces it, and for no more than a day
+    /// after control was last heard. `None` while it runs on control's map, or on none.
+    pub async fn kept_network_map(&self) -> Result<Option<KeptMapState>, Error> {
+        self.runtime()?
+            .ask(ts_runtime::KeptNetworkMap)
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)

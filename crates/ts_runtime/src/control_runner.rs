@@ -131,6 +131,9 @@ struct Kept {
     netmap_loaded: bool,
     /// Whether the node runs on the kept map, until control's first map.
     on_kept_map: bool,
+    /// How far tests set this node's clock ahead, to age the kept map without waiting.
+    #[cfg(test)]
+    clock_ahead: jiff::SignedDuration,
 }
 
 /// Control's messages about this node to show the user, by ID.
@@ -285,6 +288,14 @@ impl Params {
 
     fn kept(&self) -> MutexGuard<'_, Kept> {
         lock(&self.kept)
+    }
+
+    /// The time now, for the kept map: in tests, as far ahead as they set it.
+    fn now(&self) -> jiff::Timestamp {
+        let now = jiff::Timestamp::now();
+        #[cfg(test)]
+        let now = now.checked_add(self.kept().clock_ahead).unwrap_or(now);
+        now
     }
 
     /// Tells the others whether control is connected, if they don't know.
@@ -473,6 +484,7 @@ impl kameo::Actor for ControlRunner {
         let (mut kept_map_write, mut kept_map_expiry) = (None, None);
         let mut load_kept_map = false;
         if params.config.kept_netmap_file.is_some() {
+            let now = params.now();
             let mut kept = params.kept();
             if !std::mem::replace(&mut kept.netmap_loaded, true) {
                 load_kept_map = true;
@@ -489,7 +501,7 @@ impl kameo::Actor for ControlRunner {
                 {
                     kept_map_expiry = Some(tell_after(
                         slf.downgrade(),
-                        kept_map_left(&kept.netmap, heard),
+                        kept_map_left(&kept.netmap, heard, now),
                         KeptMapExpired,
                     ));
                 }
@@ -836,6 +848,18 @@ impl ControlRunner {
     #[message]
     pub fn tailnet_lock(&mut self) -> Option<bool> {
         self.params.kept().tailnet_lock
+    }
+
+    /// The kept network map this node runs on, while it does: from the start until control's first map, and
+    /// for no more than a day after control was last heard.
+    #[message]
+    pub fn kept_network_map(&mut self) -> Option<KeptMapState> {
+        let kept = self.params.kept();
+        let heard = kept.netmap_heard.filter(|_| kept.on_kept_map)?;
+        Some(KeptMapState {
+            heard,
+            until: kept.netmap.usable_until(heard),
+        })
     }
 
     /// What Tailnet Lock is doing on this node.
@@ -1354,8 +1378,22 @@ const WRITE_KEPT_MAP_EVERY: Duration = if cfg!(test) {
     Duration::from_secs(10)
 };
 
+/// The kept network map that a node runs on until control's first map, see
+/// [`ts_control::Config::kept_netmap_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptMapState {
+    /// When control was last heard, a map or a keepalive, before the map was kept.
+    pub heard: jiff::Timestamp,
+    /// When the node stops using it: a day after `heard`, or when its own node key expires, if that is sooner.
+    pub until: jiff::Timestamp,
+}
+
 /// Read the kept network map, and start from it if it may be used.
 struct UseKeptMap;
+
+/// Sets the clock of the kept map this far ahead of the real one, to age it in a test without waiting.
+#[cfg(test)]
+pub(crate) struct SetClockAhead(pub(crate) jiff::SignedDuration);
 
 /// Write the kept network map, if it has changed.
 struct WriteKeptMap;
@@ -1384,9 +1422,9 @@ where
 }
 
 /// How long `map`, kept since control was heard at `heard`, may still be used.
-fn kept_map_left(map: &kept_map::Map, heard: jiff::Timestamp) -> Duration {
+fn kept_map_left(map: &kept_map::Map, heard: jiff::Timestamp, now: jiff::Timestamp) -> Duration {
     map.usable_until(heard)
-        .duration_since(jiff::Timestamp::now())
+        .duration_since(now)
         .try_into()
         .unwrap_or_default()
 }
@@ -1437,6 +1475,7 @@ impl ControlRunner {
         if self.params.config.kept_netmap_file.is_none() {
             return;
         }
+        let now = self.params.now();
         let mut kept = self.params.kept();
         if std::mem::take(&mut kept.on_kept_map) {
             let Some(update) = Arc::get_mut(msg) else {
@@ -1447,7 +1486,7 @@ impl ControlRunner {
             tracing::info!("control's network map replaces the kept one");
         }
         kept.netmap.apply(msg);
-        kept.netmap_heard = Some(jiff::Timestamp::now());
+        kept.netmap_heard = Some(now);
         kept.netmap_dirty = true;
     }
 
@@ -1534,10 +1573,8 @@ impl Message<UseKeptMap> for ControlRunner {
         }
         let owner = self.kept_map_owner();
         let read = path.clone();
-        let loaded = tokio::task::spawn_blocking(move || {
-            kept_map::load(&read, &owner, jiff::Timestamp::now())
-        })
-        .await;
+        let now = self.params.now();
+        let loaded = tokio::task::spawn_blocking(move || kept_map::load(&read, &owner, now)).await;
         let kept = match loaded {
             Ok(Ok(kept)) => kept,
             Ok(Err(kept_map::Unused::None)) => return,
@@ -1572,7 +1609,7 @@ impl Message<UseKeptMap> for ControlRunner {
         }
         self.kept_map_expiry = Some(tell_after(
             ctx.actor_ref().downgrade(),
-            kept_map_left(&kept.map, kept.heard),
+            kept_map_left(&kept.map, kept.heard, now),
             KeptMapExpired,
         ));
         let update = StateUpdate {
@@ -1589,6 +1626,26 @@ impl Message<WriteKeptMap> for ControlRunner {
     async fn handle(&mut self, _: WriteKeptMap, ctx: &mut Context<Self, Self::Reply>) {
         self.kept_map_write = None;
         self.write_kept_map(true, ctx).await;
+    }
+}
+
+#[cfg(test)]
+impl Message<SetClockAhead> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, SetClockAhead(ahead): SetClockAhead, ctx: &mut Context<Self, ()>) {
+        self.params.kept().clock_ahead = ahead;
+        let now = self.params.now();
+        let kept = self.params.kept();
+        if kept.on_kept_map
+            && let Some(heard) = kept.netmap_heard
+        {
+            self.kept_map_expiry = Some(tell_after(
+                ctx.actor_ref().downgrade(),
+                kept_map_left(&kept.netmap, heard, now),
+                KeptMapExpired,
+            ));
+        }
     }
 }
 

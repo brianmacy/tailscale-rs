@@ -16,7 +16,8 @@ Put changes for the upcoming release here!
   logged and not used. Signing out, a refused registration or a new node key removes it. The cost: a peer that
   control removed meanwhile can reach the node until control's first map, and without control for up to 24 h. In a
   test, a restarted node was reached 0.4 s after its start with its control server not answering. The parser is a
-  fuzz target (`fuzz_kept_map`).
+  fuzz target (`fuzz_kept_map`). `Device::kept_network_map` says whether the node runs on the kept map, when control
+  was last heard and until when it is used.
 - Fixed (`ts_dataplane`): packets for a tunnel that was slow but still took some were dropped. The inbound task rightly
   waited for it, but the socket's reader gave up after 50 ms without room in the peer's lane: with a batch read every
   40 ms, 272 of 3,000 packets were lost. It now waits for as long as the tunnel takes packets at least every 50 ms.

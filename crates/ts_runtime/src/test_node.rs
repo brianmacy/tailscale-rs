@@ -314,6 +314,9 @@ fn spawn(
         control_config: ts_control::Config {
             server_url: control.url.clone(),
             kept_netmap_file: kept_netmap_file.map(Into::into),
+            // Beside the kept map, as an application keeps both in its state: a restart then trusts the chain it
+            // had, not control afresh.
+            tailnet_lock_dir: kept_netmap_file.and_then(|file| Some(file.parent()?.join("tka"))),
             ..Default::default()
         },
         auth_key: None,
@@ -363,7 +366,8 @@ impl TestNode {
         }
     }
 
-    /// Starts node `id` as [`start`](Self::start) does, keeping its network map in `kept_netmap_file`.
+    /// Starts node `id` as [`start`](Self::start) does, keeping its network map in `kept_netmap_file`, and Tailnet
+    /// Lock's chain in `tka` beside it.
     #[cfg(test)]
     pub(crate) async fn start_keeping(
         id: u8,
