@@ -15,6 +15,9 @@ use crate::{
     test_node::{Relay, TestNode, free_port},
 };
 
+/// How long the node may take to answer an offer, a wait for what it does and not a bound on it.
+const PATIENCE: Duration = Duration::from_secs(5);
+
 /// How long the server says it waits for a bind, so that the test sees handshakes end.
 const BIND_LIFETIME: Duration = Duration::from_secs(5);
 
@@ -117,14 +120,19 @@ async fn a_peers_offers_are_bounded_and_end_on_time() {
     ];
     addresses.extend(servers.iter().map(|sock| sock.local_addr().unwrap()));
     offer(&relay, &node, &peer, addresses).await;
-    let mut binds = Vec::new();
-    for sock in &servers {
-        binds.push(count(sock, Duration::from_millis(100)).await);
+    // The node sends each bind once, one address after the other: the offer takes its time through the relay and
+    // the node's actors, so each bind is waited for. Once the last one is there, any other was sent before it,
+    // and is there within a moment.
+    let mut buf = [0; 2048];
+    for (i, sock) in servers[..MAX_ADDRESSES].iter().enumerate() {
+        let bind = timeout(PATIENCE, sock.recv_from(&mut buf)).await;
+        assert!(bind.is_ok(), "no bind at address {i}");
     }
-    let expected: Vec<_> = (0..servers.len())
-        .map(|i| usize::from(i < MAX_ADDRESSES))
-        .collect();
-    assert_eq!(binds, expected, "binds at each address");
+    let mut more = Vec::new();
+    for sock in &servers {
+        more.push(count(sock, Duration::from_millis(100)).await);
+    }
+    assert_eq!(more, vec![0; servers.len()], "more binds at each address");
 
     // Two are under way: of many more offers, only as many as make MAX_OFFERED_HANDSHAKES start.
     for _ in 0..20 {
