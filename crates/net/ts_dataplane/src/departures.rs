@@ -180,10 +180,13 @@ impl Snapshot {
             let to = self.routes.underlay.table.get(&PeerId(peer.0));
             match (sender, to) {
                 (Some((key, sender, _)), Some(to)) => {
-                    crate::fit::fit(
-                        &mut packets,
-                        self.routes.underlay.small.get(&PeerId(peer.0)).copied(),
-                    );
+                    let peer = PeerId(peer.0);
+                    let underlay = &self.routes.underlay;
+                    if crate::fit::fit(&mut packets, underlay.small.get(&peer).copied())
+                        && let Some(watch) = underlay.watch.get(&peer)
+                    {
+                        watch.large_out(now);
+                    }
                     let job = sender.reserve(packets);
                     fast.sealing.push(((id, to.clone(), job), *key));
                     fast.sent.push(id);

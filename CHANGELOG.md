@@ -87,6 +87,20 @@ Put changes for the upcoming release here!
   back on the direct path 12 s after DERP stops delivering. No pings go over DERP where its health makes no
   difference: on a path that takes small packets or full ones, or with no direct path at all. Go pings the peer over
   DERP only for `tailscale ping`. (#69)
+- Changed (`ts_dataplane`, `ts_runtime`): a direct path in use that stops taking full packets is seen within seconds,
+  not at its check once a minute, so open TCP connections stand still for seconds, not minutes. The dataplane notes,
+  by length only and with the batch's own time, when large packets go out to a peer; the path discoverer reads that
+  at each heartbeat and checks the path's size when large packets have gone out for a second, or four round trips,
+  with nothing coming back, or when they keep going out while the last proof that the path takes them is older than
+  10 s, as when small packets still come back. A change of our network checks it again too. At most one such check
+  goes out in 10 s per peer, none while no large packets go; one-way UDP on a healthy path costs one check, about
+  4 KB, in 10 s. The same check sees a path that takes full packets again within about 10 s while packets are being
+  split for it. Over a simulated path, an open TCP connection stood still for 12.6 s once its path turned small,
+  where it did for about two minutes: the path was seen as small after 8.2 s, and the rest was TCP's own
+  retransmission timer. A check counts towards a small path only if the middle ping arrives between two padded ones
+  that are both lost, and four in a row are needed, so that a full queue or random loss doesn't look like a small
+  path: with 5 %, 20 % and 50 % of pings lost under a bulk flow for 10 simulated minutes, no path was taken to be
+  small. Go doesn't look for such a path, so a connection whose packets no longer fit stays stuck there. (#69)
 
 ### New in 0.8.0+brianmacy.38
 

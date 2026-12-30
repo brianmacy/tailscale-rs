@@ -38,12 +38,14 @@ pub mod overlay_router;
 mod packet_ident;
 #[cfg(feature = "async_tokio")]
 pub mod queue;
+mod size_watch;
 pub mod underlay_router;
 #[cfg(feature = "async_tokio")]
 mod work;
 
 pub use fit::SMALL_PATH_INNER;
 pub use packet_ident::{GeneveHeader, PacketIdent, PacketType};
+pub use size_watch::SizeWatch;
 
 /// Duration without traffic after which to remove a peer from the active map.
 const PEER_EXPIRATION: Duration = Duration::from_secs(45);
@@ -462,7 +464,11 @@ impl DataPlane {
             .into_iter()
             .map(|(id, mut packets)| {
                 self.active_peers.insert(id, now);
-                fit::fit(&mut packets, self.ur_out.small.get(&id).copied());
+                if fit::fit(&mut packets, self.ur_out.small.get(&id).copied())
+                    && let Some(watch) = self.ur_out.watch.get(&id)
+                {
+                    watch.large_out(now);
+                }
                 (ts_tunnel::PeerId(id.0), packets)
             })
             .collect::<Vec<_>>();
@@ -618,6 +624,9 @@ impl DataPlane {
             .filter_map(
                 |(peer_id, mut packets)| -> Option<(ts_tunnel::PeerId, Vec<PacketMut>)> {
                     Self::unpad_packets(&mut packets);
+                    if let Some(watch) = self.ur_out.watch.get(&PeerId(peer_id.0)) {
+                        watch.came_in();
+                    }
                     if let Some(limit) = self.ur_out.small.get(&PeerId(peer_id.0)) {
                         for packet in &mut packets {
                             fit::clamp_mss(packet, usize::from(*limit));

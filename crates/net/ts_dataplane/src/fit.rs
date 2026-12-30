@@ -42,31 +42,33 @@ const MF: u16 = 0x2000;
 const OFFSET: u16 = 0x1fff;
 
 /// Pads `packets` for one peer, and if its path takes small packets only, `limit` set, fits them to it first. On a
-/// path that takes full packets this costs what padding did before, and nothing per packet more.
-pub(crate) fn fit(packets: &mut Vec<PacketMut>, limit: Option<u16>) {
-    if let Some(limit) = limit {
-        fit_to(packets, usize::from(limit));
-    }
-    pad(packets);
+/// path that takes full packets this costs what padding did before, and nothing per packet more. Returns whether one
+/// was larger than [`SMALL_PATH_INNER`], for [`crate::SizeWatch`].
+pub(crate) fn fit(packets: &mut Vec<PacketMut>, limit: Option<u16>) -> bool {
+    let split = limit.is_some_and(|limit| fit_to(packets, usize::from(limit)));
+    pad(packets) || split
 }
 
-/// Pads each packet to a multiple of [`PAD_ALIGN`].
-pub(crate) fn pad(packets: &mut [PacketMut]) {
+/// Pads each packet to a multiple of [`PAD_ALIGN`], and returns whether one was larger than [`SMALL_PATH_INNER`].
+pub(crate) fn pad(packets: &mut [PacketMut]) -> bool {
+    let mut large = false;
     for p in packets {
+        large |= p.len() > usize::from(SMALL_PATH_INNER);
         let m = p.len() % PAD_ALIGN;
         if m != 0 {
             p.grow_back(PAD_ALIGN - m);
         }
     }
+    large
 }
 
-/// Lowers the MSS of TCP SYNs, and splits what is larger than `limit`, in order.
-fn fit_to(packets: &mut Vec<PacketMut>, limit: usize) {
+/// Lowers the MSS of TCP SYNs, and splits what is larger than `limit`, in order. Returns whether one was split.
+fn fit_to(packets: &mut Vec<PacketMut>, limit: usize) -> bool {
     for packet in packets.iter_mut() {
         clamp_mss(packet, limit);
     }
     if packets.iter().all(|packet| packet.len() <= limit) {
-        return;
+        return false;
     }
     let mut out = Vec::with_capacity(packets.len() * 2);
     for mut packet in packets.drain(..) {
@@ -79,6 +81,7 @@ fn fit_to(packets: &mut Vec<PacketMut>, limit: usize) {
         out.extend(rest);
     }
     *packets = out;
+    true
 }
 
 /// Lowers the MSS option of a TCP SYN in `packet`, an IP packet, so that its segments fit packets of `limit` bytes.
@@ -575,12 +578,17 @@ mod tests {
     fn without_a_limit_packets_are_only_padded() {
         let large = udp_v4(1500, 0);
         let mut packets = vec![packet(&large)];
-        fit(&mut packets, None);
+        assert!(fit(&mut packets, None), "a large packet is told");
         assert_eq!(packets.len(), 1);
         assert_eq!(packets[0].len() % PAD_ALIGN, 0);
         assert_eq!(&packets[0][..large.len()], &large[..]);
         let mut small = vec![packet(&large)];
-        fit(&mut small, Some(SMALL_PATH_INNER));
+        assert!(
+            fit(&mut small, Some(SMALL_PATH_INNER)),
+            "a split packet is told"
+        );
+        let mut tiny = vec![packet(&udp_v4(100, 0))];
+        assert!(!fit(&mut tiny, None));
         assert!(
             small
                 .iter()

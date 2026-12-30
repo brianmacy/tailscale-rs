@@ -153,6 +153,17 @@ impl DataplaneActor {
         health.collect()
     }
 
+    /// What the dataplane notes of the large packets that go to the peer, for its path discoverer (#69).
+    #[message]
+    pub async fn get_size_watch(&self, peer: PeerId) -> Arc<ts_dataplane::SizeWatch> {
+        let mut dp = self.dataplane.inner().await;
+        dp.ur_out
+            .watch
+            .entry(peer)
+            .or_insert_with(|| Arc::new(ts_dataplane::SizeWatch::new(Instant::now())))
+            .clone()
+    }
+
     /// A number that changes when a peer's health does: read [`GetPeerHealth`] again then.
     #[message]
     pub async fn peer_health_changes(&self) -> tokio::sync::watch::Receiver<u64> {

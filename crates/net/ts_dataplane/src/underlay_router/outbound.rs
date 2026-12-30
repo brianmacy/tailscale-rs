@@ -1,6 +1,6 @@
 //! Outbound underlay routing, for originating from the local device.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
@@ -20,6 +20,10 @@ pub struct Router {
     /// The peers whose path in `table` takes small packets only, and the largest packet for each in the tunnel, such
     /// as [`crate::SMALL_PATH_INNER`]: what goes to them is fitted to it (brianmacy/tailscale-rs#69).
     pub small: HashMap<PeerId, u16>,
+
+    /// What the dataplane notes for the path discoverer of the peers whose path it watches, see
+    /// [`crate::SizeWatch`].
+    pub watch: HashMap<PeerId, Arc<crate::SizeWatch>>,
 }
 
 /// The outcome of routing packets.

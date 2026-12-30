@@ -581,8 +581,9 @@ async fn a_peer_comes_back_from_derp_that_stops_delivering() {
 
 /// A path that turns small while TCP connections are open over it (#69): their segments are still of the full size,
 /// as their MSS was agreed before, so they are split inside the tunnel and still arrive. A new MSS helps only new
-/// connections. The path in use is asked about full packets once a minute, so the connection stands still until
-/// then, and TCP, which backs off up to 60 s between tries, may wait as long again.
+/// connections. The large packets that go out with nothing coming back make the path in use be asked about its size
+/// within a few seconds; the rest of the stall is TCP's own retransmission timer, which backs off while nothing
+/// arrives. The longest stall is printed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_path_that_turns_small_under_open_connections() {
     const SIZE: usize = 64 << 20;
@@ -609,11 +610,15 @@ async fn a_path_that_turns_small_under_open_connections() {
     link.set_mtu(1300);
     let small = Instant::now();
     let mut at = read_before;
-    timeout(Duration::from_secs(150), async {
+    let mut last = small;
+    let mut stall = Duration::ZERO;
+    timeout(Duration::from_secs(60), async {
         while at < SIZE {
             let n = far.read(&mut buf).await.unwrap();
             assert!(n > 0, "the stream ended at {at} of {SIZE} bytes");
             at += n;
+            stall = stall.max(last.elapsed());
+            last = Instant::now();
         }
     })
     .await
@@ -626,10 +631,12 @@ async fn a_path_that_turns_small_under_open_connections() {
         .unwrap();
     let paths = a.runtime.ask(PeerPaths).await.unwrap();
     eprintln!(
-        "{SIZE} bytes, the rest {:?} after the path turned small; the link lost {} datagrams; paths {paths:?}",
+        "{SIZE} bytes, the rest {:?} after the path turned small, the longest stall {stall:?}; the link lost {} \
+         datagrams; paths {paths:?}",
         small.elapsed(),
         link.lost()
     );
+    assert!(stall < Duration::from_secs(20), "{stall:?}");
     assert!(
         paths
             .iter()
