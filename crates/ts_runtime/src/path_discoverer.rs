@@ -1959,9 +1959,13 @@ mod tests {
         type Reply = ();
 
         async fn handle(&mut self, msg: SendDisco, _: &mut Context<Self, Self::Reply>) {
+            let keys = self.keys.borrow().clone();
+            // What goes to another peer, as in a test with two, is sealed for that one's key, not for this.
+            if msg.peer.is_some_and(|peer| peer != keys.public) {
+                return;
+            }
             let mut ping = msg.buf.to_vec();
             let ping = Packet::from_encrypted_bytes_mut(&mut ping).unwrap();
-            let keys = self.keys.borrow().clone();
             let ping = ping.decrypt_in_place(&keys.private).unwrap();
             let ping = ping.as_msg::<Ping>();
             // Not every test looks at them. Padded pings, which ask whether full packets fit (#69), and those over
