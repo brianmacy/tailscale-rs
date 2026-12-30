@@ -8,7 +8,11 @@
 //! and the receiving side only while a mark is set, so that the tasks don't share a written cache line per batch.
 
 use std::{
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    ops::Deref,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -23,6 +27,28 @@ pub struct SizeWatch {
     unanswered: AtomicU64,
     /// When the sending side last noted large packets going out.
     large: AtomicU64,
+    /// How many [`HeldSizeWatch`]es there are of it.
+    holders: AtomicUsize,
+}
+
+/// A path discoverer's hold on a peer's watch: while there is one, the watch stays in the routes, though the peer has
+/// no route. Dropped, as when the discoverer stops, with a word or without, it lets go. The routes and the copies
+/// of them published to the sending tasks hold the watch too, but they don't count.
+#[derive(Debug)]
+pub struct HeldSizeWatch(Arc<SizeWatch>);
+
+impl Deref for HeldSizeWatch {
+    type Target = SizeWatch;
+
+    fn deref(&self) -> &SizeWatch {
+        &self.0
+    }
+}
+
+impl Drop for HeldSizeWatch {
+    fn drop(&mut self) {
+        self.0.holders.fetch_sub(1, Relaxed);
+    }
 }
 
 /// A watch is its own: two are the same only if they are one, so that a new one republishes the routes.
@@ -39,7 +65,19 @@ impl SizeWatch {
             epoch: now,
             unanswered: AtomicU64::new(0),
             large: AtomicU64::new(0),
+            holders: AtomicUsize::new(0),
         }
+    }
+
+    /// A hold on this watch, for a path discoverer.
+    pub fn hold(self: &Arc<Self>) -> HeldSizeWatch {
+        self.holders.fetch_add(1, Relaxed);
+        HeldSizeWatch(self.clone())
+    }
+
+    /// Whether a path discoverer holds it.
+    pub fn is_held(&self) -> bool {
+        self.holders.load(Relaxed) > 0
     }
 
     fn at(&self, now: Instant) -> u64 {

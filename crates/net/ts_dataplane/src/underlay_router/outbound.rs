@@ -34,11 +34,11 @@ pub type Result = HashMap<(UnderlayTransportId, DynEndpoint), Vec<PacketMut>>;
 
 impl Router {
     /// Sets the transport for each peer. The size watches of peers without one are dropped, but for one that a path
-    /// discoverer still holds: it is dropped at a later change, after the discoverer has let it go, and one that asks
-    /// again gets a new one.
+    /// discoverer still holds, see [`crate::HeldSizeWatch`]: it is dropped at a later change, after the discoverer has
+    /// let it go, and one that asks again gets a new one.
     pub fn set_table(&mut self, table: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>) {
         self.watch
-            .retain(|peer, watch| table.contains_key(peer) || Arc::strong_count(watch) > 1);
+            .retain(|peer, watch| table.contains_key(peer) || watch.is_held());
         self.table = table;
     }
 
@@ -184,7 +184,7 @@ mod tests {
                 .watch
                 .insert(peer, Arc::new(crate::SizeWatch::new(now)));
         }
-        let holder = router.watch[&held].clone();
+        let holder = router.watch[&held].hold();
         router.set_table([(kept, route.clone())].into());
         let mut left: Vec<_> = router.watch.keys().copied().collect();
         left.sort_by_key(|peer| peer.0);

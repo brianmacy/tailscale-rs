@@ -331,6 +331,50 @@ mod tests {
         assert_eq!(fast, [c_id]);
     }
 
+    /// A watch that a path discoverer holds goes on being marked after the routes change around it, by both ways of
+    /// sending: the slow one, under the lock, and the fast one, without it (#69).
+    #[test]
+    fn a_held_watch_is_marked_by_both_ways_after_the_routes_change() {
+        let now = Instant::now();
+        let (mut a, a_key) = node();
+        let (mut b, b_key) = node();
+        let (a_id, b_id) = (ts_tunnel::PeerId(1), ts_tunnel::PeerId(2));
+        connect((&mut a, a_key, a_id), (&mut b, b_key, b_id), now);
+        let mut table = ts_bart::Table::default();
+        table.insert(
+            "100.64.0.2/32".parse().unwrap(),
+            overlay_router::outbound::RouteAction::Wireguard(PeerId(b_id.0)),
+        );
+        a.or_out.swap(table);
+        let (peer, gone) = (PeerId(b_id.0), PeerId(3));
+        let route = (0.into(), DynEndpoint::derp(b_key));
+        a.set_underlay_routes([(peer, route.clone()), (gone, route.clone())].into());
+        let held = a.size_watch(peer, now);
+        drop(a.size_watch(gone, now));
+        a.set_underlay_routes([(peer, route)].into());
+        assert!(!a.ur_out.watch.contains_key(&gone));
+        let large = || {
+            let mut packet = packet([100, 64, 0, 2]);
+            packet.grow_back(1380);
+            packet
+        };
+
+        a.process_outbound(vec![large()]);
+        assert!(held.large_ago(Instant::now()).is_some(), "the slow way");
+
+        let departures = Departures::default();
+        departures.publish_peers(&a, now, true);
+        departures.publish_routes(Routes {
+            overlay: a.or_out.clone(),
+            underlay: a.ur_out.clone(),
+            ..Default::default()
+        });
+        let later = Instant::now() + Duration::from_secs(1);
+        let sent = departures.load().send(vec![large()], later);
+        assert_eq!(sent.sealing.len(), 1);
+        assert_eq!(held.large_ago(later), Some(Duration::ZERO), "the fast way");
+    }
+
     /// What was sealed for a peer goes out only while the latest snapshot has it with the same key: not once
     /// it has another key, or is gone.
     #[test]

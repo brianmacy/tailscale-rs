@@ -45,7 +45,7 @@ mod work;
 
 pub use fit::SMALL_PATH_INNER;
 pub use packet_ident::{GeneveHeader, PacketIdent, PacketType};
-pub use size_watch::SizeWatch;
+pub use size_watch::{HeldSizeWatch, SizeWatch};
 
 /// Duration without traffic after which to remove a peer from the active map.
 const PEER_EXPIRATION: Duration = Duration::from_secs(45);
@@ -213,6 +213,15 @@ impl DataPlane {
         self.path_changes += u64::from(is_news);
         self.ur_out.set_table(routes);
         self.note_ways();
+    }
+
+    /// A hold on the size watch of `peer`, for its path discoverer: made at `now` if there is none (#69).
+    pub fn size_watch(&mut self, peer: PeerId, now: Instant) -> HeldSizeWatch {
+        self.ur_out
+            .watch
+            .entry(peer)
+            .or_insert_with(|| Arc::new(SizeWatch::new(now)))
+            .hold()
     }
 
     /// Sets the peers whose path takes small packets only, with the largest packet in the tunnel for each

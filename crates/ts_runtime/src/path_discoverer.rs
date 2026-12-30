@@ -651,7 +651,7 @@ struct PeerPd {
     derp: DerpHealth,
     /// What the dataplane notes of the large packets that go to the peer, once it has given it, and when the path in
     /// use was last asked about its size for them or by the heartbeat (#69).
-    size_watch: Option<Arc<ts_dataplane::SizeWatch>>,
+    size_watch: Option<Arc<ts_dataplane::HeldSizeWatch>>,
     size_asked_in_use: Option<Instant>,
     /// Whether the log has said that the handshake doesn't fit the path in use.
     told_handshake: bool,
@@ -2552,7 +2552,7 @@ mod tests {
     }
 
     /// Gives a peer's actor a size watch, as the dataplane would, which the test then marks as traffic goes.
-    struct UseSizeWatch(Arc<ts_dataplane::SizeWatch>);
+    struct UseSizeWatch(Arc<ts_dataplane::HeldSizeWatch>);
 
     impl Message<UseSizeWatch> for PeerPd {
         type Reply = ();
@@ -2572,7 +2572,7 @@ mod tests {
         let pd = setup.env.lookup::<PeerPd>(Some(PeerPd::actor_name(PEER)));
         pd.await
             .unwrap()
-            .ask(UseSizeWatch(watch.clone()))
+            .ask(UseSizeWatch(Arc::new(watch.hold())))
             .await
             .unwrap();
         tokio::spawn(async move {
