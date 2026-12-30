@@ -27,6 +27,7 @@ use ts_netstack_smoltcp::{CreateSocket, netsock::TcpStream};
 use crate::{
     GetChannel,
     direct::{DirectActor, OnlyFrom},
+    path_discoverer::PeerPaths,
     slow_link::{Slow, SlowDerp, UdpLink},
     test_node::{ECHO_PORT, Link, Relay, TestNode, free_port},
 };
@@ -428,4 +429,94 @@ async fn the_slowest_path_through_derp() {
     b.knows(&a);
     let (transfer, echoes) = over_the_slowest(&a, &b).await;
     check_the_slowest("through DERP", transfer, &echoes, derp.lost());
+}
+
+/// Two nodes with a direct path between them over a [`UdpLink`] of `mtu` that is fast and near, and DERP, the
+/// test's [`Relay`], if `derp` is given.
+async fn direct_over_mtu(mtu: usize, derp: Option<&Relay>) -> (TestNode, TestNode, UdpLink) {
+    let start = async |id| {
+        let port = free_port().await;
+        match derp {
+            Some(relay) => TestNode::start(id, NodeState::generate(), port, relay).await,
+            None => TestNode::start_alone(id, NodeState::generate(), port).await,
+        }
+    };
+    let (a, b) = (start(1).await, start(2).await);
+    let fast = Slow {
+        rate: 12_500_000,
+        one_way: Duration::from_millis(5),
+        queue: 1 << 20,
+    };
+    let link = UdpLink::start_with_mtu(fast, a.port, b.port, mtu).await;
+    for (node, peer, from) in [(&a, &b, link.for_a), (&b, &a, link.for_b)] {
+        let env = node.env().await;
+        env.ask::<DirectActor, _>(None, OnlyFrom(from), true)
+            .await
+            .unwrap();
+        let mut described = peer.describe();
+        described["Endpoints"] = serde_json::json!([from.to_string()]);
+        node.knows_described(described, 0..=u16::MAX);
+    }
+    (a, b, link)
+}
+
+/// Until an echo of a few bytes comes back from `b`, at most `limit`: how long it took.
+async fn small_echo(a: &TestNode, b: &TestNode, limit: Duration) -> Option<Duration> {
+    let pings = a.bind(1000).await;
+    let echo = (b.address(), ECHO_PORT).into();
+    let mut buf = [0; 8];
+    let started = Instant::now();
+    timeout(limit, async {
+        loop {
+            pings.send_to(echo, b"ping").await.unwrap();
+            if let Ok(Ok(_)) = timeout(Duration::from_millis(250), pings.recv_from(&mut buf)).await
+            {
+                return started.elapsed();
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+/// What happens over an MTU black hole between the nodes (#33's L8, row 18 of Taillight's exit-node page): a hop
+/// whose MTU is 1280 to 1400 loses every larger datagram without a word. A full packet of the tunnel's MTU, 1280,
+/// is 1340 bytes on the wire in WireGuard over IPv4, and the hybrid handshake's initiation 1376.
+///
+/// Over 1400 all of it goes. Over 1300 the handshake's first try is lost, its next tries go through DERP, and small
+/// packets go directly, since pings fit; full ones are lost, and nothing moves the peer off the direct path, so a TCP
+/// transfer stands still. Without DERP no session comes up at all. That last part is printed, not checked: it is a
+/// fault, not what should be.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_that_loses_large_datagrams_without_a_word() {
+    const SIZE: usize = 1 << 20;
+    for (mtu, with_derp) in [(1400, false), (1300, false), (1300, true)] {
+        let relay = Relay::default();
+        let (a, b, link) = direct_over_mtu(mtu, with_derp.then_some(&relay)).await;
+        let _echo = b.echo().await;
+        let echo = small_echo(&a, &b, Duration::from_secs(20)).await;
+        let took = match echo {
+            Some(_) => timeout(Duration::from_secs(30), transfer(&a, &b, 80, SIZE))
+                .await
+                .ok(),
+            None => None,
+        };
+        let paths = a.runtime.ask(PeerPaths).await.unwrap();
+        eprintln!(
+            "MTU {mtu}, DERP {with_derp}: echo {echo:?}, {SIZE} bytes in {took:?}; the link lost {} datagrams; \
+             paths {paths:?}",
+            link.lost()
+        );
+        if mtu == 1400 || with_derp {
+            assert!(echo.is_some(), "MTU {mtu}, DERP {with_derp}: no echo");
+        }
+        if mtu == 1400 {
+            assert!(
+                took.is_some(),
+                "MTU {mtu}: {SIZE} bytes didn't arrive within 30 s"
+            );
+        }
+        crate::Runtime::stop(&a.runtime).await;
+        crate::Runtime::stop(&b.runtime).await;
+    }
 }

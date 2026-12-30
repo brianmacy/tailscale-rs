@@ -87,12 +87,20 @@ pub struct UdpLink {
 impl UdpLink {
     /// Between A on port `a` and B on port `b` of the loopback.
     pub async fn start(slow: Slow, a: u16, b: u16) -> Self {
+        Self::start_with_mtu(slow, a, b, usize::MAX).await
+    }
+
+    /// As [`Self::start`], over a path whose MTU is `mtu`: a datagram larger on the wire, with its IP and UDP
+    /// headers, is lost without a word, as where a hop's MTU is lower and the ICMP message that says so is
+    /// dropped (an MTU black hole). Such datagrams count as lost.
+    pub async fn start_with_mtu(slow: Slow, a: u16, b: u16, mtu: usize) -> Self {
         let side_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let side_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let lost = Arc::new(AtomicU64::new(0));
         let to = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
         tokio::spawn(carry_datagrams(
             slow,
+            mtu,
             side_a.clone(),
             side_b.clone(),
             to(b),
@@ -100,6 +108,7 @@ impl UdpLink {
         ));
         tokio::spawn(carry_datagrams(
             slow,
+            mtu,
             side_b.clone(),
             side_a.clone(),
             to(a),
@@ -118,9 +127,11 @@ impl UdpLink {
     }
 }
 
-/// Passes what comes to `from` on to `to`, sent from `out`, over the hop.
+/// Passes what comes to `from` on to `to`, sent from `out`, over the hop; what is larger than `mtu` on the wire
+/// is lost.
 async fn carry_datagrams(
     slow: Slow,
+    mtu: usize,
     from: Arc<UdpSocket>,
     out: Arc<UdpSocket>,
     to: SocketAddr,
@@ -138,6 +149,10 @@ async fn carry_datagrams(
     let mut buf = vec![0; 65536];
     while let Ok(n) = from.recv(&mut buf).await {
         // The size on the wire, with the IP and UDP headers.
+        if n + 28 > mtu {
+            lost.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         match hop.admit(n + 28) {
             Some(passed) => {
                 if under_way

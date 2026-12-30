@@ -8,6 +8,10 @@ Put changes for the upcoming release here!
 
 ### New in 0.8.0+brianmacy.38
 
+- Added (tests, `ts_runtime`): a direct path whose MTU is lower than a full datagram, which loses the larger ones
+  without a word, as where ICMP is dropped; and a peer that goes quiet for longer than it counts as active, after DERP
+  went, which is reached directly again each time. Over 1300 the larger datagrams are lost, a TCP transfer stands
+  still, and without DERP no session comes up: that is printed, not checked. (#69, #33 of Taillight)
 - Fixed (`ts_runtime`): on a Mac whose firewall blocks all incoming connections, a transfer stopped after about 1 MiB
   when the peer's packets came from an address that we didn't send to, as when each side takes another way to the
   other, and went on only once the path was given up 6.5 s later. Since 0.8.0+brianmacy.37, an address that sent much
