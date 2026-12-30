@@ -41,6 +41,8 @@ mod handshake_flood_test;
 mod home_region;
 #[cfg(target_os = "linux")]
 mod host_watch;
+#[cfg(all(test, target_os = "linux"))]
+mod kernel_link_test;
 mod kv;
 mod multiderp;
 #[cfg(test)]

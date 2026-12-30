@@ -136,7 +136,7 @@ async fn read(stream: &mut TcpStream, size: usize) {
 }
 
 /// Sends `size` bytes from `a` to `b` over a new connection, and says how long it took from the first write.
-async fn transfer(a: &TestNode, b: &TestNode, port: u16, size: usize) -> Duration {
+pub(crate) async fn transfer(a: &TestNode, b: &TestNode, port: u16, size: usize) -> Duration {
     let (near, mut far) = connect(a, b, port, 2000).await;
     let started = Instant::now();
     let writing = tokio::spawn(write(near, size, Default::default()));
@@ -461,7 +461,7 @@ async fn direct_over_mtu(mtu: usize, derp: Option<&Relay>) -> (TestNode, TestNod
 }
 
 /// Until an echo of a few bytes comes back from `b`, at most `limit`: how long it took.
-async fn small_echo(a: &TestNode, b: &TestNode, limit: Duration) -> Option<Duration> {
+pub(crate) async fn small_echo(a: &TestNode, b: &TestNode, limit: Duration) -> Option<Duration> {
     let pings = a.bind(1000).await;
     let echo = (b.address(), ECHO_PORT).into();
     let mut buf = [0; 8];

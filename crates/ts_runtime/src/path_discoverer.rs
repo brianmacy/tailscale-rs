@@ -393,6 +393,10 @@ const SIZE_ANSWER: Duration = Duration::from_secs(1);
 /// random, three in a row come about once in 10,000 checks.
 const SMALL_ONLY_AFTER: u8 = 3;
 
+/// How many of the handshake's initiations go unanswered over a path that takes small packets only before the log
+/// says that the handshake doesn't fit. One goes about every 5 s.
+const HANDSHAKE_TRIES_UNANSWERED: u32 = 3;
+
 /// How often the path in use is asked again whether it takes full packets, with a padded ping beside a heartbeat.
 const SIZE_RECHECK: Duration = UPGRADE_INTERVAL;
 
@@ -418,6 +422,21 @@ struct Size {
     proven: Option<Instant>,
     /// When a padded ping last went there.
     asked: Option<Instant>,
+}
+
+/// Notes that `ep` was asked whether it carries a full packet. At most [`MAX_SEEN_ENDPOINTS`] are kept: the peer names
+/// its own addresses, so the one asked longest ago goes.
+fn asked_size(sizes: &mut HashMap<DynEndpoint, Size>, ep: &DynEndpoint, now: Instant) {
+    if !sizes.contains_key(ep) && sizes.len() >= MAX_SEEN_ENDPOINTS {
+        let oldest = sizes
+            .iter()
+            .min_by_key(|(_, size)| size.asked)
+            .map(|(ep, _)| ep.clone());
+        if let Some(oldest) = oldest {
+            sizes.remove(&oldest);
+        }
+    }
+    sizes.entry(ep.clone()).or_default().asked = Some(now);
 }
 
 /// A padded ping and the small one sent beside it, whose answers are still to be judged.
@@ -542,6 +561,8 @@ struct PeerPd {
     me: WeakActorRef<Self>,
     /// Whether our home DERP region's connection is up.
     derp_up: bool,
+    /// Whether the log has said that the handshake doesn't fit the path in use.
+    told_handshake: bool,
 
     this_node_endpoints: Arc<[ts_control::Endpoint]>,
 
@@ -789,18 +810,7 @@ impl PeerPd {
             .filter(|best| best.ep == ep)
             .map_or(Duration::ZERO, |best| best.latency);
         let due = now + SIZE_ANSWER.max(latency * 2);
-        if !self.sizes.contains_key(&ep) && self.sizes.len() >= MAX_SEEN_ENDPOINTS {
-            // The one asked longest ago goes, as the peer's addresses change.
-            let oldest = self
-                .sizes
-                .iter()
-                .min_by_key(|(_, size)| size.asked)
-                .map(|(ep, _)| ep.clone());
-            if let Some(oldest) = oldest {
-                self.sizes.remove(&oldest);
-            }
-        }
-        self.sizes.entry(ep.clone()).or_default().asked = Some(now);
+        asked_size(&mut self.sizes, &ep, now);
         self.size_checks.push(SizeCheck {
             ep,
             small,
@@ -841,6 +851,53 @@ impl PeerPd {
         .await
         .unwrap();
         tx_id
+    }
+
+    /// Says once, while the path in use takes small packets only and there is no DERP, if the handshake's
+    /// initiations go unanswered: they are larger than a full packet (1376 bytes on the wire over IPv4), so no
+    /// session comes up (#69). Over IPv4 they are split on the way, so that happens only where fragments are dropped.
+    async fn tell_if_the_handshake_does_not_fit(&mut self) {
+        let small_only = self
+            .best
+            .as_ref()
+            .is_some_and(|best| self.sizes.get(&best.ep).is_some_and(|size| size.small_only));
+        if !small_only {
+            self.told_handshake = false;
+            return;
+        }
+        if self.told_handshake || self.derp_works() {
+            return;
+        }
+        let store = self.env.kv_store();
+        let Some(key) = store
+            .Peers
+            .with(KV_OWNER, &self.peer_id, |node| node.node_key)
+        else {
+            return;
+        };
+        let health = match self
+            .env
+            .ask::<crate::dataplane::DataplaneActor, _>(None, crate::GetPeerHealth, false)
+            .await
+        {
+            Ok(health) => health,
+            Err(error) => {
+                tracing::debug!(%error, "can't ask how the tunnel to the peer is doing");
+                return;
+            }
+        };
+        let unanswered = health.iter().any(|(k, health)| {
+            *k == key
+                && health
+                    .handshake_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.initiations >= HANDSHAKE_TRIES_UNANSWERED)
+        });
+        if unanswered {
+            self.told_handshake = true;
+            tracing::info!(target: LOG_TARGET, peer = %self.name(),
+                "the direct path is too small for the handshake, and there is no DERP to go by: no session comes up");
+        }
     }
 
     /// The peer's name, for the log.
@@ -1116,6 +1173,7 @@ impl kameo::Actor for PeerPd {
             size_checks: Default::default(),
             me: slf.downgrade(),
             derp_up: false,
+            told_handshake: false,
             this_node_endpoints: Default::default(),
             disco_key: Default::default(),
             tx_lookup: Default::default(),
@@ -1210,6 +1268,7 @@ impl Message<Heartbeat> for PeerPd {
         if asked.is_none_or(|asked| now - asked >= SIZE_RECHECK) {
             self.ask_size(ep, tx_id, disco_key).await;
         }
+        self.tell_if_the_handshake_does_not_fit().await;
         let Some(best) = &self.best else {
             return;
         };
@@ -1505,6 +1564,8 @@ mod tests {
         loss: watch::Receiver<u32>,
         /// The random numbers of the loss, from a seed.
         rng: rand::rngs::StdRng,
+        /// How many padded pings we have sent, which `pings` leaves out.
+        padded: Arc<std::sync::atomic::AtomicUsize>,
         path: watch::Sender<Option<DynEndpoint>>,
     }
 
@@ -1552,7 +1613,10 @@ mod tests {
             let ping = ping.as_msg::<Ping>();
             // Not every test looks at them. Padded pings, which ask whether full packets fit (#69), are counted by
             // the tests that are about them, not with the rounds.
-            if !ping.is_some_and(|ping| !ping.padding.is_empty()) {
+            if ping.is_some_and(|ping| !ping.padding.is_empty()) {
+                self.padded
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
                 let _unused = self.pings.send(ping.is_some());
             }
             let Some(ping) = ping else {
@@ -1594,6 +1658,7 @@ mod tests {
         reachable: watch::Sender<bool>,
         mtu: watch::Sender<usize>,
         loss: watch::Sender<u32>,
+        padded: Arc<std::sync::atomic::AtomicUsize>,
         path: watch::Receiver<Option<DynEndpoint>>,
         pings: mpsc::UnboundedReceiver<bool>,
         discoverer: ActorRef<PathDiscoverer>,
@@ -1624,6 +1689,7 @@ mod tests {
         let (reachable, reachable_rx) = watch::channel(is_reachable);
         let (mtu, mtu_rx) = watch::channel(usize::MAX);
         let (loss, loss_rx) = watch::channel(0);
+        let padded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (path_tx, path) = watch::channel(None);
         let (pings_tx, pings) = mpsc::unbounded_channel();
         Peer::spawn(Peer {
@@ -1635,6 +1701,7 @@ mod tests {
             mtu: mtu_rx,
             loss: loss_rx,
             rng: rand::SeedableRng::seed_from_u64(69),
+            padded: padded.clone(),
             path: path_tx,
         })
         .wait_for_startup()
@@ -1672,6 +1739,7 @@ mod tests {
             reachable,
             mtu,
             loss,
+            padded,
             path,
             pings,
             discoverer,
@@ -2331,6 +2399,63 @@ mod tests {
             .expect("not used again once DERP went")
             .unwrap();
         eprintln!("used again {:?} after DERP went", gone.elapsed());
+    }
+
+    /// How many pings go to one peer per minute, small and padded, over 10 minutes: on a path in use that carries full
+    /// packets, on one that doesn't, which is left for DERP, and on none at all. Printed, for #69's figures.
+    #[tokio::test(start_paused = true)]
+    #[ignore = "a measurement"]
+    async fn pings_per_minute() {
+        for (case, mtu, reachable) in [
+            ("a full path", usize::MAX, true),
+            ("a small-only path, left for DERP", SMALL_MTU, true),
+            ("no answer", usize::MAX, false),
+        ] {
+            let mut setup = start_at(ADDRESS, reachable).await;
+            setup.mtu.send_replace(mtu);
+            if reachable {
+                setup.path.wait_for(Option::is_some).await.unwrap();
+            }
+            // After the first minute, as it goes on.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            while setup.pings.try_recv().is_ok() {}
+            let padded = setup.padded.load(std::sync::atomic::Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            let mut small = 0;
+            while let Ok(ping) = setup.pings.try_recv() {
+                small += usize::from(ping);
+            }
+            let padded = setup.padded.load(std::sync::atomic::Ordering::Relaxed) - padded;
+            eprintln!(
+                "{case}: {:.1} small and {:.1} padded pings per minute",
+                small as f64 / 10.0,
+                padded as f64 / 10.0
+            );
+        }
+    }
+
+    /// A peer that names ever more addresses of its own keeps no more than [`MAX_SEEN_ENDPOINTS`] in the sizes, and the
+    /// newest stay.
+    #[test]
+    fn the_sizes_keep_the_newest_addresses() {
+        let mut sizes = HashMap::new();
+        let start = Instant::now();
+        for i in 0..100u16 {
+            let ep = udp(&format!("192.0.2.1:{}", 1000 + i));
+            asked_size(&mut sizes, &ep, start + Duration::from_secs(i.into()));
+            assert!(sizes.len() <= MAX_SEEN_ENDPOINTS, "{}", sizes.len());
+        }
+        for i in 100 - MAX_SEEN_ENDPOINTS as u16..100 {
+            assert!(
+                sizes.contains_key(&udp(&format!("192.0.2.1:{}", 1000 + i))),
+                "{i}"
+            );
+        }
+        // One asked again isn't new: it stays, and nothing goes.
+        let again = udp("192.0.2.1:1099");
+        asked_size(&mut sizes, &again, start + Duration::from_secs(200));
+        assert_eq!(sizes.len(), MAX_SEEN_ENDPOINTS);
+        assert!(sizes.contains_key(&udp("192.0.2.1:1084")));
     }
 
     /// A limit that appears on a path in use is noticed within a minute and the path left; once it goes away, the

@@ -21,6 +21,13 @@ Put changes for the upcoming release here!
   pings alone don't do this: an hour with 5 % of pings lost, and no limit, left no path. Over 1300 bytes a 1 MiB
   transfer, which stood still, now arrives in about 3 s. The peer's own direction is only tested by its own large
   pings. (#69)
+- Changed (`ts_runtime`, Linux): our IPv4 datagrams no longer forbid fragments, as on macOS: a router splits what
+  doesn't fit its link, so full packets and the handshake's initiation of 1376 bytes go directly over a path with a
+  smaller MTU, where they were lost, and a session comes up without DERP. A datagram that fits is never split. Where
+  fragments are dropped too, the large ping finds out, as above. IPv6 has no such setting: there only the sender
+  splits, and Linux can't be made to split at 1280 for one socket or message (`IPV6_MTU` sends whole, Linux 6.18);
+  macOS's `IPV6_USE_MIN_MTU` couldn't be shown to work without a real network and isn't used. Over IPv6 such a path
+  is left for DERP. Where the handshake doesn't fit and there is no DERP, the log says so once. (#69)
 - Fixed (`ts_runtime`): on a Mac whose firewall blocks all incoming connections, a transfer stopped after about 1 MiB
   when the peer's packets came from an address that we didn't send to, as when each side takes another way to the
   other, and went on only once the path was given up 6.5 s later. Since 0.8.0+brianmacy.37, an address that sent much
