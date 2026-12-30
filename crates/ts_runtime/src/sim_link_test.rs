@@ -488,6 +488,10 @@ pub(crate) async fn small_echo(a: &TestNode, b: &TestNode, limit: Duration) -> O
     .ok()
 }
 
+/// How long the path may take to settle once a transfer has gone: a probe round, and the size check that follows the
+/// first direct pong.
+const PATH_SETTLES: Duration = Duration::from_secs(10);
+
 /// What happens over an MTU black hole between the nodes (#33's L8, row 18 of Taillight's exit-node page): a hop
 /// whose MTU is 1280 to 1400 loses every larger datagram without a word. A full packet of the tunnel's MTU, 1280,
 /// is 1340 bytes on the wire in WireGuard over IPv4, and the hybrid handshake's initiation 1376.
@@ -519,11 +523,27 @@ async fn a_path_that_loses_large_datagrams_without_a_word() {
                 .ok(),
             None => None,
         };
-        let paths = a.runtime.ask(PeerPaths).await.unwrap();
+        // The session may come up over DERP and carry the transfer there before the first probe has found the
+        // direct path, or judged its size: the path is checked once it has settled, within a limit.
+        let expected_direct = mtu > 1260;
+        let settled = Instant::now();
+        let mut paths = a.runtime.ask(PeerPaths).await.unwrap();
+        let is_direct = |paths: &[(_, PeerPath)]| {
+            paths
+                .iter()
+                .all(|(_, path)| matches!(path, PeerPath::Direct(_)))
+        };
+        if mtu == 1400 || with_derp {
+            while is_direct(&paths) != expected_direct && settled.elapsed() < PATH_SETTLES {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                paths = a.runtime.ask(PeerPaths).await.unwrap();
+            }
+        }
         eprintln!(
             "MTU {mtu}, DERP {with_derp}: echo {echo:?}, {SIZE} bytes in {took:?}; the link lost {} datagrams; \
-             paths {paths:?}",
-            link.lost()
+             paths {paths:?} after {:?} more",
+            link.lost(),
+            settled.elapsed()
         );
         if mtu == 1400 || with_derp {
             assert!(echo.is_some(), "MTU {mtu}, DERP {with_derp}: no echo");
@@ -531,10 +551,7 @@ async fn a_path_that_loses_large_datagrams_without_a_word() {
                 took.is_some(),
                 "MTU {mtu}, DERP {with_derp}: {SIZE} bytes didn't arrive within 30 s"
             );
-            let direct = paths
-                .iter()
-                .all(|(_, path)| matches!(path, PeerPath::Direct(_)));
-            assert_eq!(direct, mtu > 1260, "MTU {mtu}: {paths:?}");
+            assert_eq!(is_direct(&paths), expected_direct, "MTU {mtu}: {paths:?}");
         }
         crate::Runtime::stop(&a.runtime).await;
         crate::Runtime::stop(&b.runtime).await;
