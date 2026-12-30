@@ -8,6 +8,10 @@ Put changes for the upcoming release here!
 
 ### New in 0.8.0+brianmacy.39
 
+- Fixed (`ts_runtime`): when very many peers became active at once, most stayed without a direct path: of 1,000 that all
+  answer, about 195 had one after 10 s, and 650 after 30 s. Beyond 256, the pings waiting to be sent were dropped, and
+  so were those of each next round. Each peer can now have 16 waiting, however many others do, and all 1,000 have a
+  direct path within 10 s. (Part of #36)
 - Fixed (`ts_runtime`): while a stranger flooded us, a peer's pings took 11-15 % longer at p99 than before
   0.8.0+brianmacy.38: the pong to each waited behind the note that its address is a peer's. The pong now goes first.
   (#67)
