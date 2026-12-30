@@ -1188,6 +1188,8 @@ impl Message<AuthRequired> for ControlRunner {
         for req in pending_auth_requests.into_iter() {
             req.send(AuthResponse::InteractiveAuthRequired(auth_url.clone()));
         }
+        // Control answered, and doesn't let the node in: the kept map gives way, as for a rejected key.
+        self.leave_kept_map("control asks for a sign-in").await;
     }
 }
 
@@ -1203,6 +1205,8 @@ impl Message<ApprovalRequired> for ControlRunner {
         }
         self.state
             .update(RegState::AwaitingApproval, AuthResponse::ApprovalRequired);
+        self.leave_kept_map("this node waits for an admin to approve it")
+            .await;
     }
 }
 
@@ -1762,6 +1766,16 @@ impl ControlRunner {
         };
         self.kept_map_write = None;
         self.kept_map_jobs.send_replace(Some(Arc::new(job)));
+    }
+
+    /// Stops running on the kept network map, if the node does, because control answered that it may not use it:
+    /// `why`. The map goes as on a sign-out, and a peer that it alone let in is cut off at once.
+    async fn leave_kept_map(&mut self, why: &str) {
+        if !self.params.kept().on_kept_map {
+            return;
+        }
+        tracing::warn!(why, "the kept network map is no longer used");
+        self.forget_kept_map().await;
     }
 
     /// Removes the kept network map: the node signed out, or control refused it. Takes away what it gave, and keeps

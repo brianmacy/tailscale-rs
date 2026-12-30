@@ -19,6 +19,7 @@ use crate::{
         ControlRunner, KeptNetworkMap, LoggedOut, Logout, SetClockAhead, SetWriteDelay,
         TailnetLockStatus, UpdateMessage, WritesAsked,
     },
+    test_control::Silent,
     test_node::{ECHO_PORT, Relay, TestNode, free_port},
 };
 
@@ -92,7 +93,7 @@ async fn started_again_on_the_kept_map(
     file: &Path,
 ) -> TestNode {
     Runtime::stop(&b.runtime).await;
-    b.control.hold_sign_ins();
+    b.control.keep_silent(usize::MAX, Silent::Any);
     let b = b.start_again(relay, Some(file)).await;
     b.echo().await;
     answered_within(a, &b, Duration::from_secs(30))
@@ -110,7 +111,7 @@ async fn a_node_started_again_is_reached_before_control_answers() {
     let (a, b) = two_nodes(&relay, &file).await;
 
     Runtime::stop(&b.runtime).await;
-    b.control.hold_sign_ins();
+    b.control.keep_silent(usize::MAX, Silent::Any);
     let b = b.start_again(&relay, Some(&file)).await;
     b.echo().await;
     let took = answered_within(&a, &b, Duration::from_secs(30)).await;
@@ -130,6 +131,46 @@ async fn a_node_started_again_is_reached_before_control_answers() {
     Runtime::stop(&b.runtime).await;
 }
 
+/// Control answers the restarted node with a sign-in, as for a node removed meanwhile: what the kept map let in is
+/// cut off at once, and the map is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_asked_for_ends_the_kept_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = kept_file(&dir);
+    let relay = Relay::default();
+    let (a, b) = two_nodes(&relay, &file).await;
+
+    // The first registration is never answered, the one sent again after its timeout asks for a sign-in.
+    Runtime::stop(&b.runtime).await;
+    b.control.keep_silent(1, Silent::Any);
+    b.control.hold_sign_ins();
+    let b = b.start_again(&relay, Some(&file)).await;
+    b.echo().await;
+    answered_within(&a, &b, Duration::from_secs(30))
+        .await
+        .expect("the kept map lets a in while control is silent");
+    assert!(kept_map(&b).await.is_some(), "b runs on the kept map");
+
+    let start = Instant::now();
+    while kept_map(&b).await.is_some() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "b still runs on the kept map"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    println!("off the kept map {:?} later", start.elapsed());
+    assert_eq!(
+        answered_within(&a, &b, Duration::from_secs(3)).await,
+        None,
+        "a is cut off"
+    );
+    assert!(!file.exists(), "the kept map is removed");
+
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
 /// Without the kept map, the same start reaches nobody until control answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_the_kept_map_a_node_waits_for_control() {
@@ -139,7 +180,7 @@ async fn without_the_kept_map_a_node_waits_for_control() {
     let (a, b) = two_nodes(&relay, &file).await;
 
     Runtime::stop(&b.runtime).await;
-    b.control.hold_sign_ins();
+    b.control.keep_silent(usize::MAX, Silent::Any);
     let b = b.start_again(&relay, None).await;
     b.echo().await;
     assert_eq!(answered_within(&a, &b, Duration::from_secs(5)).await, None);
@@ -163,7 +204,7 @@ async fn a_kept_map_without_a_filter_lets_nothing_in() {
     assert_eq!(answered_within(&a, &b, Duration::from_secs(2)).await, None);
 
     Runtime::stop(&b.runtime).await;
-    b.control.hold_sign_ins();
+    b.control.keep_silent(usize::MAX, Silent::Any);
     let b = b.start_again(&relay, Some(&file)).await;
     b.echo().await;
     assert_eq!(answered_within(&a, &b, Duration::from_secs(5)).await, None);
@@ -439,7 +480,7 @@ async fn a_kept_peer_without_a_good_signature_is_not_reached() {
     assert_eq!(answered_within(&a, &b, Duration::from_secs(2)).await, None);
 
     Runtime::stop(&b.runtime).await;
-    b.control.hold_sign_ins();
+    b.control.keep_silent(usize::MAX, Silent::Any);
     let b = b.start_again(&relay, Some(&file)).await;
     b.echo().await;
     assert!(kept_map(&b).await.is_some(), "b runs on the kept map");
