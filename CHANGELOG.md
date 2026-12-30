@@ -12,6 +12,15 @@ Put changes for the upcoming release here!
   without a word, as where ICMP is dropped; and a peer that goes quiet for longer than it counts as active, after DERP
   went, which is reached directly again each time. Over 1300 the larger datagrams are lost, a TCP transfer stands
   still, and without DERP no session comes up: that is printed, not checked. (#69, #33 of Taillight)
+- Fixed (`ts_runtime`): a direct path that loses full packets without a word, as where ICMP is dropped on a link with
+  a lower MTU, is no longer used while DERP works: each full round of pings sends, beside the small ping, one as large
+  as a full tunnel packet, and the path in use gets one once a minute. When the small ping is answered and the large
+  one isn't, three times a second apart, the peer is reached through DERP within about 3 s, with a line in the log.
+  Without DERP, or for a peer without a home region, the path stays in use, as it is better than none; it is left
+  once DERP connects, and used again as soon as DERP goes. One answered large ping makes it a full path again. Lost
+  pings alone don't do this: an hour with 5 % of pings lost, and no limit, left no path. Over 1300 bytes a 1 MiB
+  transfer, which stood still, now arrives in about 3 s. The peer's own direction is only tested by its own large
+  pings. (#69)
 - Fixed (`ts_runtime`): on a Mac whose firewall blocks all incoming connections, a transfer stopped after about 1 MiB
   when the peer's packets came from an address that we didn't send to, as when each side takes another way to the
   other, and went on only once the path was given up 6.5 s later. Since 0.8.0+brianmacy.37, an address that sent much

@@ -22,7 +22,7 @@ pub(crate) use uniderp::connect_for_test;
 
 #[cfg(test)]
 pub use self::uniderp::Heard;
-pub use self::uniderp::{LastHeard, Uniderp};
+pub use self::uniderp::{HomeDerpConnected, LastHeard, Uniderp};
 use crate::{
     Env, Error,
     dataplane::{DataplaneActor, SendUnderlay},

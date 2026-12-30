@@ -483,14 +483,21 @@ async fn small_echo(a: &TestNode, b: &TestNode, limit: Duration) -> Option<Durat
 /// whose MTU is 1280 to 1400 loses every larger datagram without a word. A full packet of the tunnel's MTU, 1280,
 /// is 1340 bytes on the wire in WireGuard over IPv4, and the hybrid handshake's initiation 1376.
 ///
-/// Over 1400 all of it goes. Over 1300 the handshake's first try is lost, its next tries go through DERP, and small
-/// packets go directly, since pings fit; full ones are lost, and nothing moves the peer off the direct path, so a TCP
-/// transfer stands still. Without DERP no session comes up at all. That last part is printed, not checked: it is a
-/// fault, not what should be.
+/// Over 1400 all of it goes, directly. Over 1300 the handshake's first try is lost and its next tries go through
+/// DERP; pings fit, but a padded one, as large as a full packet, doesn't, so the peer is reached through DERP, and a
+/// transfer arrives (#69). Over 1360 a full packet fits and the handshake doesn't: the session comes up through
+/// DERP's retry, and then the path is direct. Without DERP, over 1300 or 1360, no session comes up at all: that is
+/// printed, not checked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_path_that_loses_large_datagrams_without_a_word() {
     const SIZE: usize = 1 << 20;
-    for (mtu, with_derp) in [(1400, false), (1300, false), (1300, true)] {
+    for (mtu, with_derp) in [
+        (1400, false),
+        (1300, false),
+        (1300, true),
+        (1360, false),
+        (1360, true),
+    ] {
         let relay = Relay::default();
         let (a, b, link) = direct_over_mtu(mtu, with_derp.then_some(&relay)).await;
         let _echo = b.echo().await;
@@ -509,11 +516,9 @@ async fn a_path_that_loses_large_datagrams_without_a_word() {
         );
         if mtu == 1400 || with_derp {
             assert!(echo.is_some(), "MTU {mtu}, DERP {with_derp}: no echo");
-        }
-        if mtu == 1400 {
             assert!(
                 took.is_some(),
-                "MTU {mtu}: {SIZE} bytes didn't arrive within 30 s"
+                "MTU {mtu}, DERP {with_derp}: {SIZE} bytes didn't arrive within 30 s"
             );
         }
         crate::Runtime::stop(&a.runtime).await;

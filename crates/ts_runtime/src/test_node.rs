@@ -136,7 +136,7 @@ impl Relay {
             .unwrap()
     }
 
-    /// Passes nothing on from now on, as when DERP is blocked.
+    /// Passes nothing on from now on, as when DERP is blocked. The nodes still take DERP to be up.
     pub fn cut(&self) {
         self.1.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -257,6 +257,11 @@ impl Relay {
         let region = RegionId(Self::REGION.try_into().unwrap());
         let map = DerpTransportMap(Arc::new([(region, id)].into()));
         env.publish(map).await.unwrap();
+        // As a home region's client does once it has connected. A cut relay doesn't take it back: the node then
+        // knows no more than when a relay loses packets without a word.
+        env.publish(crate::multiderp::HomeDerpConnected(true))
+            .await
+            .unwrap();
         // Disco messages for DERP go through `Multiderp`, which knows only its own connections.
         let disco = DerpDisco {
             relay: self.clone(),
