@@ -445,6 +445,54 @@ mod test {
         assert!(Arc::strong_count(&loud) <= MOST + 1);
     }
 
+    fn peer(id: u16) -> Option<ts_keys::DiscoPublicKey> {
+        let mut key = [0; 32];
+        key[..2].copy_from_slice(&id.to_be_bytes());
+        Some(ts_keys::DiscoPublicKey::from_bytes(key))
+    }
+
+    /// When many peers become active at once, each is sent pings and a call-me-maybe. If some of these are lost, so
+    /// are those of the next rounds, which go to all at the same time, too, and the peers stay without a direct path.
+    #[tokio::test]
+    async fn a_round_of_messages_to_a_thousand_peers_arrives() {
+        const PEERS: u16 = 1000;
+        let env = env();
+        let mut slow = Got::start(false);
+        env.subscribe::<SendDisco>(&slow.actor).await.unwrap();
+        let memory = Arc::new(());
+        for id in 0..PEERS {
+            for number in 0..4 {
+                let mut packet = packet(&memory, id * 4 + number);
+                packet.peer = peer(id);
+                env.publish_noretain(packet).await.unwrap();
+            }
+        }
+        slow.go.send_replace(true);
+        for number in 0..PEERS * 4 {
+            let sent = slow.next::<SendDisco>().await;
+            assert_eq!(sent.ep.as_udp().unwrap().port(), number);
+        }
+    }
+
+    /// However many peers there are, none has more than its share waiting.
+    #[tokio::test]
+    async fn a_flood_from_many_peers_takes_limited_memory() {
+        const PEERS: u16 = 100;
+        let env = env();
+        let stuck = Got::start(false);
+        env.subscribe::<SendDisco>(&stuck.actor).await.unwrap();
+        let memory = Arc::new(());
+        for number in 0..20_000 {
+            let mut packet = packet(&memory, number);
+            packet.peer = peer(number % PEERS);
+            env.publish_noretain(packet).await.unwrap();
+        }
+        // What the bus itself has, too, and each peer's share.
+        let most = MOST + 65 + usize::from(PEERS) * 16;
+        let waiting = Arc::strong_count(&memory) - 1;
+        assert!(waiting <= most, "{waiting} messages wait");
+    }
+
     #[tokio::test]
     async fn a_flood_takes_limited_memory_and_holds_up_nobody_else() {
         let env = env();

@@ -616,7 +616,11 @@ async fn a_large_read_has_room_while_the_dataplane_stands_still() {
     let mut peer = flooders.remove(0);
 
     let held = dataplane.inner().await;
-    let data = peer.data(to, ONE_READ);
+    // Marked, as each peer sent a packet to get its session, and the last of these may come only now.
+    let mut data = peer.data(to, ONE_READ);
+    for packet in &mut data {
+        *packet.as_mut().last_mut().unwrap() = 1;
+    }
     let sealed = peer.wireguard.send(Instant::now(), [(NODE, data)]).to_peers;
     let sealed: Vec<_> = sealed.into_values().flatten().collect();
     assert_eq!(sealed.len(), ONE_READ);
@@ -634,7 +638,8 @@ async fn a_large_read_has_room_while_the_dataplane_stands_still() {
     while arrived < ONE_READ
         && let Ok(Some(packets)) = tokio::time::timeout(Duration::from_secs(2), tunnel.recv()).await
     {
-        arrived += packets.len();
+        let marked = |packet: &&PacketMut| packet.as_ref().last() == Some(&1);
+        arrived += packets.iter().filter(marked).count();
     }
     let dropped = node.runtime.ask(DroppedPackets).await.unwrap().0;
     assert_eq!(arrived, ONE_READ, "{dropped:?}");

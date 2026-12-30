@@ -6,7 +6,7 @@ use core::net::IpAddr;
 pub use ts_control_serde::{DnsResolver, DnsResolverAddr};
 
 /// The tailnet's DNS configuration: what Go's client keeps from `MapResponse.DNSConfig`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DnsConfig {
     /// Resolvers for every name, when the tailnet overrides the device's own DNS.
     pub resolvers: Vec<DnsResolver>,
@@ -29,7 +29,7 @@ pub struct DnsConfig {
 }
 
 /// An extra record. Only addresses are kept; control sends no other kind today.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DnsRecord {
     /// The name, without the final dot.
     pub name: String,

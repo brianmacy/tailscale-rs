@@ -7,25 +7,32 @@
 //! The space there has a limit, because others decide how many messages there are: every disco packet of a
 //! peer is one. What happens at the limit depends on the kind of message, see [`BusMessage`].
 
-use core::{any::Any, convert::Infallible};
+use core::{
+    any::{Any, TypeId},
+    convert::Infallible,
+};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use futures::future::BoxFuture;
-use itertools::Itertools;
 use kameo::actor::Recipient;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::task::AbortOnDropHandle;
 use ts_keys::DiscoPublicKey;
 
-/// How many packets of a type can wait for an actor, in addition to the 64 messages in its mailbox.
-///
-/// It is more than one burst of pings to the endpoints of all active peers in a usual tailnet. These are sent
-/// again after a few seconds anyway.
+/// How many packets of a type can wait for an actor, in addition to the 64 messages in its mailbox and to each peer's
+/// [`PEER_PACKETS`].
 const MAX_PACKETS: usize = 256;
+
+/// How many packets of a type can wait for an actor from or for each peer, however many others wait.
+///
+/// It is more than one round of pings to a peer with a usual number of endpoints. All active peers may be sent theirs
+/// at the same time, and again a few seconds later: of what a limit for all of them drops, as much is dropped again
+/// in the next round, and those peers stay without a direct path.
+const PEER_PACKETS: usize = 16;
 
 /// The least time between two lines in the log about dropped packets.
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
@@ -37,7 +44,8 @@ pub enum Waiting {
     ///
     /// This is for states, of which only the newest counts, and for changes that can be combined.
     Merge,
-    /// They wait in line. If there are too many, the oldest of the [peer][BusMessage::peer] with the most is dropped.
+    /// They wait in line. If there are too many, and more than a few of the same [peer][BusMessage::peer], the oldest of
+    /// the peer with the most is dropped.
     ///
     /// This is for packets, which can also get lost on the network.
     Drop,
@@ -78,13 +86,23 @@ struct Entry<M: Send + 'static> {
     undelivered: Option<Undelivered>,
 }
 
+/// The type of a packet, and the peer it comes from or is for.
+type PacketOf = (TypeId, Option<DiscoPublicKey>);
+
 /// An [`Entry`] of any type.
 trait AnyEntry: Any + Send {
+    /// With [`Waiting::Drop`]: the type of the message, and its peer.
+    fn packet(&self) -> Option<PacketOf>;
+
     /// Puts the message into the actor's mailbox. Returns whether the actor is still there.
     fn deliver(self: Box<Self>) -> BoxFuture<'static, bool>;
 }
 
-impl<M: Send + 'static> AnyEntry for Entry<M> {
+impl<M: BusMessage> AnyEntry for Entry<M> {
+    fn packet(&self) -> Option<PacketOf> {
+        (M::WAITING == Waiting::Drop).then(|| (TypeId::of::<M>(), self.message.peer()))
+    }
+
     fn deliver(self: Box<Self>) -> BoxFuture<'static, bool> {
         Box::pin(async move {
             let delivered = self.recipient.tell(self.message).await.is_ok();
@@ -99,15 +117,70 @@ fn downcast<M: Send + 'static>(entry: &mut Box<dyn AnyEntry>) -> Option<&mut Ent
     entry.downcast_mut()
 }
 
+/// How many packets of one type wait.
+#[derive(Default)]
+struct Packets {
+    all: usize,
+    /// Only the peers of which any wait.
+    of: HashMap<Option<DiscoPublicKey>, usize>,
+}
+
+/// What waits, in order, with the packets counted: there may be some for each of thousands of peers, too many to look
+/// through for each new one.
+#[derive(Default)]
+struct Entries {
+    line: VecDeque<Box<dyn AnyEntry>>,
+    packets: HashMap<TypeId, Packets>,
+}
+
+impl Entries {
+    fn push(&mut self, entry: Box<dyn AnyEntry>) {
+        if let Some((ty, peer)) = entry.packet() {
+            let packets = self.packets.entry(ty).or_default();
+            packets.all += 1;
+            *packets.of.entry(peer).or_default() += 1;
+        }
+        self.line.push_back(entry);
+    }
+
+    fn remove(&mut self, at: usize) -> Option<Box<dyn AnyEntry>> {
+        let entry = self.line.remove(at)?;
+        if let Some((ty, peer)) = entry.packet()
+            && let Some(packets) = self.packets.get_mut(&ty)
+        {
+            packets.all -= 1;
+            if let Some(n) = packets.of.get_mut(&peer) {
+                *n -= 1;
+                if *n == 0 {
+                    packets.of.remove(&peer);
+                }
+            }
+        }
+        Some(entry)
+    }
+
+    /// Makes room for another packet like this: if there are too many, takes out the oldest of the peer with the most.
+    fn make_room(&mut self, (ty, peer): PacketOf) -> Option<Box<dyn AnyEntry>> {
+        let packets = self.packets.get(&ty)?;
+        if packets.all < MAX_PACKETS || *packets.of.get(&peer)? < PEER_PACKETS {
+            return None;
+        }
+        let most = *packets.of.iter().max_by_key(|(_, n)| **n)?.0;
+        let mut line = self.line.iter();
+        let oldest = line.position(|entry| entry.packet() == Some((ty, most)))?;
+        self.remove(oldest)
+    }
+}
+
 struct Queue {
     /// `None` if the actor has stopped.
-    entries: Mutex<Option<VecDeque<Box<dyn AnyEntry>>>>,
+    entries: Mutex<Option<Entries>>,
     added: Notify,
 }
 
 impl Queue {
     fn next(&self) -> Option<Box<dyn AnyEntry>> {
-        self.entries.lock().unwrap().as_mut()?.pop_front()
+        self.entries.lock().unwrap().as_mut()?.remove(0)
     }
 
     /// Passes the messages on until the actor has stopped.
@@ -139,7 +212,7 @@ pub struct Outbox {
 impl Outbox {
     pub fn new() -> Self {
         let queue = Arc::new(Queue {
-            entries: Mutex::new(Some(VecDeque::new())),
+            entries: Mutex::new(Some(Entries::default())),
             added: Notify::new(),
         });
         Self {
@@ -166,34 +239,20 @@ impl Outbox {
         let Some(entries) = queue.as_mut() else {
             return;
         };
-        let mut dropped = None;
-        match M::WAITING {
-            Waiting::Merge => {
-                let mut same = entries.iter_mut().filter_map(downcast::<M>);
-                if let Some(old) = same.find(|old| old.message.can_merge(&message)) {
-                    old.message.merge(message);
-                    return;
-                }
+        if M::WAITING == Waiting::Merge {
+            let mut same = entries.line.iter_mut().filter_map(downcast::<M>);
+            if let Some(old) = same.find(|old| old.message.can_merge(&message)) {
+                old.message.merge(message);
+                return;
             }
-            Waiting::Drop => {
-                if entries.iter_mut().filter_map(downcast::<M>).count() >= MAX_PACKETS {
-                    let same = entries.iter_mut().filter_map(downcast::<M>);
-                    let peers = same.map(|entry| entry.message.peer()).counts();
-                    let most = peers.into_iter().max_by_key(|x| x.1);
-                    let oldest = entries.iter_mut().position(|entry| {
-                        let entry = downcast::<M>(entry);
-                        entry.is_some_and(|entry| most.is_some_and(|x| x.0 == entry.message.peer()))
-                    });
-                    dropped = oldest.and_then(|at| entries.remove(at));
-                }
-            }
-            Waiting::Block => {}
         }
-        entries.push_back(Box::new(Entry {
+        let entry = Box::new(Entry {
             message,
             recipient: recipient.clone(),
             undelivered,
-        }));
+        });
+        let dropped = entry.packet().and_then(|packet| entries.make_room(packet));
+        entries.push(entry);
         drop(queue);
         self.queue.added.notify_one();
 

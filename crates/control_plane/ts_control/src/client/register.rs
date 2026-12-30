@@ -163,6 +163,10 @@ fn trace_request(url: &Url, req: &RegisterRequest) {
 /// If the `followup` argument is present, the request blocks in a long-poll until the user
 /// authorizes the device using a browser. The url should have been produced by a previous call to
 /// `register` via [`RegistrationError::MachineNotAuthorized`].
+///
+/// A node that moves to a new node key on a locked tailnet sends a second request, with the Tailnet Lock signature
+/// re-signed. Control has `resign_limit` to answer that one, as the first may rightly take minutes; past it, this
+/// gives [`RegistrationError::NetworkError`].
 #[tracing::instrument(skip_all, fields(%control_url))]
 pub async fn register(
     config: &crate::Config,
@@ -171,6 +175,7 @@ pub async fn register(
     followup: Option<Url>,
     node_keystate: &ts_keys::NodeState,
     http2_conn: &Http2<BytesBody>,
+    resign_limit: core::time::Duration,
 ) -> Result<(), RegistrationError> {
     let register_req = register_request(config, auth_key, followup.clone(), node_keystate);
     let body = send(&register_req, control_url, http2_conn).await?;
@@ -190,7 +195,12 @@ pub async fn register(
         node_key_signature: signature.as_deref(),
         ..register_request(config, auth_key, followup, node_keystate)
     };
-    let body = send(&retry, control_url, http2_conn).await?;
+    let Ok(body) = tokio::time::timeout(resign_limit, send(&retry, control_url, http2_conn)).await
+    else {
+        tracing::warn!(after = ?resign_limit, "control did not answer the re-signed registration");
+        return Err(RegistrationError::NetworkError);
+    };
+    let body = body?;
     let register_resp: RegisterResponse = serde_json::from_str(&body)?;
     check_register_response(&register_resp)
 }

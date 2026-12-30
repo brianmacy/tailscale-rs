@@ -19,7 +19,7 @@ pub fn convert_derp_map(
 }
 
 /// A single derp [`Region`], holding the region info and all the server info.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Region {
     /// The info for this region.
     pub info: ts_derp::RegionInfo,

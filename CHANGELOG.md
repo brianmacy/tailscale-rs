@@ -8,6 +8,9 @@ Put changes for the upcoming release here!
 
 ### New in 0.8.0+brianmacy.39
 
+- Fixed (`ts_runtime`): while a way through a peer relay was being set up, a challenge of an earlier handshake that came
+  late was answered as if it were the current one's. The server refused that answer, and the valid challenge after it
+  was ignored, so this way failed until the next try. As Go since tailscale/tailscale 3e71d675f.
 - Fixed (`ts_runtime`): while a stranger flooded us, a peer's pings took 11-15 % longer at p99 than before
   0.8.0+brianmacy.38: the pong to each waited behind the note that its address is a peer's. The pong now goes first.
   (#67)
@@ -64,6 +67,30 @@ Put changes for the upcoming release here!
   splits, and Linux can't be made to split at 1280 for one socket or message (`IPV6_MTU` sends whole, Linux 6.18);
   macOS's `IPV6_USE_MIN_MTU` couldn't be shown to work without a real network and isn't used. Over IPv6 such a path
   is left for DERP. Where the handshake doesn't fit and there is no DERP, the log says so once. (#69)
+- Added (`tailscale`, `ts_runtime`): `Config::kept_netmap_file`, off by default. With it, the node keeps the last
+  network map from control in that file (JSON, mode 0600, written in one piece by a task of its own, at most every
+  10 s after a change and every 10 min when only a keepalive came or a write failed), with no private key. A node that starts again uses it before control answers, and while control can't be reached, for up to 24 h
+  after control last sent a map or a keepalive; a clock that went back counts as too old. While it runs on the kept
+  map, it looks every minute, by the wall clock and by the one that stands still while the machine sleeps, and the
+  sooner of the two ends it. The kept map goes through
+  the same checks as one from control (node key expiry, ours and the peers', Tailnet Lock signatures, the packet
+  filter; without a filter nothing is let in), and control's first map replaces it in whole. A file of another node
+  key, machine key or control server is removed; one of another version, damaged, not ours or open to others is
+  logged and not used. Signing out, a refused registration or a new node key removes it, waiting for a write under way, and nothing is
+  kept again until control's next whole map, after a sign-out that failed or a new sign-in. The cost: a peer that
+  control removed meanwhile can reach the node until control's first map, and without control for up to 24 h. In a
+  test, a restarted node was reached 0.4 s after its start with its control server not answering. The parser is a
+  fuzz target (`fuzz_kept_map`). `Device::kept_network_map` says whether the node runs on the kept map, when control
+  was last heard and until when it is used.
+- Fixed (`ts_runtime`): when very many peers became active at once, most stayed without a direct path: of 1,000 that all
+  answer, about 195 had one after 10 s, and 650 after 30 s. Beyond 256, the pings waiting to be sent were dropped, and
+  so were those of each next round. Each peer can now have 16 waiting, however many others do, and all 1,000 have a
+  direct path within 10 s. (Part of #36)
+- Fixed (`ts_runtime`, `ts_control`): a registration that control took and never answered held up the sign-in for
+  good. Control now has 30 s to answer one that doesn't wait on a sign-in URL; after that the node connects again and
+  retries with the growing delay. A request that waits on a sign-in URL still waits as long as the user takes, and
+  the second request that sends a re-signed Tailnet Lock signature has 30 s of its own. Breaking:
+  `ts_control::register` takes that limit as a last argument. (#70)
 - Changed (`ts_runtime`, `ts_dataplane`): a direct path that loses full packets but carries 1280 bytes on the wire
   is no longer left for DERP: it stays direct, which is far faster than DERP across the internet. Beside the large
   ping goes one of 1280 bytes on the wire (1260 over IPv4); while that one is answered, what goes into the tunnel to

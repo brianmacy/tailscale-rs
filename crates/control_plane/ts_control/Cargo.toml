@@ -20,9 +20,9 @@ ts_control_serde.workspace = true
 ts_derp.workspace = true
 ts_dynbitset.workspace = true
 ts_http_util.workspace = true
-ts_keys.workspace = true
+ts_keys = { workspace = true, features = ["serde"] }
 ts_packet.workspace = true
-ts_packetfilter.workspace = true
+ts_packetfilter = { workspace = true, features = ["serde"] }
 ts_packetfilter_serde.workspace = true
 ts_packetfilter_state.workspace = true
 ts_tka.workspace = true
@@ -35,7 +35,7 @@ futures-util.workspace = true
 gethostname.workspace = true
 http.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
-jiff = { workspace = true, features = ["std"] }
+jiff = { workspace = true, features = ["std", "serde"] }
 lazy_static.workspace = true
 pin-project-lite.workspace = true
 rand.workspace = true
