@@ -26,6 +26,7 @@ pub mod async_tokio;
 mod departures;
 #[cfg(feature = "async_tokio")]
 mod express;
+mod fit;
 #[cfg(feature = "async_tokio")]
 mod flow_queue;
 mod flows;
@@ -41,6 +42,7 @@ pub mod underlay_router;
 #[cfg(feature = "async_tokio")]
 mod work;
 
+pub use fit::SMALL_PATH_INNER;
 pub use packet_ident::{GeneveHeader, PacketIdent, PacketType};
 
 /// Duration without traffic after which to remove a peer from the active map.
@@ -154,17 +156,6 @@ impl DataPlane {
             unrouted_next: None,
             scheduled_held: 0,
             unrouted_changes: 0,
-        }
-    }
-
-    /// Pad `packets` to a 16-byte boundary, as required by `ts_tunnel`.
-    fn pad_packets(packets: &mut [PacketMut]) {
-        const PAD_ALIGN: usize = 16;
-        for p in packets {
-            let m = p.len() % PAD_ALIGN;
-            if m != 0 {
-                p.grow_back(PAD_ALIGN - m);
-            }
         }
     }
 
@@ -471,7 +462,7 @@ impl DataPlane {
             .into_iter()
             .map(|(id, mut packets)| {
                 self.active_peers.insert(id, now);
-                Self::pad_packets(&mut packets);
+                fit::fit(&mut packets, self.ur_out.small.get(&id).copied());
                 (ts_tunnel::PeerId(id.0), packets)
             })
             .collect::<Vec<_>>();
@@ -627,6 +618,11 @@ impl DataPlane {
             .filter_map(
                 |(peer_id, mut packets)| -> Option<(ts_tunnel::PeerId, Vec<PacketMut>)> {
                     Self::unpad_packets(&mut packets);
+                    if let Some(limit) = self.ur_out.small.get(&PeerId(peer_id.0)) {
+                        for packet in &mut packets {
+                            fit::clamp_mss(packet, usize::from(*limit));
+                        }
+                    }
                     if packets.is_empty() {
                         None
                     } else {
@@ -634,32 +630,34 @@ impl DataPlane {
                     }
                 },
             )
-            .map(|(peer_id, mut packets)| -> Vec<PacketMut> {
-                let _span = tracing::trace_span!(
-                    "src_filter_inbound",
-                    peer_id = ?peer_id,
-                    n_packet = packets.len(),
-                )
-                .entered();
+            .map(
+                |(peer_id, mut packets)| -> (ts_tunnel::PeerId, Vec<PacketMut>) {
+                    let _span = tracing::trace_span!(
+                        "src_filter_inbound",
+                        peer_id = ?peer_id,
+                        n_packet = packets.len(),
+                    )
+                    .entered();
 
-                packets.retain(|packet| {
-                    let Some(src) = packet.get_src_addr() else {
-                        tracing::trace!("does not look like ip packet");
-                        return false;
-                    };
-                    let verdict = if let Some(allowed_peer) = self.src_filter_in.lookup(src) {
-                        *allowed_peer == PeerId(peer_id.0)
-                    } else {
-                        tracing::trace!(remote_ip = %src, "unknown peer address");
-                        false
-                    };
-                    tracing::trace!(?src, verdict);
-                    verdict
-                });
+                    packets.retain(|packet| {
+                        let Some(src) = packet.get_src_addr() else {
+                            tracing::trace!("does not look like ip packet");
+                            return false;
+                        };
+                        let verdict = if let Some(allowed_peer) = self.src_filter_in.lookup(src) {
+                            *allowed_peer == PeerId(peer_id.0)
+                        } else {
+                            tracing::trace!(remote_ip = %src, "unknown peer address");
+                            false
+                        };
+                        tracing::trace!(?src, verdict);
+                        verdict
+                    });
 
-                packets
-            })
-            .map(|mut v| {
+                    (peer_id, packets)
+                },
+            )
+            .map(|(peer_id, mut v)| {
                 let _span =
                     tracing::trace_span!("packet_filter_inbound", n_packet = v.len()).entered();
 
@@ -677,7 +675,7 @@ impl DataPlane {
                     let known = flows.known(&header, now);
                     if let Known::LetIn(grounds) = known {
                         tracing::trace!(?grounds, "of a known flow");
-                        flows.let_in(&header, now, grounds);
+                        flows.let_in(&header, now, grounds, peer_id);
                         return true;
                     }
                     let verdict = if is_for_peer_api(&header, peer_api) {
@@ -720,7 +718,7 @@ impl DataPlane {
                         (false, Known::Unsure) => Grounds::Reply,
                         (false, _) => return false,
                     };
-                    flows.let_in(&header, now, grounds);
+                    flows.let_in(&header, now, grounds, peer_id);
                     true
                 });
 

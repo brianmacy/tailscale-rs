@@ -204,8 +204,9 @@ fn capture() -> Log {
 
 /// Over IPv4, a router splits what doesn't fit, since we don't forbid it: the handshake's initiation of 1376 bytes and
 /// full packets go directly, and a session comes up without DERP. Where fragments are dropped, the padded ping finds
-/// out: with DERP, the peer is reached through it; without, the log says that the handshake doesn't fit. Over IPv6
-/// routers never split, so it is the same as with fragments dropped.
+/// out, and the path stays direct with what goes into the tunnel kept to 1200 bytes, split inside it where larger:
+/// with DERP for the handshake, which doesn't fit, a transfer goes directly; without, the log says that the handshake
+/// doesn't fit. Over IPv6 routers never split, so it is the same as with fragments dropped.
 #[test]
 fn a_path_that_splits_or_loses_large_datagrams() {
     if !on_the_path(NAME) {
@@ -222,9 +223,9 @@ fn a_path_that_splits_or_loses_large_datagrams() {
     let cases = [
         (false, false, false, true, true),
         (false, true, false, false, false),
-        (false, true, true, true, false),
+        (false, true, true, true, true),
         (true, false, false, false, false),
-        (true, false, true, true, false),
+        (true, false, true, true, true),
     ];
     let mut dropping = false;
     for (ipv6, drop_fragments, with_derp, comes_up, direct) in cases {
@@ -286,8 +287,8 @@ fn a_path_that_splits_or_loses_large_datagrams() {
 const MEASURE: &str = "kernel_link_test::throughput_split_and_through_derp";
 
 /// Throughput and CPU time over the path, IPv4: on a link of 1500 bytes with "don't fragment" kept, as before #69,
-/// and without; on a link of 1300 bytes, split by the router, and through DERP where fragments are dropped. DERP is
-/// the test's own relay in this process, which is faster than any real one. Rounds alternate.
+/// and without; on a link of 1300 bytes, split by the router, and split inside the tunnel where fragments are dropped,
+/// with DERP for the handshake only. Rounds alternate.
 #[test]
 #[ignore = "a measurement: run alone"]
 fn throughput_split_and_through_derp() {
@@ -305,7 +306,7 @@ fn throughput_split_and_through_derp() {
         ("1500, don't fragment (before)", 1500, true, false, false),
         ("1500, fragments allowed", 1500, false, false, false),
         ("1300, split", 1300, false, false, false),
-        ("1300, through DERP", 1300, false, true, true),
+        ("1300, split inside the tunnel", 1300, false, true, true),
     ];
     let rounds = std::env::var("TS_KERNEL_LINK_ROUNDS").map_or(3, |n| n.parse().unwrap());
     let mut dropping = false;
@@ -334,7 +335,7 @@ fn throughput_split_and_through_derp() {
                 }
                 let _echo = b.echo().await;
                 small_echo(&a, &b, Duration::from_secs(25)).await.expect("an echo");
-                // Until the path is settled: through DERP once the padded pings have been judged.
+                // Until the path is settled: kept small once the padded pings have been judged.
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 let paths = a.runtime.ask(PeerPaths).await.unwrap();
                 let cpu = cpu_time();

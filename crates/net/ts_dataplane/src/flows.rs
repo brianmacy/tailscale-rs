@@ -38,6 +38,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ts_tunnel::PeerId;
+
 use crate::header::{Header, Icmp, Quoted, Transport};
 
 /// How many flows are remembered of those that peers opened, as many of this node's own, and as many that it forwards
@@ -47,6 +49,9 @@ const KEPT: usize = 16384;
 
 /// How many fragmented packets are remembered whose first fragment got in.
 const FRAGMENTS_KEPT: usize = 512;
+
+/// How many of those may be one peer's, so that one peer can't push out the others' (#69): its own oldest goes.
+const FRAGMENTS_PER_PEER: usize = FRAGMENTS_KEPT / 4;
 
 /// How long a TCP flow is remembered once idle: the least that RFC 5382 (REQ-5) asks of a NAT for
 /// an established connection.
@@ -152,6 +157,8 @@ impl Peers {
 #[derive(Clone, Copy, Debug)]
 struct First {
     at: Instant,
+    /// The peer that sent it.
+    peer: PeerId,
     /// The rules that let it in, or `None` if it was a reply.
     rules: Option<u64>,
 }
@@ -258,6 +265,8 @@ pub struct Flows {
     /// `peers`, and until when.
     lost: HashMap<(Option<IpAddr>, u8), Instant>,
     fragments: Lru<Fragmented, First>,
+    /// How many of `fragments` are each peer's.
+    fragments_of: HashMap<PeerId, usize>,
 }
 
 impl Default for Flows {
@@ -276,6 +285,7 @@ impl Flows {
             peers: Lru::new(kept),
             lost: HashMap::new(),
             fragments: Lru::new(FRAGMENTS_KEPT),
+            fragments_of: HashMap::new(),
         }
     }
 
@@ -440,6 +450,50 @@ impl Flows {
         }
     }
 
+    /// Remembers the first fragment of a packet. A peer that has [`FRAGMENTS_PER_PEER`] remembered loses its oldest.
+    fn first_fragment(&mut self, key: Fragmented, first: First) {
+        let peer = first.peer;
+        let known = self.fragments.get(&key).map(|known| known.peer);
+        if known.is_none()
+            && self
+                .fragments_of
+                .get(&peer)
+                .is_some_and(|n| *n >= FRAGMENTS_PER_PEER)
+        {
+            let oldest = self
+                .fragments
+                .by_age
+                .values()
+                .find(|key| {
+                    self.fragments
+                        .get(key)
+                        .is_some_and(|first| first.peer == peer)
+                })
+                .copied();
+            if let Some(oldest) = oldest {
+                self.fragments.remove(&oldest);
+                self.fragment_gone(peer);
+            }
+        }
+        if known != Some(peer) {
+            known.inspect(|known| self.fragment_gone(*known));
+            *self.fragments_of.entry(peer).or_default() += 1;
+        }
+        if let Some((_, out)) = self.fragments.insert(key, first) {
+            self.fragment_gone(out.peer);
+        }
+    }
+
+    /// Counts one of `peer`'s first fragments as forgotten.
+    fn fragment_gone(&mut self, peer: PeerId) {
+        if let Some(n) = self.fragments_of.get_mut(&peer) {
+            *n -= 1;
+            if *n == 0 {
+                self.fragments_of.remove(&peer);
+            }
+        }
+    }
+
     /// From now on, the rules are asked again about the flows that peers opened.
     pub fn rules_changed(&mut self) {
         self.rules += 1;
@@ -447,13 +501,19 @@ impl Flows {
 
     /// Notes a packet that got in: if it is the first fragment of a packet, its later fragments may follow. If the rules
     /// let it in, its flow is the peer's; a reply leaves its flow as this node's (brianmacy/tailscale-rs#30).
-    pub fn let_in(&mut self, packet: &Header, now: Instant, grounds: Grounds) {
+    pub fn let_in(&mut self, packet: &Header, now: Instant, grounds: Grounds, peer: PeerId) {
         let rules = (grounds != Grounds::Reply).then_some(self.rules);
         if let Some(id) = packet.fragment
             && packet.transport != Transport::LaterFragment
         {
-            self.fragments
-                .insert(Fragmented::of(packet, id), First { at: now, rules });
+            self.first_fragment(
+                Fragmented::of(packet, id),
+                First {
+                    at: now,
+                    peer,
+                    rules,
+                },
+            );
         }
         if grounds != Grounds::Rules {
             return;
@@ -561,6 +621,8 @@ mod tests {
     use super::*;
 
     const ME: [u8; 4] = [100, 64, 0, 1];
+    /// The peer that the packets come from.
+    const FROM: PeerId = PeerId(1);
     const PEER: [u8; 4] = [100, 64, 0, 2];
     const FAR: [u8; 4] = [9, 9, 9, 9];
 
@@ -718,7 +780,7 @@ mod tests {
             (ack(PEER, FAR, 50003, 443), ack(FAR, PEER, 443, 50003)),
         ];
         for (from_peer, answer) in &peers {
-            flows.let_in(from_peer, now, Grounds::Rules);
+            flows.let_in(from_peer, now, Grounds::Rules, FROM);
             flows.sent(answer, now);
             assert_eq!(flows.known(from_peer, now), Known::LetIn(Grounds::Flow));
         }
@@ -739,7 +801,7 @@ mod tests {
         }
         // If the new rules allow it, it goes on, until the next ones.
         for (from_peer, _) in &peers {
-            flows.let_in(from_peer, now, Grounds::Rules);
+            flows.let_in(from_peer, now, Grounds::Rules, FROM);
             assert_eq!(flows.known(from_peer, now), Known::LetIn(Grounds::Flow));
         }
         flows.rules_changed();
@@ -756,7 +818,7 @@ mod tests {
         let unreachable = Icmpv4Type::DestinationUnreachable(DestUnreachableHeader::Port);
         let answer = udp_bytes(FAR, PEER, 443, 50000);
         let error = icmp(PEER, FAR, unreachable, &answer);
-        flows.let_in(&udp(PEER, FAR, 50000, 443), now, Grounds::Rules);
+        flows.let_in(&udp(PEER, FAR, 50000, 443), now, Grounds::Rules, FROM);
         assert_eq!(flows.known(&error, now), Known::LetIn(Grounds::Flow));
         flows.rules_changed();
         flows.sent(&read(&answer), now);
@@ -780,9 +842,9 @@ mod tests {
         assert_eq!(flows.known(&from_peer, now), Known::Unsure);
         flows.rules_changed();
         assert_eq!(flows.known(&from_peer, now), Known::Unsure);
-        flows.let_in(&from_peer, now, Grounds::Reply);
+        flows.let_in(&from_peer, now, Grounds::Reply, FROM);
         assert_eq!(flows.known(&from_peer, now), Known::Unsure);
-        flows.let_in(&from_peer, now, Grounds::Rules);
+        flows.let_in(&from_peer, now, Grounds::Rules, FROM);
         flows.rules_changed();
         flows.sent(&ack(ME, PEER, 22, 50001), now);
         assert_eq!(flows.known(&from_peer, now), Known::No);
@@ -797,7 +859,7 @@ mod tests {
         let from_peer = udp(PEER, FAR, 50000, 443);
         flows.sent(&udp(FAR, PEER, 443, 50000), now);
         assert_eq!(flows.known(&from_peer, now), Known::Unsure);
-        flows.let_in(&from_peer, now, Grounds::Rules);
+        flows.let_in(&from_peer, now, Grounds::Rules, FROM);
         flows.rules_changed();
         flows.sent(&udp(FAR, PEER, 443, 50000), now);
         assert_eq!(flows.known(&from_peer, now), Known::No);
@@ -812,11 +874,11 @@ mod tests {
         let from_peer = [udp(PEER, FAR, 50000, 443), ack(PEER, ME, 50001, 22)];
         let answers = [udp(FAR, PEER, 443, 50000), ack(ME, PEER, 22, 50001)];
         for packet in &from_peer {
-            flows.let_in(packet, now, Grounds::Rules);
+            flows.let_in(packet, now, Grounds::Rules, FROM);
         }
         let other = [100, 64, 0, 3];
         for port in 0..4 {
-            flows.let_in(&udp(other, ME, port, 53), now, Grounds::Rules);
+            flows.let_in(&udp(other, ME, port, 53), now, Grounds::Rules, FROM);
         }
         flows.rules_changed();
         for (packet, answer) in from_peer.iter().zip(&answers) {
@@ -844,7 +906,7 @@ mod tests {
         let mut flows = keeping(1);
         let peer = |i: u16| [100, 65, (i >> 8) as u8, i as u8];
         for i in 0..=2 * LOST_KEPT as u16 {
-            flows.let_in(&udp(peer(i), FAR, 50000, 443), now, Grounds::Rules);
+            flows.let_in(&udp(peer(i), FAR, 50000, 443), now, Grounds::Rules, FROM);
             assert!(flows.lost.len() <= LOST_KEPT);
         }
         flows.sent(&udp(FAR, peer(0), 443, 50000), now);
@@ -858,7 +920,7 @@ mod tests {
         let mut flows = keeping(4);
         flows.sent(&udp(ME, FAR, 40000, 53), now);
         for port in 0..10 {
-            flows.let_in(&udp(PEER, ME, port, 53), now, Grounds::Rules);
+            flows.let_in(&udp(PEER, ME, port, 53), now, Grounds::Rules, FROM);
         }
         let reply = Known::LetIn(Grounds::Reply);
         assert_eq!(flows.known(&udp(FAR, ME, 53, 40000), now), reply);
@@ -889,15 +951,15 @@ mod tests {
         let later = now + TCP_IDLE;
         let mut flows = keeping(KEPT);
         let from_peer = udp(PEER, ME, 50000, 53);
-        flows.let_in(&from_peer, now, Grounds::Rules);
+        flows.let_in(&from_peer, now, Grounds::Rules, FROM);
         flows.sent(&udp(ME, PEER, 53, 50000), later);
         assert_eq!(flows.known(&from_peer, later), Known::No);
-        flows.let_in(&from_peer, later, Grounds::Rules);
+        flows.let_in(&from_peer, later, Grounds::Rules, FROM);
         flows.rules_changed();
         assert_eq!(flows.known(&from_peer, later), Known::No);
 
         let from_peer = ack(PEER, ME, 50001, 22);
-        flows.let_in(&from_peer, now, Grounds::Rules);
+        flows.let_in(&from_peer, now, Grounds::Rules, FROM);
         flows.sent(&syn(ME, PEER, 22, 50001), later + TCP_IDLE);
         flows.rules_changed();
         let reply = Known::LetIn(Grounds::Reply);
@@ -913,7 +975,7 @@ mod tests {
         let later = now + DATAGRAM_IDLE;
         let mut flows = keeping(KEPT);
         let from_peer = udp(PEER, ME, 123, 123);
-        flows.let_in(&from_peer, now, Grounds::Rules);
+        flows.let_in(&from_peer, now, Grounds::Rules, FROM);
 
         // The peer's flow goes idle, and the rules change; then this node asks on the same ports.
         flows.rules_changed();
@@ -935,7 +997,7 @@ mod tests {
         let now = Instant::now();
         let mut flows = keeping(KEPT);
         for port in 0..KEPT as u16 {
-            flows.let_in(&udp(PEER, FAR, port, 443), now, Grounds::Rules);
+            flows.let_in(&udp(PEER, FAR, port, 443), now, Grounds::Rules, FROM);
         }
         let start = Instant::now();
         for _ in 0..100_000 {
@@ -950,9 +1012,9 @@ mod tests {
     fn later_fragments_get_in_for_a_while_and_not_past_new_rules() {
         let now = Instant::now();
         let mut flows = keeping(KEPT);
-        flows.let_in(&fragment(PEER, FAR, 1, true), now, Grounds::Rules);
-        flows.let_in(&fragment(PEER, FAR, 2, true), now, Grounds::Flow);
-        flows.let_in(&fragment(FAR, ME, 3, true), now, Grounds::Reply);
+        flows.let_in(&fragment(PEER, FAR, 1, true), now, Grounds::Rules, FROM);
+        flows.let_in(&fragment(PEER, FAR, 2, true), now, Grounds::Flow, FROM);
+        flows.let_in(&fragment(FAR, ME, 3, true), now, Grounds::Reply, FROM);
         let later = [
             fragment(PEER, FAR, 1, false),
             fragment(PEER, FAR, 2, false),
@@ -970,7 +1032,7 @@ mod tests {
         let reply = Known::LetIn(Grounds::Reply);
         assert_eq!(flows.known(&later[2], now), reply);
         // The same identification again, let in under the new rules.
-        flows.let_in(&fragment(PEER, FAR, 1, true), now, Grounds::Rules);
+        flows.let_in(&fragment(PEER, FAR, 1, true), now, Grounds::Rules, FROM);
         assert_ne!(flows.known(&later[0], now), Known::No);
     }
 
@@ -1045,12 +1107,12 @@ mod tests {
         let now = Instant::now();
         let mut flows = keeping(KEPT);
         assert!(!lets_in(&mut flows, &fragment(PEER, FAR, 9, false), now));
-        flows.let_in(&fragment(PEER, FAR, 9, true), now, Grounds::Rules);
+        flows.let_in(&fragment(PEER, FAR, 9, true), now, Grounds::Rules, FROM);
         assert!(lets_in(&mut flows, &fragment(PEER, FAR, 9, false), now));
         assert!(!lets_in(&mut flows, &fragment(PEER, FAR, 10, false), now));
         assert!(!lets_in(&mut flows, &fragment(PEER, ME, 9, false), now));
         // A whole packet that got in leaves no room for fragments.
-        flows.let_in(&udp(PEER, ME, 53, 40000), now, Grounds::Rules);
+        flows.let_in(&udp(PEER, ME, 53, 40000), now, Grounds::Rules, FROM);
         assert_eq!(flows.fragments.len(), 1);
     }
 
@@ -1092,5 +1154,24 @@ mod tests {
         assert_eq!(flows.ours.len(), 0);
         flows.sent(&udp(ME, [169, 254, 169, 254], 40000, 53), now);
         assert_eq!(flows.ours.len(), 1);
+    }
+
+    /// One peer's fragmented packets push out only its own oldest, not another peer's (#69).
+    #[test]
+    fn one_peer_pushes_out_only_its_own_fragments() {
+        let now = Instant::now();
+        let mut flows = keeping(KEPT);
+        let other = PeerId(2);
+        let theirs = [100, 64, 0, 3];
+        flows.let_in(&fragment(theirs, ME, 1, true), now, Grounds::Reply, other);
+        let many = u16::try_from(FRAGMENTS_PER_PEER).unwrap();
+        for id in 0..=many {
+            flows.let_in(&fragment(PEER, ME, id, true), now, Grounds::Reply, FROM);
+        }
+        assert_eq!(flows.fragments.len(), FRAGMENTS_PER_PEER + 1);
+        assert!(lets_in(&mut flows, &fragment(theirs, ME, 1, false), now));
+        assert!(!lets_in(&mut flows, &fragment(PEER, ME, 0, false), now));
+        assert!(lets_in(&mut flows, &fragment(PEER, ME, 1, false), now));
+        assert!(lets_in(&mut flows, &fragment(PEER, ME, many, false), now));
     }
 }

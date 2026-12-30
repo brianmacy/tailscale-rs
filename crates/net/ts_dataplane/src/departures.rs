@@ -180,7 +180,10 @@ impl Snapshot {
             let to = self.routes.underlay.table.get(&PeerId(peer.0));
             match (sender, to) {
                 (Some((key, sender, _)), Some(to)) => {
-                    DataPlane::pad_packets(&mut packets);
+                    crate::fit::fit(
+                        &mut packets,
+                        self.routes.underlay.small.get(&PeerId(peer.0)).copied(),
+                    );
                     let job = sender.reserve(packets);
                     fast.sealing.push(((id, to.clone(), job), *key));
                     fast.sent.push(id);

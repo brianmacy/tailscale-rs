@@ -64,6 +64,21 @@ Put changes for the upcoming release here!
   splits, and Linux can't be made to split at 1280 for one socket or message (`IPV6_MTU` sends whole, Linux 6.18);
   macOS's `IPV6_USE_MIN_MTU` couldn't be shown to work without a real network and isn't used. Over IPv6 such a path
   is left for DERP. Where the handshake doesn't fit and there is no DERP, the log says so once. (#69)
+- Changed (`ts_runtime`, `ts_dataplane`): a direct path that loses full packets but carries 1280 bytes on the wire
+  is no longer left for DERP: it stays direct, which is far faster than DERP across the internet. Beside the large
+  ping goes one of 1280 bytes on the wire (1260 over IPv4); while that one is answered, what goes into the tunnel to
+  the peer is kept to 1200 bytes. A TCP SYN, either way, gets an MSS of 1160 over IPv4 or 1140 over IPv6, so that new
+  connections fit, the peer's segments too. Anything larger, the segments of connections that were open before
+  included, is split with plain IP fragments before it is sealed, the first fragment first, and the receiving system
+  puts it together: IPv4 keeps the packet's identification unless it says "don't fragment", IPv6 gets a fragment
+  header with ours. What can't be split cleanly goes whole and is lost on such a path, never sent broken: IPv4 with
+  options, IPv6 with extension headers before its payload. Only a path that loses the 1280 bytes too is left for
+  DERP, as before. Our filter keeps at most 128 of the 512 first fragments it remembers for one peer, so that one
+  peer can't push out another's. On a path that carries full packets nothing is done per packet, and over IPv6, or
+  where fragments are dropped, the handshake still doesn't fit: it comes up through DERP's retries, and then the
+  data goes directly. Known limits: a Go peer older than the filter that steps over an IPv6 fragment header drops our
+  large IPv6 packets other than TCP on such a path (Go 1.106.8 takes them); and a Go peer's own large packets other
+  than TCP toward us are lost on it, as Go doesn't look for such a path. (#69)
 
 ### New in 0.8.0+brianmacy.38
 

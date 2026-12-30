@@ -9,7 +9,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -82,6 +82,8 @@ pub struct UdpLink {
     /// Where B sends what is for A, and from where A's datagrams come to B.
     pub for_b: SocketAddr,
     lost: Arc<AtomicU64>,
+    /// The path's MTU, which [`Self::set_mtu`] changes.
+    mtu: Arc<AtomicUsize>,
 }
 
 impl UdpLink {
@@ -97,10 +99,11 @@ impl UdpLink {
         let side_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let side_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let lost = Arc::new(AtomicU64::new(0));
+        let mtu = Arc::new(AtomicUsize::new(mtu));
         let to = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
         tokio::spawn(carry_datagrams(
             slow,
-            mtu,
+            mtu.clone(),
             side_a.clone(),
             side_b.clone(),
             to(b),
@@ -108,7 +111,7 @@ impl UdpLink {
         ));
         tokio::spawn(carry_datagrams(
             slow,
-            mtu,
+            mtu.clone(),
             side_b.clone(),
             side_a.clone(),
             to(a),
@@ -118,7 +121,13 @@ impl UdpLink {
             for_a: side_a.local_addr().unwrap(),
             for_b: side_b.local_addr().unwrap(),
             lost,
+            mtu,
         }
+    }
+
+    /// Changes the path's MTU, both ways, for what comes from now on.
+    pub fn set_mtu(&self, mtu: usize) {
+        self.mtu.store(mtu, Ordering::Relaxed);
     }
 
     /// How many datagrams the queue lost so far, both ways.
@@ -131,7 +140,7 @@ impl UdpLink {
 /// is lost.
 async fn carry_datagrams(
     slow: Slow,
-    mtu: usize,
+    mtu: Arc<AtomicUsize>,
     from: Arc<UdpSocket>,
     out: Arc<UdpSocket>,
     to: SocketAddr,
@@ -149,7 +158,7 @@ async fn carry_datagrams(
     let mut buf = vec![0; 65536];
     while let Ok(n) = from.recv(&mut buf).await {
         // The size on the wire, with the IP and UDP headers.
-        if n + 28 > mtu {
+        if n + 28 > mtu.load(Ordering::Relaxed) {
             lost.fetch_add(1, Ordering::Relaxed);
             continue;
         }

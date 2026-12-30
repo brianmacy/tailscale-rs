@@ -648,6 +648,7 @@ impl DataplaneActor {
         dp.or_out.set(overlay);
         dp.set_underlay_routes(underlay);
         dp.ur_out.handshake_retries = retries;
+        dp.ur_out.small = routes.small.clone();
         dp.wireguard.set_peer_addresses(addresses);
     }
 }

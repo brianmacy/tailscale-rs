@@ -16,6 +16,10 @@ pub struct Router {
     /// As in Go's magicsock, this is DERP for peers with a direct path. Hybrid post-quantum
     /// handshakes are larger than other packets, and the path may not be able to deliver them.
     pub handshake_retries: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,
+
+    /// The peers whose path in `table` takes small packets only, and the largest packet for each in the tunnel, such
+    /// as [`crate::SMALL_PATH_INNER`]: what goes to them is fitted to it (brianmacy/tailscale-rs#69).
+    pub small: HashMap<PeerId, u16>,
 }
 
 /// The outcome of routing packets.
