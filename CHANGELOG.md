@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+- Fixed (`ts_netstack_smoltcp`): when many packets of a large window were lost, far more than those were sent again. A
+  receiver threw away what arrived beyond 32 gaps, and a sender forgot what the other side had beyond 32. Both now
+  remember one range for each two full segments of the largest buffer, about 1,700 at 4 MiB, within `buffer_memory`. In
+  a simulated window of 8 MiB, 642 lost packets lead to 642 sent again, before 6,519. (#66)
+
 ### New in 0.8.0+brianmacy.38
 
 - Fixed (`ts_runtime`): on a Mac whose firewall blocks all incoming connections, a transfer stopped after about 1 MiB

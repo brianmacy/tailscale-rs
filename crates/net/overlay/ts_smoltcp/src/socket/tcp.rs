@@ -12,7 +12,7 @@ use crate::phy::PacketMeta;
 #[cfg(feature = "async")]
 use crate::socket::WakerRegistration;
 use crate::socket::{Context, PollAt};
-use crate::storage::{Assembler, RingBuffer};
+use crate::storage::RingBuffer;
 use crate::time::{Duration, Instant};
 use crate::wire::{
     IpAddress, IpEndpoint, IpListenEndpoint, IpProtocol, IpRepr, TCP_HEADER_LEN, TcpControl,
@@ -102,12 +102,14 @@ impl core::error::Error for RecvError {}
 mod buffers;
 mod pacer;
 mod probe;
+mod ranges;
 mod resends;
 
 pub use buffers::BufferMemory;
 use buffers::Buffers;
 use pacer::{Pace, Pacer};
 use probe::{Answer, Probe};
+use ranges::Ranges;
 use resends::Resends;
 
 /// A TCP socket ring buffer.
@@ -560,7 +562,8 @@ pub struct Socket<'a> {
     state: State,
     timer: Timer,
     rtte: RttEstimator,
-    assembler: Assembler,
+    /// What has been received out of order, as offsets from the end of the data in `rx_buffer`.
+    assembler: Ranges,
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
     tx_buffer: SocketBuffer<'a>,
@@ -620,7 +623,8 @@ pub struct Socket<'a> {
     /// If a fast retransmit needs to occur
     pending_fast_retransmit: bool,
     /// What the remote has received out of order, as offsets from `local_seq_no`.
-    remote_sacked: Assembler,
+    /// While segments are sent again, its mark is where those before have been.
+    remote_sacked: Ranges,
     /// Set while segments that were lost are sent again, if the remote supports selective ACK.
     recovery: Option<Recovery>,
     /// Whether segments have arrived later than ones sent after them. If so, a missing one gets some time before it
@@ -702,7 +706,7 @@ impl<'a> Socket<'a> {
             state: State::Closed,
             timer: Timer::new(),
             rtte: RttEstimator::default(),
-            assembler: Assembler::new(),
+            assembler: Ranges::default(),
             tx_buffer,
             rx_buffer,
             rx_fin_received: false,
@@ -729,7 +733,7 @@ impl<'a> Socket<'a> {
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
-            remote_sacked: Assembler::new(),
+            remote_sacked: Ranges::default(),
             recovery: None,
             reorders: false,
             late: None,
@@ -809,6 +813,8 @@ impl<'a> Socket<'a> {
     /// Forgets a connection that is closed. The application may still read what has arrived.
     fn end(&mut self) {
         self.tuple = None;
+        self.assembler.clear();
+        self.remote_sacked.clear();
         if let Some(buffers) = &mut self.buffers {
             buffers.on_end(&mut self.rx_buffer, &mut self.tx_buffer);
         }
@@ -828,8 +834,37 @@ impl<'a> Socket<'a> {
 
     /// How much of the receive buffer is in use, with what arrived out of order.
     fn rx_used(&self) -> usize {
-        let out_of_order = self.assembler.iter_data().last();
-        self.rx_buffer.len() + out_of_order.map_or(0, |(_, end)| end)
+        self.rx_buffer.len() + self.assembler.end()
+    }
+
+    /// How many ranges may be kept of what arrives out of order, here (`received`) or at the remote. If there is no
+    /// memory for another one, no more than there are.
+    fn range_limit(&mut self, received: bool) -> usize {
+        let counts = [&self.remote_sacked, &self.assembler].map(Ranges::count);
+        let count = counts[usize::from(received)];
+        let buffer = match (&self.buffers, received) {
+            (Some(buffers), true) => buffers.rx_max(),
+            (Some(buffers), false) => buffers.tx_max(),
+            (None, true) => self.rx_buffer.capacity(),
+            (None, false) => self.tx_buffer.capacity(),
+        };
+        // The remote chooses its segment size. A tiny one doesn't get it more ranges.
+        let limit = Ranges::limit(buffer, self.remote_mss.max(DEFAULT_MSS));
+        let has_memory = match &mut self.buffers {
+            Some(buffers) if count < limit => buffers.reserve_ranges(counts[0] + counts[1] + 1),
+            _ => true,
+        };
+        if has_memory { limit } else { count }
+    }
+
+    /// Gives back the memory of the ranges once nothing is missing on either side.
+    fn release_ranges(&mut self) {
+        if self.assembler.is_empty()
+            && self.remote_sacked.is_empty()
+            && let Some(buffers) = &mut self.buffers
+        {
+            buffers.release_ranges();
+        }
     }
 
     /// Looks at how fast data arrives, for the size of the receive buffer.
@@ -1155,7 +1190,7 @@ impl<'a> Socket<'a> {
         self.state = State::Closed;
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
-        self.assembler = Assembler::new();
+        self.assembler.clear();
         self.tx_buffer.clear();
         self.rx_buffer.clear();
         if let Some(buffers) = &mut self.buffers {
@@ -1765,50 +1800,14 @@ impl<'a> Socket<'a> {
         self.flight_size().min(self.tx_buffer.len())
     }
 
-    /// The gaps in what the remote has received of the data sent to it, each with its start and end, and up to where it
-    /// is lost and not just late.
-    fn missing(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
-        let known_lost_to = self
-            .recovery
-            .as_ref()
-            .map_or(0, |r| self.offset_of(r.lost_to));
-        let sent = self.sent_len();
-        let mut received_after: usize = self.sacked_after(0);
-        let mut start = 0;
-        self.remote_sacked
-            .iter_data()
-            .chain(core::iter::once((sent, sent)))
-            .filter_map(move |(end, next)| {
-                let lost_to = if received_after >= LOST_AFTER * self.remote_mss {
-                    end
-                } else {
-                    known_lost_to.clamp(start, end.max(start))
-                };
-                let gap = (start, end, lost_to);
-                received_after -= next - end;
-                start = next;
-                (gap.0 < gap.1).then_some(gap)
-            })
-    }
-
-    /// Up to where the remote has received `len` octets or more after it, by its selective ACKs.
-    fn sacked_before_last(&self, len: usize) -> Option<TcpSeqNumber> {
-        let mut before = self.sacked_after(0).checked_sub(len)?;
-        for (start, end) in self.remote_sacked.iter_data() {
-            if before < end - start {
-                return Some(self.local_seq_no + start + before);
-            }
-            before -= end - start;
-        }
-        None
-    }
-
-    /// How much data after `offset` the remote has received out of order.
-    fn sacked_after(&self, offset: usize) -> usize {
-        self.remote_sacked
-            .iter_data()
-            .map(|(start, end)| end.saturating_sub(start.max(offset)))
-            .sum()
+    /// Up to where what the remote lacks is lost and not just late.
+    fn lost_to(&self) -> usize {
+        let recovery = self.recovery.as_ref();
+        let known = recovery.map_or(0, |r| self.offset_of(r.lost_to));
+        let enough_after = self.remote_sacked.before_last(LOST_AFTER * self.remote_mss);
+        known
+            .max(enough_after.map_or(0, |(_, start)| start))
+            .min(self.sent_len())
     }
 
     /// How much of the congestion window is used. What is sent while the remote reports data after a gap comes on top.
@@ -1822,13 +1821,28 @@ impl<'a> Socket<'a> {
         if !self.is_selective() {
             return self.flight_size();
         }
-        let resent_to = self.recovery.as_ref().map_or(0, |r| self.offset_of(r.next));
-        self.missing()
-            .map(|(start, end, lost_to)| {
-                (end - lost_to) + lost_to.min(resent_to).saturating_sub(start)
-            })
-            .sum::<usize>()
-            .saturating_sub(self.recovery.as_ref().map_or(0, |r| r.resends.lost_len()))
+        // The usual case, asked for each segment: nothing is missing.
+        if self.remote_sacked.is_empty() && self.recovery.is_none() {
+            return self.sent_len();
+        }
+        let lost_to = self.lost_to();
+        let (resent_to, received) = match &self.recovery {
+            Some(recovery) => (
+                self.offset_of(recovery.next),
+                self.remote_sacked.len_from_mark(),
+            ),
+            None => (0, self.remote_sacked.len()),
+        };
+        // What is lost and hasn't been sent again isn't on its way.
+        let lost = if resent_to < lost_to {
+            let received = received - self.remote_sacked.len_after(lost_to);
+            lost_to - resent_to - received
+        } else {
+            0
+        };
+        let lost_again = self.recovery.as_ref().map_or(0, |r| r.resends.lost_len());
+        self.sent_len()
+            .saturating_sub(self.remote_sacked.len() + lost + lost_again)
     }
 
     /// The offset and length of the data to send again next, if there is any, and the congestion window allows it.
@@ -1843,10 +1857,10 @@ impl<'a> Socket<'a> {
     fn resend_limit(&self) -> Option<(usize, usize)> {
         let recovery = self.recovery.as_ref()?;
         let from = |resent_to: usize| {
-            self.missing().find_map(|(start, _, lost_to)| {
-                let start = start.max(resent_to);
-                (start < lost_to).then(|| (start, lost_to - start))
-            })
+            let (start, end) = self.remote_sacked.gap_from(resent_to);
+            let lost_to = self.lost_to();
+            let end = end.map_or(lost_to, |end| end.min(lost_to));
+            (start < end).then(|| (start, end - start))
         };
         let (offset, len) = match recovery.resends.first_lost() {
             _ if recovery.first_due => from(0),
@@ -1865,15 +1879,11 @@ impl<'a> Socket<'a> {
     /// round trip, as with RACK (RFC 8985).
     fn first_lost(&mut self, now: Instant) -> Option<TcpSeqNumber> {
         let first = self.local_seq_no;
-        let last_sacked = self.remote_sacked.iter_data().last();
-        let (Some((_, sacked_end)), None) = (last_sacked, &self.recovery) else {
+        if self.remote_sacked.is_empty() || self.recovery.is_some() {
             self.late = None;
             return None;
-        };
-        let is_clear = self
-            .missing()
-            .next()
-            .is_some_and(|(start, _, lost_to)| start < lost_to);
+        }
+        let is_clear = self.remote_sacked.gap_from(0).0 < self.lost_to();
         if is_clear && !self.reorders {
             return Some(first);
         }
@@ -1882,7 +1892,7 @@ impl<'a> Socket<'a> {
             _ => now + self.rtte.last_rtt() / 4,
         };
         self.late = Some((first, lost_at));
-        let lost_to = if is_clear { first } else { first + sacked_end };
+        let lost_to = if is_clear { first } else { first + self.remote_sacked.end() };
         (lost_at <= now).then_some(lost_to)
     }
 
@@ -1916,10 +1926,11 @@ impl<'a> Socket<'a> {
             sent: 0,
             allowance: 0,
         });
+        self.remote_sacked.set_mark(0);
         // If a timer began it, there is no ACK now that would tell how much may go.
         let window = self.congestion_controller.inner().window();
         let allowance =
-            (self.sacked_after(0) + self.remote_mss).min(window.saturating_sub(self.pipe()));
+            (self.remote_sacked.len() + self.remote_mss).min(window.saturating_sub(self.pipe()));
         if let Some(recovery) = &mut self.recovery {
             recovery.allowance = allowance;
         }
@@ -1978,7 +1989,7 @@ impl<'a> Socket<'a> {
     fn lost_by_probe(&self) -> Option<TcpSeqNumber> {
         let end = self.probe?.end;
         let last = self.offset_of(end).checked_sub(1)?;
-        (self.sacked_after(last) > 0).then_some(end)
+        (self.remote_sacked.end() > last).then_some(end)
     }
 
     /// Begins to send again all that the remote hasn't reported, as after a timeout.
@@ -1986,7 +1997,7 @@ impl<'a> Socket<'a> {
         if self.is_selective() && self.sent_len() > 0 {
             // The remote must keep what it reported, but if it says it has what it waits
             // for, it doesn't (RFC 2018 section 8).
-            if self.remote_sacked.peek_front() > 0 {
+            if self.remote_sacked.front() > 0 {
                 self.remote_sacked.clear();
             }
             self.recover(true, self.local_seq_no + self.sent_len());
@@ -2011,19 +2022,23 @@ impl<'a> Socket<'a> {
         self.local_seq_no = ack_number;
         self.remote_last_seq = self.remote_last_seq.max(ack_number);
 
-        let sacked_before = self.sacked_after(0);
+        let sacked_before = self.remote_sacked.len();
         self.remote_sacked.advance(ack_len);
         let sent_end = ack_number + self.sent_len();
         for (start, end) in ranges.iter().flatten() {
             let (start, end) = (TcpSeqNumber(*start as i32), TcpSeqNumber(*end as i32));
             if ack_number <= start && start < end && end <= sent_end {
-                // If there are too many gaps to remember, this one is just sent again.
-                let _ = self.remote_sacked.add(start - ack_number, end - start);
+                let limit = self.range_limit(false);
+                let (offset, len) = (start - ack_number, end - start);
+                if self.remote_sacked.add(offset, len, limit).is_err() {
+                    net_debug!("too many gaps to remember, {} octets go again", len);
+                }
             }
         }
+        self.release_ranges();
 
         // What is ACKed now may have been received long before.
-        let delivered = (ack_len + self.sacked_after(0)).saturating_sub(sacked_before);
+        let delivered = (ack_len + self.remote_sacked.len()).saturating_sub(sacked_before);
         if delivered > 0
             && let Some(pace) = self.pace()
         {
@@ -2070,7 +2085,8 @@ impl<'a> Socket<'a> {
 
         let in_flight = self.window_used();
         let mut is_lost_again = false;
-        let lost_before = self.sacked_before_last(LOST_AFTER * self.remote_mss);
+        let enough_after = self.remote_sacked.before_last(LOST_AFTER * self.remote_mss);
+        let lost_before = enough_after.map(|(place, _)| ack_number + place);
         match &mut self.recovery {
             None => match self.lost_by_probe() {
                 Some(end) => {
@@ -2210,28 +2226,18 @@ impl<'a> Socket<'a> {
             // the segment which triggered this ACK, unless that segment advanced the
             // Acknowledgment Number field in the header.
             let ack = reply_repr.ack_number.unwrap_or(TcpSeqNumber(0));
-            let ranges = || {
-                self.assembler
-                    .iter_data()
-                    .map(|(left, right)| (ack + left, ack + right))
-            };
 
             // If the matching segment was removed from the assembler, meaning the acknowledgement
             // number has advanced, or there was no previous sACK, we begin with the range with
             // the lowest sequence number (if one exists) to hint at what segments would
             // most quickly advance the acknowledgement number.
-            let first = self
-                .local_rx_last_seq
-                .and_then(|last| ranges().position(|(left, right)| left <= last && last <= right))
-                .unwrap_or(0);
+            let last = self.local_rx_last_seq.filter(|last| *last >= ack);
 
             // While the RFC says we SHOULD repeat the ranges that were reported last, we don't
             // keep a list of them. Segments mostly arrive in order, so they are the ones before.
-            let count = ranges().count();
-            for (i, range) in reply_repr.sack_ranges.iter_mut().enumerate().take(count) {
-                *range = ranges()
-                    .nth((first + count - i) % count)
-                    .map(|(left, right)| (left.0 as u32, right.0 as u32));
+            let ranges = self.assembler.from(last.map_or(0, |last| last - ack));
+            for (range, (left, right)) in reply_repr.sack_ranges.iter_mut().zip(ranges) {
+                *range = Some(((ack + left).0 as u32, (ack + right).0 as u32));
             }
         }
 
@@ -2978,10 +2984,15 @@ impl<'a> Socket<'a> {
         let assembler_was_empty = self.assembler.is_empty();
 
         // Try adding payload octets to the assembler.
-        let Ok(contig_len) = self
+        let limit = if payload_offset > 0 {
+            self.range_limit(true)
+        } else {
+            0
+        };
+        let taken = self
             .assembler
-            .add_then_remove_front(payload_offset, payload_len)
-        else {
+            .add_then_take_front(payload_offset, payload_len, limit);
+        let Ok(contig_len) = taken else {
             net_debug!(
                 "assembler: too many holes to add {} octets at offset {}",
                 payload_len,
@@ -2989,6 +3000,7 @@ impl<'a> Socket<'a> {
             );
             return None;
         };
+        self.release_ranges();
 
         // Place payload octets into the buffer.
         tcp_trace!(
@@ -3016,7 +3028,7 @@ impl<'a> Socket<'a> {
 
         if !self.assembler.is_empty() {
             // Print the ranges recorded in the assembler.
-            tcp_trace!("assembler: {}", self.assembler);
+            tcp_trace!("assembler: {:?}", self.assembler);
         }
 
         // Handle delayed acks
@@ -3675,6 +3687,9 @@ impl<'a> Socket<'a> {
                 recovery.sent += repr.payload.len();
                 recovery.allowance = recovery.allowance.saturating_sub(repr.payload.len());
                 self.rtte.on_retransmit();
+            }
+            if let Some(recovery) = &self.recovery {
+                self.remote_sacked.set_mark(self.offset_of(recovery.next));
             }
             self.congestion_controller
                 .inner_mut()
@@ -5605,7 +5620,7 @@ mod test {
         // Update our scaling parameters for a TCP with a scaled buffer.
         assert_eq!(s.rx_buffer.len(), 0);
         s.rx_buffer = SocketBuffer::new(vec![0; 262143]);
-        s.assembler = Assembler::new();
+        s.assembler = Ranges::default();
         s.remote_win_scale = Some(0);
         s.remote_last_win = 65535;
         s.remote_win_shift = 2;
@@ -8729,7 +8744,7 @@ mod test {
     fn test_zero_window_ack() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
-        s.assembler = Assembler::new();
+        s.assembler = Ranges::default();
         send!(
             s,
             TcpRepr {
@@ -8769,7 +8784,7 @@ mod test {
     fn test_zero_window_ack_not_rate_limited() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
-        s.assembler = Assembler::new();
+        s.assembler = Ranges::default();
         send!(
             s,
             TcpRepr {
@@ -8829,7 +8844,7 @@ mod test {
     fn test_zero_window_fin() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
-        s.assembler = Assembler::new();
+        s.assembler = Ranges::default();
         s.ack_delay = None;
 
         send!(
@@ -8880,7 +8895,7 @@ mod test {
     fn test_zero_window_ack_on_window_growth() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
-        s.assembler = Assembler::new();
+        s.assembler = Ranges::default();
         send!(
             s,
             TcpRepr {
@@ -9016,7 +9031,7 @@ mod test {
     fn test_announce_window_after_read() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
-        s.assembler = Assembler::new();
+        s.assembler = Ranges::default();
         send!(
             s,
             TcpRepr {
@@ -9789,7 +9804,7 @@ mod test {
     fn test_buffer_wraparound_rx() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
-        s.assembler = Assembler::new();
+        s.assembler = Ranges::default();
         send!(
             s,
             TcpRepr {
@@ -10376,7 +10391,7 @@ mod test {
     fn test_doesnt_accept_wrong_port() {
         let mut s = socket_established();
         s.rx_buffer = SocketBuffer::new(vec![0; 6]);
-        s.assembler = Assembler::new();
+        s.assembler = Ranges::default();
 
         let tcp_repr = TcpRepr {
             seq_number: REMOTE_SEQ + 1,
