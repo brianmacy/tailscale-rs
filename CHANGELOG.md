@@ -48,6 +48,22 @@ Put changes for the upcoming release here!
 - Fixed (tests, `ts_runtime`): the DERP server of the tests over slow links answers a node's pings. A node asks for
   one after a change of its network and connects again without it, so a node that nobody sent anything gave its
   connection up 3 s after it started; the server lost all that came for it then, a flood included.
+- Fixed (`ts_runtime`): a direct path that loses full packets without a word, as where ICMP is dropped on a link with
+  a lower MTU, is no longer used while DERP works: each full round of pings sends, beside the small ping, one as large
+  as a full tunnel packet, and the path in use gets one once a minute. When the small ping is answered and the large
+  one isn't, three times a second apart, the peer is reached through DERP within about 3 s, with a line in the log.
+  Without DERP, or for a peer without a home region, the path stays in use, as it is better than none; it is left
+  once DERP connects, and used again as soon as DERP goes. One answered large ping makes it a full path again. Lost
+  pings alone don't do this: an hour with 5 % of pings lost, and no limit, left no path. Over 1300 bytes a 1 MiB
+  transfer, which stood still, now arrives in about 3 s. The peer's own direction is only tested by its own large
+  pings. (#69)
+- Changed (`ts_runtime`, Linux): our IPv4 datagrams no longer forbid fragments, as on macOS: a router splits what
+  doesn't fit its link, so full packets and the handshake's initiation of 1376 bytes go directly over a path with a
+  smaller MTU, where they were lost, and a session comes up without DERP. A datagram that fits is never split. Where
+  fragments are dropped too, the large ping finds out, as above. IPv6 has no such setting: there only the sender
+  splits, and Linux can't be made to split at 1280 for one socket or message (`IPV6_MTU` sends whole, Linux 6.18);
+  macOS's `IPV6_USE_MIN_MTU` couldn't be shown to work without a real network and isn't used. Over IPv6 such a path
+  is left for DERP. Where the handshake doesn't fit and there is no DERP, the log says so once. (#69)
 
 ### New in 0.8.0+brianmacy.38
 

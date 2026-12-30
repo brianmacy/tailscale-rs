@@ -37,6 +37,13 @@ fn new_socket(ipv6: bool) -> io::Result<Socket> {
     if ipv6 {
         sock.set_only_v6(true)?;
     }
+    #[cfg(target_os = "linux")]
+    if !ipv6
+        && !keep_dont_fragment()
+        && let Err(error) = allow_fragments(&sock)
+    {
+        tracing::warn!(%error, "IPv4 datagrams keep \"don't fragment\": a path with a smaller MTU loses full ones");
+    }
     // As Go does, a smaller buffer is only slower: say so and go on.
     for (direction, set) in [
         ("receive", set_buffer_size(&sock, Direction::Receive)),
@@ -60,6 +67,40 @@ fn new_socket(ipv6: bool) -> io::Result<Socket> {
         });
     }
     Ok(sock)
+}
+
+/// For a measurement of what [`allow_fragments`] changes: sockets made while it is set keep the system's
+/// "don't fragment", as before #69.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) static KEEP_DONT_FRAGMENT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+fn keep_dont_fragment() -> bool {
+    #[cfg(test)]
+    return KEEP_DONT_FRAGMENT.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    false
+}
+
+/// Lets routers split our IPv4 datagrams, as macOS does by default: Linux sets "don't fragment" on them, and a path
+/// with a smaller MTU whose routers' "too big" is lost then loses every full packet without a word (#69). A
+/// datagram that fits is never split, so nothing changes where they fit; where fragments are dropped too, the padded
+/// ping finds out, and the peer is reached another way.
+///
+/// IPv6 has no such option: routers never split, only the sender. Linux can't be made to split at 1280 for one
+/// socket or one message: `IPV6_MTU` 1280 still sends a 1400-byte datagram whole, under every `IPV6_MTU_DISCOVER`
+/// mode, and `IPV6_USE_MIN_MTU` isn't there (Linux 6.18). macOS has `IPV6_USE_MIN_MTU`, but it couldn't be shown to
+/// work without sending onto a real network, so it isn't used. Over IPv6, such a path is left for DERP.
+#[cfg(target_os = "linux")]
+fn allow_fragments(sock: &Socket) -> io::Result<()> {
+    use std::os::fd::AsFd;
+    linux::set(
+        sock.as_fd(),
+        libc::IPPROTO_IP,
+        libc::IP_MTU_DISCOVER,
+        libc::IP_PMTUDISC_DONT,
+    )
 }
 
 /// The buffers of `sock` that the system made less than half of [`BUFFER_SIZE`], with what it granted and the
@@ -852,7 +893,8 @@ mod linux {
     pub fn state(sock: &UdpSocket) -> io::Result<UdpSocketState> {
         let fd = sock.as_fd();
         let ipv4 = sock.local_addr()?.is_ipv4();
-        // It forbids fragments. We leave that to the system, as Go does.
+        // It forbids fragments. We set back what the socket had: over IPv4 they are allowed (`allow_fragments`), over
+        // IPv6 it is the system's.
         let mtu = if ipv4 {
             vec![(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)]
         } else {
@@ -1691,7 +1733,8 @@ mod tests {
         }
     }
 
-    /// Batching leaves fragmentation to the system, as it was.
+    /// Batching leaves fragmentation as it was: allowed over IPv4, so that a path with a smaller MTU splits full
+    /// packets instead of losing them (#69), and the system's over IPv6.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn batching_keeps_the_fragmentation_setting() {
@@ -1718,6 +1761,9 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let before = values();
+            if ip.is_ipv4() {
+                assert_eq!(before, [libc::IP_PMTUDISC_DONT], "a new socket");
+            }
             let batch = Batch::new(&sock);
             assert!(batch.state.is_some(), "{ip}");
             assert_eq!(values(), before, "{ip}");

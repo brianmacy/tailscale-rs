@@ -34,6 +34,7 @@ use crate::{
         send_queue::{InFlight, SendQueue},
     },
     netmon::{NetworkChanges, NetworkWatch},
+    outbox::{BusMessage, Waiting},
     task::ErasedTask,
 };
 
@@ -93,6 +94,7 @@ async fn start_runner(mut runner: Runner) {
         let Err(e) = runner.run(&mut network).await;
         let mut queue = runner.queue.lock().await;
         queue.set_connected(false);
+        runner.connected_tx.send_replace(false);
         tracing::error!(error = %e, region_id = %runner.region_id, "derp client failed, will reconnect");
         tokio::select! {
             () = backoff.wait(started.elapsed()) => {}
@@ -105,6 +107,43 @@ async fn start_runner(mut runner: Runner) {
 
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("uniderp");
 
+/// Whether the connection to this node's home DERP region is up: whether peers can be reached through DERP, as far as
+/// this node can tell. Retained; until a region is home and has connected, there is none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HomeDerpConnected(pub bool);
+
+impl BusMessage for HomeDerpConnected {
+    const WAITING: Waiting = Waiting::Merge;
+}
+
+/// Publishes whether this region's connection is up while the region is home. Once it is no longer home, the new
+/// home region says.
+async fn tell_home_derp(
+    env: Env,
+    mut home: watch::Receiver<bool>,
+    mut connected: watch::Receiver<bool>,
+) {
+    let mut told = None;
+    loop {
+        let now = *connected.borrow_and_update();
+        if *home.borrow_and_update() && told != Some(now) {
+            told = Some(now);
+            if env.publish(HomeDerpConnected(now)).await.is_err() {
+                // The bus is gone: the node stops.
+                return;
+            }
+        }
+        tokio::select! {
+            Ok(()) = home.changed() => {}
+            Ok(()) = connected.changed() => {}
+            else => return,
+        }
+        if !*home.borrow() {
+            told = None;
+        }
+    }
+}
+
 impl kameo::Actor for Uniderp {
     type Args = Args;
     type Error = crate::Error;
@@ -113,6 +152,7 @@ impl kameo::Actor for Uniderp {
         args.env.subscribe_store::<kv::HomeRegion>(&slf, KV_OWNER);
 
         let (home_derp_tx, home_derp_rx) = watch::channel(false);
+        let (connected_tx, connected_rx) = watch::channel(false);
 
         let (transport_id, from_dataplane, to_dataplane) = args
             .env
@@ -137,7 +177,8 @@ impl kameo::Actor for Uniderp {
             region_id: args.region_id,
             region: args.region,
             transport_id,
-            home_derp_rx,
+            home_derp_rx: home_derp_rx.clone(),
+            connected_tx: connected_tx.clone(),
             to_dataplane,
             keys: args.env.keys.node_keys.clone(),
             queue: Arc::new(Mutex::new(SendQueue::new(from_dataplane))),
@@ -146,6 +187,11 @@ impl kameo::Actor for Uniderp {
         };
 
         let task = Task::spawn_link(&slf, start_runner(runner.clone()).boxed()).await;
+        Task::spawn_link(
+            &slf,
+            tell_home_derp(args.env.clone(), home_derp_rx, connected_rx).boxed(),
+        )
+        .await;
 
         args.env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
 
@@ -253,6 +299,8 @@ struct Runner {
     region: DerpRegion,
     transport_id: UnderlayTransportId,
     home_derp_rx: watch::Receiver<bool>,
+    /// Whether the connection to the server is up.
+    connected_tx: watch::Sender<bool>,
     to_dataplane: Arrivals,
     queue: Arc<Mutex<SendQueue>>,
     keys: NodeKeyPair,
@@ -298,6 +346,7 @@ impl Runner {
 
         let mut queue = self.queue.lock().await;
         queue.set_connected(false);
+        self.connected_tx.send_replace(false);
 
         while !*self.home_derp_rx.borrow_and_update() && queue.is_empty() {
             tokio::select! {
@@ -344,6 +393,7 @@ impl Runner {
         let mut overdue: Option<(Instant, Instant)> = None;
         let mut queue = self.queue.lock().await;
         queue.set_connected(true);
+        self.connected_tx.send_replace(true);
 
         // One at a time, and little enough that what is urgent doesn't wait for long. Meanwhile, packets are
         // received, and those that wait grow old.
@@ -501,6 +551,7 @@ pub(crate) async fn connect_for_test(
         transport_id,
         // Home, so that it is never closed for want of traffic.
         home_derp_rx: watch::channel(true).1,
+        connected_tx: watch::channel(false).0,
         to_dataplane,
         keys: env.keys.node_keys.clone(),
         queue: Arc::new(Mutex::new(SendQueue::new(from_dataplane))),
@@ -614,6 +665,7 @@ mod tests {
             },
             transport_id: UnderlayTransportId(0),
             home_derp_rx: watch::channel(true).1,
+            connected_tx: watch::channel(false).0,
             to_dataplane,
             queue: Arc::new(Mutex::new(SendQueue::new(from_dataplane))),
             keys,

@@ -78,6 +78,10 @@ libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 quinn-udp = { version = "0.5.16", default-features = false, features = ["tracing"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# To put a test's nodes into network namespaces of their own: `kernel_link_test`.
+rustix = { version = "1", features = ["fs", "thread"] }
+
 [dev-dependencies]
 ts_control = { workspace = true, features = ["insecure-keyfetch"] }
 ts_control_noise.workspace = true
