@@ -22,6 +22,7 @@ use ts_netmon::{Event, Family, InterfaceId, Netmon};
 
 use crate::{
     env::Env,
+    error::Sent as _,
     outbox::{BusMessage, Waiting},
 };
 
@@ -441,7 +442,10 @@ impl Message<StreamMessage<Vec<io::Result<Event>>, (), ()>> for NetmonActor {
 
         let state = Arc::new(self.state.clone());
         self.env.network.set(&state);
-        self.env.publish(state).await.unwrap();
+        self.env
+            .publish(state)
+            .await
+            .sent(&self.env, "publishing the network's state");
     }
 }
 

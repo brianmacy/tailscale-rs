@@ -33,6 +33,7 @@ use crate::{
     backoff::Backoff,
     direct,
     env::Env,
+    error::{ResultExt as _, Sent as _},
     home_region::home_region,
     kept_map, kv,
     netmon::NetworkChanges,
@@ -542,8 +543,11 @@ impl kameo::Actor for ControlRunner {
                 }
             }
         }
-        if load_kept_map && let Err(error) = slf.tell(UseKeptMap).await {
-            tracing::error!(%error, "could not ask for the kept network map");
+        if load_kept_map {
+            slf.tell(UseKeptMap)
+                .await
+                .with_actor_info(&slf)
+                .sent(&params.env, "could not ask for the kept network map");
         }
 
         // In a task, also the dialing: until this function is done, the actor neither answers nor can be
@@ -756,14 +760,23 @@ async fn sign_in(
             Next::Followup(u) => {
                 tracing::warn!(auth_url = %u, "machine not authorized");
                 followup = Some(u.clone());
-                if let Err(e) = runner.upgrade()?.tell(AuthRequired(u)).await {
-                    tracing::error!(error = %e, "failed to tell control runner required auth");
-                }
+                let alive = runner.upgrade()?;
+                alive
+                    .tell(AuthRequired(u))
+                    .await
+                    .with_actor_info(&alive)
+                    .sent(&params.env, "failed to tell control runner required auth");
             }
             Next::AwaitApproval => {
-                if let Err(e) = runner.upgrade()?.tell(ApprovalRequired).await {
-                    tracing::error!(error = %e, "failed to tell control runner approval is needed");
-                }
+                let alive = runner.upgrade()?;
+                alive
+                    .tell(ApprovalRequired)
+                    .await
+                    .with_actor_info(&alive)
+                    .sent(
+                        &params.env,
+                        "failed to tell control runner approval is needed",
+                    );
                 followup = None;
                 tokio::time::sleep(APPROVAL_POLL).await;
             }
@@ -1326,9 +1339,10 @@ impl Message<UpdateMessage> for ControlRunner {
                     return;
                 }
                 tracing::error!("state update stream terminated, will reconnect");
-                if let Err(error) = self.params.tell_connected(false).await {
-                    tracing::error!(%error, "could not tell that control is gone");
-                }
+                self.params
+                    .tell_connected(false)
+                    .await
+                    .sent(&self.params.env, "could not tell that control is gone");
                 self.reconnect(ctx);
                 return;
             }
@@ -1409,9 +1423,11 @@ impl ControlRunner {
             txn.commit().unwrap();
         }
 
-        if let Err(e) = self.params.env.publish(msg).await {
-            tracing::error!(error = %e, "publishing netmap update");
-        }
+        self.params
+            .env
+            .publish(msg)
+            .await
+            .sent(&self.params.env, "publishing netmap update");
 
         let kept = &mut *self.params.kept();
         if let Some(node) = &kept.self_node {

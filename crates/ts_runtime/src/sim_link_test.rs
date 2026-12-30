@@ -27,7 +27,7 @@ use ts_netstack_smoltcp::{CreateSocket, netsock::TcpStream};
 use crate::{
     GetChannel,
     direct::{DirectActor, OnlyFrom},
-    path_discoverer::PeerPaths,
+    path_discoverer::{PeerPath, PeerPaths},
     slow_link::{Slow, SlowDerp, UdpLink},
     test_node::{ECHO_PORT, Link, Relay, TestNode, free_port},
 };
@@ -493,10 +493,11 @@ pub(crate) async fn small_echo(a: &TestNode, b: &TestNode, limit: Duration) -> O
 /// is 1340 bytes on the wire in WireGuard over IPv4, and the hybrid handshake's initiation 1376.
 ///
 /// Over 1400 all of it goes, directly. Over 1300 the handshake's first try is lost and its next tries go through
-/// DERP; pings fit, but a padded one, as large as a full packet, doesn't, so the peer is reached through DERP, and a
-/// transfer arrives (#69). Over 1360 a full packet fits and the handshake doesn't: the session comes up through
-/// DERP's retry, and then the path is direct. Without DERP, over 1300 or 1360, no session comes up at all: that is
-/// printed, not checked.
+/// DERP; pings fit, and a padded one as large as a full packet doesn't, but one of 1260 bytes does, so the path stays
+/// direct, what goes into the tunnel is kept to 1200 bytes, and a transfer arrives over it (#69). Over 1250 not even
+/// that fits, and the peer is reached through DERP. Over 1360 a full packet fits and the handshake doesn't: the
+/// session comes up through DERP's retry, and then the path is direct. Without DERP, over 1300 or 1360, no session
+/// comes up at all, as the handshake doesn't fit: that is printed, not checked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_path_that_loses_large_datagrams_without_a_word() {
     const SIZE: usize = 1 << 20;
@@ -506,6 +507,7 @@ async fn a_path_that_loses_large_datagrams_without_a_word() {
         (1300, true),
         (1360, false),
         (1360, true),
+        (1250, true),
     ] {
         let relay = Relay::default();
         let (a, b, link) = direct_over_mtu(mtu, with_derp.then_some(&relay)).await;
@@ -529,10 +531,154 @@ async fn a_path_that_loses_large_datagrams_without_a_word() {
                 took.is_some(),
                 "MTU {mtu}, DERP {with_derp}: {SIZE} bytes didn't arrive within 30 s"
             );
+            let direct = paths
+                .iter()
+                .all(|(_, path)| matches!(path, PeerPath::Direct(_)));
+            assert_eq!(direct, mtu > 1260, "MTU {mtu}: {paths:?}");
         }
         crate::Runtime::stop(&a.runtime).await;
         crate::Runtime::stop(&b.runtime).await;
     }
+}
+
+/// A peer left for DERP, as its direct path doesn't take even the tunnel's small packets, comes back to that path once
+/// DERP stops delivering to it without a word: pings over DERP go unanswered, and what still fits arrives again (#69).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_comes_back_from_derp_that_stops_delivering() {
+    let relay = Relay::default();
+    let (a, b, _link) = direct_over_mtu(1250, Some(&relay)).await;
+    let _echo = b.echo().await;
+    small_echo(&a, &b, Duration::from_secs(20))
+        .await
+        .expect("no echo");
+    // Left for DERP once the size checks are judged, and still there a while later.
+    let relayed = async || {
+        let paths = a.runtime.ask(PeerPaths).await.unwrap();
+        paths
+            .iter()
+            .all(|(_, path)| matches!(path, PeerPath::Relay(_)))
+    };
+    timeout(Duration::from_secs(20), async {
+        while !relayed().await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("not left for DERP");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(
+        relayed().await,
+        "back on the direct path while DERP delivers"
+    );
+
+    relay.cut();
+    let cut = Instant::now();
+    let echo = small_echo(&a, &b, Duration::from_secs(60)).await;
+    let back = cut.elapsed();
+    let paths = a.runtime.ask(PeerPaths).await.unwrap();
+    eprintln!("DERP cut: an echo {back:?} later, {echo:?}; paths {paths:?}");
+    assert!(echo.is_some(), "no echo once DERP was cut");
+    assert!(
+        paths
+            .iter()
+            .all(|(_, path)| matches!(path, PeerPath::Direct(_))),
+        "{paths:?}"
+    );
+    crate::Runtime::stop(&a.runtime).await;
+    crate::Runtime::stop(&b.runtime).await;
+}
+
+/// A path that turns small while TCP connections are open over it (#69): their segments are still of the full size,
+/// as their MSS was agreed before, so they are split inside the tunnel and still arrive. A new MSS helps only new
+/// connections. The large packets that go out with nothing coming back make the path in use be asked about its size
+/// within a few seconds; the rest of the stall is TCP's own retransmission timer, which backs off while nothing
+/// arrives. The longest stall is printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_path_that_turns_small_under_open_connections() {
+    const SIZE: usize = 64 << 20;
+    let relay = Relay::default();
+    let (a, b, link) = direct_over_mtu(1400, Some(&relay)).await;
+    let _echo = b.echo().await;
+    small_echo(&a, &b, Duration::from_secs(20))
+        .await
+        .expect("no echo");
+    let (near, mut far) = connect(&a, &b, 81, 3000).await;
+    let written = Arc::new(AtomicUsize::new(0));
+    let writing = tokio::spawn(write(near, SIZE, written.clone()));
+    let mut read_before = 0;
+    let mut buf = vec![0; 64 << 10];
+    timeout(Duration::from_secs(30), async {
+        while read_before < SIZE / 8 {
+            let n = far.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the stream ended");
+            read_before += n;
+        }
+    })
+    .await
+    .expect("the connection doesn't carry data before the path turns small");
+    let mut changes = a.runtime.ask(crate::PeerHealthChanges).await.unwrap();
+    link.set_mtu(1300);
+    let small = Instant::now();
+    // Told as a change of the peer's health, whose path says "small packets" then.
+    let told = tokio::spawn({
+        let runtime = a.runtime.clone();
+        let key = b.keys.node_keys.public;
+        async move {
+            loop {
+                changes.borrow_and_update();
+                let all = runtime.ask(crate::GetPeerHealth).await.unwrap();
+                let health = all
+                    .into_iter()
+                    .find_map(|(of, health)| (of == key).then_some(health));
+                if health.is_some_and(|health| {
+                    health.small_packets && matches!(health.path, Some(PeerPath::Direct(_)))
+                }) {
+                    return;
+                }
+                changes.changed().await.unwrap();
+            }
+        }
+    });
+    let mut at = read_before;
+    let mut last = small;
+    let mut stall = Duration::ZERO;
+    timeout(Duration::from_secs(60), async {
+        while at < SIZE {
+            let n = far.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the stream ended at {at} of {SIZE} bytes");
+            at += n;
+            stall = stall.max(last.elapsed());
+            last = Instant::now();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the open connection stopped at {at} of {SIZE} bytes once the path turned small")
+    });
+    timeout(Duration::from_secs(10), writing)
+        .await
+        .expect("the writer doesn't finish")
+        .unwrap();
+    timeout(Duration::from_secs(5), told)
+        .await
+        .expect("the peer's health doesn't tell of the small path")
+        .unwrap();
+    let paths = a.runtime.ask(PeerPaths).await.unwrap();
+    eprintln!(
+        "{SIZE} bytes, the rest {:?} after the path turned small, the longest stall {stall:?}; the link lost {} \
+         datagrams; paths {paths:?}",
+        small.elapsed(),
+        link.lost()
+    );
+    assert!(stall < Duration::from_secs(20), "{stall:?}");
+    assert!(
+        paths
+            .iter()
+            .all(|(_, path)| matches!(path, PeerPath::Direct(_))),
+        "{paths:?}"
+    );
+    crate::Runtime::stop(&a.runtime).await;
+    crate::Runtime::stop(&b.runtime).await;
 }
 
 /// A node that hears nothing from its DERP server for a while keeps the connection: after a change of its network

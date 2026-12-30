@@ -25,6 +25,7 @@ use ts_transport::PeerId;
 use crate::{
     Error,
     env::Env,
+    error::{ResultExt as _, Sent as _},
     expiry::ExpiryManager,
     kv,
     outbox::{BusMessage, Waiting},
@@ -533,19 +534,26 @@ impl PeerTracker {
         }
         if let Some(next) = next.map(expiry_wait) {
             let timer = SetTimeout::new(slf.downgrade(), next, CheckExpiry);
-            match self.env.scheduler.ask(timer).await {
+            match self
+                .env
+                .scheduler
+                .ask(timer)
+                .await
+                .with_actor_info(&self.env.scheduler)
+            {
                 Ok(timer) => self.expiry_timer = Some(timer),
-                Err(e) => {
-                    tracing::error!(error = %e, "scheduling the next check for expired peers")
+                Err(error) => {
+                    error.report(&self.env, "scheduling the next check for expired peers")
                 }
             }
         }
 
         if let Some(changes) = changes {
             self.count_change();
-            if let Err(e) = self.env.publish(Arc::new(changes)).await {
-                tracing::error!(error = %e, "publishing peer state update");
-            }
+            self.env
+                .publish(Arc::new(changes))
+                .await
+                .sent(&self.env, "publishing peer state update");
         }
     }
 

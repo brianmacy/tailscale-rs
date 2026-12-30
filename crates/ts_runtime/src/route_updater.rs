@@ -15,9 +15,10 @@ use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId}
 use crate::{
     Error,
     env::Env,
+    error::Sent as _,
     multiderp::DerpTransportMap,
     outbox::{BusMessage, Waiting},
-    path_discoverer::{BestPathMap, BestPaths},
+    path_discoverer::{BestPathMap, BestPaths, SmallPaths},
     peer_tracker::PeerState,
 };
 
@@ -31,6 +32,8 @@ pub struct RouteUpdater {
     /// region.
     derp_transport_map: DerpTransportMap,
     best_paths: Arc<BestPathMap>,
+    /// The peers among `best_paths` whose path takes small packets only.
+    small_paths: Arc<SmallPaths>,
     /// Which of the peers' routes are used.
     prefs: RoutePrefs,
     /// What was published last: the same again isn't, as the dataplane takes its lock to swap tables in.
@@ -105,6 +108,9 @@ impl RouteUpdater {
                 if let Some(derp) = derp {
                     routes.handshake_retry_routes.insert(*id, derp);
                 }
+                if self.small_paths.contains(id) {
+                    routes.small.insert(*id, ts_dataplane::SMALL_PATH_INNER);
+                }
 
                 (*transport_id, ep.clone())
             } else if let Some(derp) = derp {
@@ -160,15 +166,14 @@ impl RouteUpdater {
         let inner = Arc::new(new_routes);
         // Only what has gone is left out next time; the bus hands it to an actor that subscribes again later,
         // such as a dataplane that its supervisor restarted.
-        match self
+        let published = self
             .env
             .publish(PeerRouteUpdate {
                 inner: inner.clone(),
             })
-            .await
-        {
-            Ok(()) => self.published = Some(inner),
-            Err(e) => tracing::error!(error = %e, "publishing peer route update"),
+            .await;
+        if published.sent(&self.env, "publishing peer route update") {
+            self.published = Some(inner);
         }
     }
 }
@@ -194,6 +199,7 @@ impl kameo::Actor for RouteUpdater {
             self_routes: Vec::new(),
             derp_transport_map: Default::default(),
             best_paths: Default::default(),
+            small_paths: Default::default(),
             prefs: Default::default(),
             published: None,
             env,
@@ -224,6 +230,9 @@ pub struct PeerRoutesInner {
     pub underlay_routes: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,
     /// Where to send repeated handshakes in addition: DERP, for peers with a direct path.
     pub handshake_retry_routes: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>,
+    /// The peers whose route in `underlay_routes` takes small packets only, and the largest packet for each in the
+    /// tunnel (#69).
+    pub small: HashMap<PeerId, u16>,
     /// The UDP addresses that each peer may send from: those in the netmap, and its direct path.
     pub peer_addresses: HashMap<SocketAddr, PeerId>,
     /// Shared, so that the dataplane takes it without a copy.
@@ -238,6 +247,7 @@ impl PeerRoutesInner {
         self.in_use == other.in_use
             && self.underlay_routes == other.underlay_routes
             && self.handshake_retry_routes == other.handshake_retry_routes
+            && self.small == other.small
             && self.peer_addresses == other.peer_addresses
     }
 }
@@ -318,15 +328,12 @@ impl RouteUpdater {
     async fn publish_self_routes(&self) {
         let routes = self_routes(&self.self_routes, self.default_overlay_transport);
 
-        if let Err(e) = self
-            .env
+        self.env
             .publish(SelfRouteUpdate {
                 overlay_in_routes: Arc::new(routes),
             })
             .await
-        {
-            tracing::error!(error = %e, "publishing self route update");
-        }
+            .sent(&self.env, "publishing self route update");
     }
 }
 
@@ -349,15 +356,16 @@ impl Message<BestPaths> for RouteUpdater {
 
     async fn handle(
         &mut self,
-        BestPaths(new_bps): BestPaths,
+        BestPaths(new_bps, small): BestPaths,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
-        if self.best_paths == new_bps {
+        if self.best_paths == new_bps && self.small_paths == small {
             tracing::trace!("no change to best paths, skip");
             return;
         }
 
         self.best_paths = new_bps;
+        self.small_paths = small;
 
         self.publish_peer_routes().await;
     }
@@ -390,6 +398,7 @@ mod tests {
             self_routes: Vec::new(),
             derp_transport_map: Default::default(),
             best_paths: Default::default(),
+            small_paths: Default::default(),
             prefs: Default::default(),
             published: None,
             env: env.clone(),
@@ -446,10 +455,14 @@ mod tests {
         expect(Some(&derp), None).await;
 
         let paths = [(peer, direct.clone())].into_iter().collect();
-        env.publish(BestPaths(Arc::new(paths))).await.unwrap();
+        env.publish(BestPaths(Arc::new(paths), Default::default()))
+            .await
+            .unwrap();
         expect(Some(&direct), Some(&derp)).await;
 
-        env.publish(BestPaths(Default::default())).await.unwrap();
+        env.publish(BestPaths(Default::default(), Default::default()))
+            .await
+            .unwrap();
         expect(Some(&derp), None).await;
     }
 
@@ -481,9 +494,12 @@ mod tests {
             PeerId(1),
             (UnderlayTransportId(2), DynEndpoint::udp(direct)),
         )];
-        env.publish(BestPaths(Arc::new(paths.into_iter().collect())))
-            .await
-            .unwrap();
+        env.publish(BestPaths(
+            Arc::new(paths.into_iter().collect()),
+            Default::default(),
+        ))
+        .await
+        .unwrap();
 
         let expected: HashMap<_, _> = [
             (address("192.0.2.1:41641"), PeerId(1)),

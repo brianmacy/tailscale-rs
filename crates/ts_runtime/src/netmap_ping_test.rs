@@ -337,3 +337,148 @@ async fn pings_beside_active_peers() {
         );
     }
 }
+
+/// What happens on the test's own threads while a node stops (#71): the panics, and the error lines.
+#[derive(Default)]
+struct AtStop {
+    stopping: AtomicBool,
+    panics: std::sync::Mutex<Vec<String>>,
+    errors: std::sync::Mutex<Vec<String>>,
+}
+
+/// The names of the threads whose panics and error lines [`AtStop`] counts.
+const STOP_THREADS: &str = "stop-71";
+
+/// Writes down a tracing event's fields.
+struct Fields(String);
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+/// Keeps the error lines that come while a node stops.
+struct ErrorsAtStop(Arc<AtStop>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorsAtStop {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if *event.metadata().level() == tracing::Level::ERROR
+            && self.0.stopping.load(Ordering::Relaxed)
+        {
+            let mut fields = Fields(format!("{}: ", event.metadata().target()));
+            event.record(&mut fields);
+            self.0.errors.lock().unwrap().push(fields.0);
+        }
+    }
+}
+
+/// How many nodes are stopped, one after the other.
+const STOPS: usize = 12;
+/// How many active peers each node has. Each answers disco pings, from a socket of its own. With 300, stops before
+/// #71's fix logged errors in every run; the issue's 1,000 take about four times as long.
+const STOP_PEERS: u32 = 300;
+
+/// A node with many active peers whose paths change, stopped again and again (#71): nothing panics, and nothing is
+/// said as an error. Every actor, and the node's bus, stop then, so whatever is still sent to them finds them gone.
+#[test]
+fn stopping_a_node_with_active_peers_is_quiet() {
+    let at_stop = Arc::new(AtStop::default());
+    let previous = std::panic::take_hook();
+    let counted = at_stop.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current()
+            .name()
+            .is_some_and(|name| name.starts_with(STOP_THREADS))
+        {
+            counted.panics.lock().unwrap().push(info.to_string());
+        }
+        previous(info);
+    }));
+    use tracing_subscriber::layer::SubscriberExt;
+    let dispatch =
+        tracing::Dispatch::new(tracing_subscriber::registry().with(ErrorsAtStop(at_stop.clone())));
+    let on_start = dispatch.clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_name(STOP_THREADS)
+        .on_thread_start(move || {
+            // Each of the runtime's threads says what happens on it to the test, for as long as it lives.
+            std::mem::forget(tracing::dispatcher::set_default(&on_start));
+        })
+        .enable_all()
+        .build()
+        .unwrap();
+    let _here = tracing::dispatcher::set_default(&dispatch);
+
+    let keys: Vec<_> = (0..STOP_PEERS).map(|_| DiscoKeyPair::random()).collect();
+    let others = runtime.block_on(Answerers::start(keys.clone()));
+    let mut stopped_after = vec![];
+    for round in 0..STOPS {
+        runtime.block_on(async {
+            let relay = Relay::default();
+            let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+            let home = a.describe()["HomeDERP"].clone();
+            let peers: Vec<_> = (0..STOP_PEERS)
+                .map(|i| {
+                    let mut peer = other_peer(i, &NodeKeyPair::random(), round as u32, &home);
+                    peer["DiscoKey"] = json!(keys[i as usize].public);
+                    peer["Endpoints"] = json!([format!("127.0.0.1:{}", others.ports[i as usize])]);
+                    peer
+                })
+                .collect();
+            a.send(&json!({
+                "Node": a.describe(),
+                "Peers": peers,
+                "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}]}],
+            }));
+            let env = a.env().await;
+            let ids = loop {
+                let store = env.kv_store();
+                let peers = &store.begin_ro_transaction(crate::peer_tracker::KV_OWNER).Peers;
+                let ids: Vec<PeerId> = keys
+                    .iter()
+                    .filter_map(|keys| {
+                        peers
+                            .indexes()
+                            .disco_key
+                            .with(&keys.public, |found| found.map(|(id, _)| *id).next())
+                            .flatten()
+                    })
+                    .collect();
+                if ids.len() == keys.len() {
+                    break ids;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
+            env.publish::<ActivePeers>(Arc::new(ids.into_iter().collect()))
+                .await
+                .unwrap();
+            // Paths are found, then half of them go silent and others come: a node stops in the middle of it, at
+            // another moment each time.
+            let started = Instant::now();
+            while direct_paths(&a).await < STOP_PEERS as usize / 2 && started.elapsed() < Duration::from_secs(10) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            others.half_silent.store(round % 2 == 0, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(100 * (round as u64 % 5))).await;
+            stopped_after.push(started.elapsed());
+            at_stop.stopping.store(true, Ordering::Relaxed);
+            crate::Runtime::stop(&a.runtime).await;
+            // What was still on its way when the runtime said it had stopped.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            at_stop.stopping.store(false, Ordering::Relaxed);
+        });
+    }
+    others.half_silent.store(false, Ordering::Relaxed);
+    let panics = at_stop.panics.lock().unwrap().clone();
+    let errors = at_stop.errors.lock().unwrap().clone();
+    eprintln!(
+        "{STOPS} stops with {STOP_PEERS} active peers, after {stopped_after:?}: {} panics, {} error lines",
+        panics.len(),
+        errors.len()
+    );
+    assert!(panics.is_empty(), "panics while stopping: {panics:#?}");
+    assert!(errors.is_empty(), "error lines while stopping: {errors:#?}");
+}

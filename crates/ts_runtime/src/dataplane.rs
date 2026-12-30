@@ -26,6 +26,7 @@ use crate::{
     Error, Task,
     disco::SendDisco,
     env::Env,
+    error::Sent as _,
     outbox::{BusMessage, Waiting},
     packetfilter::PacketFilterState,
     path_discoverer::PeerPath,
@@ -62,6 +63,10 @@ pub struct PeerHealth {
     pub handshake_failed: Option<Instant>,
     /// How the peer is reached, idle or not; `None` if there is no way to it.
     pub path: Option<PeerPath>,
+    /// Whether `path` is a direct one that takes small packets only, so that what goes to the peer is kept to
+    /// [`ts_dataplane::SMALL_PATH_INNER`] bytes in the tunnel (brianmacy/tailscale-rs#69). Shown as "direct (small
+    /// packets)".
+    pub small_packets: bool,
 }
 
 pub struct DataplaneActor {
@@ -129,28 +134,43 @@ impl DataplaneActor {
                 .map(|(id, key, health)| {
                     let id = PeerId(id.0);
                     let way = dp.ur_out.table.get(&id).map(|(_, ep)| ep.clone());
-                    (id, key, health, way)
+                    let small = dp.ur_out.small.contains_key(&id);
+                    (id, key, health, way, small)
                 })
                 .collect()
         };
         let store = self.env.kv_store();
-        let health = known.into_iter().map(|(id, key, health, way)| {
-            let path = way.map(|endpoint| {
-                let region = store.Peers.with(KV_OWNER, &id, |node| node.derp_region);
-                PeerPath::new(store, Some(&endpoint), region.flatten())
+        let health = known
+            .into_iter()
+            .map(|(id, key, health, way, small_packets)| {
+                let path = way.map(|endpoint| {
+                    let region = store.Peers.with(KV_OWNER, &id, |node| node.derp_region);
+                    PeerPath::new(store, Some(&endpoint), region.flatten())
+                });
+                let health = PeerHealth {
+                    last_received: health.last_received,
+                    last_sent: health.last_sent,
+                    unanswered_since: health.unanswered_since,
+                    handshake_pending: health.handshake_pending,
+                    last_handshake: health.last_handshake,
+                    handshake_failed: health.handshake_failed,
+                    path,
+                    small_packets,
+                };
+                (key, health)
             });
-            let health = PeerHealth {
-                last_received: health.last_received,
-                last_sent: health.last_sent,
-                unanswered_since: health.unanswered_since,
-                handshake_pending: health.handshake_pending,
-                last_handshake: health.last_handshake,
-                handshake_failed: health.handshake_failed,
-                path,
-            };
-            (key, health)
-        });
         health.collect()
+    }
+
+    /// What the dataplane notes of the large packets that go to the peer, for its path discoverer (#69).
+    #[message]
+    pub async fn get_size_watch(&self, peer: PeerId) -> Arc<ts_dataplane::HeldSizeWatch> {
+        Arc::new(
+            self.dataplane
+                .inner()
+                .await
+                .size_watch(peer, Instant::now()),
+        )
     }
 
     /// A number that changes when a peer's health does: read [`GetPeerHealth`] again then.
@@ -257,7 +277,10 @@ impl DataplaneActor {
             asks: false,
             peer: Some(*sender),
         };
-        self.env.publish_noretain(ping).await.unwrap();
+        self.env
+            .publish_noretain(ping)
+            .await
+            .sent(&self.env, "publishing a ping to answer");
     }
 
     /// The node key of the only peer with a disco key, and whether the netmap has the address for it.
@@ -531,7 +554,10 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
 
             if let Some(pkt) = pkt {
                 self.check_address(pkt.packet.get(), &ep).await;
-                self.env.publish_noretain(pkt).await.unwrap();
+                self.env
+                    .publish_noretain(pkt)
+                    .await
+                    .sent(&self.env, "publishing a disco message");
             }
         }
     }
@@ -563,15 +589,18 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
         };
 
         for pkt in pkts {
-            self.env
+            let published = self
+                .env
                 .publish_noretain(IncomingStunMsg {
                     transport: transport_id,
                     pkt: pkt.freeze(),
                     sender: ep.clone(),
                     received,
                 })
-                .await
-                .unwrap();
+                .await;
+            if !published.sent(&self.env, "publishing a STUN message") {
+                return;
+            }
         }
     }
 }
@@ -599,7 +628,10 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
 
         tracing::debug!(active_peers = ?peers, "new active_peers");
 
-        self.env.publish(peers).await.unwrap();
+        self.env
+            .publish(peers)
+            .await
+            .sent(&self.env, "publishing the active peers");
     }
 }
 
@@ -648,6 +680,7 @@ impl DataplaneActor {
         dp.or_out.set(overlay);
         dp.set_underlay_routes(underlay);
         dp.ur_out.handshake_retries = retries;
+        dp.set_small_paths(routes.small.clone());
         dp.wireguard.set_peer_addresses(addresses);
     }
 }

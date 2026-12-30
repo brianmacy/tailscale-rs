@@ -178,3 +178,31 @@ pub fn node(id: u8) -> Node {
         unsigned_peer_api_only: false,
     }
 }
+
+/// What this thread logged at `level` and above while `run` ran, without colours.
+pub async fn logged<F: Future<Output = ()>>(level: tracing::Level, run: F) -> String {
+    let log = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let writer = log.clone();
+    let logs = tracing_subscriber::fmt()
+        .with_writer(move || WriteTo(writer.clone()))
+        .with_ansi(false)
+        .with_max_level(level)
+        .finish();
+    let guard = tracing::subscriber::set_default(logs);
+    run.await;
+    drop(guard);
+    String::from_utf8(log.lock().unwrap().clone()).unwrap()
+}
+
+struct WriteTo(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for WriteTo {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

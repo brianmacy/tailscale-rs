@@ -6,6 +6,60 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+### New in 0.8.0+brianmacy.40
+
+- Fixed (`ts_runtime`): stopping a node with active peers no longer panics or logs errors (#71). Messages and
+  publishes that find the other side already stopped, as all do while the node stops, end quietly at debug level, as
+  do those to an actor that may rightly go while it runs, such as a removed peer's. The node's bus, scheduler,
+  registry or dataplane gone while the node runs is still an error; so is any other failure.
+- Added (`ts_capabilityversion`): `V153` and `V154`, with what they mean. `CURRENT` stays at `V152`: it is raised only
+  once every app on the fork routes `ts.net` names that MagicDNS doesn't know to the host's own resolvers.
+- Changed (`ts_runtime`, `ts_dataplane`): a direct path that loses full packets but carries 1280 bytes on the wire
+  is no longer left for DERP: it stays direct, which is far faster than DERP across the internet. Beside the large
+  ping goes one of 1280 bytes on the wire (1260 over IPv4); while that one is answered, what goes into the tunnel to
+  the peer is kept to 1200 bytes. A TCP SYN, either way, gets an MSS of 1160 over IPv4 or 1140 over IPv6, so that new
+  connections fit, the peer's segments too. Anything larger, the segments of connections that were open before
+  included, is split with plain IP fragments before it is sealed, the first fragment first, and the receiving system
+  puts it together: IPv4 keeps the packet's identification unless it says "don't fragment", IPv6 gets a fragment
+  header with ours, and ours count for each peer on its own. What can't be split cleanly goes whole and is lost on
+  such a path, never sent broken: IPv4 with options, IPv6 with extension headers before its payload. Only a path that
+  loses the 1280 bytes too is left for DERP, as before. Our filter keeps at most 128 of the 512 first fragments it
+  remembers for one peer, so that one peer can't push out another's. On a path that carries full packets nothing is
+  done per packet, and over IPv6, or where fragments are dropped, the handshake still doesn't fit: it comes up through
+  DERP's retries, and then the data goes directly. Known limits: a Go peer older than the filter that steps over an
+  IPv6 fragment header drops our large IPv6 packets other than TCP on such a path (Go 1.106.8 takes them); and a Go
+  peer's own large packets other than TCP toward us are lost on it, as Go doesn't look for such a path; and IPv4's
+  identifications are 16 bits, so at more than about 2,000 split packets a second to one peer, some 25 Mbit/s, ours
+  come round within the time a receiver keeps pieces to put together (30 s on Linux), and a piece left over from a
+  lost one can be put with a later packet: only the inner checksum, TCP's or UDP's, then tells the wrong pieces apart.
+  Connections opened while the path takes small packets only are not split at all. (#69)
+- Changed (`ts_runtime`): a direct path that doesn't take even the tunnel's small packets is left for DERP only while
+  DERP is seen to deliver to the peer. While such a path is known, two disco pings go to the peer over DERP each
+  round; two rounds in a row unanswered, or the handshake's initiations unanswered, and the direct path is used again,
+  small as it is, as DERP that takes packets and passes none on is worse. Two answered rounds, and the peer goes back
+  to DERP. Until the first round is judged, DERP counts as delivering, as before. Over a simulated path the peer is
+  back on the direct path 12 s after DERP stops delivering. No pings go over DERP where its health makes no
+  difference: on a path that takes small packets or full ones, or with no direct path at all. Go pings the peer over
+  DERP only for `tailscale ping`. (#69)
+- Changed (`ts_dataplane`, `ts_runtime`): a direct path in use that stops taking full packets is seen within seconds,
+  not at its check once a minute, so open TCP connections stand still for seconds, not minutes. The dataplane notes,
+  by length only and with the batch's own time, when large packets go out to a peer; the path discoverer reads that
+  at each heartbeat and checks the path's size when large packets have gone out for a second, or four round trips,
+  with nothing coming back, or when they keep going out while the last proof that the path takes them is older than
+  10 s, as when small packets still come back. A change of our network checks it again too. At most one such check
+  goes out in 10 s per peer, none while no large packets go; one-way UDP on a healthy path costs one check, about
+  4 KB, in 10 s. The same check sees a path that takes full packets again within about 10 s while packets are being
+  split for it. Over a simulated path, an open TCP connection stood still for 12.6 s once its path turned small,
+  where it did for about two minutes: the path was seen as small after 8.2 s, and the rest was TCP's own
+  retransmission timer. A check counts towards a small path only if the middle ping arrives between two padded ones
+  that are both lost, and four in a row are needed, so that a full queue or random loss doesn't look like a small
+  path: with 5 %, 20 % and 50 % of pings lost under a bulk flow for 10 simulated minutes, no path was taken to be
+  small. Go doesn't look for such a path, so a connection whose packets no longer fit stays stuck there. (#69)
+- Added (`ts_runtime`, `tailscale`): `PeerHealth::small_packets`, beside `path`: whether the direct path takes small
+  packets only, so that what goes to the peer is kept small. Apps can show it as "direct (small packets)"; `PeerPath`
+  is as it was. A change of it counts as a change of the peer's health. Breaking for code that builds a `PeerHealth`
+  field by field; `..Default::default()` keeps it building. (#69)
+
 ### New in 0.8.0+brianmacy.39
 
 - Fixed (`ts_runtime`): while a way through a peer relay was being set up, a challenge of an earlier handshake that came

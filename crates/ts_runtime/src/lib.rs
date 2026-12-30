@@ -11,6 +11,7 @@ use crate::{
     control_runner::ControlRunner,
     dataplane::DataplaneActor,
     env::RegForwarded,
+    error::Sent as _,
     multiderp::Multiderp,
     netstack_actor::NetstackActor,
     peer_tracker::PeerTracker,
@@ -113,6 +114,7 @@ mod test_util;
 mod udp;
 
 pub(crate) use env::Env;
+pub use env::StopMark;
 pub use error::{Error, ErrorKind};
 pub use kameo::actor::{ActorRef, Spawn};
 pub use registry::Registry;
@@ -301,6 +303,9 @@ async fn stop_and_wait<A: kameo::Actor>(actor: &ActorRef<A>) {
 impl Runtime {
     /// Stops the runtime and returns when it has cleaned up. [`ActorRef::wait_for_shutdown`] returns before that.
     pub async fn stop(runtime: &ActorRef<Self>) {
+        if let Err(error) = runtime.ask(BeginStop).await {
+            tracing::debug!(%error, "the runtime has already stopped");
+        }
         if let Err(error) = runtime.stop_gracefully().await {
             tracing::debug!(%error, "the runtime has already stopped");
         }
@@ -412,6 +417,28 @@ impl kameo::message::Message<SetAppInfo> for Runtime {
         _ctx: &mut Context<Self, Self::Reply>,
     ) -> Self::Reply {
         control_runner::change(&self.env, &self.app_info, msg.0).await
+    }
+}
+
+/// What marks the node as stopping once it is dropped: see [`StopMark`].
+pub struct GetStopMark;
+
+impl kameo::message::Message<GetStopMark> for Runtime {
+    type Reply = StopMark;
+
+    async fn handle(&mut self, _: GetStopMark, _: &mut Context<Self, Self::Reply>) -> StopMark {
+        self.env.stop_mark()
+    }
+}
+
+/// The node begins to stop: its parts may go in any order now.
+struct BeginStop;
+
+impl kameo::message::Message<BeginStop> for Runtime {
+    type Reply = ();
+
+    async fn handle(&mut self, _: BeginStop, _: &mut Context<Self, Self::Reply>) {
+        self.env.begin_stop();
     }
 }
 
@@ -532,9 +559,10 @@ impl Runtime {
         if let Some(id) = self.packet_tunnel.replace(id) {
             let remove = dataplane::RemoveOverlayTransport { id };
             // The new one works all the same.
-            if let Err(error) = self.env.ask::<DataplaneActor, _>(None, remove, true).await {
-                tracing::error!(%error, "removing the packet tunnel before this one");
-            }
+            self.env
+                .ask::<DataplaneActor, _>(None, remove, true)
+                .await
+                .sent(&self.env, "removing the packet tunnel before this one");
         }
 
         Ok((id, up, down))

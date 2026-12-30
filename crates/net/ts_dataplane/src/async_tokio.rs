@@ -1461,7 +1461,7 @@ mod per_peer_tests {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use ts_tunnel::NodeKeyPair;
 
@@ -1500,6 +1500,45 @@ mod tests {
                 [0; 32],
             ));
         assert_eq!(published(), (peers + 1, routes + 1), "a new peer");
+    }
+
+    /// The size watch of a peer that has gone is dropped once its path discoverer has let it go, from the routes and
+    /// from what was published to the outbound task, though that held one too (#69).
+    #[tokio::test]
+    async fn a_watch_let_go_of_leaves_the_published_routes() {
+        let (dp, ..) = DataPlane::new(NodeKeyPair::random());
+        let (gone, stays) = (PeerId(1), PeerId(2));
+        let route = (UnderlayTransportId::from(5), ep());
+        let now = Instant::now();
+        let (holder, stays_holder) = {
+            let mut inner = dp.inner().await;
+            (inner.size_watch(gone, now), inner.size_watch(stays, now))
+        };
+        {
+            let mut inner = dp.inner().await;
+            inner.set_underlay_routes([(gone, route.clone()), (stays, route.clone())].into());
+        }
+        drop(holder);
+        for _ in 0..2 {
+            dp.inner()
+                .await
+                .set_underlay_routes([(stays, route.clone())].into());
+        }
+        let in_routes = dp
+            .inner()
+            .await
+            .ur_out
+            .watch
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let published = dp.departures.load().routes.underlay.watch.clone();
+        assert_eq!(in_routes, [stays]);
+        assert_eq!(published.keys().copied().collect::<Vec<_>>(), [stays]);
+        assert!(
+            core::ptr::eq(&*published[&stays], &*stays_holder),
+            "the one held stays the same"
+        );
     }
 
     fn packet() -> PacketMut {

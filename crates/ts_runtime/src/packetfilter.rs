@@ -8,6 +8,7 @@ use kameo::{
 use crate::{
     Error,
     env::Env,
+    error::Sent as _,
     outbox::{BusMessage, Waiting},
 };
 
@@ -58,13 +59,10 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
 
         tracing::trace!(updated_packet_filter = ?self.pf_state.0);
 
-        if let Err(e) = self
-            .env
+        self.env
             .publish(PacketFilterState(Arc::new(self.pf_state.clone())))
             .await
-        {
-            tracing::error!(error = %e, "publishing packet filter state");
-        }
+            .sent(&self.env, "publishing packet filter state");
     }
 }
 

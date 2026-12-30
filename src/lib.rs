@@ -231,6 +231,8 @@ pub mod ssh;
 /// leave the system in good condition.
 #[derive(Clone)]
 pub struct Device {
+    /// Marks the runtime as stopping when the last clone goes, before its last reference: it is dropped first.
+    _stop_mark: Arc<ts_runtime::StopMark>,
     runtime: ts_runtime::ActorRef<ts_runtime::Runtime>,
     channel: Channel,
     shutting_down: Arc<AtomicBool>,
@@ -313,7 +315,13 @@ impl Device {
             .await
             .map_err(ts_runtime::Error::from)?;
 
+        let stop_mark = rt
+            .ask(ts_runtime::GetStopMark)
+            .await
+            .map_err(ts_runtime::Error::from)?;
+
         Ok(Self {
+            _stop_mark: Arc::new(stop_mark),
             runtime: rt,
             channel,
             shutting_down: Arc::new(AtomicBool::new(false)),

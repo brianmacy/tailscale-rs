@@ -66,6 +66,7 @@ use crate::{
     disco::SendDisco,
     endpoint_tracker::EndpointTracker,
     env::Env,
+    error::Sent as _,
     netmon::{self, Network, is_tailscale},
     outbox::{BusMessage, Waiting},
     port_mapper::PortMapped,
@@ -301,6 +302,16 @@ fn current(paths: &SharedPaths) -> Arc<Paths> {
     paths.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Says that the dataplane is gone: an error while the node runs, as it has broken; only at debug level once the
+/// node stops, when it goes with all the others (#71).
+fn dataplane_gone(env: &Env) {
+    if env.stopping() {
+        tracing::debug!("the dataplane is gone: the node stops");
+    } else {
+        tracing::error!("the dataplane is gone, starting again");
+    }
+}
+
 /// What a receiving task needs.
 #[derive(Clone)]
 struct Receiving {
@@ -308,6 +319,8 @@ struct Receiving {
     tx: Arrivals,
     paths: SharedPaths,
     actor: WeakActorRef<DirectActor>,
+    /// To tell a dataplane that stopped with the node from one that broke.
+    env: Env,
     /// In a test, the one address from which datagrams are taken, as behind a firewall: see [`OnlyFrom`].
     #[cfg(test)]
     only_from: Arc<std::sync::RwLock<Option<SocketAddr>>>,
@@ -990,8 +1003,11 @@ impl DirectActor {
             &mut self.addrs_v6
         };
 
-        if ipv4 && let Err(error) = self.env.publish(LocalPort(port)).await {
-            tracing::error!(%error, "publishing the port of a new socket");
+        if ipv4 {
+            self.env
+                .publish(LocalPort(port))
+                .await
+                .sent(&self.env, "publishing the port of a new socket");
         }
         if addrs.iter().all(|addr| addr.endpoint.port() == port) {
             return Ok(());
@@ -1030,6 +1046,7 @@ impl kameo::Actor for DirectActor {
             tx,
             paths: Default::default(),
             actor: slf.downgrade(),
+            env: env.clone(),
             #[cfg(test)]
             only_from: Default::default(),
         };
@@ -1262,7 +1279,7 @@ async fn receive(
                 let pkts = (to.transport_id, ep, pkts);
                 if to.tx.receive_waiting(pkts).await.is_err() {
                     // Started again, the actor gets the new one.
-                    tracing::error!("the dataplane is gone, starting again");
+                    dataplane_gone(&to.env);
                     if let Some(actor) = to.actor.upgrade() {
                         let _ = actor.stop_gracefully().await;
                     }
@@ -1811,7 +1828,9 @@ impl Message<Arc<netmon::State>> for DirectActor {
             self.reachable.insert(addr, ());
         }
 
-        self.publish_endpoints().await.unwrap()
+        self.publish_endpoints()
+            .await
+            .sent(&self.env, "publishing our endpoints");
     }
 }
 
@@ -1823,7 +1842,9 @@ impl Message<PortMapped> for DirectActor {
             endpoint: addr.into(),
             ty: EndpointType::PortMapped,
         });
-        self.publish_endpoints().await.unwrap()
+        self.publish_endpoints()
+            .await
+            .sent(&self.env, "publishing our endpoints");
     }
 }
 
@@ -1900,7 +1921,9 @@ impl Message<Arc<Report>> for DirectActor {
         }
 
         self.outside = self.tracker.update(&found);
-        self.publish_endpoints().await.unwrap()
+        self.publish_endpoints()
+            .await
+            .sent(&self.env, "publishing our endpoints");
     }
 }
 
@@ -1923,6 +1946,33 @@ mod tests {
         dataplane::IncomingStunMsg,
         test_util::{self, arrives},
     };
+
+    /// A dataplane that is gone while the node runs has broken, which is an error; one that is gone because the
+    /// node stops is not (#71).
+    #[tokio::test]
+    async fn a_dataplane_gone_is_an_error_unless_the_node_stops() {
+        let env = Env::new(NodeState::generate());
+        let count = |log: &str, level: &str| {
+            log.lines()
+                .filter(|line| line.contains(level) && line.contains("the dataplane is gone"))
+                .count()
+        };
+        let running =
+            test_util::logged(tracing::Level::DEBUG, async { dataplane_gone(&env) }).await;
+        assert_eq!(
+            (count(&running, "ERROR"), count(&running, "DEBUG")),
+            (1, 0),
+            "{running}"
+        );
+        env.begin_stop();
+        let stopping =
+            test_util::logged(tracing::Level::DEBUG, async { dataplane_gone(&env) }).await;
+        assert_eq!(
+            (count(&stopping, "ERROR"), count(&stopping, "DEBUG")),
+            (0, 1),
+            "{stopping}"
+        );
+    }
 
     /// A batch that goes on slowly is sent whole, however long it takes, and the dataplane hears that it gets
     /// on; one that gets nowhere is given up after the limit. Before, one second was the most that any batch

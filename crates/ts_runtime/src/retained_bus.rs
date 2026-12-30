@@ -613,6 +613,7 @@ mod test {
                 peer: PeerId(peer),
                 ep,
                 latency: None,
+                small: false,
             }
         };
         for port in 1..=200 {

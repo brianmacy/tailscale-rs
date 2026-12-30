@@ -66,6 +66,7 @@ use crate::{
     direct::NewEndpoints,
     disco::{Disco, SendDisco},
     env::Env,
+    error::{ResultExt as _, Sent as _},
     home_region::region_code,
     multiderp::HomeDerpConnected,
     outbox::{BusMessage, Waiting},
@@ -145,6 +146,7 @@ pub struct PathDiscoverer {
     /// to all, which would grow with the square of the active peers.
     peer_pds: HashMap<PeerId, ActorRef<PeerPd>>,
     best_paths: BestPathMap,
+    small_paths: SmallPaths,
     /// What we have logged last. Peers stay in it when they go inactive, so that only a change is news.
     logged: HashMap<PeerId, Way>,
     env: Env,
@@ -152,8 +154,12 @@ pub struct PathDiscoverer {
 
 pub type BestPathMap = HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>;
 
+/// The peers of [`BestPaths`] whose path takes small packets only: what goes to them in the tunnel is kept to
+/// [`ts_dataplane::SMALL_PATH_INNER`] bytes, and their path stays direct (#69).
+pub type SmallPaths = HashSet<PeerId>;
+
 #[derive(Clone)]
-pub struct BestPaths(pub Arc<BestPathMap>);
+pub struct BestPaths(pub Arc<BestPathMap>, pub Arc<SmallPaths>);
 
 impl BusMessage for BestPaths {
     const WAITING: Waiting = Waiting::Merge;
@@ -166,6 +172,8 @@ pub(crate) struct PeerBestPath {
     pub(crate) ep: Option<(UnderlayTransportId, DynEndpoint)>,
     /// The round trip over it, when it was found.
     pub(crate) latency: Option<Duration>,
+    /// Whether it takes small packets only, see [`SmallPaths`].
+    pub(crate) small: bool,
 }
 
 impl BusMessage for PeerBestPath {
@@ -190,6 +198,7 @@ impl kameo::Actor for PathDiscoverer {
             env,
             peer_pds: Default::default(),
             best_paths: Default::default(),
+            small_paths: Default::default(),
             logged: Default::default(),
             active_peers: Default::default(),
         })
@@ -239,16 +248,11 @@ impl PathDiscoverer {
     /// Tells the node of the best paths. Once the node's bus is gone, as when the node stops, nobody is left to
     /// tell.
     async fn publish_best_paths(&self) {
-        let published = self
-            .env
-            .publish(BestPaths(Arc::new(self.best_paths.clone())));
-        match published.await {
-            Ok(()) => {}
-            Err(error) if error.kind == crate::ErrorKind::ActorGone => {
-                tracing::debug!(%error, "the node's bus is gone: the best paths go to nobody");
-            }
-            Err(error) => tracing::error!(%error, "publishing the best paths"),
-        }
+        let published = self.env.publish(BestPaths(
+            Arc::new(self.best_paths.clone()),
+            Arc::new(self.small_paths.clone()),
+        ));
+        published.await.sent(&self.env, "publishing the best paths");
     }
 }
 
@@ -333,18 +337,26 @@ impl Message<PeerBestPath> for PathDiscoverer {
 
     async fn handle(&mut self, path: PeerBestPath, _ctx: &mut Context<Self, Self::Reply>) {
         self.log_change(&path);
-        let PeerBestPath { peer, ep, .. } = path;
+        let PeerBestPath {
+            peer, ep, small, ..
+        } = path;
         if ep.is_some() && !self.active_peers.contains(&peer) {
             tracing::trace!(?peer, "a path to a peer that is no longer active");
             return;
         }
-        let changed = match ep {
-            Some(ep) => {
-                let ret = self.best_paths.insert(peer, ep.clone());
-                ret != Some(ep)
-            }
-            None => self.best_paths.remove(&peer).is_some(),
+        let small_changed = if small && ep.is_some() {
+            self.small_paths.insert(peer)
+        } else {
+            self.small_paths.remove(&peer)
         };
+        let changed = small_changed
+            | match ep {
+                Some(ep) => {
+                    let ret = self.best_paths.insert(peer, ep.clone());
+                    ret != Some(ep)
+                }
+                None => self.best_paths.remove(&peer).is_some(),
+            };
 
         if !changed {
             return;
@@ -384,14 +396,23 @@ const SEEN_ENDPOINTS_TIMEOUT: Duration = Duration::from_millis(30_000);
 const FULL_ON_THE_WIRE_V4: usize = 1280 + 32 + 28;
 const FULL_ON_THE_WIRE_V6: usize = 1280 + 32 + 48;
 
+/// The size of the middle ping, on the wire less IP and UDP: a tunnel packet of [`ts_dataplane::SMALL_PATH_INNER`]
+/// bytes, 1280 on the wire over IPv6. A path that carries it but not a full one stays direct, with what goes into the
+/// tunnel kept to that size; only one that doesn't carry it either is left for DERP (#69).
+const SMALL_IN_THE_DATAGRAM: usize = ts_dataplane::SMALL_PATH_INNER as usize + 32;
+
 /// How long a padded ping and the small one beside it have for their answers before the round is judged, at least;
 /// on a slower path, twice its round trip.
 const SIZE_ANSWER: Duration = Duration::from_secs(1);
 
-/// How many rounds in a row in which the small ping was answered and the padded one not make a path one that takes
-/// small packets only. Each is asked again at once, so it takes about this many seconds. With 5 % of pings lost at
-/// random, three in a row come about once in 10,000 checks.
-const SMALL_ONLY_AFTER: u8 = 3;
+/// How many rounds in which the small and the middle ping were answered and neither padded one make a path one that
+/// takes small packets only, with no padded one answered between; as many in which only the small one was make it
+/// one that doesn't take even those. A round in which the small ping is lost doesn't count: loss isn't size. A round
+/// sends a padded ping, the middle one and a padded one again, so that what a queue that is full or a burst of loss
+/// takes, the middle ping among them, doesn't look like size. Each round is asked again at once, so it takes about
+/// this many seconds. With pings lost at random, four such rounds in a row come in about one check in 2,000,000 at
+/// 20 % and one in 4,000 at 50 % (#69).
+const SMALL_ONLY_AFTER: u8 = 4;
 
 /// How many of the handshake's initiations go unanswered over a path that takes small packets only before the log
 /// says that the handshake doesn't fit. One goes about every 5 s.
@@ -399,6 +420,15 @@ const HANDSHAKE_TRIES_UNANSWERED: u32 = 3;
 
 /// How often the path in use is asked again whether it takes full packets, with a padded ping beside a heartbeat.
 const SIZE_RECHECK: Duration = UPGRADE_INTERVAL;
+
+/// How often, at most, the path in use is asked about its size for what the dataplane notes, see
+/// [`ts_dataplane::SizeWatch`], and how old the last proof that it takes full packets may be while large ones go out
+/// to the peer. A check that the dataplane's notes start counts as proof for as long (#69).
+const SIZE_SIGNAL_EVERY: Duration = Duration::from_secs(10);
+
+/// How long large packets may go out to the peer with nothing coming back before the path in use is asked about its
+/// size, at least; on a slower path, four of its round trips.
+const SIZE_UNANSWERED: Duration = Duration::from_secs(1);
 
 /// How many endpoints are remembered as those a peer was seen at.
 const MAX_SEEN_ENDPOINTS: usize = 16;
@@ -416,8 +446,17 @@ struct Seen {
 struct Size {
     /// Rounds in a row in which the small ping was answered and the padded one not.
     misses: u8,
-    /// Whether it takes small packets only: [`SMALL_ONLY_AFTER`] such rounds. It isn't used then.
+    /// Whether it takes small packets only: [`SMALL_ONLY_AFTER`] such rounds. It is still used, with the tunnel's
+    /// packets kept small.
     small_only: bool,
+    /// Rounds in a row, once it takes small packets only, in which the small ping was answered and the middle one,
+    /// of [`SMALL_IN_THE_DATAGRAM`], not.
+    middle_misses: u8,
+    /// Whether it doesn't carry even the middle one: [`SMALL_ONLY_AFTER`] such rounds. Only then is it left for
+    /// DERP, if DERP works.
+    tiny: bool,
+    /// When a middle ping was last answered there.
+    middle_proven: Option<Instant>,
     /// When a padded ping was last answered there.
     proven: Option<Instant>,
     /// When a padded ping last went there.
@@ -444,6 +483,10 @@ struct SizeCheck {
     ep: DynEndpoint,
     small: TxId,
     padded: TxId,
+    padded_again: TxId,
+    /// The middle ping, between the padded ones.
+    middle: Option<TxId>,
+    middle_answered: bool,
     sent: Instant,
     due: Instant,
     small_answered: bool,
@@ -451,6 +494,44 @@ struct SizeCheck {
 
 /// The time to judge the size checks that are due.
 struct JudgeSizes;
+
+/// How many pings go to the peer over DERP in a round, to tell whether DERP delivers to it (#69). The round counts as
+/// answered if any of them is.
+const DERP_PINGS: usize = 2;
+
+/// How long the pings over DERP have for their answers.
+const DERP_ANSWER: Duration = Duration::from_secs(2);
+
+/// How many judged rounds in a row, unanswered, make DERP one that doesn't deliver to the peer, and answered, one that
+/// does again. With 20 % of pings lost at random, two unanswered rounds in a row come once in about 600 rounds.
+const DERP_ROUNDS_TO_CHANGE: u8 = 2;
+
+/// Whether DERP delivers to the peer, as its answers to our pings over it show (#69).
+#[derive(Default)]
+struct DerpHealth {
+    /// `None` until a round has been judged: it counts as delivering, as before it was measured.
+    delivers: Option<bool>,
+    /// Judged rounds in a row that were answered, and that weren't.
+    answered: u8,
+    unanswered: u8,
+    /// The pings of the round under way, and whether one was answered.
+    pings: Vec<TxId>,
+    pending_answered: bool,
+}
+
+/// The time to judge the round of pings over DERP.
+struct JudgeDerp;
+
+/// How well an address carries the tunnel's packets, from worst to best (#69).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Carries {
+    /// Not even those of [`ts_dataplane::SMALL_PATH_INNER`] bytes.
+    Less,
+    /// Those of [`ts_dataplane::SMALL_PATH_INNER`] bytes, not full ones.
+    Small,
+    /// Full ones, or not known not to.
+    Full,
+}
 
 /// The path that we have published for a peer.
 struct Best {
@@ -561,6 +642,12 @@ struct PeerPd {
     me: WeakActorRef<Self>,
     /// Whether our home DERP region's connection is up.
     derp_up: bool,
+    /// Whether DERP delivers to the peer, as measured.
+    derp: DerpHealth,
+    /// What the dataplane notes of the large packets that go to the peer, once it has given it, and when the path in
+    /// use was last asked about its size for them or by the heartbeat (#69).
+    size_watch: Option<Arc<ts_dataplane::HeldSizeWatch>>,
+    size_asked_in_use: Option<Instant>,
     /// Whether the log has said that the handshake doesn't fit the path in use.
     told_handshake: bool,
 
@@ -605,15 +692,14 @@ impl PeerPd {
         transport: UnderlayTransportId,
         latency: Duration,
     ) {
-        let small_only = |ep: &DynEndpoint| self.sizes.get(ep).is_some_and(|size| size.small_only);
-        // Never less than before: without another way, a path that takes small packets is better than none.
-        if small_only(&ep) && self.derp_works() {
+        // Never less than before: without another way, a path that takes even less is better than none.
+        if self.carries(&ep) == Carries::Less && self.derp_works() {
             return;
         }
         let now = Instant::now();
         let trusted_until = now + TRUST_DURATION;
-        let best_small_only = self.best.as_ref().is_some_and(|best| small_only(&best.ep));
-        let new_small_only = small_only(&ep);
+        let best_carries = self.best.as_ref().map(|best| self.carries(&best.ep));
+        let new_carries = self.carries(&ep);
 
         if let Some(best) = self.best.as_mut().filter(|best| now < best.trusted_until) {
             if (best.transport, &best.ep) == (transport, &ep) {
@@ -621,9 +707,9 @@ impl PeerPd {
                 best.trusted_until = trusted_until;
                 return;
             }
-            // One that takes full packets beats one that doesn't, however slow.
-            if best_small_only != new_small_only {
-                if new_small_only {
+            // One that takes larger packets beats one that doesn't, however slow.
+            if best_carries != Some(new_carries) {
+                if best_carries > Some(new_carries) {
                     return;
                 }
             } else if !is_better((&ep, latency), (&best.ep, best.latency)) {
@@ -641,10 +727,12 @@ impl PeerPd {
         self.publish_best().await;
     }
 
-    /// Whether the peer can be reached through DERP, as far as we can tell: our home region's connection is up and
-    /// the peer has a home region. A path that takes small packets only is left for DERP only then (#69).
+    /// Whether the peer can be reached through DERP, as far as we can tell: our home region's connection is up, the
+    /// peer has a home region, and DERP hasn't been measured to lose what goes to it. A path that doesn't take even
+    /// the tunnel's small packets is left for DERP only then (#69).
     fn derp_works(&self) -> bool {
         self.derp_up
+            && self.derp.delivers != Some(false)
             && self
                 .env
                 .kv_store()
@@ -653,13 +741,23 @@ impl PeerPd {
                 .unwrap_or(false)
     }
 
-    /// Leaves the path in use for DERP if it takes small packets only and DERP works, and looks for another.
-    async fn leave_if_small_only(&mut self) {
-        let small_only = self
+    /// How well `ep` carries the tunnel's packets, as far as we know (#69).
+    fn carries(&self, ep: &DynEndpoint) -> Carries {
+        match self.sizes.get(ep) {
+            Some(size) if size.tiny => Carries::Less,
+            Some(size) if size.small_only => Carries::Small,
+            _ => Carries::Full,
+        }
+    }
+
+    /// Leaves the path in use for DERP if it doesn't carry even the tunnel's small packets and DERP works, and looks
+    /// for another.
+    async fn leave_if_tiny(&mut self) {
+        let tiny = self
             .best
             .as_ref()
-            .is_some_and(|best| self.sizes.get(&best.ep).is_some_and(|size| size.small_only));
-        if !small_only || !self.derp_works() {
+            .is_some_and(|best| self.carries(&best.ep) == Carries::Less);
+        if !tiny || !self.derp_works() {
             return;
         }
         self.best = None;
@@ -675,9 +773,10 @@ impl PeerPd {
                 peer: self.peer_id,
                 ep: best.map(|best| (best.transport, best.ep.clone())),
                 latency: best.map(|best| best.latency),
+                small: best.is_some_and(|best| self.carries(&best.ep) != Carries::Full),
             })
             .await
-            .unwrap();
+            .sent(&self.env, "publishing the peer's best path");
     }
 
     /// Withdraws the best path if its trust has run out.
@@ -774,9 +873,168 @@ impl PeerPd {
                     peer: Some(disco_key),
                 })
                 .await
-                .unwrap();
+                .sent(&self.env, "publishing a call-me-maybe");
 
             tracing::trace!(?ep, sent_eps = ?self.this_node_endpoints, "sent callmemaybe");
+        }
+        self.check_derp_by_the_handshake().await;
+        self.ask_derp(disco_key).await;
+    }
+
+    /// Whether the path in use, `ep`, should be asked about its size for what the dataplane notes of the large packets
+    /// that go to the peer: they went out with nothing coming back for [`SIZE_UNANSWERED`], the fast sign; or they
+    /// still go out while the last proof that it takes them is older than [`SIZE_SIGNAL_EVERY`], which bounds the
+    /// rest, as when small packets keep coming back while large ones are lost. While it takes small packets only, the
+    /// latter is how it is seen to take full ones again. At most once in [`SIZE_SIGNAL_EVERY`]; costs nothing while no
+    /// large packets go out (#69).
+    async fn size_signal(&mut self, ep: &DynEndpoint, now: Instant) -> bool {
+        if self
+            .size_asked_in_use
+            .is_some_and(|at| now - at < SIZE_SIGNAL_EVERY)
+        {
+            return false;
+        }
+        // Until the dataplane gives it: one that isn't up yet is asked again at the next heartbeat.
+        if self.size_watch.is_none() {
+            let peer = self.peer_id;
+            match self
+                .env
+                .ask::<crate::dataplane::DataplaneActor, _>(
+                    None,
+                    crate::dataplane::GetSizeWatch { peer },
+                    false,
+                )
+                .await
+            {
+                Ok(watch) => self.size_watch = Some(watch),
+                Err(error) => {
+                    tracing::debug!(%error, "can't ask the dataplane for its notes on sizes")
+                }
+            }
+        }
+        let Some(watch) = &self.size_watch else {
+            return false;
+        };
+        let size = self.sizes.get(ep);
+        if size.is_some_and(|size| size.tiny) {
+            return false;
+        }
+        let small_only = size.is_some_and(|size| size.small_only);
+        let latency = self
+            .best
+            .as_ref()
+            .map_or(Duration::ZERO, |best| best.latency);
+        let std_now = now.into_std();
+        let unanswered = !small_only
+            && watch
+                .unanswered_for(std_now)
+                .is_some_and(|ago| ago >= SIZE_UNANSWERED.max(latency * 4));
+        let going = watch
+            .large_ago(std_now)
+            .is_some_and(|ago| ago < HEARTBEAT_INTERVAL);
+        let stale = size
+            .and_then(|size| size.proven)
+            .is_none_or(|at| now - at >= SIZE_SIGNAL_EVERY);
+        let ask = unanswered || (going && stale);
+        if ask {
+            tracing::debug!(target: LOG_TARGET, peer = %self.name(), unanswered, going, stale,
+                "asking the path in use about its size");
+        }
+        ask
+    }
+
+    /// Whether it matters if DERP delivers to the peer: the path in use, or one we know, doesn't take even the
+    /// tunnel's small packets, so that it is used only while DERP doesn't deliver. Only then do pings go over DERP: a
+    /// path that takes small packets is used whatever DERP does, and without a direct path there is nothing but DERP
+    /// (#69).
+    fn derp_matters(&self) -> bool {
+        self.derp_up
+            && match &self.best {
+                Some(best) => self.carries(&best.ep) == Carries::Less,
+                None => self.sizes.values().any(|size| size.tiny),
+            }
+    }
+
+    /// Sends the round's pings over DERP, if it matters whether it delivers, and sets the time to judge them.
+    async fn ask_derp(&mut self, disco_key: DiscoPublicKey) {
+        if !self.derp_matters() || !self.derp.pings.is_empty() {
+            return;
+        }
+        let Some(derp) = self.coord_endpoints_ctrl.iter().next().cloned() else {
+            return;
+        };
+        for _ in 0..DERP_PINGS {
+            let tx_id = Self::send_disco_ping(&self.env, derp.clone(), disco_key).await;
+            self.derp.pings.push(tx_id);
+        }
+        self.derp.pending_answered = false;
+        let timer = SetTimeout::new(self.me.clone(), DERP_ANSWER, JudgeDerp);
+        self.env
+            .scheduler
+            .tell(timer)
+            .await
+            .with_actor_info(&self.env.scheduler)
+            .sent(&self.env, "scheduling the check of DERP");
+    }
+
+    /// Notes a pong that came over DERP.
+    fn derp_answered(&mut self, tx_id: &TxId) {
+        if self.derp.pings.contains(tx_id) {
+            self.derp.pending_answered = true;
+        }
+    }
+
+    /// Notes whether DERP delivers to the peer, and acts on a change: a path that doesn't take even the tunnel's small
+    /// packets is used again once DERP doesn't, and left once it does again.
+    async fn derp_judged(&mut self, answered: bool) {
+        let health = &mut self.derp;
+        let was = health.delivers != Some(false);
+        if answered {
+            health.answered = health.answered.saturating_add(1);
+            health.unanswered = 0;
+            if health.delivers.is_none() || health.answered >= DERP_ROUNDS_TO_CHANGE {
+                health.delivers = Some(true);
+            }
+        } else {
+            health.unanswered = health.unanswered.saturating_add(1);
+            health.answered = 0;
+            if health.unanswered >= DERP_ROUNDS_TO_CHANGE {
+                health.delivers = Some(false);
+            }
+        }
+        match self.derp_changed(was) {
+            Some(true) => self.leave_if_tiny().await,
+            Some(false) if self.best.is_none() => self.start_probes().await,
+            _ => {}
+        }
+    }
+
+    /// Logs whether DERP delivers, if that changed from `was`, and returns it then.
+    fn derp_changed(&self, was: bool) -> Option<bool> {
+        let now = self.derp.delivers != Some(false);
+        if now == was {
+            return None;
+        }
+        if now {
+            tracing::info!(target: LOG_TARGET, peer = %self.name(), "DERP delivers to the peer again");
+        } else {
+            tracing::info!(target: LOG_TARGET, peer = %self.name(),
+                "DERP doesn't deliver to the peer: the direct path is used, small as it is");
+        }
+        Some(now)
+    }
+
+    /// While the peer is reached through DERP and a direct path is known that doesn't take even the tunnel's small
+    /// packets, DERP counts as losing what goes to it as soon as the handshake's initiations go unanswered, without
+    /// waiting for the rounds (#69). Called as a round begins, whose pings then go to the direct path too.
+    async fn check_derp_by_the_handshake(&mut self) {
+        if self.best.is_some() || !self.derp_matters() || self.derp.delivers == Some(false) {
+            return;
+        }
+        if self.handshake_unanswered().await {
+            self.derp.delivers = Some(false);
+            self.derp.answered = 0;
+            self.derp_changed(true);
         }
     }
 
@@ -803,6 +1061,11 @@ impl PeerPd {
         };
         let headers = if addr.is_ipv4() { 28 } else { 48 };
         let padded = Self::send_padded_ping(&self.env, ep.clone(), disco_key, full - headers).await;
+        let middle = Some(
+            Self::send_padded_ping(&self.env, ep.clone(), disco_key, SMALL_IN_THE_DATAGRAM).await,
+        );
+        let padded_again =
+            Self::send_padded_ping(&self.env, ep.clone(), disco_key, full - headers).await;
         let now = Instant::now();
         let latency = self
             .best
@@ -815,14 +1078,20 @@ impl PeerPd {
             ep,
             small,
             padded,
+            padded_again,
+            middle,
+            middle_answered: false,
             sent: now,
             due,
             small_answered: false,
         });
         let timer = SetTimeout::new(self.me.clone(), due - now, JudgeSizes);
-        if let Err(error) = self.env.scheduler.tell(timer).await {
-            tracing::error!(%error, "scheduling a size check");
-        }
+        self.env
+            .scheduler
+            .tell(timer)
+            .await
+            .with_actor_info(&self.env.scheduler)
+            .sent(&self.env, "scheduling a size check");
     }
 
     /// Sends a ping of `bytes` in all, its padding zeros, and returns its transaction id.
@@ -849,7 +1118,7 @@ impl PeerPd {
             peer: Some(disco_key),
         })
         .await
-        .unwrap();
+        .sent(env, "publishing a padded ping");
         tx_id
     }
 
@@ -868,12 +1137,22 @@ impl PeerPd {
         if self.told_handshake || self.derp_works() {
             return;
         }
+        let unanswered = self.handshake_unanswered().await;
+        if unanswered {
+            self.told_handshake = true;
+            tracing::info!(target: LOG_TARGET, peer = %self.name(),
+                "the direct path is too small for the handshake, and there is no DERP to go by: no session comes up");
+        }
+    }
+
+    /// Whether the dataplane's handshake with the peer has gone unanswered [`HANDSHAKE_TRIES_UNANSWERED`] times.
+    async fn handshake_unanswered(&self) -> bool {
         let store = self.env.kv_store();
         let Some(key) = store
             .Peers
             .with(KV_OWNER, &self.peer_id, |node| node.node_key)
         else {
-            return;
+            return false;
         };
         let health = match self
             .env
@@ -883,21 +1162,16 @@ impl PeerPd {
             Ok(health) => health,
             Err(error) => {
                 tracing::debug!(%error, "can't ask how the tunnel to the peer is doing");
-                return;
+                return false;
             }
         };
-        let unanswered = health.iter().any(|(k, health)| {
+        health.iter().any(|(k, health)| {
             *k == key
                 && health
                     .handshake_pending
                     .as_ref()
                     .is_some_and(|pending| pending.initiations >= HANDSHAKE_TRIES_UNANSWERED)
-        });
-        if unanswered {
-            self.told_handshake = true;
-            tracing::info!(target: LOG_TARGET, peer = %self.name(),
-                "the direct path is too small for the handshake, and there is no DERP to go by: no session comes up");
-        }
+        })
     }
 
     /// The peer's name, for the log.
@@ -923,21 +1197,41 @@ impl PeerPd {
                 check.small_answered = true;
             }
         }
-        let Some(at) = self
+        if let Some(check) = self
             .size_checks
-            .iter()
-            .position(|check| check.padded == *tx_id && check.ep == *ep)
-        else {
+            .iter_mut()
+            .find(|check| check.middle == Some(*tx_id) && check.ep == *ep)
+        {
+            check.middle_answered = true;
+            let latency = check.sent.elapsed();
+            let size = self.sizes.entry(ep.clone()).or_default();
+            size.middle_misses = 0;
+            size.middle_proven = Some(Instant::now());
+            if std::mem::take(&mut size.tiny) {
+                tracing::info!(target: LOG_TARGET, peer = %self.name(),
+                    "the direct path takes the tunnel's small packets again");
+                self.path_works(ep.clone(), transport, latency).await;
+            }
+            return true;
+        }
+        let Some(at) = self.size_checks.iter().position(|check| {
+            (check.padded == *tx_id || check.padded_again == *tx_id) && check.ep == *ep
+        }) else {
             return false;
         };
         let check = self.size_checks.remove(at);
         let size = self.sizes.entry(ep.clone()).or_default();
         size.misses = 0;
         size.proven = Some(Instant::now());
+        size.middle_misses = 0;
+        size.tiny = false;
         if std::mem::take(&mut size.small_only) {
             tracing::info!(target: LOG_TARGET, peer = %self.name(), "the direct path takes full packets again");
             self.path_works(ep.clone(), transport, check.sent.elapsed())
                 .await;
+            if self.best.as_ref().is_some_and(|best| best.ep == *ep) {
+                self.publish_best().await;
+            }
         }
         true
     }
@@ -985,7 +1279,7 @@ impl PeerPd {
             peer: Some(disco_key),
         })
         .await
-        .unwrap();
+        .sent(env, "publishing a ping");
 
         tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&tx_id)), "sent disco ping");
 
@@ -1058,9 +1352,12 @@ impl PeerPd {
         self.sooner_timers += 1;
         let after = at.saturating_duration_since(Instant::now());
         let timer = SetTimeout::new(slf.downgrade(), after, ProbeSoon(self.sooner_timers));
-        if let Err(error) = self.env.scheduler.tell(timer).await {
-            tracing::error!(%error, "scheduling a sooner probe");
-        }
+        self.env
+            .scheduler
+            .tell(timer)
+            .await
+            .with_actor_info(&self.env.scheduler)
+            .sent(&self.env, "scheduling a sooner probe");
     }
 }
 
@@ -1173,6 +1470,9 @@ impl kameo::Actor for PeerPd {
             size_checks: Default::default(),
             me: slf.downgrade(),
             derp_up: false,
+            derp: DerpHealth::default(),
+            size_watch: None,
+            size_asked_in_use: None,
             told_handshake: false,
             this_node_endpoints: Default::default(),
             disco_key: Default::default(),
@@ -1265,10 +1565,14 @@ impl Message<Heartbeat> for PeerPd {
             .retain(|_, &mut sent| now - sent < TRUST_DURATION);
         self.heartbeats.insert(tx_id, now);
         let asked = self.sizes.get(&ep).and_then(|size| size.asked);
-        if asked.is_none_or(|asked| now - asked >= SIZE_RECHECK) {
+        if asked.is_none_or(|asked| now - asked >= SIZE_RECHECK) || self.size_signal(&ep, now).await
+        {
+            self.size_asked_in_use = Some(now);
             self.ask_size(ep, tx_id, disco_key).await;
         }
         self.tell_if_the_handshake_does_not_fit().await;
+        // While a path that doesn't take even small packets is in use, DERP is asked whether it delivers again.
+        self.ask_derp(disco_key).await;
         let Some(best) = &self.best else {
             return;
         };
@@ -1291,6 +1595,19 @@ impl Message<Heartbeat> for PeerPd {
     }
 }
 
+impl Message<JudgeDerp> for PeerPd {
+    type Reply = ();
+
+    async fn handle(&mut self, _: JudgeDerp, _: &mut Context<Self, Self::Reply>) {
+        if self.derp.pings.is_empty() {
+            return;
+        }
+        self.derp.pings.clear();
+        let answered = std::mem::take(&mut self.derp.pending_answered);
+        self.derp_judged(answered).await;
+    }
+}
+
 impl Message<JudgeSizes> for PeerPd {
     type Reply = ();
 
@@ -1307,28 +1624,51 @@ impl Message<JudgeSizes> for PeerPd {
             let ep = check.ep;
             let size = self.sizes.entry(ep.clone()).or_default();
             if check.small_answered {
-                size.misses = size.misses.saturating_add(1);
-            }
-            let in_use = self.best.as_ref().is_some_and(|best| best.ep == ep);
-            if size.misses >= SMALL_ONLY_AFTER {
-                if !size.small_only {
-                    size.small_only = true;
-                    if self.derp_works() {
-                        tracing::info!(target: LOG_TARGET, peer = %self.name(),
-                            "the direct path takes small packets only: full ones are lost on it, going through DERP");
-                    } else {
-                        tracing::info!(target: LOG_TARGET, peer = %self.name(),
-                            "the direct path takes small packets only: full ones are lost on it, but there is no other way");
-                    }
+                if check.middle_answered {
+                    size.misses = size.misses.saturating_add(1);
+                } else {
+                    size.middle_misses = size.middle_misses.saturating_add(1);
                 }
+            }
+            let became_small = size.misses >= SMALL_ONLY_AFTER && !size.small_only;
+            let became_tiny = size.middle_misses >= SMALL_ONLY_AFTER && !size.tiny;
+            let became_small = became_small || (became_tiny && !size.small_only);
+            size.small_only |= became_small;
+            size.tiny |= became_tiny;
+            let tiny = size.tiny;
+            // A round that missed is followed at once until it is settled, however recent the last proof.
+            let unsettled = (!size.small_only && size.misses > 0) || size.middle_misses > 0;
+            let proven = size.proven.is_some_and(|at| now - at < SIZE_SIGNAL_EVERY)
+                || (size.small_only
+                    && size
+                        .middle_proven
+                        .is_some_and(|at| now - at < SIZE_SIGNAL_EVERY));
+            let in_use = self.best.as_ref().is_some_and(|best| best.ep == ep);
+            if became_small && !became_tiny {
+                tracing::info!(target: LOG_TARGET, peer = %self.name(),
+                    "the direct path takes small packets only: full ones are lost on it, so what goes to the peer \
+                     is kept small and the path stays direct");
+            }
+            if became_tiny {
+                if self.derp_works() {
+                    tracing::info!(target: LOG_TARGET, peer = %self.name(),
+                        "the direct path doesn't take even the tunnel's small packets: going through DERP");
+                } else {
+                    tracing::info!(target: LOG_TARGET, peer = %self.name(),
+                        "the direct path doesn't take even the tunnel's small packets, but there is no other way");
+                }
+            }
+            if tiny {
                 if in_use {
-                    self.leave_if_small_only().await;
+                    self.leave_if_tiny().await;
                 }
                 continue;
             }
-            let proven = size.proven.is_some_and(|at| now - at < SIZE_RECHECK);
+            if became_small && in_use {
+                self.publish_best().await;
+            }
             if in_use
-                && !proven
+                && (!proven || unsettled)
                 && let Some(disco_key) = self.disco_key
             {
                 let tx_id = Self::send_disco_ping(&self.env, ep.clone(), disco_key).await;
@@ -1421,11 +1761,8 @@ impl Message<HomeDerpConnected> for PeerPd {
     async fn handle(&mut self, msg: HomeDerpConnected, _: &mut Context<Self, Self::Reply>) {
         let was = std::mem::replace(&mut self.derp_up, msg.0);
         if msg.0 && !was {
-            self.leave_if_small_only().await;
-        } else if !msg.0
-            && was
-            && self.best.is_none()
-            && self.sizes.values().any(|size| size.small_only)
+            self.leave_if_tiny().await;
+        } else if !msg.0 && was && self.best.is_none() && self.sizes.values().any(|size| size.tiny)
         {
             self.start_probes().await;
         }
@@ -1438,6 +1775,12 @@ impl Message<NewEndpoints> for PeerPd {
     /// They change with the network, too.
     async fn handle(&mut self, msg: NewEndpoints, ctx: &mut Context<Self, Self::Reply>) {
         self.this_node_endpoints = msg.0;
+        // Our network may be another: what any path took before is to be asked again, at the next heartbeat for the
+        // path in use (#69).
+        for size in self.sizes.values_mut() {
+            size.asked = None;
+            size.proven = None;
+        }
 
         if self.probing_since.is_none() {
             self.start_probes().await;
@@ -1478,6 +1821,12 @@ impl Message<IncomingDiscoMsg> for PeerPd {
         }
 
         let pong = pkt.as_msg::<Pong>();
+        if msg.sender.is_disco_coordinator() {
+            if let Some(pong) = pong {
+                self.derp_answered(&pong.tx_id);
+            }
+            return;
+        }
         // Only the peer knows the IDs of our pings, and only by getting them.
         let answered = pong.is_some_and(|pong| {
             let best = self.best.as_ref().map(|best| &best.ep);
@@ -1566,7 +1915,13 @@ mod tests {
         rng: rand::rngs::StdRng,
         /// How many padded pings we have sent, which `pings` leaves out.
         padded: Arc<std::sync::atomic::AtomicUsize>,
+        /// Whether pings over DERP reach it, how many in a thousand are lost there, and how many came.
+        derp_reachable: watch::Receiver<bool>,
+        derp_loss: watch::Receiver<u32>,
+        derp_pings: Arc<std::sync::atomic::AtomicUsize>,
         path: watch::Sender<Option<DynEndpoint>>,
+        /// Whether the path is published as one that takes small packets only.
+        small: watch::Sender<bool>,
     }
 
     impl kameo::Actor for Peer {
@@ -1606,14 +1961,21 @@ mod tests {
         type Reply = ();
 
         async fn handle(&mut self, msg: SendDisco, _: &mut Context<Self, Self::Reply>) {
+            let keys = self.keys.borrow().clone();
+            // What goes to another peer, as in a test with two, is sealed for that one's key, not for this.
+            if msg.peer.is_some_and(|peer| peer != keys.public) {
+                return;
+            }
             let mut ping = msg.buf.to_vec();
             let ping = Packet::from_encrypted_bytes_mut(&mut ping).unwrap();
-            let keys = self.keys.borrow().clone();
             let ping = ping.decrypt_in_place(&keys.private).unwrap();
             let ping = ping.as_msg::<Ping>();
-            // Not every test looks at them. Padded pings, which ask whether full packets fit (#69), are counted by
-            // the tests that are about them, not with the rounds.
-            if ping.is_some_and(|ping| !ping.padding.is_empty()) {
+            // Not every test looks at them. Padded pings, which ask whether full packets fit (#69), and those over
+            // DERP are counted by the tests that are about them, not with the rounds.
+            if msg.ep.is_disco_coordinator() && ping.is_some() {
+                self.derp_pings
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if ping.is_some_and(|ping| !ping.padding.is_empty()) {
                 self.padded
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
@@ -1622,14 +1984,20 @@ mod tests {
             let Some(ping) = ping else {
                 return;
             };
-            if !*self.reachable.borrow() || msg.ep != *self.address.borrow() {
+            let (reachable, loss) = if msg.ep.is_disco_coordinator() {
+                (*self.derp_reachable.borrow(), *self.derp_loss.borrow())
+            } else {
+                let here = msg.ep == *self.address.borrow();
+                (*self.reachable.borrow() && here, *self.loss.borrow())
+            };
+            if !reachable {
                 return;
             }
             // The disco packet is all of the UDP datagram.
             if msg.buf.len() + 28 > *self.mtu.borrow() {
                 return;
             }
-            if rand::RngExt::random_range(&mut self.rng, 0..1000) < *self.loss.borrow() {
+            if rand::RngExt::random_range(&mut self.rng, 0..1000) < loss {
                 return;
             }
 
@@ -1647,6 +2015,7 @@ mod tests {
         async fn handle(&mut self, paths: BestPaths, _: &mut Context<Self, Self::Reply>) {
             self.path
                 .send_replace(paths.0.get(&PEER).map(|(_, ep)| ep.clone()));
+            self.small.send_replace(paths.1.contains(&PEER));
         }
     }
 
@@ -1659,7 +2028,11 @@ mod tests {
         mtu: watch::Sender<usize>,
         loss: watch::Sender<u32>,
         padded: Arc<std::sync::atomic::AtomicUsize>,
+        derp_reachable: watch::Sender<bool>,
+        derp_loss: watch::Sender<u32>,
+        derp_pings: Arc<std::sync::atomic::AtomicUsize>,
         path: watch::Receiver<Option<DynEndpoint>>,
+        small: watch::Receiver<bool>,
         pings: mpsc::UnboundedReceiver<bool>,
         discoverer: ActorRef<PathDiscoverer>,
     }
@@ -1690,7 +2063,11 @@ mod tests {
         let (mtu, mtu_rx) = watch::channel(usize::MAX);
         let (loss, loss_rx) = watch::channel(0);
         let padded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (derp_reachable, derp_reachable_rx) = watch::channel(true);
+        let (derp_loss, derp_loss_rx) = watch::channel(0);
+        let derp_pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (path_tx, path) = watch::channel(None);
+        let (small_tx, small) = watch::channel(false);
         let (pings_tx, pings) = mpsc::unbounded_channel();
         Peer::spawn(Peer {
             env: env.clone(),
@@ -1702,7 +2079,11 @@ mod tests {
             loss: loss_rx,
             rng: rand::SeedableRng::seed_from_u64(69),
             padded: padded.clone(),
+            derp_reachable: derp_reachable_rx,
+            derp_loss: derp_loss_rx,
+            derp_pings: derp_pings.clone(),
             path: path_tx,
+            small: small_tx,
         })
         .wait_for_startup()
         .await;
@@ -1740,7 +2121,11 @@ mod tests {
             mtu,
             loss,
             padded,
+            derp_reachable,
+            derp_loss,
+            derp_pings,
             path,
+            small,
             pings,
             discoverer,
         }
@@ -1971,6 +2356,33 @@ mod tests {
         assert!(found.expect("path not found again").is_ok());
     }
 
+    /// The node's bus stops first when the node stops, and a path that goes dead then can't be published (#71): the
+    /// peer's actor goes on, and stops when it is told to, without a panic.
+    #[tokio::test(start_paused = true)]
+    async fn a_path_lost_after_the_bus_stopped_is_no_panic() {
+        let setup = start_at(ADDRESS, true).await;
+        let long = Duration::from_secs(60);
+        let mut path = setup.path.clone();
+        let found = tokio::time::timeout(long, path.wait_for(Option::is_some)).await;
+        assert!(found.expect("no path found").is_ok());
+        let pd = setup.env.lookup::<PeerPd>(Some(PeerPd::actor_name(PEER)));
+        let pd = pd.await.unwrap();
+
+        setup.env.bus.stop_gracefully().await.unwrap();
+        setup.env.bus.wait_for_shutdown().await;
+        // Its best path loses its trust, and pings go on: each would be published.
+        setup.reachable.send_replace(false);
+        tokio::time::sleep(TRUST_DURATION * 2).await;
+        if !pd.is_alive() {
+            let ended = pd.wait_for_shutdown_with_result(|result| format!("{result:?}"));
+            panic!("the peer's actor has stopped by itself: {}", ended.await);
+        }
+        pd.stop_gracefully().await.unwrap();
+        let ended = pd.wait_for_shutdown_with_result(|result| format!("{result:?}"));
+        let ended = ended.await;
+        assert!(!ended.contains("Panic"), "{ended}");
+    }
+
     /// It may have another port now, and it is always reachable over DERP.
     #[tokio::test(start_paused = true)]
     async fn a_restarted_peer_gets_a_new_path_at_once() {
@@ -2170,6 +2582,91 @@ mod tests {
         );
     }
 
+    /// Gives a peer's actor a size watch, as the dataplane would, which the test then marks as traffic goes.
+    struct UseSizeWatch(Arc<ts_dataplane::HeldSizeWatch>);
+
+    impl Message<UseSizeWatch> for PeerPd {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: UseSizeWatch, _: &mut Context<Self, Self::Reply>) {
+            self.size_watch = Some(msg.0);
+        }
+    }
+
+    /// Traffic to the peer as the dataplane notes it: large packets every 100 ms, and, while `answered` says so,
+    /// something back from the peer after each, as TCP's ACKs or other traffic.
+    async fn large_traffic(
+        setup: &Setup,
+        answered: watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let watch = Arc::new(ts_dataplane::SizeWatch::new(Instant::now().into_std()));
+        let pd = setup.env.lookup::<PeerPd>(Some(PeerPd::actor_name(PEER)));
+        pd.await
+            .unwrap()
+            .ask(UseSizeWatch(Arc::new(watch.hold())))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            loop {
+                watch.large_out(Instant::now().into_std());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if *answered.borrow() {
+                    watch.came_in();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+    }
+
+    /// Whether the path is published as small at any time within `limit`.
+    async fn turns_small_within(setup: &mut Setup, limit: Duration) -> bool {
+        tokio::time::timeout(limit, setup.small.wait_for(|small| *small))
+            .await
+            .is_ok()
+    }
+
+    /// How many size checks went out since `padded`, the count of padded pings then: three padded pings each.
+    fn checks_since(setup: &Setup, padded: usize) -> usize {
+        (setup.padded.load(std::sync::atomic::Ordering::Relaxed) - padded) / 3
+    }
+
+    /// A peer's actor that couldn't get the size watch, as before the dataplane was up, asks for it again at a later
+    /// heartbeat, so that a path that turns small under large packets is still seen soon (#69).
+    #[tokio::test(start_paused = true)]
+    async fn the_size_watch_is_asked_for_again_after_a_failed_ask() {
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        // Heartbeats without a dataplane: each ask fails.
+        tokio::time::sleep(HEARTBEAT_INTERVAL * 3).await;
+        // A real dataplane, on a node of its own so that what it publishes, such as no active peers, stays there; then
+        // found by this one's registry.
+        let dataplane = crate::dataplane::DataplaneActor::spawn(Env::new(NodeState::generate()));
+        dataplane.wait_for_startup().await;
+        setup.env.register(None, &dataplane).await.unwrap();
+        // The dataplane's own notes, as it marks them for what goes to the peer.
+        let watch = dataplane
+            .ask(crate::dataplane::GetSizeWatch { peer: PEER })
+            .await
+            .unwrap();
+        let (answered, answered_rx) = watch::channel(true);
+        let _traffic = tokio::spawn(async move {
+            loop {
+                watch.large_out(Instant::now().into_std());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if *answered_rx.borrow() {
+                    watch.came_in();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        // Past the first minute's check, then the path takes small packets only and nothing comes back.
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        assert!(!*setup.small.borrow());
+        setup.mtu.send_replace(SMALL_MTU);
+        answered.send_replace(false);
+        assert!(turns_small_within(&mut setup, Duration::from_secs(15)).await);
+    }
+
     /// How many disco messages a peer's actor was given.
     struct DiscoReceived;
 
@@ -2316,31 +2813,38 @@ mod tests {
     /// A path whose MTU is below a full tunnel packet: 1300 on the wire, where WireGuard over IPv4 needs 1340.
     const SMALL_MTU: usize = 1300;
 
+    /// A path whose MTU is below even the tunnel's small packets: 1250 on the wire, where 1200 bytes in the tunnel need
+    /// 1260 over IPv4.
+    const TINY_MTU: usize = 1250;
+
     /// The lines that say that a path takes only small packets.
     fn small_only_lines(log: &test_util::Log) -> Vec<String> {
         let lines = log.take();
         lines
             .into_iter()
-            .filter(|line| line.contains("small packets only"))
+            .filter(|line| {
+                line.contains("small packets only")
+                    || line.contains("even the tunnel's small packets")
+            })
             .collect()
     }
 
-    /// A path that answers small pings but loses a full tunnel packet is left within about 3 s of being chosen, for
-    /// DERP, and the change is logged (#69).
+    /// A path that answers small pings but loses even the tunnel's small packets is left within about 4 s of being
+    /// chosen, for DERP, and the change is logged (#69).
     #[tokio::test(start_paused = true)]
     async fn a_path_that_passes_only_small_pings_is_left_soon() {
         let (log, _guard) = test_util::capture_log(LOG_TARGET);
         let mut setup = start_at(ADDRESS, true).await;
-        setup.mtu.send_replace(SMALL_MTU);
+        setup.mtu.send_replace(TINY_MTU);
         setup.path.wait_for(Option::is_some).await.unwrap();
         let chosen = tokio::time::Instant::now();
         let left = setup.path.wait_for(Option::is_none);
-        tokio::time::timeout(Duration::from_secs(4), left)
+        tokio::time::timeout(Duration::from_secs(6), left)
             .await
-            .expect("the path that takes only small packets stays")
+            .expect("the path that takes only small pings stays")
             .unwrap();
         let took = chosen.elapsed();
-        assert!(took <= Duration::from_millis(3_500), "{took:?}");
+        assert!(took <= Duration::from_millis(5_000), "{took:?}");
         // And it stays left: small pongs don't take it back.
         tokio::time::sleep(UPGRADE_INTERVAL * 2).await;
         assert!(setup.path.borrow().is_none(), "taken back");
@@ -2370,14 +2874,14 @@ mod tests {
         assert!(lines.is_empty(), "{lines:?}");
     }
 
-    /// Without DERP, a path that takes small packets only stays in use: it is better than none. Once DERP comes, it
-    /// is left; once DERP goes again, it is used again within a round trip of a ping.
+    /// Without DERP, a path that doesn't take even the tunnel's small packets stays in use: it is better than none.
+    /// Once DERP comes, it is left; once DERP goes again, it is used again within a round trip of a ping.
     #[tokio::test(start_paused = true)]
-    async fn a_small_only_path_is_left_only_for_derp() {
+    async fn a_tiny_path_is_left_only_for_derp() {
         let (log, _guard) = test_util::capture_log(LOG_TARGET);
         let mut setup = start_at(ADDRESS, true).await;
         setup.env.publish(HomeDerpConnected(false)).await.unwrap();
-        setup.mtu.send_replace(SMALL_MTU);
+        setup.mtu.send_replace(TINY_MTU);
         setup.path.wait_for(Option::is_some).await.unwrap();
         tokio::time::sleep(UPGRADE_INTERVAL * 2).await;
         assert!(setup.path.borrow().is_some(), "left without another way");
@@ -2401,6 +2905,153 @@ mod tests {
         eprintln!("used again {:?} after DERP went", gone.elapsed());
     }
 
+    /// A path that loses full tunnel packets but carries those of 1280 bytes on the wire stays direct, and is
+    /// published as small within a few seconds, so that what goes into the tunnel is kept small. Once it takes full
+    /// packets again, that is noticed with the next check of their size (#69).
+    #[tokio::test(start_paused = true)]
+    async fn a_path_that_takes_small_packets_stays_direct_and_is_marked_small() {
+        let (log, _guard) = test_util::capture_log(LOG_TARGET);
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.mtu.send_replace(SMALL_MTU);
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        let chosen = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), setup.small.wait_for(|small| *small))
+            .await
+            .expect("not marked small")
+            .unwrap();
+        eprintln!("marked small {:?} after it was chosen", chosen.elapsed());
+        setup.path.mark_unchanged();
+        tokio::time::sleep(UPGRADE_INTERVAL * 3).await;
+        assert!(!setup.path.has_changed().unwrap(), "the path changed");
+        assert!(setup.path.borrow().is_some() && *setup.small.borrow());
+        let lines = small_only_lines(&log);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("stays direct"), "{lines:?}");
+
+        setup.mtu.send_replace(usize::MAX);
+        tokio::time::timeout(
+            SIZE_RECHECK + HEARTBEAT_INTERVAL * 2,
+            setup.small.wait_for(|small| !*small),
+        )
+        .await
+        .expect("still small once full packets pass")
+        .unwrap();
+        assert!(setup.path.borrow().is_some());
+    }
+
+    /// Until DERP's first rounds have been judged, it counts as delivering, as before it was measured: a path that
+    /// doesn't take even the tunnel's small packets is left for it as soon as that is known, with DERP that answers
+    /// nothing. Once two rounds over DERP go unanswered, the direct path is used again, small as it is; once DERP
+    /// answers again, it is left again (#69).
+    #[tokio::test(start_paused = true)]
+    async fn derp_counts_until_it_is_measured_and_then_falls_back_both_ways() {
+        let (log, _guard) = test_util::capture_log(LOG_TARGET);
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.derp_reachable.send_replace(false);
+        setup.mtu.send_replace(TINY_MTU);
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        let chosen = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(6), setup.path.wait_for(Option::is_none))
+            .await
+            .expect("not left for DERP before it was measured")
+            .unwrap();
+        let left = chosen.elapsed();
+        assert!(left <= Duration::from_millis(5_000), "{left:?}");
+
+        tokio::time::timeout(PROBE_PERIOD * 4, setup.path.wait_for(Option::is_some))
+            .await
+            .expect("not used again once DERP delivered nothing")
+            .unwrap();
+        let back = chosen.elapsed();
+        let lines = log.take();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("DERP doesn't deliver")),
+            "{lines:?}"
+        );
+
+        setup.derp_reachable.send_replace(true);
+        let again = tokio::time::Instant::now();
+        tokio::time::timeout(PROBE_PERIOD * 4, setup.path.wait_for(Option::is_none))
+            .await
+            .expect("not left once DERP delivered again")
+            .unwrap();
+        eprintln!(
+            "left for DERP {left:?} after it was chosen, used again {back:?} after; left again {:?} after DERP came \
+             back",
+            again.elapsed()
+        );
+    }
+
+    /// A path that takes full packets sends no pings over DERP, nor does one where there is nothing but DERP.
+    #[tokio::test(start_paused = true)]
+    async fn derp_is_asked_only_where_it_matters() {
+        for (case, mtu, reachable) in [
+            ("a full path", usize::MAX, true),
+            ("no direct path", usize::MAX, false),
+        ] {
+            let setup = start_at(ADDRESS, reachable).await;
+            setup.mtu.send_replace(mtu);
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            if reachable {
+                assert!(setup.path.borrow().is_some(), "{case}");
+            }
+            let pings = setup.derp_pings.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(pings, 0, "{case}");
+        }
+    }
+
+    /// With pings lost at random both directly and over DERP, the peer doesn't go back and forth: over 10 minutes, on
+    /// a path that takes small packets only, which stays whatever DERP does, and on one that doesn't take those
+    /// either, which is left for DERP while DERP delivers. The trust of a direct path runs out now and then when its
+    /// pongs are lost, as before, so a small path may change as often as a full one at the same loss, and no more; a
+    /// path left for DERP doesn't change at all (#69).
+    #[tokio::test(start_paused = true)]
+    async fn random_loss_on_both_ways_does_not_flap() {
+        let mut full = std::collections::HashMap::new();
+        for (mtu, loss) in [
+            (usize::MAX, 50),
+            (usize::MAX, 200),
+            (SMALL_MTU, 50),
+            (SMALL_MTU, 200),
+            (TINY_MTU, 50),
+            (TINY_MTU, 200),
+        ] {
+            let mut setup = start_at(ADDRESS, true).await;
+            setup.mtu.send_replace(mtu);
+            setup.loss.send_replace(loss);
+            setup.derp_loss.send_replace(loss);
+            // Settled first: chosen, and judged for its size.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            setup.path.mark_unchanged();
+            let mut changes = 0;
+            let mut seen = Vec::new();
+            let end = tokio::time::Instant::now() + Duration::from_secs(600);
+            while tokio::time::Instant::now() < end {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if setup.path.has_changed().unwrap() {
+                    changes += 1;
+                    seen.push(setup.path.borrow_and_update().is_some());
+                }
+            }
+            let derp = setup.derp_pings.load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "MTU {mtu}, {} % lost: {changes} changes of the path in 10 minutes ({seen:?}); {derp} pings over DERP",
+                loss / 10
+            );
+            match mtu {
+                usize::MAX => drop(full.insert(loss, changes)),
+                TINY_MTU => assert_eq!(changes, 0, "loss {loss}"),
+                _ => assert!(
+                    changes <= full[&loss] + 2,
+                    "loss {loss}: {changes} changes, {} on a full path",
+                    full[&loss]
+                ),
+            }
+        }
+    }
+
     /// How many pings go to one peer per minute, small and padded, over 10 minutes: on a path in use that carries full
     /// packets, on one that doesn't, which is left for DERP, and on none at all. Printed, for #69's figures.
     #[tokio::test(start_paused = true)]
@@ -2408,7 +3059,16 @@ mod tests {
     async fn pings_per_minute() {
         for (case, mtu, reachable) in [
             ("a full path", usize::MAX, true),
-            ("a small-only path, left for DERP", SMALL_MTU, true),
+            (
+                "a path that takes small packets only, kept direct",
+                SMALL_MTU,
+                true,
+            ),
+            (
+                "a path that doesn't take those either, left for DERP",
+                TINY_MTU,
+                true,
+            ),
             ("no answer", usize::MAX, false),
         ] {
             let mut setup = start_at(ADDRESS, reachable).await;
@@ -2432,6 +3092,118 @@ mod tests {
                 padded as f64 / 10.0
             );
         }
+    }
+
+    /// A path in use that turns small under large packets is seen soon, not at the next check a minute on (#69):
+    /// within a few seconds when nothing comes back, and within about [`SIZE_SIGNAL_EVERY`] when small packets keep
+    /// coming back while the large ones are lost.
+    #[tokio::test(start_paused = true)]
+    async fn a_path_that_turns_small_under_large_packets_is_seen_soon() {
+        for (case, back_once_small, within) in [
+            ("nothing comes back", false, Duration::from_secs(8)),
+            (
+                "small packets keep coming back",
+                true,
+                Duration::from_secs(20),
+            ),
+        ] {
+            let mut setup = start_at(ADDRESS, true).await;
+            setup.path.wait_for(Option::is_some).await.unwrap();
+            let (answered, answered_rx) = watch::channel(true);
+            let _traffic = large_traffic(&setup, answered_rx).await;
+            // Past the first minute's check, with the path proven.
+            tokio::time::sleep(Duration::from_secs(70)).await;
+            assert!(!*setup.small.borrow(), "{case}");
+
+            setup.mtu.send_replace(SMALL_MTU);
+            answered.send_replace(back_once_small);
+            let turned = Instant::now();
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                setup.small.wait_for(|small| *small),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{case}: not seen within a minute"))
+            .unwrap();
+            let seen = turned.elapsed();
+            eprintln!("{case}: seen to take small packets only {seen:?} after it turned");
+            assert!(seen <= within, "{case}: {seen:?}");
+            assert!(setup.path.borrow().is_some(), "{case}: left");
+        }
+    }
+
+    /// Large packets going one way only, as UDP that nothing answers, on a healthy path: the checks they start are
+    /// counted, at most one in [`SIZE_SIGNAL_EVERY`], and the path stays full (#69).
+    #[tokio::test(start_paused = true)]
+    async fn one_way_large_packets_on_a_healthy_path_cost_a_check_in_ten_seconds() {
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        let (_answered, answered_rx) = watch::channel(false);
+        let _traffic = large_traffic(&setup, answered_rx).await;
+        let padded = setup.padded.load(std::sync::atomic::Ordering::Relaxed);
+        let small = turns_small_within(&mut setup, Duration::from_secs(600)).await;
+        let checks = checks_since(&setup, padded);
+        eprintln!("one-way large packets on a healthy path: {checks} size checks in 10 minutes");
+        assert!((50..=62).contains(&checks), "{checks}");
+        assert!(!small, "taken to be small");
+    }
+
+    /// Loss on a full path doesn't make it look small while a bulk flow, answered, keeps the checks going every
+    /// [`SIZE_SIGNAL_EVERY`]: 5 % and 20 % of pings lost at random, and half of them, as when the queue is full,
+    /// over 10 minutes, with no change of size (#69).
+    #[tokio::test(start_paused = true)]
+    async fn loss_and_a_full_queue_do_not_look_like_a_small_path() {
+        for loss in [50, 200, 500] {
+            let mut setup = start_at(ADDRESS, true).await;
+            setup.path.wait_for(Option::is_some).await.unwrap();
+            let (_answered, answered_rx) = watch::channel(true);
+            let _traffic = large_traffic(&setup, answered_rx).await;
+            setup.loss.send_replace(loss);
+            let padded = setup.padded.load(std::sync::atomic::Ordering::Relaxed);
+            let small = turns_small_within(&mut setup, Duration::from_secs(600)).await;
+            let checks = checks_since(&setup, padded);
+            eprintln!(
+                "{} % lost under a bulk flow: {checks} size checks in 10 minutes, taken to be small: {small}",
+                loss / 10
+            );
+            assert!(!small, "loss {loss}: taken to be small");
+        }
+    }
+
+    /// A path that takes small packets only and recovers is seen to take full ones again within about
+    /// [`SIZE_SIGNAL_EVERY`] while large packets want to go, as they are split, and then stays so, without going back
+    /// and forth (#69). With no large packets, the check a minute does it.
+    #[tokio::test(start_paused = true)]
+    async fn a_small_path_that_recovers_is_full_again_soon_and_stays() {
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.mtu.send_replace(SMALL_MTU);
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        let (_answered, answered_rx) = watch::channel(true);
+        let _traffic = large_traffic(&setup, answered_rx).await;
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            setup.small.wait_for(|small| *small),
+        )
+        .await
+        .expect("not small")
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(30)).await;
+
+        setup.mtu.send_replace(usize::MAX);
+        let recovered = Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            setup.small.wait_for(|small| !*small),
+        )
+        .await
+        .expect("not full again within a minute")
+        .unwrap();
+        let back = recovered.elapsed();
+        let again = turns_small_within(&mut setup, Duration::from_secs(600)).await;
+        eprintln!("a small path that recovered: full again {back:?} later");
+        assert!(back <= Duration::from_secs(15), "{back:?}");
+        assert!(!again, "went back and forth");
+        assert!(setup.path.borrow().is_some());
     }
 
     /// A peer that names ever more addresses of its own keeps no more than [`MAX_SEEN_ENDPOINTS`] in the sizes, and the
@@ -2467,10 +3239,10 @@ mod tests {
         setup.path.wait_for(Option::is_some).await.unwrap();
         tokio::time::sleep(UPGRADE_INTERVAL / 2).await;
 
-        setup.mtu.send_replace(SMALL_MTU);
+        setup.mtu.send_replace(TINY_MTU);
         let limited = tokio::time::Instant::now();
         let left = setup.path.wait_for(Option::is_none);
-        tokio::time::timeout(UPGRADE_INTERVAL + Duration::from_secs(4), left)
+        tokio::time::timeout(UPGRADE_INTERVAL + Duration::from_secs(6), left)
             .await
             .expect("a limit on a path in use isn't noticed")
             .unwrap();

@@ -347,6 +347,14 @@ impl CapabilityVersion {
     pub const V151: Self = Self(151);
     /// 2026-11-17: client supports hybrid post-quantum handshakes.
     pub const V152: Self = Self(152);
+    /// 2026-12-02: a conn25 connector enforces the protocol and port ranges in the values of its
+    /// app grants (`peercap.Conn25Prefix`). Only a connector does anything with them.
+    pub const V153: Self = Self(153);
+    /// 2026-12-15: names under `ts.net` that MagicDNS doesn't know go to the host's own resolvers,
+    /// so control may stop sending the `ts.net` DNS route to such a client. A client that keeps the
+    /// host's DNS has to route `ts.net` to MagicDNS itself, or the names of devices shared from
+    /// other tailnets stop resolving.
+    pub const V154: Self = Self(154);
 
     /// The current capability version of this Tailscale node.
     pub const CURRENT: Self = Self::V152;
