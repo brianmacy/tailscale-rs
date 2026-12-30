@@ -91,6 +91,10 @@ struct State {
     sign_ins_fail: AtomicBool,
     /// Whether waiting on a sign-in URL lasts for ever.
     sign_ins_held: AtomicBool,
+    /// If set, a sign-in is asked for on each registration, and finished after this time once the node waits on it.
+    sign_ins_finished_after: Mutex<Option<Duration>>,
+    /// How many registrations to take and never answer, and which.
+    silent: Mutex<(usize, Silent)>,
     /// The DNS records the node asked for, as it sent them.
     dns_records: Mutex<Vec<Value>>,
     /// What the node answered to pings.
@@ -120,6 +124,16 @@ pub enum TkaAnswers {
     Hang,
     /// With this many bytes of JSON.
     Huge(usize),
+}
+
+/// Which registrations the test control server takes without ever answering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Silent {
+    /// Any.
+    #[default]
+    Any,
+    /// Those that wait on a sign-in URL and send a Tailnet Lock signature that the node re-signed.
+    ReSignedFollowups,
 }
 
 /// Asking the node to wait: `429` for registrations, `503` with `Retry-After` for streams.
@@ -171,6 +185,8 @@ impl TestControl {
             limited: Default::default(),
             sign_ins_fail: Default::default(),
             sign_ins_held: Default::default(),
+            sign_ins_finished_after: Default::default(),
+            silent: Default::default(),
             dns_records: Default::default(),
             pongs: Default::default(),
             tka: Default::default(),
@@ -263,6 +279,18 @@ impl TestControl {
     /// From now on, asks for a sign-in on each registration, which nobody ever finishes.
     pub fn hold_sign_ins(&self) {
         self.state.sign_ins_held.store(true, Ordering::Relaxed);
+    }
+
+    /// From now on, asks for a sign-in on each registration, which the user finishes `after` the node began to wait
+    /// on it.
+    pub fn finish_sign_ins_after(&self, after: Duration) {
+        *self.state.sign_ins_finished_after.lock().unwrap() = Some(after);
+    }
+
+    /// Takes the next `count` registrations of this kind and never answers them, as a control server that got
+    /// stuck.
+    pub fn keep_silent(&self, count: usize, which: Silent) {
+        *self.state.silent.lock().unwrap() = (count, which);
     }
 
     /// Answers the next update with an error.
@@ -511,6 +539,26 @@ async fn http2_request(
             return Ok(wait);
         }
         let request: Value = serde_json::from_slice(&body.to_bytes()).unwrap_or_default();
+        let silent = {
+            let (count, which) = &mut *state.silent.lock().unwrap();
+            let matches = match which {
+                Silent::Any => true,
+                Silent::ReSignedFollowups => {
+                    request["NodeKeySignature"].is_string()
+                        && request["Followup"]
+                            .as_str()
+                            .is_some_and(|url| !url.is_empty())
+                }
+            };
+            let silent = matches && *count > 0;
+            if silent {
+                *count -= 1;
+            }
+            silent
+        };
+        if silent {
+            std::future::pending::<()>().await;
+        }
         *state.registered_host_info.lock().unwrap() = request["Hostinfo"].clone();
         if request["Expiry"] == "1970-01-01T00:02:03Z" {
             state.requests.send_modify(|requests| requests.logouts += 1);
@@ -532,17 +580,26 @@ async fn http2_request(
             return Ok(response(StatusCode::OK, resign.to_string()));
         }
         let held = state.sign_ins_held.load(Ordering::Relaxed);
-        let sign_in = held || state.sign_ins_fail.load(Ordering::Relaxed);
-        let followup = request["Followup"].as_str();
-        if sign_in && followup.is_some_and(|url| !url.is_empty()) {
+        let finished_after = *state.sign_ins_finished_after.lock().unwrap();
+        let sign_in =
+            held || finished_after.is_some() || state.sign_ins_fail.load(Ordering::Relaxed);
+        let followup = request["Followup"]
+            .as_str()
+            .is_some_and(|url| !url.is_empty());
+        if sign_in && followup {
             state
                 .requests
                 .send_modify(|requests| requests.followups += 1);
             if held {
                 std::future::pending().await
             }
-            return Ok(response(StatusCode::GONE, "no such sign-in".into()));
+            if let Some(after) = finished_after {
+                tokio::time::sleep(after).await;
+            } else {
+                return Ok(response(StatusCode::GONE, "no such sign-in".into()));
+            }
         }
+        let sign_in = sign_in && !followup;
         let registered = json!({
             "User": {"ID": 1},
             "Login": {"ID": 1, "Provider": "", "LoginName": ""},

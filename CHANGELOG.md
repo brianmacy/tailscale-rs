@@ -8,6 +8,11 @@ Put changes for the upcoming release here!
 
 ### New in 0.8.0+brianmacy.39
 
+- Fixed (`ts_runtime`, `ts_control`): a registration that control took and never answered held up the sign-in for
+  good. Control now has 30 s to answer one that doesn't wait on a sign-in URL; after that the node connects again and
+  retries with the growing delay. A request that waits on a sign-in URL still waits as long as the user takes, and
+  the second request that sends a re-signed Tailnet Lock signature has 30 s of its own. Breaking:
+  `ts_control::register` takes that limit as a last argument. (#70)
 - Fixed (`ts_runtime`): while a stranger flooded us, a peer's pings took 11-15 % longer at p99 than before
   0.8.0+brianmacy.38: the pong to each waited behind the note that its address is a peer's. The pong now goes first.
   (#67)
