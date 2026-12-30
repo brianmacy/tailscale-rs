@@ -252,9 +252,14 @@ const CONNECT_TRIES: u32 = 8;
 const CONNECT_PAUSE: std::time::Duration = std::time::Duration::from_micros(250);
 
 /// Opens a socket for one peer on the port of a shared one. From then on, it gets the peer's packets, and
-/// the shared one all others. Only for a peer that we send to: it sends the peer an empty datagram first.
+/// the shared one all others. With `send_first`, it sends the peer an empty datagram first: only for a peer that we
+/// send to, or that proved to be one. Without, a Mac that blocks all incoming connections lets nothing in.
 #[cfg(target_os = "macos")]
-pub fn connect_from(shared: &UdpSocket, peer: SocketAddr) -> io::Result<UdpSocket> {
+pub fn connect_from(
+    shared: &UdpSocket,
+    peer: SocketAddr,
+    send_first: bool,
+) -> io::Result<UdpSocket> {
     use socket2::SockRef;
 
     let local = shared.local_addr()?;
@@ -271,10 +276,12 @@ pub fn connect_from(shared: &UdpSocket, peer: SocketAddr) -> io::Result<UdpSocke
     // A Mac that blocks all incoming connections takes what comes to a socket only as answers to what it sent
     // there, and a socket that got anything from the peer before it sent there gets nothing at all. So it sends
     // first, and before it is connected: once it is, a flood from the peer reaches it before a send could (#67).
-    // Empty, which our receivers and Go's drop as shorter than any message. Never to a stranger: each caller opens
-    // one only for an address that we send to.
-    called();
-    sock.send_to(&[], &peer.into())?;
+    // Empty, which our receivers and Go's drop as shorter than any message. Never to a stranger: strangers get no
+    // answer from us.
+    if send_first {
+        called();
+        sock.send_to(&[], &peer.into())?;
+    }
 
     // If a socket to the same peer was closed a moment ago, on another thread's watch the system may still
     // have it for some microseconds, and refuses a second one.
@@ -300,7 +307,7 @@ fn unspecified(addr: SocketAddr) -> IpAddr {
 
 /// Not needed on other systems, see [`is_defunct`].
 #[cfg(not(target_os = "macos"))]
-pub fn connect_from(_: &UdpSocket, _: SocketAddr) -> io::Result<UdpSocket> {
+pub fn connect_from(_: &UdpSocket, _: SocketAddr, _: bool) -> io::Result<UdpSocket> {
     Err(io::ErrorKind::Unsupported.into())
 }
 

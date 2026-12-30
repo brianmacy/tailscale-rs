@@ -56,6 +56,7 @@ use ts_dataplane::{
     GeneveHeader,
     async_tokio::{Arrivals, ToUnderlay},
 };
+use ts_keys::DiscoPublicKey;
 use ts_netcheck::Report;
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, UnderlayTransportId};
@@ -111,6 +112,17 @@ const BUSY_WINDOW: Duration = Duration::from_secs(1);
 /// How many busy addresses can have a socket of their own. The rest share the shared one.
 const MAX_BUSY: usize = 16;
 
+/// How long an address counts as a peer's after a peer last answered our ping from there or pinged us from there (see
+/// [`Answered`] and [`Pinged`]). While a path is used, pings go over it every few seconds.
+const PROVEN_FOR: Duration = Duration::from_secs(60);
+
+/// The most addresses that count as a peer's at a time.
+const MAX_PROVEN: usize = 256;
+
+/// The most addresses that count as one peer's: one that pings us from more takes the place of its own oldest, not of
+/// another peer's.
+const MAX_PROVEN_PER_PEER: usize = 8;
+
 /// How many addresses the bytes are counted of within [`BUSY_WINDOW`], in each task: the others aren't counted until
 /// the next. What comes to the shared socket is counted before anyone knows who sent it, from any address.
 const MAX_COUNTED: usize = 256;
@@ -152,11 +164,18 @@ pub struct DirectActor {
     /// Busy addresses with a socket of their own, or none if that could not be opened or failed: then none until
     /// the next look at idle ones. At most [`MAX_BUSY`].
     busy: HashMap<SocketAddr, Option<Socket>>,
-    /// Addresses that are busy only with what they send us: they get a socket of their own once we send to them,
-    /// as in a download with its ACKs. Not before: a Mac that blocks all incoming connections takes nothing on a
-    /// socket that never sent to the address, which would cut off what we were getting (#67). And anyone can send
-    /// us much, from any address. At most [`MAX_BUSY`], until the next look at idle sockets.
+    /// Busy addresses whose socket of their own never sent to them, as they only send to us and are no peer's that we
+    /// know of: strangers'. Behind a Mac that blocks all incoming connections, nothing comes in on such a socket, so a
+    /// stranger's flood doesn't reach the shared one; elsewhere it fills its own buffer. Nobody sends from one: once
+    /// we send to its address, or it proves to be a peer's, it gets a new socket that sends first, as one that got
+    /// anything before it sent stays blocked (#67). Each makes room for those.
+    quiet: HashSet<SocketAddr>,
+    /// Addresses that are busy only with what they send us, and found no room for a socket of their own: they get one
+    /// once we send to them. At most [`MAX_BUSY`], until the next look at idle sockets.
     waiting: HashSet<SocketAddr>,
+    /// When a peer last answered our ping from each address, or pinged us from it, and which one: see
+    /// [`PROVEN_FOR`]. At most [`MAX_PROVEN`], and [`MAX_PROVEN_PER_PEER`] of each peer.
+    proven: HashMap<SocketAddr, (Instant, DiscoPublicKey)>,
     /// Addresses that have not answered our disco messages; at most [`MAX_SILENT`].
     silent: HashMap<SocketAddr, Silent>,
     /// Tells whether the system has closed a socket. A field because tests can't make it do so.
@@ -164,6 +183,9 @@ pub struct DirectActor {
     /// How long each send through the actor takes in a test: a path at a crawl.
     #[cfg(test)]
     crawl: Duration,
+    /// How many looks at idle sockets there were, for tests that the first one, as the actor starts, mustn't meet.
+    #[cfg(test)]
+    looks: usize,
     network: Network,
 
     /// What the tasks that receive need, the copy of our state included.
@@ -191,11 +213,25 @@ pub struct DirectActor {
 ///
 /// The actor must hear of each: one lost leaves an address that answered on trial, on a socket of its own. So none is
 /// dropped, and one waits per address at most. These come only from pongs to our own pings, so there are no more of
-/// those than the addresses that this node pings.
+/// those than the addresses that this node pings. With the disco key of the peer that answered.
 #[derive(Clone, Copy, Debug)]
-pub struct Answered(pub SocketAddr);
+pub struct Answered(pub SocketAddr, pub DiscoPublicKey);
 
 impl BusMessage for Answered {
+    const WAITING: Waiting = Waiting::Merge;
+
+    fn can_merge(&self, newer: &Self) -> bool {
+        self.0 == newer.0
+    }
+}
+
+/// An address from which a peer pinged us, as its disco key sealed the ping, and which we answer: from then on it
+/// counts as the peer's, as an [`Answered`] one does. We send there anyway, so the empty datagram that its socket
+/// sends first tells someone who repeats a ping nothing new. Only pings from known peers' keys come so far.
+#[derive(Clone, Copy, Debug)]
+pub struct Pinged(pub SocketAddr, pub DiscoPublicKey);
+
+impl BusMessage for Pinged {
     const WAITING: Waiting = Waiting::Merge;
 
     fn can_merge(&self, newer: &Self) -> bool {
@@ -231,8 +267,8 @@ struct Paths {
     own: HashMap<SocketAddr, Path>,
     /// Addresses that need a socket of their own: unless it is open, the actor sends to them.
     repaired: HashSet<SocketAddr>,
-    /// Addresses that send us much and get a socket of their own once we send to them: see
-    /// [`DirectActor::waiting`].
+    /// Addresses that send us much and get a socket of their own, or a new one, once we send to them: see
+    /// [`DirectActor::waiting`] and [`DirectActor::quiet`].
     waiting: HashSet<SocketAddr>,
 }
 
@@ -342,9 +378,15 @@ impl Socket {
         udp::bind(ip, 0)
     }
 
-    /// Opens a socket for a single address on the port of this one.
-    fn connect(&self, addr: SocketAddr, receiving: &Receiving) -> io::Result<Self> {
-        let (sock, batch) = batched(udp::connect_from(&self.sock, addr)?);
+    /// Opens a socket for a single address on the port of this one, which sends to it first if `send_first`: see
+    /// [`udp::connect_from`].
+    fn connect(
+        &self,
+        addr: SocketAddr,
+        receiving: &Receiving,
+        send_first: bool,
+    ) -> io::Result<Self> {
+        let (sock, batch) = batched(udp::connect_from(&self.sock, addr, send_first)?);
         // If it fails, we go back to the shared socket. That has to outlive errors, this one doesn't.
         let received = Arc::<AtomicBool>::default();
         let receiver = Self::receive(&sock, batch.clone(), receiving, false, received.clone());
@@ -477,9 +519,11 @@ impl DirectActor {
             .repairs
             .iter()
             .filter_map(|(&addr, repair)| Some((addr, repair.open()?)));
+        // Nobody sends from a stranger's socket.
         let busy = self
             .busy
             .iter()
+            .filter(|(addr, _)| !self.quiet.contains(addr))
             .filter_map(|(&addr, socket)| Some((addr, socket.as_ref()?)));
         let own = repaired
             .chain(busy)
@@ -495,7 +539,7 @@ impl DirectActor {
                 .filter(|_| ipv4 != Some(false)),
             own,
             repaired: self.repairs.keys().copied().collect(),
-            waiting: self.waiting.clone(),
+            waiting: self.waiting.union(&self.quiet).copied().collect(),
         };
         *self
             .receiving
@@ -541,7 +585,7 @@ impl DirectActor {
         #[cfg(test)]
         tokio::time::sleep(self.crawl).await;
         // Disco goes this way too: a pong that answers what floods us is the send that it waits for.
-        if self.waiting.contains(&addr) {
+        if self.waiting.contains(&addr) || self.quiet.contains(&addr) {
             self.open_busy(addr, true).await;
         }
         let error = match self.try_send(buf, addr).await {
@@ -628,7 +672,7 @@ impl DirectActor {
         }
 
         let socket = match self.socket(addr.is_ipv4()) {
-            Some(shared) => shared.connect(addr, &self.receiving),
+            Some(shared) => shared.connect(addr, &self.receiving, true),
             None => Err(ErrorKind::AddrNotAvailable.into()),
         };
         let now = Instant::now();
@@ -745,6 +789,7 @@ impl DirectActor {
             return;
         }
         for addr in addrs {
+            self.quiet.remove(&addr);
             if let Some(Some(mut socket)) = self.busy.remove(&addr) {
                 socket.stop().await;
             }
@@ -755,42 +800,113 @@ impl DirectActor {
     /// Gives a busy address a socket of its own. Only on macOS, where that helps: elsewhere the shared socket sends
     /// whole batches too, and the system shares a port between sockets in another way.
     ///
-    /// Only if `we_send` to it: an address that only sends us much waits for that (see [`Self::waiting`]).
+    /// One that sends to it first if `we_send` to it or it is a peer's, which may take a stranger's place; otherwise a
+    /// quiet one in a free place (see [`Self::quiet`]), or none until we send to it (see [`Self::waiting`]). If that
+    /// first send fails, as to the Mac's own addresses other than loopback, it stays on the shared socket until the
+    /// next look at idle ones.
     async fn open_busy(&mut self, addr: SocketAddr, we_send: bool) {
-        if !cfg!(target_os = "macos")
-            || self.repairs.contains_key(&addr)
-            || self.busy.contains_key(&addr)
-        {
+        if !cfg!(target_os = "macos") || self.repairs.contains_key(&addr) {
             return;
         }
-        if !we_send {
-            if self.waiting.len() < MAX_BUSY && self.waiting.insert(addr) {
-                tracing::debug!(%addr, "a busy address waits for us to send to it");
-                self.publish_paths();
+        let send_first = we_send || self.is_proven(addr);
+        if self.busy.contains_key(&addr) {
+            if !(send_first && self.quiet.remove(&addr)) {
+                return;
             }
-            return;
+            // A socket that got anything from its address before it sent there stays blocked.
+            tracing::debug!(%addr, "a stranger's udp socket is replaced, as we send to it");
+            if let Some(Some(mut socket)) = self.busy.remove(&addr) {
+                socket.stop().await;
+            }
         }
         let was_waiting = self.waiting.remove(&addr);
-        let shared = self.socket(addr.is_ipv4());
-        let Some(shared) = shared.filter(|_| self.busy.len() < MAX_BUSY) else {
-            if was_waiting {
-                self.publish_paths();
+        if self.busy.len() >= MAX_BUSY && !(send_first && self.make_room().await) {
+            if !send_first && !was_waiting && self.waiting.len() < MAX_BUSY {
+                self.waiting.insert(addr);
+                tracing::debug!(%addr, "a busy address waits for us to send to it");
             }
+            self.publish_paths();
+            return;
+        }
+        let Some(shared) = self.socket(addr.is_ipv4()) else {
+            self.publish_paths();
             return;
         };
         let socket = shared
-            .connect(addr, &self.receiving)
+            .connect(addr, &self.receiving, send_first)
             .inspect_err(|error| {
                 tracing::debug!(%addr, %error, "no udp socket of its own for a busy address");
             })
             .ok();
         if let Some(socket) = &socket {
-            tracing::debug!(%addr, "a udp socket of its own for a busy address");
+            tracing::debug!(%addr, send_first, "a udp socket of its own for a busy address");
             // Not closed as idle before anything could go.
             socket.used.store(true, Relaxed);
+            if !send_first {
+                self.quiet.insert(addr);
+            }
         }
         self.busy.insert(addr, socket);
         self.publish_paths();
+    }
+
+    /// Closes a stranger's socket, to make room for an address that we send to or a peer's. Says whether there was
+    /// one.
+    async fn make_room(&mut self) -> bool {
+        let Some(&addr) = self.quiet.iter().next() else {
+            return false;
+        };
+        tracing::debug!(%addr, "a stranger's udp socket makes room");
+        self.close_busy(|other, _| other == addr).await;
+        true
+    }
+
+    /// Whether a peer answered our ping from `addr` lately: see [`PROVEN_FOR`].
+    fn is_proven(&self, addr: SocketAddr) -> bool {
+        self.proven
+            .get(&addr)
+            .is_some_and(|(answered, _)| answered.elapsed() < PROVEN_FOR)
+    }
+
+    /// Notes that `peer` answered our ping from `addr`, or pinged us from there, and gives its stranger's socket, if it
+    /// has one, a new one that sends first.
+    async fn proven(&mut self, addr: SocketAddr, peer: DiscoPublicKey) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        if self
+            .proven
+            .get(&addr)
+            .is_none_or(|(_, other)| *other != peer)
+        {
+            let oldest = |proven: &HashMap<SocketAddr, (Instant, DiscoPublicKey)>,
+                          of: Option<DiscoPublicKey>| {
+                proven
+                    .iter()
+                    .filter(|(_, (_, other))| of.is_none_or(|of| *other == of))
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(&addr, _)| addr)
+            };
+            let peers = self
+                .proven
+                .values()
+                .filter(|(_, other)| *other == peer)
+                .count();
+            let full = if peers >= MAX_PROVEN_PER_PEER {
+                oldest(&self.proven, Some(peer))
+            } else if self.proven.len() >= MAX_PROVEN {
+                oldest(&self.proven, None)
+            } else {
+                None
+            };
+            if let Some(full) = full {
+                self.proven.remove(&full);
+            }
+        }
+        self.proven.insert(addr, (Instant::now(), peer));
+        if self.quiet.contains(&addr) {
+            self.open_busy(addr, true).await;
+        }
     }
 
     /// Closes a busy address's socket, which failed, and gives it none until the next look at idle ones.
@@ -799,6 +915,7 @@ impl DirectActor {
             && let Some(mut socket) = entry.take()
         {
             tracing::debug!(%addr, "the udp socket of a busy address failed, closing it");
+            self.quiet.remove(&addr);
             socket.stop().await;
             self.publish_paths();
         }
@@ -930,6 +1047,7 @@ impl kameo::Actor for DirectActor {
         env.subscribe::<Arc<netmon::State>>(&slf).await?;
         env.subscribe::<SendDisco>(&slf).await?;
         env.subscribe::<Answered>(&slf).await?;
+        env.subscribe::<Pinged>(&slf).await?;
         env.subscribe::<PortMapped>(&slf).await?;
         env.publish(LocalPort(sock4.sock.local_addr().unwrap().port()))
             .await?;
@@ -951,11 +1069,15 @@ impl kameo::Actor for DirectActor {
             rebound: [None; 2],
             repairs: HashMap::new(),
             busy: HashMap::new(),
+            quiet: HashSet::new(),
             waiting: HashSet::new(),
+            proven: HashMap::new(),
             silent: HashMap::new(),
             is_defunct: udp::is_defunct,
             #[cfg(test)]
             crawl: Duration::ZERO,
+            #[cfg(test)]
+            looks: 0,
             network: Network::default(),
             env,
             outside: vec![],
@@ -1515,7 +1637,16 @@ impl Message<Answered> for DirectActor {
 
     async fn handle(&mut self, msg: Answered, _: &mut Context<Self, Self::Reply>) {
         self.heard_from(msg.0);
+        self.proven(msg.0, msg.1).await;
         self.publish_paths();
+    }
+}
+
+impl Message<Pinged> for DirectActor {
+    type Reply = ();
+
+    async fn handle(&mut self, Pinged(addr, peer): Pinged, _: &mut Context<Self, Self::Reply>) {
+        self.proven(addr, peer).await;
     }
 }
 
@@ -1704,6 +1835,10 @@ impl Message<CloseIdle> for DirectActor {
     type Reply = ();
 
     async fn handle(&mut self, _: CloseIdle, _: &mut Context<Self, Self::Reply>) {
+        #[cfg(test)]
+        {
+            self.looks += 1;
+        }
         // The sending task sends to them, not this.
         let now = Instant::now();
         for repair in self.repairs.values_mut() {
@@ -1720,6 +1855,8 @@ impl Message<CloseIdle> for DirectActor {
             self.waiting.clear();
             self.publish_paths();
         }
+        self.proven
+            .retain(|_, (answered, _)| answered.elapsed() < PROVEN_FOR);
         // Unused since the last look, in neither direction, or failed; or none could be had, which may change.
         self.close_busy(|_, socket| {
             socket.is_none_or(|socket| {
@@ -2096,7 +2233,7 @@ mod tests {
 
         /// As a peer's path discoverer does with a pong from `from` that answered a ping.
         async fn answered(&self, from: SocketAddr) {
-            self.direct.ask(Answered(from)).await.unwrap();
+            self.direct.ask(Answered(from, a_peer())).await.unwrap();
         }
     }
 
@@ -2118,6 +2255,11 @@ mod tests {
 
     /// With the buffers that our sockets have. The system's are too small for the larger tests: past them, it drops
     /// datagrams.
+    /// A peer's disco key.
+    fn a_peer() -> DiscoPublicKey {
+        ts_keys::DiscoKeyPair::random().public
+    }
+
     async fn local_peer() -> UdpSocket {
         udp::bind(Ipv4Addr::LOCALHOST.into(), 0).unwrap()
     }
@@ -2694,6 +2836,86 @@ mod tests {
             }
         }
 
+        /// How many looks at idle sockets the actor has taken.
+        struct Looks;
+
+        impl Message<Looks> for DirectActor {
+            type Reply = usize;
+
+            async fn handle(
+                &mut self,
+                _: Looks,
+                _: &mut Context<Self, Self::Reply>,
+            ) -> Self::Reply {
+                self.looks
+            }
+        }
+
+        /// Waits for the actor's own first look at idle sockets, which it takes as it starts: the next comes only
+        /// after REPAIR_CHECK_INTERVAL.
+        async fn after_the_first_look(setup: &Setup) {
+            let wait = async {
+                while setup.direct.ask(Looks).await.unwrap() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(ARRIVAL, wait)
+                .await
+                .expect("the actor took no look at idle sockets");
+        }
+
+        /// Whether an address counts as a peer's.
+        struct IsProven(SocketAddr);
+
+        impl Message<IsProven> for DirectActor {
+            type Reply = bool;
+
+            async fn handle(
+                &mut self,
+                IsProven(addr): IsProven,
+                _: &mut Context<Self, Self::Reply>,
+            ) -> Self::Reply {
+                self.is_proven(addr)
+            }
+        }
+
+        /// How many addresses count as peers'.
+        struct ProvenCount;
+
+        impl Message<ProvenCount> for DirectActor {
+            type Reply = usize;
+
+            async fn handle(
+                &mut self,
+                _: ProvenCount,
+                _: &mut Context<Self, Self::Reply>,
+            ) -> Self::Reply {
+                self.proven.len()
+            }
+        }
+
+        /// The busy addresses that have no socket of their own until the next look at idle ones.
+        struct BusyNone;
+
+        impl Message<BusyNone> for DirectActor {
+            type Reply = Vec<SocketAddr>;
+
+            async fn handle(
+                &mut self,
+                _: BusyNone,
+                _: &mut Context<Self, Self::Reply>,
+            ) -> Self::Reply {
+                let mut none: Vec<_> = self
+                    .busy
+                    .iter()
+                    .filter(|(_, socket)| socket.is_none())
+                    .map(|(&addr, _)| addr)
+                    .collect();
+                none.sort();
+                none
+            }
+        }
+
         /// Makes sends from a busy address's own socket fail.
         struct BreakBusy(SocketAddr);
 
@@ -2793,52 +3015,136 @@ mod tests {
             );
         }
 
-        /// An address that sends us much gets a socket of its own as well, so that its flood fills that socket's
-        /// buffer and not the shared one, where everyone else's packets come; but only once we send to it, as a pong
-        /// does. Its socket then sends it an empty datagram at once, so that a Mac that blocks all incoming
-        /// connections takes what comes next for answers (#67). Before, it got its socket at once, from which it
-        /// never sent, and lost all that came after.
-        #[tokio::test]
-        async fn an_address_that_sends_much_gets_a_socket_of_its_own_once_we_send_to_it() {
-            let mut setup = Setup::new().await;
-            let peer = local_peer().await;
-            let port = setup.send_to(&peer).await.unwrap();
-            let us = SocketAddr::new(addr(&peer).ip(), port);
-            let direct = setup.direct.clone();
-            let draining = async { while setup.received.recv().await.is_some() {} };
-            let flooding = async {
-                for _ in 0..BUSY_BYTES.div_ceil(DATAGRAM) {
-                    peer.send_to(&[7; DATAGRAM], us).await.unwrap();
-                }
-                let waits = async {
-                    while !current(&direct.ask(Sending).await.unwrap())
-                        .waiting
-                        .contains(&addr(&peer))
-                    {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                };
-                tokio::time::timeout(ARRIVAL, waits)
-                    .await
-                    .expect("it doesn't wait for us");
-                assert!(direct.ask(BusyOpen).await.unwrap().is_empty());
-            };
-            tokio::select! {
-                () = flooding => {}
-                () = draining => panic!("the receiving task stopped"),
-            }
+        /// The port of the actor's IPv4 socket.
+        async fn our_port(setup: &Setup) -> u16 {
+            let paths = current(&setup.direct.ask(Sending).await.unwrap());
+            paths.v4.as_ref().unwrap().sock.local_addr().unwrap().port()
+        }
 
-            let ep = DynEndpoint::udp(addr(&peer));
-            let buf = Bytes::from_static(b"pong");
-            let pong = SendDisco {
-                ep,
-                buf,
-                asks: false,
-                peer: None,
+        /// Waits until the sending task has a socket of its own for `addr`.
+        async fn sent_from_its_own(setup: &Setup, addr: SocketAddr) {
+            let wait = async {
+                while !current(&setup.direct.ask(Sending).await.unwrap())
+                    .own
+                    .contains_key(&addr)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
             };
-            setup.direct.ask(pong).await.unwrap();
+            tokio::time::timeout(ARRIVAL, wait)
+                .await
+                .expect("the sending task doesn't have its socket");
+        }
+
+        /// A peer's address that sends us much gets a socket of its own at once, also if we don't send to it, as in
+        /// a one-way flow: so its flood fills that socket's buffer and not the shared one, which everyone else's
+        /// packets come to. The socket sends it an empty datagram first, so that a Mac that blocks all incoming
+        /// connections takes what comes next for answers (#67). Before, it waited on the shared socket until we
+        /// sent to it, and one-way UDP lost about 5 %.
+        #[tokio::test]
+        async fn a_peers_address_that_sends_much_gets_a_socket_of_its_own_at_once() {
+            let setup = Setup::new().await;
+            after_the_first_look(&setup).await;
+            let peer = local_peer().await;
+            setup
+                .direct
+                .ask(Answered(addr(&peer), a_peer()))
+                .await
+                .unwrap();
+            let busy = BusyAddress {
+                addr: addr(&peer),
+                we_send: false,
+            };
+            setup.direct.ask(busy).await.unwrap();
             assert_eq!(setup.direct.ask(BusyOpen).await.unwrap(), [addr(&peer)]);
-            assert!(an_empty_datagram_from(&peer, port).await);
+            sent_from_its_own(&setup, addr(&peer)).await;
+            assert!(an_empty_datagram_from(&peer, our_port(&setup).await).await);
+        }
+
+        /// The same for an address from which a peer pinged us, and which we answered there, but which none of our
+        /// pings went to lately: as when each side takes another way to the other, and we ping only the way that we
+        /// send. Before, it counted as a stranger's after a minute, and its quiet socket would drop its flood and
+        /// the peer's pings behind a firewall that blocks all incoming connections.
+        #[tokio::test]
+        async fn an_address_that_a_peer_pinged_us_from_gets_a_socket_that_sends_first() {
+            let setup = Setup::new().await;
+            after_the_first_look(&setup).await;
+            let peer = local_peer().await;
+            setup
+                .direct
+                .ask(Pinged(addr(&peer), a_peer()))
+                .await
+                .unwrap();
+            let busy = BusyAddress {
+                addr: addr(&peer),
+                we_send: false,
+            };
+            setup.direct.ask(busy).await.unwrap();
+            assert_eq!(setup.direct.ask(BusyOpen).await.unwrap(), [addr(&peer)]);
+            sent_from_its_own(&setup, addr(&peer)).await;
+            assert!(an_empty_datagram_from(&peer, our_port(&setup).await).await);
+        }
+
+        /// A peer that pings us from more addresses than count as one peer's takes the place of its own oldest,
+        /// not of another peer's.
+        #[tokio::test]
+        async fn a_peer_with_many_addresses_leaves_another_peers_proven() {
+            let setup = Setup::new().await;
+            let (one, many) = (a_peer(), a_peer());
+            let ones = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
+            setup.direct.ask(Pinged(ones, one)).await.unwrap();
+            for port in 2..2 + 2 * MAX_PROVEN as u16 {
+                let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                setup.direct.ask(Pinged(at, many)).await.unwrap();
+            }
+            assert!(setup.direct.ask(IsProven(ones)).await.unwrap());
+            assert_eq!(
+                setup.direct.ask(ProvenCount).await.unwrap(),
+                1 + MAX_PROVEN_PER_PEER
+            );
+        }
+
+        /// A stranger's address that sends us much gets a quiet socket of its own, which never sends to it: so its
+        /// flood fills that socket's buffer, or a Mac that blocks all incoming connections drops it, and it gets no
+        /// answer from us. Once we send to it, or a peer answers our ping from there, it gets a new socket, which
+        /// sends first. Before, it stayed on the shared socket, and a peer's pings during its flood had a p99 5
+        /// times as long.
+        #[tokio::test]
+        async fn a_strangers_address_that_sends_much_gets_a_quiet_socket() {
+            for proven in [false, true] {
+                let setup = Setup::new().await;
+                after_the_first_look(&setup).await;
+                let port = our_port(&setup).await;
+                let stranger = local_peer().await;
+                let busy = BusyAddress {
+                    addr: addr(&stranger),
+                    we_send: false,
+                };
+                setup.direct.ask(busy).await.unwrap();
+                assert_eq!(setup.direct.ask(BusyOpen).await.unwrap(), [addr(&stranger)]);
+                let paths = current(&setup.direct.ask(Sending).await.unwrap());
+                assert!(!paths.own.contains_key(&addr(&stranger)), "it is sent from");
+                assert!(paths.waiting.contains(&addr(&stranger)), "it isn't watched");
+                assert!(
+                    receive_within(&stranger, WAIT).await.is_none(),
+                    "it got an answer"
+                );
+
+                // Kept to the end: once it is dropped, the sending task stops, and with it the actor.
+                let tx = sender(&setup).await;
+                if proven {
+                    setup
+                        .direct
+                        .ask(Answered(addr(&stranger), a_peer()))
+                        .await
+                        .unwrap();
+                } else {
+                    flood(&tx, &stranger, 1).await;
+                }
+                sent_from_its_own(&setup, addr(&stranger)).await;
+                assert_eq!(setup.direct.ask(BusyOpen).await.unwrap(), [addr(&stranger)]);
+                assert!(an_empty_datagram_from(&stranger, port).await);
+            }
         }
 
         /// The sending task sends to an address with a socket of its own, a repaired one too, without the
@@ -2897,54 +3203,81 @@ mod tests {
             assert_eq!(setup.direct.ask(BusyOpen).await.unwrap().len(), MAX_BUSY);
         }
 
-        /// Addresses that only send us much get no socket of their own, as anyone can send from any address, and
-        /// those wait at most MAX_BUSY; one that waits gets a socket once the sending task sends to it, and that
-        /// socket's first datagram goes at once (#67). Before, every address that sent much got a socket.
+        /// Strangers' sockets take only free places, and make room for a peer's address or one that we send to;
+        /// a stranger that finds none waits. Before, a stranger got no socket at all.
         #[tokio::test]
-        async fn an_address_that_only_sends_to_us_gets_no_socket() {
+        async fn strangers_make_room_for_peers_and_addresses_we_send_to() {
             let setup = Setup::new().await;
+            after_the_first_look(&setup).await;
             let busy = |peer: &UdpSocket, we_send| BusyAddress {
                 addr: addr(peer),
                 we_send,
             };
             let mut strangers = vec![];
-            for _ in 0..=MAX_BUSY {
-                strangers.push(local_peer().await);
+            for _ in 0..MAX_BUSY {
+                let stranger = local_peer().await;
+                setup.direct.ask(busy(&stranger, false)).await.unwrap();
+                strangers.push(stranger);
             }
-            // Again if the actor's own first look at idle sockets, as it starts, comes in between: it forgets them.
-            let all_wait = async {
-                loop {
-                    for stranger in &strangers {
-                        setup.direct.ask(busy(stranger, false)).await.unwrap();
-                    }
-                    let paths = current(&setup.direct.ask(Sending).await.unwrap());
-                    assert!(paths.waiting.len() <= MAX_BUSY);
-                    if paths.waiting.len() == MAX_BUSY {
-                        break paths;
-                    }
-                }
-            };
-            let paths = tokio::time::timeout(ARRIVAL, all_wait).await.unwrap();
-            assert!(setup.direct.ask(BusyOpen).await.unwrap().is_empty());
+            assert_eq!(setup.direct.ask(BusyOpen).await.unwrap().len(), MAX_BUSY);
 
-            let mut waiting = strangers
-                .iter()
-                .filter(|s| paths.waiting.contains(&addr(s)));
-            let peer = waiting.next().unwrap();
-            let tx = sender(&setup).await;
-            let port = flood(&tx, peer, 1).await;
-            busy_are(&setup, &[addr(peer)]).await;
-            assert!(an_empty_datagram_from(peer, port).await);
-            let paths = current(&setup.direct.ask(Sending).await.unwrap());
-            assert!(!paths.waiting.contains(&addr(peer)));
-
-            // The look at idle sockets forgets those that wait: one that still sends much is back soon.
-            setup.direct.ask(CloseIdle).await.unwrap();
+            let late = local_peer().await;
+            setup.direct.ask(busy(&late, false)).await.unwrap();
             assert!(
-                current(&setup.direct.ask(Sending).await.unwrap())
-                    .waiting
-                    .is_empty()
+                !setup
+                    .direct
+                    .ask(BusyOpen)
+                    .await
+                    .unwrap()
+                    .contains(&addr(&late))
             );
+            let paths = current(&setup.direct.ask(Sending).await.unwrap());
+            assert!(paths.waiting.contains(&addr(&late)), "it doesn't wait");
+
+            let ours = local_peer().await;
+            setup.direct.ask(busy(&ours, true)).await.unwrap();
+            let peers = local_peer().await;
+            setup
+                .direct
+                .ask(Answered(addr(&peers), a_peer()))
+                .await
+                .unwrap();
+            setup.direct.ask(busy(&peers, false)).await.unwrap();
+            let open = setup.direct.ask(BusyOpen).await.unwrap();
+            assert_eq!(open.len(), MAX_BUSY);
+            assert!(open.contains(&addr(&ours)) && open.contains(&addr(&peers)));
+            let strangers_open = strangers.iter().filter(|s| open.contains(&addr(s)));
+            assert_eq!(strangers_open.count(), MAX_BUSY - 2);
+        }
+
+        /// An address that the first datagram can't be sent to, as the Mac's own addresses other than the loopback
+        /// behind a firewall that blocks all incoming connections, stays on the shared socket, and isn't tried
+        /// again until the next look at idle sockets. Here a broadcast, which a socket may not send to, but may be
+        /// connected to: a stranger's quiet socket opens, and its replacement fails.
+        #[tokio::test]
+        async fn an_address_that_the_first_send_fails_to_stays_on_the_shared_socket() {
+            let setup = Setup::new().await;
+            after_the_first_look(&setup).await;
+            let broadcast = SocketAddr::from((Ipv4Addr::BROADCAST, 9));
+            let busy = |we_send| BusyAddress {
+                addr: broadcast,
+                we_send,
+            };
+            setup.direct.ask(busy(false)).await.unwrap();
+            assert_eq!(setup.direct.ask(BusyOpen).await.unwrap(), [broadcast]);
+            for _ in 0..2 {
+                setup.direct.ask(busy(true)).await.unwrap();
+                assert!(setup.direct.ask(BusyOpen).await.unwrap().is_empty());
+                assert_eq!(setup.direct.ask(BusyNone).await.unwrap(), [broadcast]);
+                let paths = current(&setup.direct.ask(Sending).await.unwrap());
+                assert!(!paths.own.contains_key(&broadcast));
+                assert!(
+                    !paths.waiting.contains(&broadcast),
+                    "the sending task asks again"
+                );
+            }
+            setup.direct.ask(CloseIdle).await.unwrap();
+            assert!(setup.direct.ask(BusyNone).await.unwrap().is_empty());
         }
 
         /// Whether an empty datagram comes to `peer` from our `port`, past anything else.
@@ -3102,31 +3435,61 @@ mod tests {
         }
 
         /// On a Mac that blocks all incoming connections, what a peer floods us with from an address that we
-        /// don't send to keeps coming: it gets no socket of its own, which the system would take nothing on (#67).
-        /// Once we send to it, it gets one, whose empty first datagram makes the system take the rest for answers.
+        /// don't send to keeps coming: its socket of its own sends to it first, so the system takes the rest for
+        /// answers (#67). Before .38, that socket never sent, and nothing more came.
+        #[tokio::test]
+        async fn behind_a_firewall_a_peers_flood_keeps_coming() {
+            flood_behind_a_firewall(Proof::Answered).await;
+        }
+
+        /// The same where the peer pinged us from there, and we answered, but our pings go elsewhere.
+        #[tokio::test]
+        async fn behind_a_firewall_the_flood_of_a_peer_that_pinged_us_keeps_coming() {
+            flood_behind_a_firewall(Proof::Pinged).await;
+        }
+
+        /// On such a Mac, what a stranger floods us with from an address that we sent to once stops at its quiet
+        /// socket, which the system lets nothing in on, and what everyone else sends to the shared socket comes as
+        /// before. Once we send to it, it gets a new socket, whose first datagram lets the rest in. Before, all of
+        /// its flood came to the shared socket.
+        #[tokio::test]
+        async fn behind_a_firewall_a_strangers_flood_stops_until_we_send_to_it() {
+            flood_behind_a_firewall(Proof::None).await;
+        }
+
+        /// What shows that an address is a peer's.
+        #[derive(PartialEq)]
+        enum Proof {
+            /// A pong to our ping from there.
+            Answered,
+            /// A ping from there, which we answered.
+            Pinged,
+            None,
+        }
+
         /// Over this Mac's own address, as the firewall lets everything through on the loopback; where it doesn't
         /// block incoming connections, as on GitHub's Macs, this says so and checks nothing.
-        #[tokio::test]
-        async fn a_flood_from_an_address_that_we_dont_send_to_keeps_coming() {
+        async fn flood_behind_a_firewall(proof: Proof) {
             let Some(ip) = an_address_the_firewall_guards() else {
                 return;
             };
             let mut setup = Setup::new().await;
-            let paths = current(&setup.direct.ask(Sending).await.unwrap());
-            let us = SocketAddr::new(
-                ip,
-                paths.v4.as_ref().unwrap().sock.local_addr().unwrap().port(),
-            );
+            let us = SocketAddr::new(ip, our_port(&setup).await);
 
-            // What we send first reaches nobody, as the peer hasn't sent to us: so the peer answers from a socket
-            // of its own, which sends first, as a repaired one of ours does.
+            // What we send first reaches nobody, as the other hasn't sent to us: so it answers from a socket of its
+            // own, which sends first, as a repaired one of ours does.
             let shared = udp::bind(ip, 0).unwrap();
             let them = addr(&shared);
             let tx = sender(&setup).await;
             let first = vec![PacketMut::from(&[7; DATAGRAM][..])];
             tx.send((DynEndpoint::udp(them), first)).await.unwrap();
             tokio::time::sleep(WAIT).await;
-            let peer = udp::connect_from(&shared, us).unwrap();
+            let other = udp::connect_from(&shared, us, true).unwrap();
+            match proof {
+                Proof::Answered => setup.direct.ask(Answered(them, a_peer())).await.unwrap(),
+                Proof::Pinged => setup.direct.ask(Pinged(them, a_peer())).await.unwrap(),
+                Proof::None => {}
+            }
 
             let keepalives = |count| -> Vec<Vec<u8>> {
                 (0..count)
@@ -3136,7 +3499,7 @@ mod tests {
             // Half of them come after the receiving task says that it sends much.
             let flood = keepalives(2000);
             for (i, msg) in flood.iter().enumerate() {
-                peer.send(msg).await.unwrap();
+                other.send(msg).await.unwrap();
                 if i == flood.len() / 2 {
                     let busy = BusyAddress {
                         addr: them,
@@ -3148,18 +3511,39 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
             }
-            all_arrive(&mut setup, &flood).await;
-            assert!(setup.direct.ask(BusyOpen).await.unwrap().is_empty());
+            assert_eq!(setup.direct.ask(BusyOpen).await.unwrap(), [them]);
+            if proof != Proof::None {
+                all_arrive(&mut setup, &flood).await;
+                return;
+            }
+            let arrived = arrived_of(&mut setup, &flood).await;
+            assert!(
+                arrived < flood.len() * 3 / 4,
+                "{arrived} of {} arrived",
+                flood.len()
+            );
 
-            // We send to it: now it gets its socket, and what it sends right after comes too.
+            // We send to it: now it gets a new socket, and what it sends right after comes.
             let next = vec![PacketMut::from(&[7; DATAGRAM][..])];
             tx.send((DynEndpoint::udp(them), next)).await.unwrap();
-            busy_are(&setup, &[them]).await;
+            sent_from_its_own(&setup, them).await;
             let after = keepalives(200);
             for msg in &after {
-                peer.send(msg).await.unwrap();
+                other.send(msg).await.unwrap();
             }
             all_arrive(&mut setup, &after).await;
+        }
+
+        /// How many of `sent` come to the actor's sockets until nothing more comes for a moment.
+        async fn arrived_of(setup: &mut Setup, sent: &[Vec<u8>]) -> usize {
+            let sent: HashSet<_> = sent.iter().cloned().collect();
+            let mut seen = HashSet::new();
+            while let Ok(Some(msg)) = tokio::time::timeout(WAIT, setup.received.recv()).await {
+                if sent.contains(&msg.pkt[..]) {
+                    seen.insert(msg.pkt.to_vec());
+                }
+            }
+            seen.len()
         }
 
         /// Waits until all of `sent` have come to the actor's sockets.
@@ -3272,7 +3656,8 @@ mod tests {
 
             let (release, stalled) = tokio::sync::oneshot::channel();
             setup.direct.tell(Stall(stalled)).await.unwrap();
-            let answered = Answered;
+            let peer = a_peer();
+            let answered = |addr| Answered(addr, peer);
             // Behind what fills the mailbox, among more than can wait.
             for port in 1..=500 {
                 let other = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), port));

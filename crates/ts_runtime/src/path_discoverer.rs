@@ -1142,7 +1142,7 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             && let Some(addr) = msg.sender.as_udp()
             && let Err(error) = self
                 .env
-                .publish_noretain(crate::direct::Answered(addr))
+                .publish_noretain(crate::direct::Answered(addr, *pkt.sender_pubkey()))
                 .await
         {
             tracing::debug!(%error, "telling the direct transport of an answer");

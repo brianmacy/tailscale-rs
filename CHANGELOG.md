@@ -12,10 +12,14 @@ Put changes for the upcoming release here!
   when the peer's packets came from an address that we didn't send to, as when each side takes another way to the
   other, and went on only once the path was given up 6.5 s later. Since 0.8.0+brianmacy.37, an address that sent much
   got a socket of its own, which the system then gave its packets to; but it takes what comes to a socket only as
-  answers to what that socket sent there, and this one had sent nothing. Now an address that only sends to us gets
-  no socket of its own, and one that we send to gets it with an empty datagram sent first, before the socket takes
-  the address's packets; our receivers and Go's drop it. What such a peer floods us with stays in the shared socket's
-  buffer, as before 0.8.0+brianmacy.37. (#67)
+  answers to what that socket sent there, and this one had sent nothing. Now the socket of an address that we send
+  to, or from which a peer answered our ping in the last minute, sends it an empty datagram first, before it takes
+  the address's packets; our receivers and Go's drop it. Any other address that sends much gets a socket that never
+  sends to it, as before, which makes room for those, and is replaced by one that sends first once we send to the
+  address or a peer answers from there; an address counts as a peer's after a pong to our ping from there, or a ping
+  from there with a known peer's key, which we answer. An address that the first datagram can't be sent to stays on
+  the shared socket until the next look at idle sockets. Known cost: while a stranger floods us, a peer's pings take
+  about 0.5 ms longer at p99 than without this change (11-15 %), with none lost. (#67)
 - Added (tests, `ts_runtime`): the TCP throughput measurement fails when the transfer moves nothing for 2 s, and
   says where each node's path and queues stand, instead of reporting 0.00 Gbit/s after its time ran out. (#67)
 - Fixed (`ts_dataplane`): as a Tokio runtime with several workers shut down, `DataPlane::run` could panic with "the

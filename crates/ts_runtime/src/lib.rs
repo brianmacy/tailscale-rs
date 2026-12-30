@@ -61,6 +61,8 @@ mod peer_health_test;
 pub mod peer_tracker;
 #[cfg(test)]
 mod ping_test;
+#[cfg(test)]
+mod pinged_test;
 mod port_mapper;
 mod registry;
 mod relay_manager;

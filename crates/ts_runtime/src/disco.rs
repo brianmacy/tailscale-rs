@@ -132,6 +132,16 @@ impl Message<IncomingDiscoMsg> for Disco {
                     .or_else(|| msg.sender.as_udp_relay().map(|relay| relay.server()))
                     .unwrap_or_else(|| derp_address(self.env.kv_store()));
 
+                // The address is the peer's from now on: see Pinged. Over a relay it is the relay's.
+                if let Some(addr) = msg.sender.as_udp()
+                    && let Err(error) = self
+                        .env
+                        .publish_noretain(crate::direct::Pinged(addr, *pkt.sender_pubkey()))
+                        .await
+                {
+                    tracing::debug!(%error, "telling the direct transport of a ping");
+                }
+
                 let buf =
                     self.env
                         .disco_packet::<Pong>(Pong::size(), pkt.sender_pubkey(), |pong| {
