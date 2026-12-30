@@ -520,3 +520,40 @@ async fn a_path_that_loses_large_datagrams_without_a_word() {
         crate::Runtime::stop(&b.runtime).await;
     }
 }
+
+/// A node that hears nothing from its DERP server for a while keeps the connection: after a change of its network
+/// it asks the server for a sign of life, and the server answers. The test's server once didn't, so a node that
+/// nobody sent anything gave its connection up 3 s after it started, and got nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quiet_node_keeps_its_derp_connection() {
+    let derp = SlowDerp::default();
+    let link = Slow {
+        rate: 10_000_000,
+        one_way: Duration::from_millis(5),
+        queue: 1 << 20,
+    };
+    let (a, b) = (
+        TestNode::start_alone(1, NodeState::generate(), free_port().await).await,
+        TestNode::start_alone(2, NodeState::generate(), free_port().await).await,
+    );
+    let nobody: SocketAddr = ([192, 0, 2, 1], 9).into();
+    for node in [&a, &b] {
+        derp.connect(node, link).await;
+        let env = node.env().await;
+        env.ask::<DirectActor, _>(None, OnlyFrom(nobody), true)
+            .await
+            .unwrap();
+    }
+    // Longer than a node waits for its answer.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    a.knows(&b);
+    b.knows(&a);
+    let (mut near, mut far) = connect(&a, &b, 80, 2000).await;
+    near.write_all(b"after a quiet while").await.unwrap();
+    let mut buf = [0; 19];
+    timeout(Duration::from_secs(10), far.read_exact(&mut buf))
+        .await
+        .expect("arrives within 10 s")
+        .unwrap();
+    assert_eq!(&buf, b"after a quiet while");
+}
