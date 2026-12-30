@@ -3,7 +3,12 @@
 //! CPU time, user and system, counts what the work costs and not how long anything waited, so it stays steadier than
 //! a rate on a machine that others share; it says nothing of pings, which the bench of each tag measures.
 //!
-//! The gate copies this file into the commit it compares against, so it uses only what has long been there.
+//! It also counts the allocations of every thread per packet, and the bytes that they ask for, which don't depend
+//! on the machine: a change that copies each packet into a buffer of its own shows there at once, where a time
+//! limit would need a cost far above the noise of a shared machine.
+//!
+//! The gate copies this file and `counting_alloc.rs` into the commit it compares against, so it uses only what has
+//! long been there.
 //! `TS_GATE_PACKETS` sets how many packets go, by default 1,000,000. Run it in release mode:
 //!
 //! `cargo test --release -p ts_runtime --lib -- --ignored --nocapture cpu_per_packet`
@@ -79,9 +84,11 @@ async fn cpu_per_packet() {
     let (a_id, a_up, _a_down) = a.runtime.ask(NewPacketTunnel).await.unwrap();
     let (_, _b_up, mut b_down) = b.runtime.ask(NewPacketTunnel).await.unwrap();
     let template = packet(a.address(), b.address());
+    // With room in front for the tunnel's header, as an embedder's packets have (`PacketSender::buffer`): one
+    // without it would be moved where it is sealed, and a copy on the way that makes room would cost less than none.
     let batch = move |n: usize| {
         (0..n)
-            .map(|_| PacketMut::from(&template[..]))
+            .map(|_| PacketMut::copy_for_tunnel(&template))
             .collect::<Vec<_>>()
     };
 
@@ -104,6 +111,7 @@ async fn cpu_per_packet() {
     while let Ok(Some(_)) = tokio::time::timeout(QUIET, b_down.recv()).await {}
 
     let (cpu, started) = (cpu_time(), Instant::now());
+    let allocated = crate::counting_alloc::all_allocations();
     let sender = tokio::spawn(async move {
         let mut sent = 0;
         while sent < packets {
@@ -117,6 +125,8 @@ async fn cpu_per_packet() {
         received += arrived.len();
     }
     sender.await.unwrap();
+    let (allocations, bytes) = crate::counting_alloc::all_allocations();
+    let (allocations, bytes) = (allocations - allocated.0, bytes - allocated.1);
     // The quiet time at the end costs next to nothing, but it is no part of the flood.
     let (cpu, took) = (cpu_time() - cpu, started.elapsed().saturating_sub(QUIET));
     assert!(
@@ -124,8 +134,11 @@ async fn cpu_per_packet() {
         "only {received} of {packets} packets arrived"
     );
     println!(
-        "cpu_ns_per_packet={:.1} received={received} sent={packets} cpu={cpu:?} took={took:?}",
+        "cpu_ns_per_packet={:.1} allocations_per_packet={:.3} allocated_bytes_per_packet={:.1} \
+         received={received} sent={packets} cpu={cpu:?} took={took:?}",
         cpu.as_nanos() as f64 / received as f64,
+        allocations as f64 / received as f64,
+        bytes as f64 / received as f64,
     );
     Runtime::stop(&a.runtime).await;
     Runtime::stop(&b.runtime).await;

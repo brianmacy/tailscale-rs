@@ -182,6 +182,47 @@ async fn a_direct_path_outlives_derp() {
     Runtime::stop(&b.runtime).await;
 }
 
+/// A peer that goes quiet after DERP went is reached directly again when traffic comes back, each time: with no
+/// traffic for longer than 45 s, the dataplane counts the peer as inactive and the search for its path stops, so the
+/// next packet starts the search again, with no DERP to carry its first packets or a call-me-maybe (#33's L4: once, a
+/// peer that had fallen back to DERP stayed out of reach for 3 min 44 s while DERP and control were cut off). The
+/// netmap stays as it was, as when control is cut off too. This waits about four minutes, in real time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quiet_peer_is_reached_directly_after_derp_went() {
+    let relay = Relay::default();
+    let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+    let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+    a.knows(&b);
+    b.knows(&a);
+    b.echo().await;
+    a.echo().await;
+    until_answered(&a, &b, Duration::from_secs(30)).await;
+    // Until they have a direct path.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    until_answered(&a, &b, Duration::from_secs(1)).await;
+
+    relay.cut();
+    let cut = Instant::now();
+    let mut took = vec![];
+    for (quiet, from_a) in [(60, true), (60, false), (90, true)] {
+        tokio::time::sleep(Duration::from_secs(quiet)).await;
+        let (node, peer) = if from_a { (&a, &b) } else { (&b, &a) };
+        took.push((
+            cut.elapsed().as_secs(),
+            until_answered(node, peer, Duration::from_secs(60)).await,
+        ));
+    }
+    eprintln!("(seconds since DERP went, until answered) after each quiet: {took:?}");
+    for (at, waited) in took {
+        assert!(
+            waited < Duration::from_secs(10),
+            "{waited:?} without an answer, {at} s after DERP went"
+        );
+    }
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
 /// Once the control server says that the peer has a new disco key, the next packet starts a new handshake.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restarted_peer_is_back_at_once() {
