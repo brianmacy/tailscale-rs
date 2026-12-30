@@ -511,10 +511,26 @@ impl TestNode {
     }
 }
 
-/// A UDP port that is free now.
+/// Where [`free_port`] looks: below the ports that the systems give to sockets that ask for any, on Linux from 32768 and
+/// on macOS from 49152.
+const TEST_PORTS: std::ops::Range<u32> = 10_000..32_000;
+
+/// A UDP port that nobody uses, for a node or a program that is started with it. A port that the system picks could go to
+/// another test's socket before it is used; none of these goes to another caller in this process, and other processes
+/// begin elsewhere.
 pub async fn free_port() -> u16 {
-    let sock = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).await.unwrap();
-    sock.local_addr().unwrap().port()
+    static TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let ports = TEST_PORTS.len() as u32;
+    let first = std::process::id().wrapping_mul(997) % ports;
+    for _ in 0..ports {
+        let taken = TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let port = (TEST_PORTS.start + (first + taken) % ports) as u16;
+        let v4 = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).await;
+        if v4.is_ok() && UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).await.is_ok() {
+            return port;
+        }
+    }
+    panic!("no free port in {TEST_PORTS:?}");
 }
 
 #[cfg(test)]
