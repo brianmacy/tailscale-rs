@@ -7,7 +7,7 @@
 //! - A larger packet is split with plain IP fragmentation before it is sealed, the first fragment first; the
 //!   receiving system puts it together, so the peer needs to know nothing of this. Over IPv4, a packet keeps its
 //!   identification, unless it says "don't fragment": its own then may be 0 (RFC 6864), so it gets one of ours.
-//!   Over IPv6, every split packet gets an identification of ours.
+//!   Over IPv6, every split packet gets an identification of ours. Ours count for each peer on their own, see [`Ids`].
 //! - We split rather than answer with ICMP "too big": to the system, the tunnel is a link of 1280 bytes, and QUIC can't
 //!   go below 1200 bytes of UDP payload, more than fits; an IPv6 host ignores a "too big" below 1280 (RFC 8200).
 //! - What can't be split cleanly goes whole: an IPv4 packet with options, an IPv6 packet with extension headers
@@ -15,10 +15,7 @@
 
 use std::{
     hash::{BuildHasher, RandomState},
-    sync::{
-        OnceLock,
-        atomic::{AtomicU32, Ordering::Relaxed},
-    },
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
 use ts_packet::PacketMut;
@@ -41,11 +38,11 @@ const DF: u16 = 0x4000;
 const MF: u16 = 0x2000;
 const OFFSET: u16 = 0x1fff;
 
-/// Pads `packets` for one peer, and if its path takes small packets only, `limit` set, fits them to it first. On a
-/// path that takes full packets this costs what padding did before, and nothing per packet more. Returns whether one
-/// was larger than [`SMALL_PATH_INNER`], for [`crate::SizeWatch`].
-pub(crate) fn fit(packets: &mut Vec<PacketMut>, limit: Option<u16>) -> bool {
-    let split = limit.is_some_and(|limit| fit_to(packets, usize::from(limit)));
+/// Pads `packets` for one peer, and if its path takes small packets only, `small` set to the limit and the peer's
+/// identifications, fits them to it first. On a path that takes full packets this costs what padding did before, and
+/// nothing per packet more. Returns whether one was larger than [`SMALL_PATH_INNER`], for [`crate::SizeWatch`].
+pub(crate) fn fit(packets: &mut Vec<PacketMut>, small: Option<(u16, &Ids)>) -> bool {
+    let split = small.is_some_and(|(limit, ids)| fit_to(packets, usize::from(limit), ids));
     pad(packets) || split
 }
 
@@ -63,7 +60,7 @@ pub(crate) fn pad(packets: &mut [PacketMut]) -> bool {
 }
 
 /// Lowers the MSS of TCP SYNs, and splits what is larger than `limit`, in order. Returns whether one was split.
-fn fit_to(packets: &mut Vec<PacketMut>, limit: usize) -> bool {
+fn fit_to(packets: &mut Vec<PacketMut>, limit: usize, ids: &Ids) -> bool {
     for packet in packets.iter_mut() {
         clamp_mss(packet, limit);
     }
@@ -76,7 +73,7 @@ fn fit_to(packets: &mut Vec<PacketMut>, limit: usize) -> bool {
             out.push(packet);
             continue;
         }
-        let rest = split(&mut packet, limit);
+        let rest = split(&mut packet, limit, ids);
         out.push(packet);
         out.extend(rest);
     }
@@ -159,26 +156,46 @@ fn header_checksum(header: &[u8]) -> u16 {
     !(acc as u16)
 }
 
-/// An identification of our own for a packet that we split: a counter that starts at random.
-fn next_id() -> u32 {
-    static START: OnceLock<u32> = OnceLock::new();
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let start = *START.get_or_init(|| RandomState::new().hash_one(0u8) as u32);
-    start.wrapping_add(NEXT.fetch_add(1, Relaxed))
+/// Identifications of our own for the packets that we split for one peer: a counter that starts at random. One for
+/// each peer, so that a peer's receiver, which tells packets apart by their addresses and identification, sees ours
+/// come round only after 65536 of its own over IPv4, not of all peers'.
+pub struct Ids(AtomicU32);
+
+impl Ids {
+    pub fn new() -> Self {
+        Self(AtomicU32::new(RandomState::new().hash_one(0u8) as u32))
+    }
+
+    fn next(&self) -> u32 {
+        self.0.fetch_add(1, Relaxed)
+    }
+}
+
+impl Default for Ids {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The same peer's only if the same counter.
+impl PartialEq for Ids {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self, other)
+    }
 }
 
 /// Splits `packet`, which is larger than `limit`, into IP fragments of at most `limit` bytes: `packet` becomes the
 /// first, and the rest are returned in order. A packet that can't be split cleanly is left whole, and nothing is
 /// returned.
-fn split(packet: &mut PacketMut, limit: usize) -> Vec<PacketMut> {
+fn split(packet: &mut PacketMut, limit: usize, ids: &Ids) -> Vec<PacketMut> {
     match packet.first().map(|b| b >> 4) {
-        Some(4) => split_v4(packet, limit),
-        Some(6) => split_v6(packet, limit),
+        Some(4) => split_v4(packet, limit, ids),
+        Some(6) => split_v6(packet, limit, ids),
         _ => Vec::new(),
     }
 }
 
-fn split_v4(packet: &mut PacketMut, limit: usize) -> Vec<PacketMut> {
+fn split_v4(packet: &mut PacketMut, limit: usize, ids: &Ids) -> Vec<PacketMut> {
     const HEADER: usize = 20;
     if packet.len() < HEADER
         || packet[0] & 0xf != 5
@@ -191,7 +208,7 @@ fn split_v4(packet: &mut PacketMut, limit: usize) -> Vec<PacketMut> {
         if field & (MF | OFFSET) != 0 {
             return Vec::new();
         }
-        packet[4..6].copy_from_slice(&(next_id() as u16).to_be_bytes());
+        packet[4..6].copy_from_slice(&(ids.next() as u16).to_be_bytes());
     }
     let more = field & MF != 0;
     let start = field & OFFSET;
@@ -225,7 +242,7 @@ fn split_v4(packet: &mut PacketMut, limit: usize) -> Vec<PacketMut> {
     rest
 }
 
-fn split_v6(packet: &mut PacketMut, limit: usize) -> Vec<PacketMut> {
+fn split_v6(packet: &mut PacketMut, limit: usize, ids: &Ids) -> Vec<PacketMut> {
     const BASE: usize = 40;
     const FRAGMENT: usize = 8;
     if packet.len() < BASE
@@ -252,7 +269,7 @@ fn split_v6(packet: &mut PacketMut, limit: usize) -> Vec<PacketMut> {
         }
         packet.grow_front(FRAGMENT);
         packet.copy_within(FRAGMENT..FRAGMENT + BASE, 0);
-        (next, 0, false, next_id(), BASE + FRAGMENT)
+        (next, 0, false, ids.next(), BASE + FRAGMENT)
     };
     let chunk = (limit - BASE - FRAGMENT) & !7;
     let payload_len = packet.len() - payload;
@@ -382,7 +399,7 @@ mod tests {
     fn ipv4_is_split_in_order_and_put_together_again() {
         let bytes = udp_v4(3000, 0);
         let mut packets = vec![packet(&bytes)];
-        fit_to(&mut packets, LIMIT);
+        fit_to(&mut packets, LIMIT, &Ids::new());
         assert_eq!(packets.len(), 3);
         assert_eq!(reassemble_v4(&packets), bytes[20..]);
         assert_eq!(
@@ -396,13 +413,32 @@ mod tests {
     #[test]
     fn ipv4_that_says_dont_fragment_is_split_with_an_identification_of_ours() {
         let bytes = udp_v4(1300, DF);
+        let ids = Ids::new();
         let mut packets = vec![packet(&bytes)];
-        fit_to(&mut packets, LIMIT);
+        fit_to(&mut packets, LIMIT, &ids);
         assert_eq!(packets.len(), 2);
         assert_eq!(reassemble_v4(&packets), bytes[20..]);
         let mut again = vec![packet(&bytes)];
-        fit_to(&mut again, LIMIT);
+        fit_to(&mut again, LIMIT, &ids);
         assert_ne!(&again[0][4..6], &packets[0][4..6], "a new one each time");
+    }
+
+    /// Each peer's identifications count on their own: what is split for one doesn't use up another's.
+    #[test]
+    fn each_peer_has_its_own_identifications() {
+        let bytes = udp_v4(1300, DF);
+        let id = |packets: &[PacketMut]| u16::from_be_bytes([packets[0][4], packets[0][5]]);
+        let (a, b) = (Ids::new(), Ids::new());
+        let split = |ids: &Ids| {
+            let mut packets = vec![packet(&bytes)];
+            fit_to(&mut packets, LIMIT, ids);
+            id(&packets)
+        };
+        let first = split(&a);
+        for _ in 0..10 {
+            split(&b);
+        }
+        assert_eq!(split(&a), first.wrapping_add(1));
     }
 
     #[test]
@@ -410,7 +446,7 @@ mod tests {
         // The middle piece of a larger packet: offset 200 blocks, more to come.
         let bytes = udp_v4(2000, MF | 200);
         let mut packets = vec![packet(&bytes)];
-        fit_to(&mut packets, LIMIT);
+        fit_to(&mut packets, LIMIT, &Ids::new());
         assert_eq!(packets.len(), 2);
         let last = u16::from_be_bytes([packets[1][6], packets[1][7]]);
         assert_eq!(last & MF, MF, "the packet it was a piece of goes on");
@@ -429,7 +465,7 @@ mod tests {
         wrong_length[2..4].copy_from_slice(&999u16.to_be_bytes());
         for bytes in [with_options, wrong_length] {
             let mut packets = vec![packet(&bytes)];
-            fit_to(&mut packets, LIMIT);
+            fit_to(&mut packets, LIMIT, &Ids::new());
             assert_eq!(packets.len(), 1);
             assert_eq!(&packets[0][..], &bytes[..]);
         }
@@ -460,7 +496,7 @@ mod tests {
     fn ipv6_is_split_with_a_fragment_header_and_put_together_again() {
         let bytes = udp_v6(2500);
         let mut packets = vec![packet(&bytes)];
-        fit_to(&mut packets, LIMIT);
+        fit_to(&mut packets, LIMIT, &Ids::new());
         assert_eq!(packets.len(), 3);
         assert_eq!(reassemble_v6(&packets), (17, bytes[40..].to_vec()));
         assert_eq!(
@@ -482,7 +518,7 @@ mod tests {
         bytes.extend_from_slice(&[17, 0, 0, 1, 0xab, 0xcd, 0xef, 0x01]);
         bytes.extend_from_slice(&whole[40..40 + 2000]);
         let mut packets = vec![packet(&bytes)];
-        fit_to(&mut packets, LIMIT);
+        fit_to(&mut packets, LIMIT, &Ids::new());
         assert_eq!(packets.len(), 2);
         for p in &packets {
             assert_eq!(
@@ -507,7 +543,7 @@ mod tests {
         bytes.extend_from_slice(&[17, 0, 1, 4, 0, 0, 0, 0]);
         bytes.extend_from_slice(&udp[40..]);
         let mut packets = vec![packet(&bytes)];
-        fit_to(&mut packets, LIMIT);
+        fit_to(&mut packets, LIMIT, &Ids::new());
         assert_eq!(packets.len(), 1);
         assert_eq!(&packets[0][..], &bytes[..]);
     }
@@ -517,7 +553,7 @@ mod tests {
         let small = udp_v4(100, 0);
         let large = udp_v4(1500, 0);
         let mut packets = vec![packet(&small), packet(&large), packet(&small)];
-        fit_to(&mut packets, LIMIT);
+        fit_to(&mut packets, LIMIT, &Ids::new());
         assert_eq!(packets.len(), 4);
         assert_eq!(&packets[0][..], &small[..]);
         assert_eq!(&packets[3][..], &small[..]);
@@ -584,7 +620,7 @@ mod tests {
         assert_eq!(&packets[0][..large.len()], &large[..]);
         let mut small = vec![packet(&large)];
         assert!(
-            fit(&mut small, Some(SMALL_PATH_INNER)),
+            fit(&mut small, Some((SMALL_PATH_INNER, &Ids::new()))),
             "a split packet is told"
         );
         let mut tiny = vec![packet(&udp_v4(100, 0))];

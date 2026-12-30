@@ -21,6 +21,9 @@ pub struct Router {
     /// as [`crate::SMALL_PATH_INNER`]: what goes to them is fitted to it (brianmacy/tailscale-rs#69).
     pub small: HashMap<PeerId, u16>,
 
+    /// The identifications for what is split for each of `small`, see [`crate::fit::Ids`].
+    pub(crate) ids: HashMap<PeerId, Arc<crate::fit::Ids>>,
+
     /// What the dataplane notes for the path discoverer of the peers whose path it watches, see
     /// [`crate::SizeWatch`].
     pub watch: HashMap<PeerId, Arc<crate::SizeWatch>>,
@@ -37,6 +40,22 @@ impl Router {
         self.watch
             .retain(|peer, watch| table.contains_key(peer) || Arc::strong_count(watch) > 1);
         self.table = table;
+    }
+
+    /// Sets the peers whose path takes small packets only, see [`Self::small`]. Each keeps its identifications while it
+    /// stays.
+    pub fn set_small(&mut self, small: HashMap<PeerId, u16>) {
+        self.ids.retain(|peer, _| small.contains_key(peer));
+        for peer in small.keys() {
+            self.ids.entry(*peer).or_default();
+        }
+        self.small = small;
+    }
+
+    /// What to fit packets to for `peer`: the largest in the tunnel, and its identifications, if its path takes small
+    /// packets only.
+    pub(crate) fn small_for(&self, peer: &PeerId) -> Option<(u16, &crate::fit::Ids)> {
+        Some((*self.small.get(peer)?, self.ids.get(peer)?))
     }
 
     /// Assigns a batch of packets to their next hop.

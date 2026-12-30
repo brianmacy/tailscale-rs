@@ -182,7 +182,7 @@ impl Snapshot {
                 (Some((key, sender, _)), Some(to)) => {
                     let peer = PeerId(peer.0);
                     let underlay = &self.routes.underlay;
-                    if crate::fit::fit(&mut packets, underlay.small.get(&peer).copied())
+                    if crate::fit::fit(&mut packets, underlay.small_for(&peer))
                         && let Some(watch) = underlay.watch.get(&peer)
                     {
                         watch.large_out(now);

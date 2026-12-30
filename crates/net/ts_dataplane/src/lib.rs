@@ -223,7 +223,7 @@ impl DataPlane {
             self.ur_out.small.contains_key(&id) != small.contains_key(&id)
         });
         self.path_changes += u64::from(is_news);
-        self.ur_out.small = small;
+        self.ur_out.set_small(small);
     }
 
     /// Tells the tunnel which peers have a way, a route: data for those without one waits there, unsealed, until
@@ -475,7 +475,7 @@ impl DataPlane {
             .into_iter()
             .map(|(id, mut packets)| {
                 self.active_peers.insert(id, now);
-                if fit::fit(&mut packets, self.ur_out.small.get(&id).copied())
+                if fit::fit(&mut packets, self.ur_out.small_for(&id))
                     && let Some(watch) = self.ur_out.watch.get(&id)
                 {
                     watch.large_out(now);
