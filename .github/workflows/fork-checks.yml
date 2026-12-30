@@ -71,7 +71,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }}, ${{ matrix.features }})
     strategy:
       fail-fast: false
       matrix:
@@ -80,8 +80,13 @@ jobs:
           - ubuntu-latest
           - ubuntu-24.04-arm
           - macos-26
+        # `all features` includes `classical-fallback`, so the code of the default build needs its own run. Side by
+        # side, as either takes about a quarter of an hour.
+        features:
+          - all features
+          - default features
     runs-on: ${{ matrix.os }}
-    # Usually 10 to 23 minutes. Without this, a test that hangs holds it for GitHub's 6 hours.
+    # Usually 15 to 20 minutes. Without this, a test that hangs holds it for GitHub's 6 hours.
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -102,6 +107,7 @@ jobs:
         working-directory: tools/go-relay
         run: go mod download
       - name: Lint (cargo clippy), all features
+        if: matrix.features == 'all features'
         run: |-
           cargo clippy --workspace --all-features --no-deps --lib -- -D warnings
           cargo clippy --workspace --all-features --no-deps --all-targets -- -D warnings -A missing_docs
@@ -111,11 +117,13 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Test, all features
+        if: matrix.features == 'all features'
         run: cargo test --workspace --all-features
-      # `--all-features` includes `classical-fallback`, so the code of the default build needs its own run.
-      - name: Lint and test without features
+      - name: Lint and test, default features
+        if: matrix.features == 'default features'
         run: |-
           cargo clippy --workspace --no-deps --all-targets -- -D warnings -A missing_docs
           cargo test --workspace
       - name: Doc tests
+        if: matrix.features == 'all features'
         run: cargo test --workspace --doc --all-features
