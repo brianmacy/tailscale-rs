@@ -3400,38 +3400,37 @@ mod tests {
             let port = setup.send_to(&peer).await.unwrap();
             let us = SocketAddr::new(addr(&peer).ip(), port);
             const COUNT: usize = 2000;
+            // How many are under way at most. A busy Mac's loopback loses some of what is sent faster than it is read,
+            // also with one socket that never moves, so it is not a flood.
+            const UNDER_WAY: usize = 50;
             let messages: Vec<_> = (0..COUNT)
                 .map(|_| ts_netcheck::stun::new_txn().1.to_vec())
                 .collect();
-            let sent: HashSet<_> = messages.iter().cloned().collect();
-            let sending = async {
-                for (i, msg) in messages.iter().enumerate() {
-                    peer.send_to(msg, us).await.unwrap();
-                    if i == COUNT / 2 {
-                        let busy = BusyAddress {
-                            addr: addr(&peer),
-                            we_send: true,
-                        };
-                        setup.direct.ask(busy).await.unwrap();
-                    }
-                    if i % 50 == 0 {
-                        tokio::task::yield_now().await;
-                    }
+            let mut missing: HashSet<_> = messages.iter().cloned().collect();
+            for (i, msg) in messages.iter().enumerate() {
+                peer.send_to(msg, us).await.unwrap();
+                if i == COUNT / 2 {
+                    let busy = BusyAddress {
+                        addr: addr(&peer),
+                        we_send: true,
+                    };
+                    setup.direct.ask(busy).await.unwrap();
                 }
-            };
-            sending.await;
+                let to_come = COUNT - 1 - i;
+                while missing.len() > to_come + UNDER_WAY.min(to_come) {
+                    let Ok(msg) = tokio::time::timeout(ARRIVAL, setup.received.recv()).await else {
+                        let lost = messages[..=i].iter().positions(|msg| missing.contains(msg));
+                        panic!(
+                            "of {} sent, these didn't arrive: {:?}; the move came after {}",
+                            i + 1,
+                            lost.collect::<Vec<_>>(),
+                            COUNT / 2
+                        );
+                    };
+                    missing.remove(&msg.unwrap().pkt[..]);
+                }
+            }
             assert_eq!(setup.direct.ask(BusyOpen).await.unwrap(), [addr(&peer)]);
-            let mut seen = HashSet::new();
-            let counting = async {
-                while seen.len() < COUNT {
-                    let msg = setup.received.recv().await.unwrap();
-                    if sent.contains(&msg.pkt[..]) {
-                        seen.insert(msg.pkt.to_vec());
-                    }
-                }
-            };
-            let all = tokio::time::timeout(ARRIVAL, counting).await;
-            assert!(all.is_ok(), "{} of {COUNT} arrived", seen.len());
         }
 
         /// On a Mac that blocks all incoming connections, what a peer floods us with from an address that we
