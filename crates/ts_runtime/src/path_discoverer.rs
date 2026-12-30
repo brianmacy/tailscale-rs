@@ -649,10 +649,9 @@ struct PeerPd {
     derp_up: bool,
     /// Whether DERP delivers to the peer, as measured.
     derp: DerpHealth,
-    /// What the dataplane notes of the large packets that go to the peer, once asked for, and when the path in use was
-    /// last asked about its size for them or by the heartbeat (#69).
+    /// What the dataplane notes of the large packets that go to the peer, once it has given it, and when the path in
+    /// use was last asked about its size for them or by the heartbeat (#69).
     size_watch: Option<Arc<ts_dataplane::SizeWatch>>,
-    size_watch_asked: bool,
     size_asked_in_use: Option<Instant>,
     /// Whether the log has said that the handshake doesn't fit the path in use.
     told_handshake: bool,
@@ -900,8 +899,8 @@ impl PeerPd {
         {
             return false;
         }
-        if !self.size_watch_asked {
-            self.size_watch_asked = true;
+        // Until the dataplane gives it: one that isn't up yet is asked again at the next heartbeat.
+        if self.size_watch.is_none() {
             let peer = self.peer_id;
             match self
                 .env
@@ -1469,7 +1468,6 @@ impl kameo::Actor for PeerPd {
             derp_up: false,
             derp: DerpHealth::default(),
             size_watch: None,
-            size_watch_asked: false,
             size_asked_in_use: None,
             told_handshake: false,
             this_node_endpoints: Default::default(),
@@ -2561,7 +2559,6 @@ mod tests {
 
         async fn handle(&mut self, msg: UseSizeWatch, _: &mut Context<Self, Self::Reply>) {
             self.size_watch = Some(msg.0);
-            self.size_watch_asked = true;
         }
     }
 
@@ -2600,6 +2597,43 @@ mod tests {
     /// How many size checks went out since `padded`, the count of padded pings then: three padded pings each.
     fn checks_since(setup: &Setup, padded: usize) -> usize {
         (setup.padded.load(std::sync::atomic::Ordering::Relaxed) - padded) / 3
+    }
+
+    /// A peer's actor that couldn't get the size watch, as before the dataplane was up, asks for it again at a later
+    /// heartbeat, so that a path that turns small under large packets is still seen soon (#69).
+    #[tokio::test(start_paused = true)]
+    async fn the_size_watch_is_asked_for_again_after_a_failed_ask() {
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        // Heartbeats without a dataplane: each ask fails.
+        tokio::time::sleep(HEARTBEAT_INTERVAL * 3).await;
+        // A real dataplane, on a node of its own so that what it publishes, such as no active peers, stays there; then
+        // found by this one's registry.
+        let dataplane = crate::dataplane::DataplaneActor::spawn(Env::new(NodeState::generate()));
+        dataplane.wait_for_startup().await;
+        setup.env.register(None, &dataplane).await.unwrap();
+        // The dataplane's own notes, as it marks them for what goes to the peer.
+        let watch = dataplane
+            .ask(crate::dataplane::GetSizeWatch { peer: PEER })
+            .await
+            .unwrap();
+        let (answered, answered_rx) = watch::channel(true);
+        let _traffic = tokio::spawn(async move {
+            loop {
+                watch.large_out(Instant::now().into_std());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if *answered_rx.borrow() {
+                    watch.came_in();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        // Past the first minute's check, then the path takes small packets only and nothing comes back.
+        tokio::time::sleep(Duration::from_secs(70)).await;
+        assert!(!*setup.small.borrow());
+        setup.mtu.send_replace(SMALL_MTU);
+        answered.send_replace(false);
+        assert!(turns_small_within(&mut setup, Duration::from_secs(15)).await);
     }
 
     /// How many disco messages a peer's actor was given.
