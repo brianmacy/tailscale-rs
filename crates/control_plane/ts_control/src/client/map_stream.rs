@@ -145,9 +145,6 @@ pub struct StateUpdate {
     /// The head of control's Tailnet Lock chain, in base32, when control says Tailnet Lock is on.
     /// `None` if that has not changed, or the lock is off.
     pub tailnet_lock_head: Option<String>,
-    /// Whether this comes from the network map kept on disk rather than from control (see
-    /// [`Config::kept_netmap_file`](crate::Config::kept_netmap_file)).
-    pub kept: bool,
 }
 
 /// The largest map response that we accept. As in Go (`maxCompressedMapResponseSize`).
@@ -368,7 +365,6 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
                     .as_ref()
                     .filter(|info| !info.disabled && !info.head.is_empty())
                     .map(|info| info.head.to_owned()),
-                kept: false,
             },
             reader,
         ))

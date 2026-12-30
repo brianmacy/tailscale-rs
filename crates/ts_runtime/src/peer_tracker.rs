@@ -723,7 +723,6 @@ mod tests {
         async fn update(&self, control_time: Option<Timestamp>, peers: Option<PeerUpdate>) {
             self.env
                 .publish(Arc::new(StateUpdate {
-                    kept: false,
                     derp: None,
                     dns_config: None,
                     ssh_policy: None,
@@ -1010,7 +1009,6 @@ mod tests {
         let us = Us::start().await;
         let publish = |peers, user_profiles| {
             us.env.publish(Arc::new(StateUpdate {
-                kept: false,
                 derp: None,
                 dns_config: None,
                 ssh_policy: None,
@@ -1089,7 +1087,6 @@ mod tests {
         ];
         for (i, update) in updates.into_iter().enumerate() {
             env.publish(Arc::new(StateUpdate {
-                kept: false,
                 derp: None,
                 dns_config: None,
                 ssh_policy: None,

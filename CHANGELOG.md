@@ -7,13 +7,16 @@ Record breaking or significant changes here. All dates are UTC.
 Put changes for the upcoming release here!
 
 - Added (`tailscale`, `ts_runtime`): `Config::kept_netmap_file`, off by default. With it, the node keeps the last
-  network map from control in that file (JSON, mode 0600, written in one piece, at most every 10 s), with no private
-  key. A node that starts again uses it before control answers, and while control can't be reached, for up to 24 h
-  after control last sent a map or a keepalive; a clock that went back counts as too old. The kept map goes through
+  network map from control in that file (JSON, mode 0600, written in one piece by a task of its own, at most every
+  10 s after a change and every 10 min when only a keepalive came), with no private key. A node that starts again uses it before control answers, and while control can't be reached, for up to 24 h
+  after control last sent a map or a keepalive; a clock that went back counts as too old. While it runs on the kept
+  map, it looks every minute, by the wall clock and by the one that stands still while the machine sleeps, and the
+  sooner of the two ends it. The kept map goes through
   the same checks as one from control (node key expiry, ours and the peers', Tailnet Lock signatures, the packet
   filter; without a filter nothing is let in), and control's first map replaces it in whole. A file of another node
   key, machine key or control server is removed; one of another version, damaged, not ours or open to others is
-  logged and not used. Signing out, a refused registration or a new node key removes it. The cost: a peer that
+  logged and not used. Signing out, a refused registration or a new node key removes it, waiting for a write under way, and nothing is
+  kept again until control's next whole map, after a sign-out that failed or a new sign-in. The cost: a peer that
   control removed meanwhile can reach the node until control's first map, and without control for up to 24 h. In a
   test, a restarted node was reached 0.4 s after its start with its control server not answering. The parser is a
   fuzz target (`fuzz_kept_map`). `Device::kept_network_map` says whether the node runs on the kept map, when control

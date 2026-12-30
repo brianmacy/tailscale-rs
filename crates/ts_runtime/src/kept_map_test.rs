@@ -14,7 +14,10 @@ use ts_keys::NodeState;
 
 use crate::{
     KeptMapState, Runtime,
-    control_runner::{ControlRunner, KeptNetworkMap, Logout, SetClockAhead, TailnetLockStatus},
+    control_runner::{
+        ControlRunner, KeptNetworkMap, LoggedOut, Logout, SetClockAhead, SetWriteDelay,
+        TailnetLockStatus,
+    },
     test_node::{ECHO_PORT, Relay, TestNode, free_port},
 };
 
@@ -168,15 +171,105 @@ async fn signing_out_removes_the_kept_map() {
     let relay = Relay::default();
     let (a, b) = two_nodes(&relay, &file).await;
 
-    b.runtime.ask(Logout).await.unwrap();
+    assert_eq!(b.runtime.ask(Logout).await.unwrap(), LoggedOut::Yes);
     assert!(!file.exists());
+
+    // Control's stream still runs: what it sends next, a keepalive or a whole map, is not kept.
+    b.send(&json!({"KeepAlive": true}));
+    b.knows(&a);
+    tokio::time::sleep(WRITTEN_BY).await;
+    assert!(!file.exists(), "the map was kept again after the sign-out");
+
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
+/// A sign-out that control doesn't take removes the map as well. The node carries on, and keeps a map again only
+/// from control's next whole one, not from a keepalive on top of nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_failed_sign_out_only_a_whole_map_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = kept_file(&dir);
+    let relay = Relay::default();
+    let (a, b) = two_nodes(&relay, &file).await;
+
+    b.control.ask_to_wait(1, 0, "300");
+    let answer = b.runtime.ask(Logout).await.unwrap();
+    assert!(matches!(answer, LoggedOut::Failed(_)), "{answer:?}");
+    assert!(!file.exists());
+    b.send(&json!({"KeepAlive": true}));
+    tokio::time::sleep(WRITTEN_BY).await;
+    assert!(!file.exists(), "a keepalive was kept");
+
+    let since = std::time::SystemTime::now();
+    b.knows(&a);
+    written(&file, since).await;
+
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
+/// Longer than the kept map takes to be written in tests, for a change and for `heard` alone.
+const WRITTEN_BY: Duration = Duration::from_secs(3);
+
+/// The file's time of change.
+fn modified(file: &Path) -> std::time::SystemTime {
+    std::fs::metadata(file).unwrap().modified().unwrap()
+}
+
+/// A keepalive changes only when control was heard: the file is written for it seldom, not after each one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keepalive_is_written_seldom() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = kept_file(&dir);
+    let relay = Relay::default();
+    let (a, b) = two_nodes(&relay, &file).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = modified(&file);
+
+    b.send(&json!({"KeepAlive": true}));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(modified(&file), before, "written for a keepalive at once");
+    written(&file, before + Duration::from_millis(1)).await;
+
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
+/// A slow disk holds up neither control's updates nor the node's answers, and a sign-out during a write leaves no
+/// file: the write that was under way doesn't bring it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_write_holds_nothing_up_and_a_sign_out_wins() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = kept_file(&dir);
+    let relay = Relay::default();
+    let (a, b) = two_nodes(&relay, &file).await;
+    let env = b.env().await;
+    let slow = env.ask::<ControlRunner, _>(None, SetWriteDelay(Duration::from_secs(2)), true);
+    slow.await.unwrap();
+
+    b.knows_with_ports(&a, 1..=100);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let start = Instant::now();
+    kept_map(&b).await;
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "the node answered only after {:?}, once the map was written",
+        start.elapsed()
+    );
+
+    assert_eq!(b.runtime.ask(Logout).await.unwrap(), LoggedOut::Yes);
+    assert!(!file.exists());
+    tokio::time::sleep(WRITTEN_BY).await;
+    assert!(!file.exists(), "the write under way brought the file back");
 
     Runtime::stop(&a.runtime).await;
     Runtime::stop(&b.runtime).await;
 }
 
 /// A day after control was last heard, the node stops using the kept map while it runs: its peers and its packet
-/// filter go, and it says so.
+/// filter go, and it says so. By the wall clock: the clock that moves on is not told to anyone, as after the machine
+/// slept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_kept_map_a_day_old_is_taken_away() {
     let dir = tempfile::tempdir().unwrap();

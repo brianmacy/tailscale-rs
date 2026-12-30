@@ -90,10 +90,14 @@ pub struct ControlRunner {
     signed_out: bool,
     /// Brings Tailnet Lock's chain in step with control, which can take long.
     tailnet_lock_sync: Option<AbortOnDropHandle<()>>,
-    /// Writes the kept network map once it is due again.
-    kept_map_write: Option<AbortOnDropHandle<()>>,
-    /// Stops using the kept network map once it is too old.
+    /// Writes the kept network map once it is due again, at the time it says.
+    kept_map_write: Option<(Instant, AbortOnDropHandle<()>)>,
+    /// Looks whether the kept network map has become too old to use.
     kept_map_expiry: Option<AbortOnDropHandle<()>>,
+    /// The next copy of the kept network map to write, for the task that writes it.
+    kept_map_jobs: watch::Sender<Option<Arc<KeptMapJob>>>,
+    /// The task that writes the kept network map, one copy at a time.
+    _kept_map_writer: Option<AbortOnDropHandle<()>>,
 }
 
 /// What outlives a restart of the [`ControlRunner`], which is how it reconnects.
@@ -124,16 +128,41 @@ struct Kept {
     netmap: kept_map::Map,
     /// When control was last heard, a map or a keepalive: the kept map is used for a day after.
     netmap_heard: Option<jiff::Timestamp>,
-    /// Whether the kept map has changed since it was last written, and when that was.
+    /// Whether the kept map has changed since it was last written, whether only `netmap_heard` has, and when it was
+    /// last written.
     netmap_dirty: bool,
+    heard_dirty: bool,
     netmap_written: Option<Instant>,
     /// Whether the kept map was read, once at the start.
     netmap_loaded: bool,
     /// Whether the node runs on the kept map, until control's first map.
     on_kept_map: bool,
+    /// While it does, when the kept map stops being used by the clock that stands still while the machine sleeps.
+    /// The wall clock's time, [`kept_map::Map::usable_until`], counts as well: the sooner of the two.
+    kept_map_until: Option<Instant>,
+    /// Whether control's updates are kept: not after a sign-out or a refusal.
+    keeping: Keeping,
+    /// How often the kept map was forgotten. A copy taken before is not written.
+    netmap_forgotten: u64,
+    /// Held while the file is written or removed: how often the map had been forgotten when it last was removed.
+    netmap_file: Arc<Mutex<u64>>,
     /// How far tests set this node's clock ahead, to age the kept map without waiting.
     #[cfg(test)]
     clock_ahead: jiff::SignedDuration,
+    /// How long tests make each write of the kept map take, as a slow disk would.
+    #[cfg(test)]
+    write_delay: Duration,
+}
+
+/// Whether control's updates go into the kept network map.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Keeping {
+    #[default]
+    Yes,
+    /// Again from control's next whole map: a sign-out failed, or the node signed in again.
+    AfterWholeMap,
+    /// Not now: the node signed out, or control refused it.
+    No,
 }
 
 /// Control's messages about this node to show the user, by ID.
@@ -481,29 +510,24 @@ impl kameo::Actor for ControlRunner {
         params.tell_connected(false).await?;
 
         // Before signing in, so that the kept map comes first. After a restart of the actor, its timers again.
-        let (mut kept_map_write, mut kept_map_expiry) = (None, None);
+        let (mut kept_map_write, mut kept_map_expiry, mut kept_map_writer) = (None, None, None);
+        let mut kept_map_jobs = watch::channel(None).0;
         let mut load_kept_map = false;
         if params.config.kept_netmap_file.is_some() {
-            let now = params.now();
+            let (jobs, writer) = start_kept_map_writer(slf.downgrade());
+            (kept_map_jobs, kept_map_writer) = (jobs, Some(writer));
             let mut kept = params.kept();
             if !std::mem::replace(&mut kept.netmap_loaded, true) {
                 load_kept_map = true;
             } else {
-                if kept.netmap_dirty {
-                    kept_map_write = Some(tell_after(
-                        slf.downgrade(),
-                        WRITE_KEPT_MAP_EVERY,
-                        WriteKeptMap,
-                    ));
+                if kept.netmap_dirty || kept.heard_dirty {
+                    let due = Instant::now() + WRITE_KEPT_MAP_EVERY;
+                    let tell = tell_after(slf.downgrade(), WRITE_KEPT_MAP_EVERY, WriteKeptMap);
+                    kept_map_write = Some((due, tell));
                 }
-                if kept.on_kept_map
-                    && let Some(heard) = kept.netmap_heard
-                {
-                    kept_map_expiry = Some(tell_after(
-                        slf.downgrade(),
-                        kept_map_left(&kept.netmap, heard, now),
-                        KeptMapExpired,
-                    ));
+                if kept.on_kept_map {
+                    kept_map_expiry =
+                        Some(tell_after(slf.downgrade(), Duration::ZERO, KeptMapCheck));
                 }
             }
         }
@@ -600,7 +624,43 @@ impl kameo::Actor for ControlRunner {
             tailnet_lock_sync: None,
             kept_map_write,
             kept_map_expiry,
+            kept_map_jobs,
+            _kept_map_writer: kept_map_writer,
         })
+    }
+}
+
+impl ControlRunner {
+    /// Asks control to expire the node key, or ends the sign-in under way: see [`ControlRunner::logout`].
+    async fn sign_out(&mut self) -> LoggedOut {
+        let answer = match &self.state {
+            RegState::Registered(dialed) => return expire_key(&self.params, &dialed.conn).await,
+            RegState::NotRegistered { .. }
+            | RegState::AuthRequired(_)
+            | RegState::AwaitingApproval => {
+                let (done, answer) = oneshot::channel();
+                let asked = self.signing_in.try_send(SignOut { done });
+                let Some(answer) = asked.ok().map(|()| answer) else {
+                    return LoggedOut::Failed(SIGN_IN_ENDS.to_owned());
+                };
+                self.signed_out = true;
+                answer
+                    .await
+                    .unwrap_or_else(|_| LoggedOut::Failed(SIGN_IN_ENDS.to_owned()))
+            }
+            // A sign-out that control did not hear of.
+            RegState::SignedOut => expire_key_dialing(&self.params).await,
+            RegState::AuthKeyRejected | RegState::Failed(_) => {
+                tracing::info!("not registered, so there is no key to expire");
+                return LoggedOut::Yes;
+            }
+        };
+        let state = match answer {
+            LoggedOut::Yes => RegState::Failed(AuthResponse::NodeKeyExpired),
+            LoggedOut::Failed(_) => RegState::SignedOut,
+        };
+        self.state.update(state, AuthResponse::NodeKeyExpired);
+        answer
     }
 }
 
@@ -728,33 +788,11 @@ impl ControlRunner {
     #[message]
     pub async fn logout(&mut self) -> LoggedOut {
         self.forget_kept_map().await;
-        let answer = match &self.state {
-            RegState::Registered(dialed) => return expire_key(&self.params, &dialed.conn).await,
-            RegState::NotRegistered { .. }
-            | RegState::AuthRequired(_)
-            | RegState::AwaitingApproval => {
-                let (done, answer) = oneshot::channel();
-                let asked = self.signing_in.try_send(SignOut { done });
-                let Some(answer) = asked.ok().map(|()| answer) else {
-                    return LoggedOut::Failed(SIGN_IN_ENDS.to_owned());
-                };
-                self.signed_out = true;
-                answer
-                    .await
-                    .unwrap_or_else(|_| LoggedOut::Failed(SIGN_IN_ENDS.to_owned()))
-            }
-            // A sign-out that control did not hear of.
-            RegState::SignedOut => expire_key_dialing(&self.params).await,
-            RegState::AuthKeyRejected | RegState::Failed(_) => {
-                tracing::info!("not registered, so there is no key to expire");
-                return LoggedOut::Yes;
-            }
-        };
-        let state = match answer {
-            LoggedOut::Yes => RegState::Failed(AuthResponse::NodeKeyExpired),
-            LoggedOut::Failed(_) => RegState::SignedOut,
-        };
-        self.state.update(state, AuthResponse::NodeKeyExpired);
+        let answer = self.sign_out().await;
+        if matches!(answer, LoggedOut::Failed(_)) && self.params.config.kept_netmap_file.is_some() {
+            tracing::info!("signing out failed: control's next whole map is kept again");
+            self.params.kept().keeping = Keeping::AfterWholeMap;
+        }
         answer
     }
 
@@ -1181,6 +1219,13 @@ impl Message<RegisterResult> for ControlRunner {
                 return;
             }
         };
+        // Signed in again after it was refused or signed out: control's next whole map is kept.
+        {
+            let mut kept = self.params.kept();
+            if kept.keeping == Keeping::No {
+                kept.keeping = Keeping::AfterWholeMap;
+            }
+        }
 
         self.state.update(
             RegState::Registered(dialed.clone()),
@@ -1271,8 +1316,7 @@ impl Message<UpdateMessage> for ControlRunner {
         let mut msg = msg;
         self.keep_map(&mut msg);
         self.take_update(msg, ctx).await;
-        // After it is passed on, which writing the file would delay.
-        self.write_kept_map(first, ctx).await;
+        self.write_kept_map(first, ctx);
     }
 }
 
@@ -1378,6 +1422,22 @@ const WRITE_KEPT_MAP_EVERY: Duration = if cfg!(test) {
     Duration::from_secs(10)
 };
 
+/// When only the time control was last heard has changed, as after a keepalive, the kept map is written at most this
+/// often: a `heard` that is older than it could be errs on the safe side.
+const WRITE_HEARD_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(1500)
+} else {
+    Duration::from_secs(600)
+};
+
+/// While the node runs on the kept map, it looks this often whether it has become too old, so that a machine that
+/// slept, or a clock set ahead, stops using it within this time.
+const CHECK_KEPT_MAP_EVERY: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(60)
+};
+
 /// The kept network map that a node runs on until control's first map, see
 /// [`ts_control::Config::kept_netmap_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1395,11 +1455,89 @@ struct UseKeptMap;
 #[cfg(test)]
 pub(crate) struct SetClockAhead(pub(crate) jiff::SignedDuration);
 
+/// Makes each write of the kept map take this long, as on a slow disk.
+#[cfg(test)]
+pub(crate) struct SetWriteDelay(pub(crate) Duration);
+
 /// Write the kept network map, if it has changed.
 struct WriteKeptMap;
 
-/// The kept network map is too old to use.
-struct KeptMapExpired;
+/// Look whether the kept network map has become too old to use.
+struct KeptMapCheck;
+
+/// Writing the kept network map failed, after it had been forgotten this many times.
+struct KeptMapWriteFailed(u64);
+
+/// A copy of the kept network map to write.
+struct KeptMapJob {
+    path: PathBuf,
+    owner: kept_map::Owner,
+    heard: jiff::Timestamp,
+    map: kept_map::Map,
+    /// How often the map had been forgotten when it was copied: if it has been since, it is not written.
+    forgotten: u64,
+    file: Arc<Mutex<u64>>,
+    #[cfg(test)]
+    delay: Duration,
+}
+
+/// Starts the task that writes the kept network map: one copy at a time, the newest when there are more, and none of
+/// those taken before the map was forgotten.
+fn start_kept_map_writer(
+    actor: WeakActorRef<ControlRunner>,
+) -> (
+    watch::Sender<Option<Arc<KeptMapJob>>>,
+    AbortOnDropHandle<()>,
+) {
+    let (jobs, mut next) = watch::channel::<Option<Arc<KeptMapJob>>>(None);
+    let task = tokio::spawn(async move {
+        while next.changed().await.is_ok() {
+            let Some(job) = next.borrow_and_update().clone() else {
+                continue;
+            };
+            let forgotten = job.forgotten;
+            let written = tokio::task::spawn_blocking(move || write_kept_map_job(&job)).await;
+            let failed = match written {
+                Ok(Ok(true)) => {
+                    tracing::trace!("kept the network map");
+                    false
+                }
+                Ok(Ok(false)) => {
+                    tracing::debug!("the kept network map was forgotten before it was written");
+                    false
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "could not keep the network map");
+                    true
+                }
+                Err(error) => {
+                    tracing::error!(%error, "keeping the network map");
+                    true
+                }
+            };
+            if failed
+                && let Some(actor) = actor.upgrade()
+                && let Err(error) = actor.tell(KeptMapWriteFailed(forgotten)).await
+            {
+                tracing::debug!(%error, "the control runner has stopped");
+            }
+        }
+    });
+    (jobs, AbortOnDropHandle::new(task))
+}
+
+/// Writes a copy of the kept map, unless it was forgotten meanwhile. Whether it was written.
+fn write_kept_map_job(job: &KeptMapJob) -> std::io::Result<bool> {
+    let bytes = kept_map::serialize(&job.owner, job.heard, &job.map);
+    let removed_at = lock(&job.file);
+    if *removed_at != job.forgotten {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    std::thread::sleep(job.delay);
+    kept_map::write(&job.path, &bytes)?;
+    Ok(true)
+}
 
 /// Tells the actor `msg` after `wait`, unless dropped first.
 fn tell_after<M>(
@@ -1421,12 +1559,24 @@ where
     }))
 }
 
-/// How long `map`, kept since control was heard at `heard`, may still be used.
-fn kept_map_left(map: &kept_map::Map, heard: jiff::Timestamp, now: jiff::Timestamp) -> Duration {
-    map.usable_until(heard)
-        .duration_since(now)
-        .try_into()
-        .unwrap_or_default()
+/// How long the kept map may still be used: until `until` by the wall clock, which is `now`, and until `steady_until`
+/// by the clock that stands still while the machine sleeps, which is `steady_now`. The sooner counts, so that neither
+/// a sleep nor a clock set back makes it longer.
+fn kept_map_left(
+    until: jiff::Timestamp,
+    now: jiff::Timestamp,
+    steady_until: Option<Instant>,
+    steady_now: Instant,
+) -> Duration {
+    let wall = until.duration_since(now).try_into().unwrap_or_default();
+    steady_until.map_or(wall, |steady| {
+        wall.min(steady.saturating_duration_since(steady_now))
+    })
+}
+
+/// Whether control sends its whole map: our node and all peers.
+fn is_whole_map(update: &StateUpdate) -> bool {
+    update.node.is_some() && matches!(update.peer_update, Some(PeerUpdate::Full(_)))
 }
 
 /// The update that takes away what the kept map gave: no peers, and a packet filter that lets nothing in.
@@ -1437,7 +1587,6 @@ fn without_kept_map() -> StateUpdate {
             None,
             [(ts_packetfilter::CLEAR_MAP_KEY.to_owned(), None)].into(),
         )),
-        kept: true,
         ..Default::default()
     }
 }
@@ -1477,67 +1626,101 @@ impl ControlRunner {
         }
         let now = self.params.now();
         let mut kept = self.params.kept();
+        match kept.keeping {
+            Keeping::Yes => {}
+            Keeping::AfterWholeMap if is_whole_map(msg) => {
+                tracing::debug!("control's whole map: keeping the network map again");
+                kept.keeping = Keeping::Yes;
+            }
+            Keeping::AfterWholeMap | Keeping::No => return,
+        }
         if std::mem::take(&mut kept.on_kept_map) {
             let Some(update) = Arc::get_mut(msg) else {
                 unreachable!("a state update from control is shared before it is checked");
             };
             replace_kept_map(update);
+            kept.kept_map_until = None;
             self.kept_map_expiry = None;
             tracing::info!("control's network map replaces the kept one");
         }
-        kept.netmap.apply(msg);
+        if kept.netmap.apply(msg) {
+            kept.netmap_dirty = true;
+        } else {
+            kept.heard_dirty = true;
+        }
         kept.netmap_heard = Some(now);
-        kept.netmap_dirty = true;
     }
 
-    /// Writes the kept network map now, or once it is due if `now` is false.
-    async fn write_kept_map(&mut self, now: bool, ctx: &mut Context<Self, ()>) {
+    /// Has the kept network map written now, or once it is due if `now` is false: after a change, at most every
+    /// [`WRITE_KEPT_MAP_EVERY`], and when only `heard` changed, every [`WRITE_HEARD_EVERY`]. The writing itself is
+    /// done by another task, so that a slow disk holds up nothing here.
+    fn write_kept_map(&mut self, now: bool, ctx: &mut Context<Self, ()>) {
         let Some(path) = self.params.config.kept_netmap_file.clone() else {
             return;
         };
         let owner = self.kept_map_owner();
-        let bytes = {
+        let job = {
             let mut kept = self.params.kept();
-            let Some(heard) = kept.netmap_heard.filter(|_| kept.netmap_dirty) else {
+            let Some(heard) = kept.netmap_heard.filter(|_| kept.keeping == Keeping::Yes) else {
                 return;
             };
-            let due = kept.netmap_written.map(|at| at + WRITE_KEPT_MAP_EVERY);
+            let every = match (kept.netmap_dirty, kept.heard_dirty) {
+                (true, _) => WRITE_KEPT_MAP_EVERY,
+                (false, true) => WRITE_HEARD_EVERY,
+                (false, false) => return,
+            };
+            let due = kept.netmap_written.map(|at| at + every);
             if let Some(due) = due.filter(|due| !now && *due > Instant::now()) {
-                if self.kept_map_write.is_none() {
-                    let wait = due - Instant::now();
-                    self.kept_map_write =
-                        Some(tell_after(ctx.actor_ref().downgrade(), wait, WriteKeptMap));
+                if self.kept_map_write.as_ref().is_none_or(|(at, _)| *at > due) {
+                    let tell = tell_after(
+                        ctx.actor_ref().downgrade(),
+                        due - Instant::now(),
+                        WriteKeptMap,
+                    );
+                    self.kept_map_write = Some((due, tell));
                 }
                 return;
             }
             kept.netmap_dirty = false;
+            kept.heard_dirty = false;
             kept.netmap_written = Some(Instant::now());
-            kept_map::serialize(&owner, heard, &kept.netmap)
+            KeptMapJob {
+                path,
+                owner,
+                heard,
+                map: kept.netmap.clone(),
+                forgotten: kept.netmap_forgotten,
+                file: kept.netmap_file.clone(),
+                #[cfg(test)]
+                delay: kept.write_delay,
+            }
         };
         self.kept_map_write = None;
-        let written = tokio::task::spawn_blocking(move || kept_map::write(&path, &bytes)).await;
-        match written {
-            Ok(Ok(())) => tracing::trace!("kept the network map"),
-            Ok(Err(error)) => tracing::warn!(%error, "could not keep the network map"),
-            Err(error) => tracing::error!(%error, "keeping the network map"),
-        }
+        self.kept_map_jobs.send_replace(Some(Arc::new(job)));
     }
 
-    /// Removes the kept network map: the node signed out, or control refused it. Takes away what it gave.
+    /// Removes the kept network map: the node signed out, or control refused it. Takes away what it gave, and keeps
+    /// nothing more until the node is signed in again. A write under way is waited for, and one not yet begun is not
+    /// done.
     async fn forget_kept_map(&mut self) {
-        let Some(path) = self.params.config.kept_netmap_file.clone() else {
+        if self.params.config.kept_netmap_file.is_none() {
             return;
-        };
+        }
         let on_kept_map = {
             let mut kept = self.params.kept();
             kept.netmap = Default::default();
             kept.netmap_heard = None;
             kept.netmap_dirty = false;
+            kept.heard_dirty = false;
+            kept.kept_map_until = None;
+            kept.keeping = Keeping::No;
+            kept.netmap_forgotten += 1;
             std::mem::take(&mut kept.on_kept_map)
         };
         self.kept_map_write = None;
         self.kept_map_expiry = None;
-        remove_kept_map(path).await;
+        self.kept_map_jobs.send_replace(None);
+        self.remove_kept_map().await;
         if on_kept_map {
             self.withdraw_kept_map().await;
         }
@@ -1548,14 +1731,27 @@ impl ControlRunner {
             tracing::error!(%error, "taking away the kept network map");
         }
     }
-}
 
-async fn remove_kept_map(path: PathBuf) {
-    let removed = tokio::task::spawn_blocking(move || kept_map::remove(&path)).await;
-    match removed {
-        Ok(Ok(())) => tracing::debug!("removed the kept network map"),
-        Ok(Err(error)) => tracing::warn!(%error, "could not remove the kept network map"),
-        Err(error) => tracing::error!(%error, "removing the kept network map"),
+    /// Removes the file, once a write under way is done.
+    async fn remove_kept_map(&self) {
+        let Some(path) = self.params.config.kept_netmap_file.clone() else {
+            return;
+        };
+        let (file, forgotten) = {
+            let kept = self.params.kept();
+            (kept.netmap_file.clone(), kept.netmap_forgotten)
+        };
+        let removed = tokio::task::spawn_blocking(move || {
+            let mut removed_at = lock(&file);
+            *removed_at = forgotten;
+            kept_map::remove(&path)
+        })
+        .await;
+        match removed {
+            Ok(Ok(())) => tracing::debug!("removed the kept network map"),
+            Ok(Err(error)) => tracing::warn!(%error, "could not remove the kept network map"),
+            Err(error) => tracing::error!(%error, "removing the kept network map"),
+        }
     }
 }
 
@@ -1568,7 +1764,7 @@ impl Message<UseKeptMap> for ControlRunner {
         };
         if self.params.config.old_node_key.is_some() {
             tracing::info!("a new node key: the kept network map is not used");
-            remove_kept_map(path).await;
+            self.remove_kept_map().await;
             return;
         }
         let owner = self.kept_map_owner();
@@ -1580,7 +1776,7 @@ impl Message<UseKeptMap> for ControlRunner {
             Ok(Err(kept_map::Unused::None)) => return,
             Ok(Err(why @ kept_map::Unused::Other)) => {
                 tracing::info!(%why, "not using the kept network map, and removing it");
-                remove_kept_map(path).await;
+                self.remove_kept_map().await;
                 return;
             }
             Ok(Err(why)) => {
@@ -1601,22 +1797,20 @@ impl Message<UseKeptMap> for ControlRunner {
             heard = %kept.heard,
             "starting from the kept network map, until control's comes"
         );
+        let left = kept_map_left(kept.map.usable_until(kept.heard), now, None, Instant::now());
         {
             let mut params = self.params.kept();
             params.on_kept_map = true;
             params.netmap = kept.map.clone();
             params.netmap_heard = Some(kept.heard);
+            params.kept_map_until = Some(Instant::now() + left);
         }
         self.kept_map_expiry = Some(tell_after(
             ctx.actor_ref().downgrade(),
-            kept_map_left(&kept.map, kept.heard, now),
-            KeptMapExpired,
+            left.min(CHECK_KEPT_MAP_EVERY),
+            KeptMapCheck,
         ));
-        let update = StateUpdate {
-            kept: true,
-            ..kept.map.to_update()
-        };
-        self.take_update(Arc::new(update), ctx).await;
+        self.take_update(Arc::new(kept.map.to_update()), ctx).await;
     }
 }
 
@@ -1625,7 +1819,26 @@ impl Message<WriteKeptMap> for ControlRunner {
 
     async fn handle(&mut self, _: WriteKeptMap, ctx: &mut Context<Self, Self::Reply>) {
         self.kept_map_write = None;
-        self.write_kept_map(true, ctx).await;
+        self.write_kept_map(true, ctx);
+    }
+}
+
+impl Message<KeptMapWriteFailed> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(
+        &mut self,
+        KeptMapWriteFailed(forgotten): KeptMapWriteFailed,
+        ctx: &mut Context<Self, ()>,
+    ) {
+        {
+            let mut kept = self.params.kept();
+            if kept.netmap_forgotten != forgotten || kept.keeping != Keeping::Yes {
+                return;
+            }
+            kept.netmap_dirty = true;
+        }
+        self.write_kept_map(false, ctx);
     }
 }
 
@@ -1633,28 +1846,48 @@ impl Message<WriteKeptMap> for ControlRunner {
 impl Message<SetClockAhead> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, SetClockAhead(ahead): SetClockAhead, ctx: &mut Context<Self, ()>) {
+    async fn handle(&mut self, SetClockAhead(ahead): SetClockAhead, _: &mut Context<Self, ()>) {
         self.params.kept().clock_ahead = ahead;
-        let now = self.params.now();
-        let kept = self.params.kept();
-        if kept.on_kept_map
-            && let Some(heard) = kept.netmap_heard
-        {
-            self.kept_map_expiry = Some(tell_after(
-                ctx.actor_ref().downgrade(),
-                kept_map_left(&kept.netmap, heard, now),
-                KeptMapExpired,
-            ));
-        }
     }
 }
 
-impl Message<KeptMapExpired> for ControlRunner {
+#[cfg(test)]
+impl Message<SetWriteDelay> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, _: KeptMapExpired, _: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, SetWriteDelay(delay): SetWriteDelay, _: &mut Context<Self, ()>) {
+        self.params.kept().write_delay = delay;
+    }
+}
+
+impl Message<KeptMapCheck> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, _: KeptMapCheck, ctx: &mut Context<Self, Self::Reply>) {
         self.kept_map_expiry = None;
-        if std::mem::take(&mut self.params.kept().on_kept_map) {
+        let now = self.params.now();
+        let left = {
+            let kept = self.params.kept();
+            let Some(heard) = kept.netmap_heard.filter(|_| kept.on_kept_map) else {
+                return;
+            };
+            let until = kept.netmap.usable_until(heard);
+            kept_map_left(until, now, kept.kept_map_until, Instant::now())
+        };
+        if !left.is_zero() {
+            self.kept_map_expiry = Some(tell_after(
+                ctx.actor_ref().downgrade(),
+                left.min(CHECK_KEPT_MAP_EVERY),
+                KeptMapCheck,
+            ));
+            return;
+        }
+        let was_on = {
+            let mut kept = self.params.kept();
+            kept.kept_map_until = None;
+            std::mem::take(&mut kept.on_kept_map)
+        };
+        if was_on {
             tracing::warn!(
                 "control has not been heard for a day, or our node key has expired: the kept network map is no longer used"
             );
@@ -2751,6 +2984,39 @@ mod tests {
         control.wait_for_endpoint(CHANGES + 1).await;
     }
 
+    /// Neither a sleep, in which the steady clock stands still, nor a wall clock set back lengthens the kept map's
+    /// day: the sooner of the two clocks counts.
+    #[test]
+    fn the_kept_map_ends_by_the_sooner_clock() {
+        let steady = Instant::now();
+        let now = jiff::Timestamp::now();
+        let hour = Duration::from_secs(3600);
+        let until = now + jiff::SignedDuration::from_hours(2);
+        assert_eq!(
+            kept_map_left(until, now, Some(steady + 2 * hour), steady),
+            2 * hour
+        );
+        // After a sleep of an hour: the wall clock has moved on, the steady one hasn't.
+        let woken = now + jiff::SignedDuration::from_hours(1);
+        assert_eq!(
+            kept_map_left(until, woken, Some(steady + 2 * hour), steady),
+            hour
+        );
+        // The wall clock set back an hour: the steady clock still counts down.
+        let back = now - jiff::SignedDuration::from_hours(1);
+        let later = steady + hour;
+        assert_eq!(
+            kept_map_left(until, back, Some(steady + 2 * hour), later),
+            hour
+        );
+        // Past either: nothing is left.
+        assert_eq!(
+            kept_map_left(until, now, Some(steady), steady),
+            Duration::ZERO
+        );
+        assert_eq!(kept_map_left(now, now, None, steady), Duration::ZERO);
+    }
+
     #[test]
     fn what_follows_a_register_request() {
         let url: url::Url = "https://login.example/a/1".parse().unwrap();
@@ -3269,6 +3535,8 @@ mod tests {
             tailnet_lock_sync: None,
             kept_map_write: None,
             kept_map_expiry: None,
+            kept_map_jobs: watch::channel(None).0,
+            _kept_map_writer: None,
         };
 
         for stream in [false, true] {

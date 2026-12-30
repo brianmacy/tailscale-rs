@@ -43,7 +43,16 @@ pub(crate) struct Map {
 
 impl Map {
     /// Takes in an update from control, before any check, as the runtime does.
-    pub(crate) fn apply(&mut self, update: &StateUpdate) {
+    /// Whether it touched the map: anything but a keepalive does.
+    pub(crate) fn apply(&mut self, update: &StateUpdate) -> bool {
+        let touches = update.node.is_some()
+            || update.peer_update.is_some()
+            || !update.user_profiles.is_empty()
+            || update.derp.is_some()
+            || update.dns_config.is_some()
+            || update.exit_node_filtered_set.is_some()
+            || update.packetfilter.is_some()
+            || update.tailnet_lock.is_some();
         if let Some(node) = &update.node {
             self.node = Some(node.clone());
         }
@@ -92,6 +101,7 @@ impl Map {
             self.tailnet_lock = update.tailnet_lock;
             self.tailnet_lock_head = update.tailnet_lock_head.clone();
         }
+        touches
     }
 
     /// The whole map as one update, as if control had sent it.
@@ -225,7 +235,10 @@ fn read(path: &Path) -> io::Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        // Not blocking either: a FIFO in its place would hold up the open until someone writes to it, before
+        // it can be seen not to be a file.
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        options.custom_flags(flags.bits() as i32);
     }
     let mut file = options.open(path)?;
     #[cfg(unix)]
@@ -385,7 +398,10 @@ mod test {
 
         // A keepalive changes nothing.
         let before = map.clone();
-        map.apply(&StateUpdate::default());
+        assert!(
+            !map.apply(&StateUpdate::default()),
+            "a keepalive touches it"
+        );
         assert_eq!(map, before);
     }
 

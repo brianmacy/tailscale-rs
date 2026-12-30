@@ -109,7 +109,6 @@ mod tests {
 
     fn update(packetfilter: Option<ts_control::FilterUpdate>) -> Arc<StateUpdate> {
         Arc::new(StateUpdate {
-            kept: false,
             derp: None,
             node: None,
             peer_update: None,
