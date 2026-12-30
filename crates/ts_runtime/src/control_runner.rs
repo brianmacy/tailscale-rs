@@ -1768,13 +1768,12 @@ impl ControlRunner {
         self.kept_map_jobs.send_replace(Some(Arc::new(job)));
     }
 
-    /// Stops running on the kept network map, if the node does, because control answered that it may not use it:
-    /// `why`. The map goes as on a sign-out, and a peer that it alone let in is cut off at once.
+    /// Removes the kept network map as on a sign-out, because control answered that the node may not use it: `why`. If
+    /// the node runs on it, a peer that it alone let in is cut off at once; if not, a later start won't use it either.
     async fn leave_kept_map(&mut self, why: &str) {
-        if !self.params.kept().on_kept_map {
-            return;
+        if self.params.kept().on_kept_map {
+            tracing::warn!(why, "the kept network map is no longer used");
         }
-        tracing::warn!(why, "the kept network map is no longer used");
         self.forget_kept_map().await;
     }
 

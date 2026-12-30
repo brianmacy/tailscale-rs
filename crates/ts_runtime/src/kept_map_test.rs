@@ -171,6 +171,31 @@ async fn a_sign_in_asked_for_ends_the_kept_map() {
     Runtime::stop(&b.runtime).await;
 }
 
+/// Control asks a node that runs on control's own map for a sign-in: the file goes too, so that a later start without
+/// control doesn't let in what control no longer does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sign_in_asked_for_while_running_removes_the_kept_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = kept_file(&dir);
+    let relay = Relay::default();
+    let (a, b) = two_nodes(&relay, &file).await;
+    assert!(kept_map(&b).await.is_none(), "b runs on control's map");
+
+    b.control.hold_sign_ins();
+    b.control.end_stream();
+    let start = Instant::now();
+    while file.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the kept map is still there"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
 /// Without the kept map, the same start reaches nobody until control answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_the_kept_map_a_node_waits_for_control() {
