@@ -8,7 +8,7 @@ Put changes for the upcoming release here!
 
 - Added (`tailscale`, `ts_runtime`): `Config::kept_netmap_file`, off by default. With it, the node keeps the last
   network map from control in that file (JSON, mode 0600, written in one piece by a task of its own, at most every
-  10 s after a change and every 10 min when only a keepalive came), with no private key. A node that starts again uses it before control answers, and while control can't be reached, for up to 24 h
+  10 s after a change and every 10 min when only a keepalive came or a write failed), with no private key. A node that starts again uses it before control answers, and while control can't be reached, for up to 24 h
   after control last sent a map or a keepalive; a clock that went back counts as too old. While it runs on the kept
   map, it looks every minute, by the wall clock and by the one that stands still while the machine sleeps, and the
   sooner of the two ends it. The kept map goes through

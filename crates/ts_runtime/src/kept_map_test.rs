@@ -4,6 +4,7 @@
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -16,7 +17,7 @@ use crate::{
     KeptMapState, Runtime,
     control_runner::{
         ControlRunner, KeptNetworkMap, LoggedOut, Logout, SetClockAhead, SetWriteDelay,
-        TailnetLockStatus,
+        TailnetLockStatus, UpdateMessage, WritesAsked,
     },
     test_node::{ECHO_PORT, Relay, TestNode, free_port},
 };
@@ -299,6 +300,68 @@ async fn a_kept_map_a_day_old_is_taken_away() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(answered_within(&a, &b, Duration::from_secs(3)).await, None);
+
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
+/// Something from control that is no map, as a keepalive, doesn't replace the kept map: it stays in use, and its peers
+/// still reach the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keepalive_first_leaves_the_kept_map_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = kept_file(&dir);
+    let relay = Relay::default();
+    let (a, b) = two_nodes(&relay, &file).await;
+    let b = started_again_on_the_kept_map(&a, b, &relay, &file).await;
+    let before = kept_map(&b).await.expect("on the kept map");
+
+    let env = b.env().await;
+    let keepalive = UpdateMessage::Next(Arc::new(ts_control::StateUpdate::default()));
+    env.ask::<ControlRunner, _>(None, keepalive, true)
+        .await
+        .unwrap();
+    let after = kept_map(&b).await.expect("still on the kept map");
+    assert!(after.heard > before.heard, "control was heard");
+    answered_within(&a, &b, Duration::from_secs(5))
+        .await
+        .expect("the kept peer still reaches b");
+
+    Runtime::stop(&a.runtime).await;
+    Runtime::stop(&b.runtime).await;
+}
+
+/// A write that fails, as on a full disk, is tried again seldom, not after each change; once it works again, the map is
+/// kept again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_write_is_tried_again_seldom() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = kept_file(&dir);
+    let relay = Relay::default();
+    let (a, b) = two_nodes(&relay, &file).await;
+    let env = b.env().await;
+    let asked = async || {
+        env.ask::<ControlRunner, _>(None, WritesAsked, true)
+            .await
+            .unwrap()
+    };
+    // Where the new file is written first, a directory: each write fails.
+    let new = dir.path().join("netmap.json.new");
+    std::fs::create_dir(&new).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    b.knows_with_ports(&a, 1..=100);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let failed_at = asked().await;
+    for ports in 101..=104 {
+        b.knows_with_ports(&a, 1..=ports);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(asked().await, failed_at, "tried again after each change");
+
+    std::fs::remove_dir(&new).unwrap();
+    let since = std::time::SystemTime::now();
+    written(&file, since).await;
 
     Runtime::stop(&a.runtime).await;
     Runtime::stop(&b.runtime).await;
