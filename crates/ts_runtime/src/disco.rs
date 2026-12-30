@@ -17,6 +17,7 @@ use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 use crate::{
     dataplane::IncomingDiscoMsg,
     env::Env,
+    error::Sent as _,
     home_region::home_region,
     kv,
     outbox::{BusMessage, Waiting},
@@ -115,7 +116,7 @@ impl Message<IncomingDiscoMsg> for Disco {
                             peer: Some(*pkt.sender_pubkey()),
                         })
                         .await
-                        .unwrap();
+                        .sent("publishing the ping that answers a call-me-maybe");
                 }
             }
             Some(MessageType::Ping) => {
@@ -148,7 +149,7 @@ impl Message<IncomingDiscoMsg> for Disco {
                         peer: Some(*pkt.sender_pubkey()),
                     })
                     .await
-                    .unwrap();
+                    .sent("publishing a pong");
 
                 // The address is the peer's from now on: see Pinged. Over a relay it is the relay's. After the pong,
                 // which would otherwise wait behind it for the direct transport.

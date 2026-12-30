@@ -26,6 +26,7 @@ use crate::{
     Error, Task,
     disco::SendDisco,
     env::Env,
+    error::Sent as _,
     outbox::{BusMessage, Waiting},
     packetfilter::PacketFilterState,
     path_discoverer::PeerPath,
@@ -276,7 +277,10 @@ impl DataplaneActor {
             asks: false,
             peer: Some(*sender),
         };
-        self.env.publish_noretain(ping).await.unwrap();
+        self.env
+            .publish_noretain(ping)
+            .await
+            .sent("publishing a ping to answer");
     }
 
     /// The node key of the only peer with a disco key, and whether the netmap has the address for it.
@@ -550,7 +554,10 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
 
             if let Some(pkt) = pkt {
                 self.check_address(pkt.packet.get(), &ep).await;
-                self.env.publish_noretain(pkt).await.unwrap();
+                self.env
+                    .publish_noretain(pkt)
+                    .await
+                    .sent("publishing a disco message");
             }
         }
     }
@@ -582,15 +589,18 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
         };
 
         for pkt in pkts {
-            self.env
+            let published = self
+                .env
                 .publish_noretain(IncomingStunMsg {
                     transport: transport_id,
                     pkt: pkt.freeze(),
                     sender: ep.clone(),
                     received,
                 })
-                .await
-                .unwrap();
+                .await;
+            if !published.sent("publishing a STUN message") {
+                return;
+            }
         }
     }
 }
@@ -618,7 +628,10 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
 
         tracing::debug!(active_peers = ?peers, "new active_peers");
 
-        self.env.publish(peers).await.unwrap();
+        self.env
+            .publish(peers)
+            .await
+            .sent("publishing the active peers");
     }
 }
 

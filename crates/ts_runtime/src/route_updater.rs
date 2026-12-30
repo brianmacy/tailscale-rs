@@ -15,6 +15,7 @@ use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId}
 use crate::{
     Error,
     env::Env,
+    error::Sent as _,
     multiderp::DerpTransportMap,
     outbox::{BusMessage, Waiting},
     path_discoverer::{BestPathMap, BestPaths, SmallPaths},
@@ -165,15 +166,14 @@ impl RouteUpdater {
         let inner = Arc::new(new_routes);
         // Only what has gone is left out next time; the bus hands it to an actor that subscribes again later,
         // such as a dataplane that its supervisor restarted.
-        match self
+        let published = self
             .env
             .publish(PeerRouteUpdate {
                 inner: inner.clone(),
             })
-            .await
-        {
-            Ok(()) => self.published = Some(inner),
-            Err(e) => tracing::error!(error = %e, "publishing peer route update"),
+            .await;
+        if published.sent("publishing peer route update") {
+            self.published = Some(inner);
         }
     }
 }
@@ -328,15 +328,12 @@ impl RouteUpdater {
     async fn publish_self_routes(&self) {
         let routes = self_routes(&self.self_routes, self.default_overlay_transport);
 
-        if let Err(e) = self
-            .env
+        self.env
             .publish(SelfRouteUpdate {
                 overlay_in_routes: Arc::new(routes),
             })
             .await
-        {
-            tracing::error!(error = %e, "publishing self route update");
-        }
+            .sent("publishing self route update");
     }
 }
 

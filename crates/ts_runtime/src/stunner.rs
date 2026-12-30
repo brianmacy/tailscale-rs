@@ -12,6 +12,7 @@ use crate::{
     dataplane::IncomingStunMsg,
     direct::{DirectActor, SendStun},
     env::Env,
+    error::Sent as _,
     home_region::home_region,
     kv,
     netmon::{self, Network},
@@ -203,7 +204,10 @@ impl Message<Finished> for Stunner {
 
         let report = Arc::new(report);
         self.last = Some(report.clone());
-        self.env.publish(report).await.unwrap();
+        self.env
+            .publish(report)
+            .await
+            .sent("publishing the STUN report");
 
         if self.again {
             self.start(ctx.actor_ref());

@@ -24,6 +24,26 @@ where
     }
 }
 
+/// What a publish, ask or tell came to, where only its sending matters.
+pub(crate) trait Sent {
+    /// Whether it was sent. If not, it says so as an error, except where the other side has stopped
+    /// ([`Error::is_gone`]): every actor, and the node's bus, stop when the node does, so a message that finds them
+    /// gone then is no fault, and it is said at debug level only (#71).
+    fn sent(self, what: &str) -> bool;
+}
+
+impl<T> Sent for Result<T, Error> {
+    fn sent(self, what: &str) -> bool {
+        match self {
+            Ok(_) => true,
+            Err(error) => {
+                error.report(what);
+                false
+            }
+        }
+    }
+}
+
 /// Errors that may occur while executing or interacting with the runtime.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Error {
@@ -43,6 +63,21 @@ pub struct Error {
 }
 
 impl Error {
+    /// Whether the actor that a message was for, or the node's bus, has stopped.
+    pub fn is_gone(&self) -> bool {
+        self.kind == ErrorKind::ActorGone
+    }
+
+    /// Says that `what` failed: as an error, except where the other side has stopped ([`Self::is_gone`]), as all do
+    /// when the node stops, and then at debug level only (#71).
+    pub(crate) fn report(&self, what: &str) {
+        if self.is_gone() {
+            tracing::debug!(error = %self, "{what}: the other side has stopped, as when the node stops");
+        } else {
+            tracing::error!(error = %self, "{what}");
+        }
+    }
+
     /// Attach information about a destination actor to this error.
     ///
     /// Typically, `aref` will be `&ActorRef`.

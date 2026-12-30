@@ -55,6 +55,7 @@ use crate::{
     dataplane::IncomingDiscoMsg,
     disco::SendDisco,
     env::Env,
+    error::ResultExt as _,
     outbox::{BusMessage, Waiting},
 };
 
@@ -603,9 +604,15 @@ impl RelayManager {
         };
         let wait = next.saturating_duration_since(Instant::now());
         let timer = SetTimeout::new(self.slf.clone(), wait, Tick);
-        match self.env.scheduler.ask(timer).await {
+        match self
+            .env
+            .scheduler
+            .ask(timer)
+            .await
+            .with_actor_info(&self.env.scheduler)
+        {
             Ok(timer) => self.wake = Some((next, timer)),
-            Err(error) => tracing::error!(%error, "scheduling the relay manager's next deadline"),
+            Err(error) => error.report("scheduling the relay manager's next deadline"),
         }
     }
 

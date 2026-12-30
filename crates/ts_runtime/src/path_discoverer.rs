@@ -66,6 +66,7 @@ use crate::{
     direct::NewEndpoints,
     disco::{Disco, SendDisco},
     env::Env,
+    error::{ResultExt as _, Sent as _},
     home_region::region_code,
     multiderp::HomeDerpConnected,
     outbox::{BusMessage, Waiting},
@@ -251,13 +252,7 @@ impl PathDiscoverer {
             Arc::new(self.best_paths.clone()),
             Arc::new(self.small_paths.clone()),
         ));
-        match published.await {
-            Ok(()) => {}
-            Err(error) if error.kind == crate::ErrorKind::ActorGone => {
-                tracing::debug!(%error, "the node's bus is gone: the best paths go to nobody");
-            }
-            Err(error) => tracing::error!(%error, "publishing the best paths"),
-        }
+        published.await.sent("publishing the best paths");
     }
 }
 
@@ -781,7 +776,7 @@ impl PeerPd {
                 small: best.is_some_and(|best| self.carries(&best.ep) != Carries::Full),
             })
             .await
-            .unwrap();
+            .sent("publishing the peer's best path");
     }
 
     /// Withdraws the best path if its trust has run out.
@@ -878,7 +873,7 @@ impl PeerPd {
                     peer: Some(disco_key),
                 })
                 .await
-                .unwrap();
+                .sent("publishing a call-me-maybe");
 
             tracing::trace!(?ep, sent_eps = ?self.this_node_endpoints, "sent callmemaybe");
         }
@@ -974,9 +969,12 @@ impl PeerPd {
         }
         self.derp.pending_answered = false;
         let timer = SetTimeout::new(self.me.clone(), DERP_ANSWER, JudgeDerp);
-        if let Err(error) = self.env.scheduler.tell(timer).await {
-            tracing::error!(%error, "scheduling the check of DERP");
-        }
+        self.env
+            .scheduler
+            .tell(timer)
+            .await
+            .with_actor_info(&self.env.scheduler)
+            .sent("scheduling the check of DERP");
     }
 
     /// Notes a pong that came over DERP.
@@ -1088,9 +1086,12 @@ impl PeerPd {
             small_answered: false,
         });
         let timer = SetTimeout::new(self.me.clone(), due - now, JudgeSizes);
-        if let Err(error) = self.env.scheduler.tell(timer).await {
-            tracing::error!(%error, "scheduling a size check");
-        }
+        self.env
+            .scheduler
+            .tell(timer)
+            .await
+            .with_actor_info(&self.env.scheduler)
+            .sent("scheduling a size check");
     }
 
     /// Sends a ping of `bytes` in all, its padding zeros, and returns its transaction id.
@@ -1117,7 +1118,7 @@ impl PeerPd {
             peer: Some(disco_key),
         })
         .await
-        .unwrap();
+        .sent("publishing a padded ping");
         tx_id
     }
 
@@ -1278,7 +1279,7 @@ impl PeerPd {
             peer: Some(disco_key),
         })
         .await
-        .unwrap();
+        .sent("publishing a ping");
 
         tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&tx_id)), "sent disco ping");
 
@@ -1351,9 +1352,12 @@ impl PeerPd {
         self.sooner_timers += 1;
         let after = at.saturating_duration_since(Instant::now());
         let timer = SetTimeout::new(slf.downgrade(), after, ProbeSoon(self.sooner_timers));
-        if let Err(error) = self.env.scheduler.tell(timer).await {
-            tracing::error!(%error, "scheduling a sooner probe");
-        }
+        self.env
+            .scheduler
+            .tell(timer)
+            .await
+            .with_actor_info(&self.env.scheduler)
+            .sent("scheduling a sooner probe");
     }
 }
 
@@ -2350,6 +2354,33 @@ mod tests {
         reachable.send_replace(true);
         let found = tokio::time::timeout(long, path.wait_for(Option::is_some)).await;
         assert!(found.expect("path not found again").is_ok());
+    }
+
+    /// The node's bus stops first when the node stops, and a path that goes dead then can't be published (#71): the
+    /// peer's actor goes on, and stops when it is told to, without a panic.
+    #[tokio::test(start_paused = true)]
+    async fn a_path_lost_after_the_bus_stopped_is_no_panic() {
+        let setup = start_at(ADDRESS, true).await;
+        let long = Duration::from_secs(60);
+        let mut path = setup.path.clone();
+        let found = tokio::time::timeout(long, path.wait_for(Option::is_some)).await;
+        assert!(found.expect("no path found").is_ok());
+        let pd = setup.env.lookup::<PeerPd>(Some(PeerPd::actor_name(PEER)));
+        let pd = pd.await.unwrap();
+
+        setup.env.bus.stop_gracefully().await.unwrap();
+        setup.env.bus.wait_for_shutdown().await;
+        // Its best path loses its trust, and pings go on: each would be published.
+        setup.reachable.send_replace(false);
+        tokio::time::sleep(TRUST_DURATION * 2).await;
+        if !pd.is_alive() {
+            let ended = pd.wait_for_shutdown_with_result(|result| format!("{result:?}"));
+            panic!("the peer's actor has stopped by itself: {}", ended.await);
+        }
+        pd.stop_gracefully().await.unwrap();
+        let ended = pd.wait_for_shutdown_with_result(|result| format!("{result:?}"));
+        let ended = ended.await;
+        assert!(!ended.contains("Panic"), "{ended}");
     }
 
     /// It may have another port now, and it is always reachable over DERP.

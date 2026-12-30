@@ -27,6 +27,7 @@ use crate::{
     Env, Error,
     dataplane::{DataplaneActor, SendUnderlay},
     disco::SendDisco,
+    error::{ResultExt as _, Sent as _},
     kv,
     outbox::{BusMessage, Waiting},
 };
@@ -120,7 +121,8 @@ impl Multiderp {
             return;
         }
 
-        self.env
+        let scheduled = self
+            .env
             .scheduler
             .ask(SetTimeout::new(
                 slf.downgrade(),
@@ -128,7 +130,10 @@ impl Multiderp {
                 DebouncedPublish,
             ))
             .await
-            .unwrap();
+            .with_actor_info(&self.env.scheduler);
+        if !scheduled.sent("scheduling the DERP map's publish") {
+            return;
+        }
 
         self.debounce_state.publish_enqueued = true;
     }
@@ -137,7 +142,7 @@ impl Multiderp {
         self.env
             .publish(DerpTransportMap(Arc::new(self.region_map.clone())))
             .await
-            .unwrap();
+            .sent("publishing the DERP map");
 
         self.debounce_state.last_publish = Some(Instant::now());
     }
@@ -266,9 +271,9 @@ impl Message<SendDisco> for Multiderp {
                 },
                 true,
             )
-            .await
-            .unwrap();
+            .await;
 
         tracing::trace!(?sent, %nodekey, ?derp_region, "disco send result");
+        sent.sent("sending a disco message over DERP");
     }
 }

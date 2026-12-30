@@ -1,7 +1,10 @@
 use core::any::Any;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use bytes::Bytes;
@@ -48,6 +51,8 @@ pub struct Env {
     disco_shared: Arc<Mutex<HashMap<DiscoPublicKey, Arc<SharedKey>>>>,
 
     notifier: ts_kv_store_kameo::Notifier<kv::KvStore>,
+    /// Whether the node is stopping, from [`Runtime::stop`][crate::Runtime::stop] on.
+    stopping: Arc<AtomicBool>,
 }
 
 impl Env {
@@ -61,7 +66,18 @@ impl Env {
             network: Default::default(),
             disco_shared: Default::default(),
             notifier,
+            stopping: Default::default(),
         }
+    }
+
+    /// Whether the node is stopping: what then finds another part gone is no fault (#71).
+    pub fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
+    }
+
+    /// From now on, the node is stopping.
+    pub(crate) fn begin_stop(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
     }
 
     /// What encrypts disco messages from and to a peer. Only ask for peers: it is kept.
