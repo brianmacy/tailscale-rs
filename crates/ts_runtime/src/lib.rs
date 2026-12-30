@@ -30,6 +30,7 @@ mod cpu_gate_test;
 mod dataplane;
 mod direct;
 mod disco;
+mod disco_lines;
 mod endpoint_tracker;
 mod env;
 mod error;
@@ -67,8 +68,6 @@ mod peer_health_test;
 pub mod peer_tracker;
 #[cfg(test)]
 mod ping_test;
-#[cfg(test)]
-mod pinged_test;
 mod port_mapper;
 mod registry;
 mod relay_manager;

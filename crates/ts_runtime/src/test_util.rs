@@ -206,3 +206,25 @@ impl std::io::Write for WriteTo {
         Ok(())
     }
 }
+
+/// Gives an actor all disco messages that a node without a direct transport sends, over UDP and DERP.
+pub async fn disco_goes_to<A>(
+    env: &crate::Env,
+    actor: &kameo::actor::ActorRef<A>,
+) -> Result<(), crate::Error>
+where
+    A: kameo::message::Message<crate::disco::SendDisco>,
+{
+    env.subscribe::<crate::disco::SendDisco>(actor).await?;
+    let (lines, actor) = (env.disco_lines.clone(), actor.clone());
+    tokio::spawn(async move {
+        loop {
+            if let crate::disco_lines::ToDirect::Send(msg) = lines.to_direct.next().await
+                && actor.tell(msg).await.is_err()
+            {
+                return;
+            }
+        }
+    });
+    Ok(())
+}

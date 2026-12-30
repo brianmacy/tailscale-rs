@@ -88,6 +88,7 @@ async fn pings_are_answered_during(flood: impl Fn(&NodeState, &NodeState) -> Vec
     let hello = SendDisco {
         ep: DynEndpoint::udp(sock.local_addr().unwrap()),
         buf: Bytes::from_static(b"hello"),
+        ty: ts_disco_protocol::MessageType::Ping,
         asks: true,
         peer: None,
     };

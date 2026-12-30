@@ -3,8 +3,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use bytes::{Bytes, BytesMut};
 use itertools::Itertools;
 use kameo::{
-    actor::ActorRef,
-    message::{Context, Message},
+    actor::{ActorRef, WeakActorRef},
+    mailbox::{MailboxReceiver, Signal},
 };
 use ts_disco_protocol::{CallMeMaybe, MessageType, Ping, Pong, SharedKey};
 #[cfg(test)]
@@ -35,6 +35,8 @@ fn derp_address(store: &kv::KvStore) -> SocketAddr {
 
 pub struct Disco {
     env: Env,
+    /// Keeps this actor running: it gets its messages from a line, and an actor that nobody has a reference to stops.
+    _me: ActorRef<Self>,
 }
 
 impl kameo::Actor for Disco {
@@ -42,10 +44,24 @@ impl kameo::Actor for Disco {
     type Error = crate::Error;
 
     async fn on_start(env: Env, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        env.subscribe::<IncomingDiscoMsg>(&slf).await?;
         env.register(None, &slf).await?;
 
-        Ok(Self { env })
+        Ok(Self { env, _me: slf })
+    }
+
+    /// Answers what waits in its line, between its other messages.
+    async fn next(
+        &mut self,
+        _: WeakActorRef<Self>,
+        mailbox: &mut MailboxReceiver<Self>,
+    ) -> Result<Option<Signal<Self>>, Self::Error> {
+        loop {
+            let msg = tokio::select! {
+                signal = mailbox.recv() => return Ok(signal),
+                msg = self.env.disco_lines.to_disco.next() => msg,
+            };
+            self.answer(msg).await;
+        }
     }
 }
 
@@ -53,6 +69,9 @@ impl kameo::Actor for Disco {
 pub struct SendDisco {
     pub buf: Bytes,
     pub ep: DynEndpoint,
+    /// What it is. A pong over UDP also says that the peer pinged us from there, as its disco key sealed the ping: from
+    /// then on the address counts as the peer's, as one that [answered][crate::direct::Answered] does.
+    pub ty: MessageType,
     /// Whether an answer is due from an address where a peer is known to be, as to a ping. The direct
     /// transport takes silence after such a message for a sign that the system blocks the address.
     pub asks: bool,
@@ -68,11 +87,9 @@ impl BusMessage for SendDisco {
     }
 }
 
-impl Message<IncomingDiscoMsg> for Disco {
-    type Reply = ();
-
+impl Disco {
     #[tracing::instrument(skip_all, fields(ty = ?msg.packet.get().ty(), sender = ?msg.sender))]
-    async fn handle(&mut self, msg: IncomingDiscoMsg, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn answer(&self, msg: IncomingDiscoMsg) {
         let pkt = msg.packet.get();
 
         match pkt.ty() {
@@ -109,9 +126,10 @@ impl Message<IncomingDiscoMsg> for Disco {
                     );
 
                     self.env
-                        .publish_noretain(SendDisco {
-                            buf: buf.clone(),
+                        .send_disco(SendDisco {
+                            buf,
                             ep,
+                            ty: MessageType::Ping,
                             asks: true,
                             peer: Some(*pkt.sender_pubkey()),
                         })
@@ -143,27 +161,16 @@ impl Message<IncomingDiscoMsg> for Disco {
                             pong.src = sender.into();
                         });
 
-                let addr = msg.sender.as_udp();
                 self.env
-                    .publish_noretain(SendDisco {
+                    .send_disco(SendDisco {
                         buf,
                         ep: msg.sender,
+                        ty: MessageType::Pong,
                         asks: false,
                         peer: Some(*pkt.sender_pubkey()),
                     })
                     .await
                     .sent(&self.env, "publishing a pong");
-
-                // The address is the peer's from now on: see Pinged. Over a relay it is the relay's. After the pong,
-                // which would otherwise wait behind it for the direct transport.
-                if let Some(addr) = addr
-                    && let Err(error) = self
-                        .env
-                        .publish_noretain(crate::direct::Pinged(addr, *pkt.sender_pubkey()))
-                        .await
-                {
-                    tracing::debug!(%error, "telling the direct transport of a ping");
-                }
             }
             Some(MessageType::Pong) => {
                 // ignore, handled by path discovery
@@ -260,7 +267,10 @@ impl Disco {
 mod tests {
     use std::time::Duration;
 
-    use kameo::actor::Spawn;
+    use kameo::{
+        actor::Spawn,
+        message::{Context, Message},
+    };
     use tokio::sync::mpsc;
     use ts_dataplane::async_tokio::Arrivals;
     use ts_disco_protocol::Packet;
@@ -314,7 +324,7 @@ mod tests {
 
             let (answers_tx, answers) = mpsc::unbounded_channel();
             let recorder = Answers::spawn(Answers(answers_tx));
-            env.subscribe::<SendDisco>(&recorder).await.unwrap();
+            test_util::disco_goes_to(&env, &recorder).await.unwrap();
             Disco::spawn(env.clone()).wait_for_startup().await;
             let dataplane = DataplaneActor::spawn(env.clone());
             let (id, _, tx) = dataplane
@@ -355,21 +365,22 @@ mod tests {
 
         /// Whether a message is answered with one to each of these addresses, and no other.
         async fn answers(&mut self, expected: &[&str]) {
-            // A ping whose answer shows that all before it has been processed.
-            let last = DynEndpoint::udp("192.0.2.99:1".parse().unwrap());
-            self.receive(
-                &last,
-                &self.peers[0].disco_keys,
-                MessageType::Ping,
-                &[9; 44],
-            );
+            // Pings whose answers show that all before them has been processed: one for each way that answers take.
+            let mut last = vec![
+                DynEndpoint::udp("192.0.2.99:1".parse().unwrap()),
+                DynEndpoint::derp(self.peers[1].node_keys.public),
+            ];
+            for (ep, peer) in last.iter().zip(&self.peers) {
+                self.receive(ep, &peer.disco_keys, MessageType::Ping, &[9; 44]);
+            }
 
             let mut to = vec![];
-            loop {
+            while !last.is_empty() {
                 let answer = tokio::time::timeout(Duration::from_secs(10), self.answers.recv());
                 let answer = answer.await.expect("disco stopped").unwrap();
-                if answer.ep == last {
-                    break;
+                if let Some(at) = last.iter().position(|ep| *ep == answer.ep) {
+                    last.remove(at);
+                    continue;
                 }
                 to.push(match answer.ep.as_udp() {
                     Some(addr) => addr.to_string(),
@@ -417,6 +428,11 @@ mod tests {
 
         us.receive(&udp, &peer.disco_keys, MessageType::Ping, &[0; 44]);
         us.answers(&[ADDRESS]).await;
+        // For the direct transport, the answer shows whose address it is: nothing else says so.
+        us.receive(&udp, &peer.disco_keys, MessageType::Ping, &[0; 44]);
+        let answer = us.answers.recv().await.unwrap();
+        assert_eq!(answer.ty, MessageType::Pong);
+        assert_eq!(answer.peer, Some(peer.disco_keys.public));
         us.receive(&udp, &stranger.disco_keys, MessageType::Ping, &[0; 44]);
         us.answers(&[]).await;
 

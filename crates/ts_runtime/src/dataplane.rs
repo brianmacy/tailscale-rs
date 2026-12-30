@@ -16,7 +16,7 @@ use ts_dataplane::async_tokio::{
     ActivePeers, Arrivals, Backpressure, DiscoBatch, FromOverlay, Rx, Space, StunBatch, ToOverlay,
     ToUnderlay, Tx, WaitingForAWay,
 };
-use ts_disco_protocol::{Packet, Ping, Plaintext, Pong};
+use ts_disco_protocol::{MessageType, Packet, Ping, Plaintext, Pong};
 use ts_keys::{DiscoPublicKey, NodePublicKey};
 use ts_packet::PacketMut;
 use ts_transport::{DynEndpoint, OverlayTransportId, PeerId, UnderlayTransportId};
@@ -271,6 +271,7 @@ impl DataplaneActor {
         });
         let ping = SendDisco {
             ep: ep.clone(),
+            ty: MessageType::Ping,
             buf,
             // It asks, but not at an address where a peer is known to be: whoever has seen a ping can
             // choose it. And one that has just sent to us is not blocked.
@@ -278,7 +279,7 @@ impl DataplaneActor {
             peer: Some(*sender),
         };
         self.env
-            .publish_noretain(ping)
+            .send_disco(ping)
             .await
             .sent(&self.env, "publishing a ping to answer");
     }
@@ -555,7 +556,7 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
             if let Some(pkt) = pkt {
                 self.check_address(pkt.packet.get(), &ep).await;
                 self.env
-                    .publish_noretain(pkt)
+                    .disco_arrived(pkt)
                     .await
                     .sent(&self.env, "publishing a disco message");
             }
@@ -1207,7 +1208,9 @@ mod tests {
         let from = DynEndpoint::udp(address.parse().unwrap());
         let (pinged_tx, mut pinged) = tokio::sync::mpsc::unbounded_channel();
         let recorder = Pinged::spawn(Pinged(pinged_tx));
-        env.subscribe::<SendDisco>(&recorder).await.unwrap();
+        crate::test_util::disco_goes_to(&env, &recorder)
+            .await
+            .unwrap();
         for keys in pings {
             let ping = Disco::mk_pkt::<Ping>(
                 Ping::size_with_padding(0),
@@ -1281,7 +1284,9 @@ mod tests {
 
         let (pinged_tx, mut pinged) = tokio::sync::mpsc::unbounded_channel();
         let recorder = Pinged::spawn(Pinged(pinged_tx));
-        env.subscribe::<SendDisco>(&recorder).await.unwrap();
+        crate::test_util::disco_goes_to(&env, &recorder)
+            .await
+            .unwrap();
         let from = DynEndpoint::udp("[fe80::1%2]:41641".parse().unwrap());
         let us = &env.keys.disco_keys.public;
         let ping = Disco::mk_pkt::<Ping>(Ping::size_with_padding(0), &peer, us, |_| ());

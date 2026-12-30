@@ -408,6 +408,7 @@ mod test {
         SendDisco {
             buf: Bytes::from_owner(Counted(memory.clone())),
             ep: DynEndpoint::udp(([192, 0, 2, 1], number).into()),
+            ty: ts_disco_protocol::MessageType::Ping,
             asks: true,
             peer: None,
         }
