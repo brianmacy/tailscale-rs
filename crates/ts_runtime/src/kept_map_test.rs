@@ -37,17 +37,25 @@ async fn answered_within(node: &TestNode, peer: &TestNode, limit: Duration) -> O
     None
 }
 
+/// The time that a file next to `file` gets if it is written now. Linux takes it from a clock that moves only every few
+/// milliseconds, so it may lie before `SystemTime::now()` of a moment ago.
+fn file_time(file: &Path) -> std::time::SystemTime {
+    let probe = file.with_extension("time");
+    std::fs::write(&probe, "").unwrap();
+    modified(&probe)
+}
+
 /// Waits until the file has been written after `since`.
 async fn written(file: &Path, since: std::time::SystemTime) {
     let start = Instant::now();
     loop {
         let modified = std::fs::metadata(file).and_then(|meta| meta.modified());
-        if modified.is_ok_and(|modified| modified >= since) {
+        if modified.as_ref().is_ok_and(|modified| *modified >= since) {
             return;
         }
         assert!(
             start.elapsed() < Duration::from_secs(10),
-            "the map was not kept"
+            "the map was not kept: changed at {modified:?}, wanted {since:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -57,7 +65,7 @@ async fn written(file: &Path, since: std::time::SystemTime) {
 async fn two_nodes(relay: &Relay, file: &Path) -> (TestNode, TestNode) {
     let a = TestNode::start(1, NodeState::generate(), free_port().await, relay).await;
     let b = TestNode::start_keeping(2, NodeState::generate(), free_port().await, relay, file).await;
-    let since = std::time::SystemTime::now();
+    let since = file_time(file);
     a.knows(&b);
     b.knows(&a);
     b.echo().await;
@@ -149,7 +157,7 @@ async fn a_kept_map_without_a_filter_lets_nothing_in() {
     let relay = Relay::default();
     let (a, b) = two_nodes(&relay, &file).await;
 
-    let since = std::time::SystemTime::now();
+    let since = file_time(&file);
     b.send(&json!({"PacketFilter": []}));
     written(&file, since).await;
     assert_eq!(answered_within(&a, &b, Duration::from_secs(2)).await, None);
@@ -202,7 +210,7 @@ async fn after_a_failed_sign_out_only_a_whole_map_is_kept() {
     tokio::time::sleep(WRITTEN_BY).await;
     assert!(!file.exists(), "a keepalive was kept");
 
-    let since = std::time::SystemTime::now();
+    let since = file_time(&file);
     b.knows(&a);
     written(&file, since).await;
 
@@ -360,7 +368,7 @@ async fn a_failing_write_is_tried_again_seldom() {
     assert_eq!(asked().await, failed_at, "tried again after each change");
 
     std::fs::remove_dir(&new).unwrap();
-    let since = std::time::SystemTime::now();
+    let since = file_time(&file);
     written(&file, since).await;
 
     Runtime::stop(&a.runtime).await;
@@ -395,7 +403,7 @@ async fn a_kept_peer_without_a_good_signature_is_not_reached() {
         [7u8; 64],
     ));
     peer["CapMap"] = json!({"https://tailscale.com/cap/tailnet-lock": []});
-    let since = std::time::SystemTime::now();
+    let since = file_time(&file);
     let mut node = b.describe();
     node["CapMap"] = json!({"https://tailscale.com/cap/tailnet-lock": []});
     b.send(&json!({
