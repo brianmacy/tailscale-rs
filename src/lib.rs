@@ -765,7 +765,9 @@ impl Device {
             .ask(ts_runtime::DroppedPackets)
             .await
             .map_err(ts_runtime::Error::from)?;
-        let tcp_memory = self.channel()?.tcp_memory().await?;
+        let channel = self.channel()?;
+        let tcp_memory = channel.tcp_memory().await?;
+        let udp_sockets = channel.dropped_datagrams().await?;
 
         Ok(DroppedPackets {
             to_underlay: dropped.to_underlay,
@@ -776,6 +778,7 @@ impl Device {
             without_session: dropped.without_session,
             in_socket: dropped.in_socket,
             tcp_memory: tcp_memory.dropped as u64,
+            udp_sockets,
         })
     }
 
@@ -876,7 +879,7 @@ pub struct DroppedPackets {
     /// after it took them, and what is lost on the way.
     pub to_underlay: u64,
     /// Packets from peers, decrypted, that the netstack or the [`PacketTunnel`] didn't take in time. Without what the
-    /// netstack drops itself, such as datagrams for a UDP socket that is read too slowly.
+    /// netstack drops itself: that is [`Self::tcp_memory`] and [`Self::udp_sockets`].
     pub to_overlay: u64,
     /// Packets from peers, still encrypted, that arrived faster than they could be decrypted. Without what the system
     /// drops because its socket buffer is full, before the device sees it: that is [`Self::in_socket`].
@@ -896,6 +899,9 @@ pub struct DroppedPackets {
     /// TCP segments of peers for the netstack, for which its connections' buffers had no memory left, see
     /// [`netstack::TcpOptions::buffer_memory`]. The peers send them again.
     pub tcp_memory: u64,
+    /// Datagrams of peers that arrived while the buffer of their UDP or raw socket was full, see
+    /// [`Config::udp_buffer_size`].
+    pub udp_sockets: u64,
 }
 
 /// The effect of trying to shut down.

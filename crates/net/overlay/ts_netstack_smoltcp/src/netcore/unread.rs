@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 
 use bytes::Bytes;
-use smoltcp::iface::SocketHandle;
+use smoltcp::{iface::SocketHandle, socket::Socket};
 
 use super::{
     Command, Netstack, Response,
@@ -147,6 +147,15 @@ impl Netstack {
     pub(super) fn remove_socket(&mut self, handle: SocketHandle) {
         self.unread.remove(&handle);
         self.blocked_on_sockets.remove(handle);
-        self.socket_set.remove(handle);
+        self.dropped_before += dropped(&self.socket_set.remove(handle));
+    }
+}
+
+/// How many datagrams a socket dropped because its buffer was full.
+pub(super) fn dropped(socket: &Socket<'_>) -> u64 {
+    match socket {
+        Socket::Udp(socket) => socket.dropped(),
+        Socket::Raw(socket) => socket.dropped(),
+        Socket::Icmp(_) | Socket::Tcp(_) => 0,
     }
 }

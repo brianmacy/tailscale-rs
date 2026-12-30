@@ -40,7 +40,14 @@ impl<H> PacketMetadata<H> {
 pub struct PacketBuffer<'a, H: 'a> {
     metadata_ring: RingBuffer<'a, PacketMetadata<H>>,
     payload_ring: RingBuffer<'a, u8>,
+    /// How far the storage may grow.
+    most_packets: usize,
+    most_bytes: usize,
 }
+
+/// What a buffer that grows begins with, once the first packet comes.
+const LEAST_PACKETS: usize = 32;
+const LEAST_BYTES: usize = 4096;
 
 impl<'a, H> PacketBuffer<'a, H> {
     /// Create a new packet buffer with the provided metadata and payload storage.
@@ -52,9 +59,40 @@ impl<'a, H> PacketBuffer<'a, H> {
         MS: Into<ManagedSlice<'a, PacketMetadata<H>>>,
         PS: Into<ManagedSlice<'a, u8>>,
     {
+        let metadata_ring = RingBuffer::new(metadata_storage);
+        let payload_ring = RingBuffer::new(payload_storage);
         PacketBuffer {
-            metadata_ring: RingBuffer::new(metadata_storage),
-            payload_ring: RingBuffer::new(payload_storage),
+            most_packets: metadata_ring.capacity(),
+            most_bytes: payload_ring.capacity(),
+            metadata_ring,
+            payload_ring,
+        }
+    }
+
+    /// Let the storage grow with what waits in it, up to this number of packets and bytes. It has to be owned, and may
+    /// be empty: then the buffer takes no memory before its first packet. It keeps what it has taken.
+    pub fn growing(mut self, most_packets: usize, most_bytes: usize) -> Self {
+        self.most_packets = most_packets.max(self.metadata_ring.capacity());
+        self.most_bytes = most_bytes.max(self.payload_ring.capacity());
+        self
+    }
+
+    /// Grow the storage if a packet of this size finds no room, as far as that is allowed.
+    fn make_room(&mut self, size: usize) {
+        let packets = self.metadata_ring.capacity();
+        // One may be needed for padding.
+        if packets < self.most_packets && self.metadata_ring.window() < 2 {
+            let packets = (2 * packets).max(LEAST_PACKETS).min(self.most_packets);
+            self.metadata_ring.grow(packets, || PacketMetadata::EMPTY);
+        }
+
+        let bytes = self.payload_ring.capacity();
+        let contiguous = self.payload_ring.contiguous_window();
+        let fits = contiguous.max(self.payload_ring.window() - contiguous) >= size;
+        let needed = self.payload_ring.len() + size;
+        if !fits && bytes < self.most_bytes && needed <= self.most_bytes {
+            let bytes = (2 * bytes).max(LEAST_BYTES).max(needed);
+            self.payload_ring.grow(bytes.min(self.most_bytes), || 0);
         }
     }
 
@@ -65,7 +103,7 @@ impl<'a, H> PacketBuffer<'a, H> {
 
     /// Query whether the buffer is full.
     pub fn is_full(&self) -> bool {
-        self.metadata_ring.is_full()
+        self.metadata_ring.len() >= self.most_packets
     }
 
     // There is currently no enqueue_with() because of the complexity of managing padding
@@ -75,7 +113,7 @@ impl<'a, H> PacketBuffer<'a, H> {
     /// return a reference to its payload, or return `Err(Full)`
     /// if the buffer is full.
     pub fn enqueue(&mut self, size: usize, header: H) -> Result<&mut [u8], Full> {
-        if self.payload_ring.capacity() < size || self.metadata_ring.is_full() {
+        if self.most_bytes < size || self.is_full() {
             return Err(Full);
         }
 
@@ -84,6 +122,7 @@ impl<'a, H> PacketBuffer<'a, H> {
         if self.payload_ring.is_empty() {
             self.payload_ring.clear();
         }
+        self.make_room(size);
 
         let window = self.payload_ring.window();
         let contig_window = self.payload_ring.contiguous_window();
@@ -125,9 +164,10 @@ impl<'a, H> PacketBuffer<'a, H> {
     where
         F: FnOnce(&'b mut [u8]) -> usize,
     {
-        if self.payload_ring.capacity() < max_size || self.metadata_ring.is_full() {
+        if self.most_bytes < max_size || self.is_full() {
             return Err(Full);
         }
+        self.make_room(max_size);
 
         let window = self.payload_ring.window();
         let contig_window = self.payload_ring.contiguous_window();
@@ -231,12 +271,12 @@ impl<'a, H> PacketBuffer<'a, H> {
 
     /// Return the maximum number packets that can be stored.
     pub fn packet_capacity(&self) -> usize {
-        self.metadata_ring.capacity()
+        self.most_packets
     }
 
     /// Return the maximum number of bytes in the payload ring buffer.
     pub fn payload_capacity(&self) -> usize {
-        self.payload_ring.capacity()
+        self.most_bytes
     }
 
     /// Return the current number of bytes in the payload ring buffer.
@@ -258,6 +298,57 @@ mod test {
 
     fn buffer() -> PacketBuffer<'static, ()> {
         PacketBuffer::new(vec![PacketMetadata::EMPTY; 4], vec![0u8; 16])
+    }
+
+    /// A buffer that grows takes memory only for what waits in it, and loses and mixes up nothing on the way.
+    #[test]
+    fn it_grows_with_what_waits() {
+        const MOST: usize = 256 * 1024;
+        let mut buffer = PacketBuffer::<usize>::new(vec![], vec![]).growing(512, MOST);
+        assert_eq!((buffer.packet_capacity(), buffer.payload_capacity()), (512, MOST));
+        assert_eq!(buffer.peek(), Err(Empty));
+        assert_eq!(buffer.dequeue(), Err(Empty));
+        assert_eq!(buffer.enqueue(MOST + 1, 0), Err(Full));
+        assert_eq!(buffer.metadata_ring.capacity(), 0);
+        assert_eq!(buffer.payload_ring.capacity(), 0);
+
+        let size = |number: usize| 1 + number * 7919 % 1500;
+        let (mut first, mut next) = (0, 0);
+        // More and more wait, so that it grows from all sorts of places in the ring.
+        for waiting in 1..=150 {
+            for _ in 0..3 {
+                while next - first < waiting {
+                    if next % 2 == 0 {
+                        buffer.enqueue(size(next), next).unwrap().fill(next as u8);
+                    } else {
+                        let fill = |room: &mut [u8]| {
+                            room[..size(next)].fill(next as u8);
+                            size(next)
+                        };
+                        buffer.enqueue_with_infallible(1500, next, fill).unwrap();
+                    }
+                    next += 1;
+                }
+                while next - first > waiting / 2 {
+                    let (number, payload) = buffer.dequeue().unwrap();
+                    assert_eq!((number, payload.len()), (first, size(first)));
+                    assert!(payload.iter().all(|&byte| byte == first as u8));
+                    first += 1;
+                }
+            }
+            let most = (4 * 1500 * waiting).max(LEAST_BYTES);
+            assert!(buffer.payload_ring.capacity() <= most, "for {waiting} packets");
+        }
+
+        while buffer.enqueue(1200, next).is_ok() {}
+        assert_eq!(buffer.payload_ring.capacity(), MOST);
+        while buffer.dequeue().is_ok() {}
+        for number in 0..512 {
+            assert!(!buffer.is_full());
+            buffer.enqueue(1, number).unwrap();
+        }
+        assert!(buffer.is_full());
+        assert_eq!(buffer.enqueue(1, 0), Err(Full));
     }
 
     #[test]

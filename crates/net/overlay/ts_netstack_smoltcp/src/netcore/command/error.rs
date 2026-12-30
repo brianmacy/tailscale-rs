@@ -131,8 +131,8 @@ impl fmt::Display for InternalErrorKind {
 pub enum BadRequestReason {
     /// Packet unaddressable.
     Unaddressable,
-    /// A packet is too large to ever fit in socket buffer; even if the buffer is emptied, this error
-    /// will still occur.
+    /// A packet is too large to ever fit in the socket buffer, or to be sent over the interface; even if the buffer is
+    /// emptied, this error will still occur.
     BigPacket,
     /// The size of a user-supplied buffer is zero, so cannot store a packet.
     ZeroSizeBuffer,
@@ -147,7 +147,10 @@ impl fmt::Display for BadRequestReason {
         match self {
             BadRequestReason::Unaddressable => write!(f, "packet unaddressable"),
             BadRequestReason::BigPacket => {
-                write!(f, "packet is too large to ever fit in socket buffer")
+                write!(
+                    f,
+                    "packet is too large to ever fit in socket buffer or to be sent"
+                )
             }
             BadRequestReason::ZeroSizeBuffer => {
                 write!(f, "the size of a user-supplied buffer is zero")

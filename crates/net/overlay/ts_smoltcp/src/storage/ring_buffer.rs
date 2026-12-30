@@ -67,6 +67,18 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         }
     }
 
+    /// Make room for `capacity` elements in all, if the storage is owned. The new ones are made with `empty`.
+    pub(super) fn grow(&mut self, capacity: usize, empty: impl FnMut() -> T) {
+        if let ManagedSlice::Owned(storage) = &mut self.storage
+            && storage.len() < capacity
+        {
+            // What was wrapped around becomes one piece.
+            storage.rotate_left(self.read_at);
+            self.read_at = 0;
+            storage.resize_with(capacity, empty);
+        }
+    }
+
     /// Return the current number of elements in the ring buffer.
     pub fn len(&self) -> usize {
         self.length

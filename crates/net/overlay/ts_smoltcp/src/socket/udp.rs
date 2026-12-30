@@ -118,6 +118,8 @@ pub struct Socket<'a> {
     endpoint: IpListenEndpoint,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
+    /// How many incoming packets were dropped because the receive buffer was full.
+    dropped: u64,
     /// The time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     hop_limit: Option<u8>,
     #[cfg(feature = "async")]
@@ -133,12 +135,18 @@ impl<'a> Socket<'a> {
             endpoint: IpListenEndpoint::default(),
             rx_buffer,
             tx_buffer,
+            dropped: 0,
             hop_limit: None,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
         }
+    }
+
+    /// Return how many incoming packets were dropped so far because the receive buffer was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 
     /// Register a waker for receive operations.
@@ -521,11 +529,14 @@ impl<'a> Socket<'a> {
 
         match self.rx_buffer.enqueue(size, metadata) {
             Ok(buf) => buf.copy_from_slice(payload),
-            Err(_) => net_trace!(
-                "udp:{}:{}: buffer full, dropped incoming packet",
-                self.endpoint,
-                remote_endpoint
-            ),
+            Err(_) => {
+                self.dropped += 1;
+                net_trace!(
+                    "udp:{}:{}: buffer full, dropped incoming packet",
+                    self.endpoint,
+                    remote_endpoint
+                );
+            }
         }
 
         #[cfg(feature = "async")]

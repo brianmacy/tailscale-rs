@@ -63,6 +63,17 @@ pub trait NetstackControl: HasChannel {
         let response = self.request(None, stack_control::Command::ReadTcpMemory);
         async move { tcp_memory(response.await?) }
     }
+
+    /// Count the datagrams that were dropped. See [`Netstack::dropped_datagrams`].
+    fn dropped_datagrams_blocking(&self) -> Result<u64, Error> {
+        dropped_datagrams(self.request_blocking(None, stack_control::Command::CountDropped)?)
+    }
+
+    /// Count the datagrams that were dropped. See [`Netstack::dropped_datagrams`].
+    fn dropped_datagrams(&self) -> impl Future<Output = Result<u64, Error>> + Send {
+        let response = self.request(None, stack_control::Command::CountDropped);
+        async move { dropped_datagrams(response.await?) }
+    }
 }
 
 impl<T> NetstackControl for T where T: HasChannel {}
@@ -70,14 +81,21 @@ impl<T> NetstackControl for T where T: HasChannel {}
 fn socket_count(response: Response) -> Result<usize, Error> {
     match response.try_into()? {
         stack_control::Response::Sockets(count) => Ok(count),
-        stack_control::Response::TcpMemory(_) => Err(Error::wrong_type()),
+        _ => Err(Error::wrong_type()),
     }
 }
 
 fn tcp_memory(response: Response) -> Result<TcpMemory, Error> {
     match response.try_into()? {
         stack_control::Response::TcpMemory(memory) => Ok(memory),
-        stack_control::Response::Sockets(_) => Err(Error::wrong_type()),
+        _ => Err(Error::wrong_type()),
+    }
+}
+
+fn dropped_datagrams(response: Response) -> Result<u64, Error> {
+    match response.try_into()? {
+        stack_control::Response::Dropped(count) => Ok(count),
+        _ => Err(Error::wrong_type()),
     }
 }
 
@@ -102,6 +120,9 @@ impl Netstack {
             }
             stack_control::Command::ReadTcpMemory => {
                 stack_control::Response::TcpMemory(Netstack::tcp_memory(self)).into()
+            }
+            stack_control::Command::CountDropped => {
+                stack_control::Response::Dropped(Netstack::dropped_datagrams(self)).into()
             }
         }
     }

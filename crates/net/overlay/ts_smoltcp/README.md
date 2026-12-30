@@ -1,6 +1,6 @@
 # ts_smoltcp
 
-A copy of [smoltcp] 0.14.0 with changes to its TCP and its set of sockets, for `ts_netstack_smoltcp`. It is in the workspace because
+A copy of [smoltcp] 0.14.0 with changes to its TCP, its buffers for packets and its set of sockets, for `ts_netstack_smoltcp`. It is in the workspace because
 `[patch.crates-io]` doesn't reach the applications that depend on us.
 
 - `src/` was copied whole, also what we don't use. It is left out of `rustfmt` and `clippy`, so everything that differs is
@@ -54,6 +54,12 @@ What the changes to the interface and its set of sockets do (`src/iface/socket_s
 - When the memory that TCP buffers share gets scarcer, all are asked once (`SocketSet::on_memory_use`), so that idle ones
   give back what they don't use.
 - A packet is shown only to sockets of its protocol, and one of a TCP connection first to the socket that took the last.
+
+What the changes to UDP and raw sockets do:
+
+- They count the packets that they drop because their buffer is full (`dropped`).
+- A `PacketBuffer` can grow with what waits in it (`growing`), so that a socket with room for many packets takes no
+  memory for them while it is idle.
 
 To take a newer smoltcp, apply that difference to its `src/`.
 

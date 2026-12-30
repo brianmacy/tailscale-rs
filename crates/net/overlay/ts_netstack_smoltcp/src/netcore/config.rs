@@ -1,5 +1,12 @@
 use core::time::Duration;
 
+/// The default of [`Config::udp_buffer_size`]: 200 full datagrams, or 2 ms at 1 Gbit/s. A buffer takes memory
+/// only once datagrams wait in it, up to twice as much as they need, and keeps that until its socket is closed.
+pub const UDP_BUFFER_SIZE: usize = 256 * 1024;
+
+/// The default of [`Config::udp_message_count`], enough to fill the buffer with datagrams of half the full size.
+pub const UDP_MESSAGE_COUNT: usize = 512;
+
 /// How TCP connections behave.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TcpOptions {
@@ -71,9 +78,9 @@ pub struct Config {
     /// Assign the IPv4 and IPv6 loopback addresses to the interface.
     pub loopback: bool,
 
-    /// The default size of buffer allocated for each UDP socket created.
+    /// How many bytes each buffer of a UDP socket can hold. It takes memory only for what has waited in it.
     pub udp_buffer_size: usize,
-    /// The default number of pending messages supported for each UDP socket created.
+    /// How many datagrams each buffer of a UDP socket can hold.
     pub udp_message_count: usize,
 
     /// How much each buffer of a new TCP connection may hold, before it grows (see [`TcpOptions`]). It takes memory only
@@ -97,8 +104,8 @@ impl Default for Config {
 
             loopback: false,
 
-            udp_buffer_size: 1024 * 4,
-            udp_message_count: 32,
+            udp_buffer_size: UDP_BUFFER_SIZE,
+            udp_message_count: UDP_MESSAGE_COUNT,
 
             // On Linux, 64 KiB cost 24 % of the speed with one connection each way; on macOS, more only made the ping
             // longer. See docs/adr/0007-tcp-buffers.md.

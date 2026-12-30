@@ -85,6 +85,8 @@ pub struct Socket<'a> {
     ip_protocol: Option<IpProtocol>,
     rx_buffer: PacketBuffer<'a>,
     tx_buffer: PacketBuffer<'a>,
+    /// How many incoming packets were dropped because the receive buffer was full.
+    dropped: u64,
     #[cfg(feature = "async")]
     rx_waker: WakerRegistration,
     #[cfg(feature = "async")]
@@ -105,11 +107,17 @@ impl<'a> Socket<'a> {
             ip_protocol,
             rx_buffer,
             tx_buffer,
+            dropped: 0,
             #[cfg(feature = "async")]
             rx_waker: WakerRegistration::new(),
             #[cfg(feature = "async")]
             tx_waker: WakerRegistration::new(),
         }
+    }
+
+    /// Return how many incoming packets were dropped so far because the receive buffer was full.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 
     /// Register a waker for receive operations.
@@ -370,11 +378,14 @@ impl<'a> Socket<'a> {
                 ip_repr.emit(&mut buf[..header_len], &cx.checksum_caps());
                 buf[header_len..].copy_from_slice(payload);
             }
-            Err(_) => net_trace!(
-                "raw:{:?}:{:?}: buffer full, dropped incoming packet",
-                self.ip_version,
-                self.ip_protocol
-            ),
+            Err(_) => {
+                self.dropped += 1;
+                net_trace!(
+                    "raw:{:?}:{:?}: buffer full, dropped incoming packet",
+                    self.ip_version,
+                    self.ip_protocol
+                );
+            }
         }
 
         #[cfg(feature = "async")]
