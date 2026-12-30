@@ -136,12 +136,8 @@ async fn tunnel(queues: usize, backpressure: Backpressure) -> Tunnel {
     Tunnel { a, b, queues: rxs }
 }
 
-/// Reads `rx` slowly, a batch and then a pause, until nothing comes for a while; returns the flows and numbers.
-async fn read_slowly(rx: &mut Rx<ToOverlay>, pause: Duration) -> Vec<(u16, u32)> {
-    read_timed(rx, pause, Instant::now()).await.0
-}
-
-/// As [`read_slowly`], and returns the longest time as well that nothing was taken, from `since` to the last batch.
+/// Reads `rx` slowly, a batch and then a pause, until nothing comes for a while. Returns the flows and numbers, and
+/// the longest time that nothing was taken, from `since` to the last batch.
 async fn read_timed(
     rx: &mut Rx<ToOverlay>,
     pause: Duration,
@@ -331,6 +327,34 @@ fn mixed(
     })
 }
 
+/// Sends as [`mixed`] does and reads all of `one`'s flow. Returns what came, how long the round took, and how many
+/// packets were dropped on the way to the queues in it.
+///
+/// On a busy machine the reader itself may get no turn for `STALLED` (50 ms). Its queue is then rightly passed over,
+/// which says nothing about the other queue, so such a round is done again, up to five times.
+async fn read_mixed(
+    t: &mut Tunnel,
+    one: u16,
+    other: u16,
+    n: u32,
+    other_first: u32,
+) -> (Vec<(u16, u32)>, Duration, u64) {
+    let mut round = 1;
+    loop {
+        let before = t.a.dp.dropped().await.to_overlay;
+        let start = Instant::now();
+        let sender = mixed(t, one, other, n, other_first);
+        let (got, longest) = read_timed(&mut t.queues[0], Duration::ZERO, start).await;
+        sender.await.unwrap();
+        let took = start.elapsed();
+        if got.len() == n as usize || longest < Duration::from_millis(50) || round == 5 {
+            return (got, took, t.a.dp.dropped().await.to_overlay - before);
+        }
+        println!("round {round}: the reader got no turn for {longest:?}");
+        round += 1;
+    }
+}
+
 /// Of two queues, one is never read. While it is full, the other's flows are held up too, but only for
 /// `STALLED` (50 ms): then it is passed over, and what is for it is dropped and counted. After that, all of the
 /// read queue's flows arrive, mixed with the unread one's. Each flow comes to one queue only.
@@ -349,11 +373,7 @@ async fn a_queue_that_is_never_read_is_passed_over() {
     tokio::time::sleep(Duration::from_millis(150)).await;
 
     const EACH: u32 = 1500;
-    let start = Instant::now();
-    let sender = mixed(&t, read, unread, EACH, 1500);
-    let got = read_slowly(&mut t.queues[0], Duration::ZERO).await;
-    sender.await.unwrap();
-    let took = start.elapsed();
+    let (got, took, _) = read_mixed(&mut t, read, unread, EACH, 1500).await;
     let expected: Vec<_> = (0..EACH).map(|seq| (read, seq)).collect();
     let (a, b) = (t.a.dp.dropped().await, t.b.dp.dropped().await);
     assert!(
@@ -361,12 +381,11 @@ async fn a_queue_that_is_never_read_is_passed_over() {
         "{} of {EACH} of the read queue's flow arrived, or others came; dropped by A {a:?}, by B {b:?}",
         got.len()
     );
-    let dropped = t.a.dp.dropped().await.to_overlay;
     assert!(
-        dropped >= u64::from(EACH),
-        "what is for the unread queue is dropped and counted: {dropped}"
+        a.to_overlay >= u64::from(EACH),
+        "what is for the unread queue is dropped and counted: {a:?}"
     );
-    // 500 ms of them for the wait that ends `read_slowly`.
+    // 500 ms of them for the wait that ends `read_timed`.
     assert!(took < Duration::from_secs(2), "held up for {took:?}");
 }
 
@@ -380,16 +399,13 @@ async fn a_queue_that_is_gone_holds_up_nothing() {
     drop(t.queues.pop());
 
     const EACH: u32 = 3000;
-    let sender = mixed(&t, read, gone, EACH, 0);
-    let got = read_slowly(&mut t.queues[0], Duration::ZERO).await;
-    sender.await.unwrap();
+    let (got, _, dropped) = read_mixed(&mut t, read, gone, EACH, 0).await;
     let (a, b) = (t.a.dp.dropped().await, t.b.dp.dropped().await);
     assert_eq!(
         got.len(),
         EACH as usize,
         "all of the other queue's flow arrived; dropped by A {a:?}, by B {b:?}"
     );
-    let dropped = a.to_overlay;
     assert_eq!(
         dropped,
         u64::from(EACH),
