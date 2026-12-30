@@ -82,6 +82,10 @@ Put changes for the upcoming release here!
   test, a restarted node was reached 0.4 s after its start with its control server not answering. The parser is a
   fuzz target (`fuzz_kept_map`). `Device::kept_network_map` says whether the node runs on the kept map, when control
   was last heard and until when it is used.
+- Fixed (`ts_runtime`): when very many peers became active at once, most stayed without a direct path: of 1,000 that all
+  answer, about 195 had one after 10 s, and 650 after 30 s. Beyond 256, the pings waiting to be sent were dropped, and
+  so were those of each next round. Each peer can now have 16 waiting, however many others do, and all 1,000 have a
+  direct path within 10 s. (Part of #36)
 
 ### New in 0.8.0+brianmacy.38
 

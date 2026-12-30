@@ -57,7 +57,7 @@ fn packet(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
 }
 
 /// The CPU time that this process has used so far, user and system.
-fn cpu_time() -> Duration {
+pub(crate) fn cpu_time() -> Duration {
     let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
     // SAFETY: `getrusage` fills in the struct that it is given, which lives until it returns.
     let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
