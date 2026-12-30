@@ -43,8 +43,8 @@ use ts_control::Node;
 use ts_dataplane::GeneveHeader;
 use ts_disco_protocol::{
     AllocateUdpRelayEndpointRequest, AllocateUdpRelayEndpointResponse, BindUdpRelayEndpoint,
-    BindUdpRelayEndpointAnswer, BindUdpRelayEndpointChallenge, CHALLENGE_LEN, CallMeMaybeVia, Ping,
-    Pong, RelayEndpoint,
+    BindUdpRelayEndpointAnswer, BindUdpRelayEndpointChallenge, CHALLENGE_LEN, CallMeMaybeVia,
+    MessageType, Ping, Pong, RelayEndpoint,
 };
 use ts_keys::{DiscoPublicKey, NodePublicKey};
 use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
@@ -257,12 +257,19 @@ impl RelayManager {
             .filter(|(_, node)| !node.expired)
     }
 
-    async fn send(&self, ep: DynEndpoint, buf: bytes::Bytes, peer: DiscoPublicKey) {
+    async fn send(
+        &self,
+        ty: MessageType,
+        ep: DynEndpoint,
+        buf: bytes::Bytes,
+        peer: DiscoPublicKey,
+    ) {
         let sent = self
             .env
-            .publish_noretain(SendDisco {
+            .send_disco(SendDisco {
                 buf,
                 ep,
+                ty,
                 asks: false,
                 peer: Some(peer),
             })
@@ -337,7 +344,13 @@ impl RelayManager {
         );
         tracing::debug!(server = ?allocation.server.node_key, generation, "asking for a relay endpoint");
         let ep = DynEndpoint::derp(allocation.server.node_key);
-        self.send(ep, buf, allocation.server.disco_key).await;
+        self.send(
+            MessageType::AllocateUdpRelayEndpointRequest,
+            ep,
+            buf,
+            allocation.server.disco_key,
+        )
+        .await;
     }
 
     /// A server's answer to an allocation of ours.
@@ -368,8 +381,13 @@ impl RelayManager {
             peers.get(&allocation.peer).map(|node| node.node_key)
         };
         if let Some(node_key) = to_peer {
-            self.send(DynEndpoint::derp(node_key), offer, allocation.peer_disco)
-                .await;
+            self.send(
+                MessageType::CallMeMaybeVia,
+                DynEndpoint::derp(node_key),
+                offer,
+                allocation.peer_disco,
+            )
+            .await;
         }
         self.bind(allocation.peer, allocation.peer_disco, endpoint, false)
             .await;
@@ -459,7 +477,13 @@ impl RelayManager {
         };
         let bind = self.handshake_message::<BindUdpRelayEndpoint>(handshake, None);
         for &addr in &handshake.endpoint.addresses {
-            self.send(DynEndpoint::udp(addr), bind.clone(), key.0).await;
+            self.send(
+                MessageType::BindUdpRelayEndpoint,
+                DynEndpoint::udp(addr),
+                bind.clone(),
+                key.0,
+            )
+            .await;
         }
         tracing::debug!(?peer, server = ?key.0, vni = key.1, "binding to a relay endpoint");
     }
@@ -510,8 +534,13 @@ impl RelayManager {
                 ping.tx_id = tx_id;
             });
         // `direct.rs` puts it in a Geneve header without the control bit.
-        self.send(DynEndpoint::udp_relay(at, key.1), ping, peer_disco)
-            .await;
+        self.send(
+            MessageType::Ping,
+            DynEndpoint::udp_relay(at, key.1),
+            ping,
+            peer_disco,
+        )
+        .await;
     }
 
     /// A disco message that came through a relay server: the server's challenge, or the peer's ping or pong.
@@ -542,7 +571,13 @@ impl RelayManager {
                 handshake,
                 Some(challenge.challenge),
             );
-            self.send(DynEndpoint::udp(at), answer, from).await;
+            self.send(
+                MessageType::BindUdpRelayEndpointAnswer,
+                DynEndpoint::udp(at),
+                answer,
+                from,
+            )
+            .await;
             self.ping(key, at).await;
             return;
         }

@@ -41,6 +41,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -48,14 +49,15 @@ use std::{
 use kameo::{
     actor::{ActorRef, Spawn, WeakActorRef},
     error::ActorStopReason,
+    mailbox::{MailboxReceiver, Signal},
     message::{Context, Message},
     supervision::RestartPolicy,
 };
-use kameo_actors::scheduler::{SetInterval, SetTimeout};
+use kameo_actors::scheduler::SetTimeout;
 use smol_str::SmolStr;
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::time::{Instant, Sleep};
 use ts_dataplane::async_tokio::{ActivePeers, WaitingForAWay};
-use ts_disco_protocol::{CallMeMaybe, Ping, Pong};
+use ts_disco_protocol::{CallMeMaybe, MessageType, Ping, Pong};
 use ts_keys::DiscoPublicKey;
 use ts_transport::{DynEndpoint, PeerId, UnderlayTransportId};
 use ts_util::fmt::IterFmt;
@@ -141,8 +143,8 @@ enum Way {
 /// Spawns per-peer child actors to handle discovery, then aggregates and debounces results.
 pub struct PathDiscoverer {
     active_peers: ActivePeers,
-    /// The actors of the active peers, to which their disco messages go: only to the peer's own, rather than
-    /// to all, which would grow with the square of the active peers.
+    /// The actors of the active peers. Their disco messages go only to the peer's own, straight from the
+    /// [`disco_lines`][crate::disco_lines].
     peer_pds: HashMap<PeerId, ActorRef<PeerPd>>,
     best_paths: BestPathMap,
     small_paths: SmallPaths,
@@ -190,7 +192,6 @@ impl kameo::Actor for PathDiscoverer {
     async fn on_start(env: Env, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         env.subscribe::<ActivePeers>(&slf).await?;
         env.subscribe::<PeerBestPath>(&slf).await?;
-        env.subscribe::<IncomingDiscoMsg>(&slf).await?;
         env.register(None, &slf).await?;
 
         Ok(Self {
@@ -208,6 +209,7 @@ impl kameo::Actor for PathDiscoverer {
         _: WeakActorRef<Self>,
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
+        self.env.disco_lines.remove_all_peers();
         self.best_paths.clear();
         self.publish_best_paths().await;
 
@@ -292,6 +294,8 @@ impl Message<ActivePeers> for PathDiscoverer {
                 .await;
 
             aref.wait_for_startup_result().await.unwrap();
+            let line = aref.clone().recipient::<IncomingDiscoMsg>().downgrade();
+            self.env.disco_lines.add_peer(to_create, line);
             self.peer_pds.insert(to_create, aref);
         }
 
@@ -299,6 +303,7 @@ impl Message<ActivePeers> for PathDiscoverer {
         for to_delete in self.active_peers.difference(&msg) {
             // deletions are handled by the PeerPds themselves
             any_deleted |= self.best_paths.remove(to_delete).is_some();
+            self.env.disco_lines.remove_peer(to_delete);
             self.peer_pds.remove(to_delete);
         }
 
@@ -307,33 +312,6 @@ impl Message<ActivePeers> for PathDiscoverer {
         }
 
         self.active_peers = msg;
-    }
-}
-
-impl Message<IncomingDiscoMsg> for PathDiscoverer {
-    type Reply = ();
-
-    /// Passes the message on to the actor of the peer that has its sender's disco key, if it is active. Without
-    /// waiting: one whose mailbox is full doesn't get it, as from the bus.
-    async fn handle(&mut self, msg: IncomingDiscoMsg, _ctx: &mut Context<Self, Self::Reply>) {
-        if self.peer_pds.is_empty() {
-            return;
-        }
-        let key = *msg.packet.get().sender_pubkey();
-        let peers = &self.env.kv_store().begin_ro_transaction(KV_OWNER).Peers;
-        let ids: Vec<PeerId> = peers
-            .indexes()
-            .disco_key
-            .with(&key, |peers| peers.map(|(id, _)| *id).collect())
-            .unwrap_or_default();
-        for id in ids {
-            let Some(pd) = self.peer_pds.get(&id) else {
-                continue;
-            };
-            if let Err(error) = pd.tell(msg.clone()).try_send() {
-                tracing::debug!(peer = ?id, %error, "disco message not passed on");
-            }
-        }
     }
 }
 
@@ -682,6 +660,12 @@ struct PeerPd {
     /// sent by control or in a `CallMeMaybe`.
     seen_peer_endpoints: HashMap<DynEndpoint, Seen>,
 
+    /// When the next round of probes and the next heartbeat are due.
+    next_probes: Instant,
+    next_heartbeat: Instant,
+    /// Wakes this actor for the one that comes first.
+    timer: Pin<Box<Sleep>>,
+
     env: Env,
 }
 
@@ -871,8 +855,9 @@ impl PeerPd {
             );
 
             self.env
-                .publish_noretain(SendDisco {
+                .send_disco(SendDisco {
                     ep: ep.clone(),
+                    ty: MessageType::CallMeMaybe,
                     buf: cmm_pkt,
                     asks: false,
                     peer: Some(disco_key),
@@ -1110,8 +1095,9 @@ impl PeerPd {
             .len();
         let padding = bytes.saturating_sub(small);
         let buf = env.disco_packet::<Ping>(Ping::size_with_padding(padding), &disco_key, fill);
-        env.publish_noretain(SendDisco {
+        env.send_disco(SendDisco {
             ep,
+            ty: MessageType::Ping,
             buf,
             asks: true,
             peer: Some(disco_key),
@@ -1271,8 +1257,9 @@ impl PeerPd {
             msg.tx_id = tx_id;
         });
 
-        env.publish_noretain(SendDisco {
+        env.send_disco(SendDisco {
             ep,
+            ty: MessageType::Ping,
             buf: ping_buf,
             asks: true,
             peer: Some(disco_key),
@@ -1402,14 +1389,6 @@ impl Message<WaitingForAWay> for PeerPd {
     }
 }
 
-/// Periodic maintenance message triggering probes.
-#[derive(Clone, Copy)]
-struct ScheduleProbe;
-
-/// Periodic maintenance message that pings the best path.
-#[derive(Clone, Copy)]
-struct Heartbeat;
-
 /// The trust in the best path may have run out.
 struct CheckTrust;
 
@@ -1422,7 +1401,7 @@ impl kameo::Actor for PeerPd {
         slf: ActorRef<Self>,
     ) -> Result<Self, Self::Error> {
         env.subscribe::<ActivePeers>(&slf).await?;
-        // Disco messages come from the `PathDiscoverer`, only those of this peer.
+        // Disco messages come over the `DiscoLines`, only those of this peer.
         env.subscribe::<Arc<PeerState>>(&slf).await?;
         env.subscribe::<NewEndpoints>(&slf).await?;
         env.subscribe::<WaitingForAWay>(&slf).await?;
@@ -1431,23 +1410,10 @@ impl kameo::Actor for PeerPd {
         env.subscribe::<crate::relay_manager::RelayPathFound>(&slf)
             .await?;
 
-        env.scheduler
-            .ask(
-                SetInterval::new(slf.downgrade(), PROBE_PERIOD, ScheduleProbe)
-                    .set_missed_tick_behaviour(MissedTickBehavior::Skip),
-            )
-            .send()
-            .await?;
-        env.scheduler
-            .ask(
-                SetInterval::new(slf.downgrade(), HEARTBEAT_INTERVAL, Heartbeat)
-                    .set_missed_tick_behaviour(MissedTickBehavior::Skip),
-            )
-            .send()
-            .await?;
-
         env.register(Some(Self::actor_name(peer_id)), &slf).await?;
 
+        // Both are due at once.
+        let now = Instant::now();
         Ok(Self {
             env,
             peer_id,
@@ -1477,14 +1443,82 @@ impl kameo::Actor for PeerPd {
             coord_endpoints_ctrl: Default::default(),
             endpoints_ctrl: Default::default(),
             seen_peer_endpoints: Default::default(),
+            next_probes: now,
+            next_heartbeat: now,
+            timer: Box::pin(tokio::time::sleep_until(now)),
         })
+    }
+
+    /// Also does what is due, in the actor's own task: a timer elsewhere would wake a task to wake this one, for each
+    /// peer every few seconds (#36). First, so that messages can't put it off.
+    async fn next(
+        &mut self,
+        _: WeakActorRef<Self>,
+        mailbox: &mut MailboxReceiver<Self>,
+    ) -> Result<Option<Signal<Self>>, Self::Error> {
+        loop {
+            let due = self.due();
+            if due <= Instant::now() {
+                self.do_what_is_due().await;
+                continue;
+            }
+            if self.timer.deadline() != due {
+                self.timer.as_mut().reset(due);
+            }
+            tokio::select! {
+                biased;
+                signal = mailbox.recv() => {
+                    if self.best.is_none() {
+                        // A path that this finds gets its first heartbeat when the next one would be due.
+                        self.next_heartbeat = next_after(self.next_heartbeat, HEARTBEAT_INTERVAL);
+                    }
+                    return Ok(signal);
+                }
+                () = self.timer.as_mut() => {}
+            }
+        }
     }
 }
 
-impl Message<ScheduleProbe> for PeerPd {
-    type Reply = ();
+/// The first time after now of those that follow `at` every `period`; `at` itself if it is still to come.
+fn next_after(at: Instant, period: Duration) -> Instant {
+    let now = Instant::now();
+    if at > now {
+        return at;
+    }
+    let into = (now - at).as_nanos() % period.as_nanos();
+    // Less than a period, which is a few seconds.
+    now + period - Duration::from_nanos(into as u64)
+}
 
-    async fn handle(&mut self, _: ScheduleProbe, _: &mut Context<Self, Self::Reply>) {
+impl PeerPd {
+    /// When this actor has something to do next. While there is a path, a round of probes that is due waits for the
+    /// next heartbeat, so that the peer has one timer, not two.
+    fn due(&self) -> Instant {
+        if self.best.is_some() {
+            self.next_heartbeat
+        } else {
+            self.next_probes
+        }
+    }
+
+    async fn do_what_is_due(&mut self) {
+        let probes = self.next_probes <= Instant::now();
+        self.next_probes = next_after(self.next_probes, PROBE_PERIOD);
+        self.next_heartbeat = next_after(self.next_heartbeat, HEARTBEAT_INTERVAL);
+        if self.best.is_some() {
+            self.heartbeat().await;
+            if self.best.is_none() {
+                // Its trust had run out, and a round of probes has gone out for that.
+                return;
+            }
+        }
+        if probes {
+            self.round_of_probes().await;
+        }
+    }
+
+    async fn round_of_probes(&mut self) {
         self.gc_seen_endpoints();
         let now = Instant::now();
         if wants_all_probed(self.best.as_ref(), self.probed_all, now) {
@@ -1544,10 +1578,9 @@ fn wants_all_probed(best: Option<&Best>, probed_all: Option<Instant>, now: Insta
     best.latency > GOOD_ENOUGH && now - probed_all >= UPGRADE_INTERVAL
 }
 
-impl Message<Heartbeat> for PeerPd {
-    type Reply = ();
-
-    async fn handle(&mut self, _: Heartbeat, ctx: &mut Context<Self, Self::Reply>) {
+impl PeerPd {
+    /// Pings the best path.
+    async fn heartbeat(&mut self) {
         self.check_trust().await;
 
         let (Some(best), Some(disco_key)) = (&self.best, self.disco_key) else {
@@ -1579,11 +1612,7 @@ impl Message<Heartbeat> for PeerPd {
             && let Err(e) = self
                 .env
                 .scheduler
-                .tell(SetTimeout::new(
-                    ctx.actor_ref().downgrade(),
-                    left,
-                    CheckTrust,
-                ))
+                .tell(SetTimeout::new(self.me.clone(), left, CheckTrust))
                 .await
         {
             tracing::error!(error = %e, "scheduling a check of the best path");
@@ -1830,14 +1859,13 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             let probe = self.tx_lookup.get(&pong.tx_id).map(|(ep, _)| ep);
             probe.or(best.filter(|_| heartbeat)) == Some(&msg.sender)
         });
+        // Only macOS blocks addresses, and only there does the direct transport need to know.
         if answered
+            && cfg!(target_os = "macos")
             && let Some(addr) = msg.sender.as_udp()
-            && let Err(error) = self
-                .env
-                .publish_noretain(crate::direct::Answered(addr, *pkt.sender_pubkey()))
-                .await
         {
-            tracing::debug!(%error, "telling the direct transport of an answer");
+            let answered = crate::direct::Answered(addr, *pkt.sender_pubkey());
+            self.env.disco_lines.answered(answered);
         }
         self.note_seen(msg.sender.clone(), answered);
 
@@ -1897,6 +1925,8 @@ mod tests {
     struct Peer {
         env: Env,
         keys: watch::Receiver<DiscoKeyPair>,
+        /// Who seals its pongs, if not the peer.
+        forger: watch::Receiver<Option<DiscoKeyPair>>,
         /// Where it can be reached.
         address: watch::Receiver<DynEndpoint>,
         /// What we have sent: whether each one was a ping.
@@ -1911,6 +1941,8 @@ mod tests {
         rng: rand::rngs::StdRng,
         /// How many padded pings we have sent, which `pings` leaves out.
         padded: Arc<std::sync::atomic::AtomicUsize>,
+        /// How many small pings went to other peers.
+        others_pings: Arc<std::sync::atomic::AtomicUsize>,
         /// Whether pings over DERP reach it, how many in a thousand are lost there, and how many came.
         derp_reachable: watch::Receiver<bool>,
         derp_loss: watch::Receiver<u32>,
@@ -1925,7 +1957,7 @@ mod tests {
         type Error = Error;
 
         async fn on_start(peer: Self, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-            peer.env.subscribe::<SendDisco>(&slf).await?;
+            test_util::disco_goes_to(&peer.env, &slf).await?;
             peer.env.subscribe::<BestPaths>(&slf).await?;
             Ok(peer)
         }
@@ -1944,7 +1976,7 @@ mod tests {
         })
         .unwrap();
 
-        env.publish_noretain(IncomingDiscoMsg {
+        env.disco_arrived(IncomingDiscoMsg {
             transport: TRANSPORT,
             sender,
             packet,
@@ -1960,6 +1992,11 @@ mod tests {
             let keys = self.keys.borrow().clone();
             // What goes to another peer, as in a test with two, is sealed for that one's key, not for this.
             if msg.peer.is_some_and(|peer| peer != keys.public) {
+                let small = Packet::size_for_message(Ping::size_with_padding(0));
+                if msg.ty == MessageType::Ping && msg.buf.len() == small {
+                    self.others_pings
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 return;
             }
             let mut ping = msg.buf.to_vec();
@@ -1998,6 +2035,8 @@ mod tests {
             }
 
             let us = &self.env.keys.disco_keys;
+            let forger = self.forger.borrow().clone();
+            let keys = forger.unwrap_or(keys);
             let pong = Disco::mk_pkt::<Pong>(Pong::size(), &keys, &us.public, |pong| {
                 pong.tx_id = ping.tx_id;
             });
@@ -2020,10 +2059,12 @@ mod tests {
         /// Where the peer answers.
         address: watch::Sender<DynEndpoint>,
         keys: watch::Sender<DiscoKeyPair>,
+        forger: watch::Sender<Option<DiscoKeyPair>>,
         reachable: watch::Sender<bool>,
         mtu: watch::Sender<usize>,
         loss: watch::Sender<u32>,
         padded: Arc<std::sync::atomic::AtomicUsize>,
+        others_pings: Arc<std::sync::atomic::AtomicUsize>,
         derp_reachable: watch::Sender<bool>,
         derp_loss: watch::Sender<u32>,
         derp_pings: Arc<std::sync::atomic::AtomicUsize>,
@@ -2055,10 +2096,12 @@ mod tests {
         let env = Env::new(NodeState::generate());
         let (address_tx, address_rx) = watch::channel(udp(address));
         let (keys, keys_rx) = watch::channel(DiscoKeyPair::random());
+        let (forger, forger_rx) = watch::channel(None);
         let (reachable, reachable_rx) = watch::channel(is_reachable);
         let (mtu, mtu_rx) = watch::channel(usize::MAX);
         let (loss, loss_rx) = watch::channel(0);
         let padded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let others_pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (derp_reachable, derp_reachable_rx) = watch::channel(true);
         let (derp_loss, derp_loss_rx) = watch::channel(0);
         let derp_pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2068,6 +2111,7 @@ mod tests {
         Peer::spawn(Peer {
             env: env.clone(),
             keys: keys_rx,
+            forger: forger_rx,
             address: address_rx,
             pings: pings_tx,
             reachable: reachable_rx,
@@ -2075,6 +2119,7 @@ mod tests {
             loss: loss_rx,
             rng: rand::SeedableRng::seed_from_u64(69),
             padded: padded.clone(),
+            others_pings: others_pings.clone(),
             derp_reachable: derp_reachable_rx,
             derp_loss: derp_loss_rx,
             derp_pings: derp_pings.clone(),
@@ -2113,10 +2158,12 @@ mod tests {
             env,
             address: address_tx,
             keys,
+            forger,
             reachable,
             mtu,
             loss,
             padded,
+            others_pings,
             derp_reachable,
             derp_loss,
             derp_pings,
@@ -2517,8 +2564,8 @@ mod tests {
             let mut node = test_util::node(1);
             node.hostname = format!("peer{}", id.0);
             node.stable_id = ts_control::StableNodeId(format!("n{}", id.0));
-            // The test's peer reads the pings with its key.
-            node.disco_key = Some(setup.keys.borrow().public);
+            // Each has its own room for messages by its key.
+            node.disco_key = Some(DiscoKeyPair::random().public);
             node.underlay_addresses = vec![ADDRESS.parse().unwrap()];
             node.derp_region = Some(RegionId(1.try_into().unwrap()));
             txn.Peers.insert(id, node);
@@ -2538,7 +2585,9 @@ mod tests {
 
         let minute = Duration::from_secs(60);
         tokio::time::sleep(minute).await;
-        let mut pings = 0;
+        let mut pings = setup
+            .others_pings
+            .load(std::sync::atomic::Ordering::Relaxed);
         while let Ok(ping) = setup.pings.try_recv() {
             pings += usize::from(ping);
         }
@@ -2657,6 +2706,107 @@ mod tests {
         setup.discoverer.stop_gracefully().await.unwrap();
         let stopped = setup.discoverer.wait_for_shutdown_result().await;
         assert!(stopped.is_ok(), "{stopped:?}");
+    }
+
+    /// Sends us pongs of the peer with this transaction ID, every second for as long as a path without pongs is kept.
+    async fn wrong_pongs(setup: &Setup) {
+        let keys = setup.keys.borrow().clone();
+        let us = setup.env.keys.disco_keys.public;
+        for _ in 0..(TRUST_DURATION + HEARTBEAT_INTERVAL).as_secs() {
+            let pong = Disco::mk_pkt::<Pong>(Pong::size(), &keys, &us, |pong| {
+                pong.tx_id = rand::random();
+            });
+            send_us(&setup.env, udp(ADDRESS), pong).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Only a pong with the ID of a ping of ours, sealed by the peer that it went to, keeps a path.
+    #[tokio::test(start_paused = true)]
+    async fn a_pong_that_answers_no_ping_of_ours_keeps_no_path() {
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        setup.reachable.send_replace(false);
+        wrong_pongs(&setup).await;
+        assert!(setup.path.borrow().is_none(), "any ID keeps the path");
+
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        // Another active peer, which has seen the IDs of our pings.
+        let other = DiscoKeyPair::random();
+        let mut node = test_util::node(2);
+        node.disco_key = Some(other.public);
+        let mut txn = setup
+            .env
+            .kv_store()
+            .begin_transaction(crate::peer_tracker::KV_OWNER);
+        txn.Peers.insert(PeerId(2), node);
+        txn.commit().unwrap();
+        let active: ActivePeers = Arc::new([PEER, PeerId(2)].into());
+        setup.env.publish(active).await.unwrap();
+        setup.forger.send_replace(Some(other));
+        tokio::time::sleep(TRUST_DURATION + HEARTBEAT_INTERVAL).await;
+        assert!(setup.path.borrow().is_none(), "another's pong keeps it");
+    }
+
+    /// A pong that is dropped on the way to the peer's actor, as when that is busy, doesn't take a good path away.
+    #[tokio::test(start_paused = true)]
+    async fn one_lost_pong_leaves_the_path() {
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        for _ in 0..3 {
+            tokio::time::sleep(HEARTBEAT_INTERVAL * 3).await;
+            while setup.pings.try_recv().is_ok() {}
+            setup.reachable.send_replace(false);
+            while !setup.pings.recv().await.unwrap() {}
+            setup.reachable.send_replace(true);
+            setup.path.mark_unchanged();
+            tokio::time::sleep(HEARTBEAT_INTERVAL * 3).await;
+            assert!(!setup.path.has_changed().unwrap());
+        }
+    }
+
+    /// Pings and pongs with a direct peer wake nobody who has nothing to do with them (#36): of what we send, the bus
+    /// has only what goes over DERP, and of what arrives, nothing.
+    #[tokio::test(start_paused = true)]
+    async fn direct_pings_and_pongs_stay_off_the_bus() {
+        #[derive(kameo::Actor)]
+        struct OnTheBus(mpsc::UnboundedSender<Option<DynEndpoint>>);
+
+        impl Message<SendDisco> for OnTheBus {
+            type Reply = ();
+
+            async fn handle(&mut self, msg: SendDisco, _: &mut Context<Self, Self::Reply>) {
+                self.0.send(Some(msg.ep)).unwrap();
+            }
+        }
+
+        impl Message<IncomingDiscoMsg> for OnTheBus {
+            type Reply = ();
+
+            async fn handle(&mut self, _: IncomingDiscoMsg, _: &mut Context<Self, Self::Reply>) {
+                self.0.send(None).unwrap();
+            }
+        }
+
+        let mut setup = start_at(ADDRESS, true).await;
+        let (tx, mut seen) = mpsc::unbounded_channel();
+        let bus = OnTheBus::spawn(OnTheBus(tx));
+        setup.env.subscribe::<SendDisco>(&bus).await.unwrap();
+        setup.env.subscribe::<IncomingDiscoMsg>(&bus).await.unwrap();
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        // Then a search, too, which also sends a call-me-maybe over DERP.
+        setup.reachable.send_replace(false);
+        setup.path.wait_for(Option::is_none).await.unwrap();
+        tokio::time::sleep(PROBE_PERIOD * 2).await;
+
+        let mut over_derp = 0;
+        while let Ok(seen) = seen.try_recv() {
+            let ep = seen.expect("what arrives is on the bus");
+            assert!(ep.as_derp().is_some(), "{ep:?} is on the bus");
+            over_derp += 1;
+        }
+        assert!(over_derp > 0);
     }
 
     /// A disco message goes only to the actor of the peer that sent it, not to those of all active peers.

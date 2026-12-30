@@ -10,6 +10,12 @@ Put changes for the upcoming release here!
 
 - Added (`ts_capabilityversion`): `V153` and `V154`, with what they mean. `CURRENT` stays at `V152`: it is raised only
   once every app on the fork routes `ts.net` names that MagicDNS doesn't know to the host's own resolvers.
+- Changed (`ts_runtime`): the pings that keep direct paths, and their answers, take a short way through the node. A ping
+  goes from its peer's actor straight to the direct transport, and an answer straight to the actor of the peer that it
+  is from, instead of over the bus to every actor that takes such messages; each peer has one timer, in its own actor,
+  instead of two elsewhere. Nobody waits for a busy receiver: what it can't take is dropped, counted by kind and
+  logged at most every 10 s, and each peer keeps its own room, however many others there are. One lost answer doesn't
+  end a path. (#36)
 - Changed (`ts_runtime`, `ts_dataplane`): a direct path that loses full packets but carries 1280 bytes on the wire
   is no longer left for DERP: it stays direct, which is far faster than DERP across the internet. Beside the large
   ping goes one of 1280 bytes on the wire (1260 over IPv4); while that one is answered, what goes into the tunnel to

@@ -35,7 +35,7 @@ const MAX_PACKETS: usize = 256;
 const PEER_PACKETS: usize = 16;
 
 /// The least time between two lines in the log about dropped packets.
-const LOG_INTERVAL: Duration = Duration::from_secs(10);
+pub const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// What happens with messages while the actor has not taken an earlier one of the same type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,22 +87,33 @@ struct Entry<M: Send + 'static> {
 }
 
 /// The type of a packet, and the peer it comes from or is for.
-type PacketOf = (TypeId, Option<DiscoPublicKey>);
+pub type PacketOf = (TypeId, Option<DiscoPublicKey>);
+
+/// What may wait in [`Entries`].
+pub trait Packet {
+    /// The type of the message and its peer, if it may be dropped, as with [`Waiting::Drop`].
+    fn packet(&self) -> Option<PacketOf>;
+}
 
 /// An [`Entry`] of any type.
-trait AnyEntry: Any + Send {
-    /// With [`Waiting::Drop`]: the type of the message, and its peer.
-    fn packet(&self) -> Option<PacketOf>;
-
+trait AnyEntry: Packet + Any + Send {
     /// Puts the message into the actor's mailbox. Returns whether the actor is still there.
     fn deliver(self: Box<Self>) -> BoxFuture<'static, bool>;
 }
 
-impl<M: BusMessage> AnyEntry for Entry<M> {
+impl<M: BusMessage> Packet for Entry<M> {
     fn packet(&self) -> Option<PacketOf> {
         (M::WAITING == Waiting::Drop).then(|| (TypeId::of::<M>(), self.message.peer()))
     }
+}
 
+impl Packet for Box<dyn AnyEntry> {
+    fn packet(&self) -> Option<PacketOf> {
+        self.as_ref().packet()
+    }
+}
+
+impl<M: BusMessage> AnyEntry for Entry<M> {
     fn deliver(self: Box<Self>) -> BoxFuture<'static, bool> {
         Box::pin(async move {
             let delivered = self.recipient.tell(self.message).await.is_ok();
@@ -127,14 +138,22 @@ struct Packets {
 
 /// What waits, in order, with the packets counted: there may be some for each of thousands of peers, too many to look
 /// through for each new one.
-#[derive(Default)]
-struct Entries {
-    line: VecDeque<Box<dyn AnyEntry>>,
+pub struct Entries<E> {
+    line: VecDeque<E>,
     packets: HashMap<TypeId, Packets>,
 }
 
-impl Entries {
-    fn push(&mut self, entry: Box<dyn AnyEntry>) {
+impl<E> Default for Entries<E> {
+    fn default() -> Self {
+        Self {
+            line: Default::default(),
+            packets: Default::default(),
+        }
+    }
+}
+
+impl<E: Packet> Entries<E> {
+    pub fn push(&mut self, entry: E) {
         if let Some((ty, peer)) = entry.packet() {
             let packets = self.packets.entry(ty).or_default();
             packets.all += 1;
@@ -143,7 +162,7 @@ impl Entries {
         self.line.push_back(entry);
     }
 
-    fn remove(&mut self, at: usize) -> Option<Box<dyn AnyEntry>> {
+    pub fn remove(&mut self, at: usize) -> Option<E> {
         let entry = self.line.remove(at)?;
         if let Some((ty, peer)) = entry.packet()
             && let Some(packets) = self.packets.get_mut(&ty)
@@ -160,12 +179,17 @@ impl Entries {
     }
 
     /// Makes room for another packet like this: if there are too many, takes out the oldest of the peer with the most.
-    fn make_room(&mut self, (ty, peer): PacketOf) -> Option<Box<dyn AnyEntry>> {
+    pub fn make_room(&mut self, (ty, peer): PacketOf) -> Option<E> {
         let packets = self.packets.get(&ty)?;
-        if packets.all < MAX_PACKETS || *packets.of.get(&peer)? < PEER_PACKETS {
+        let of_peer = *packets.of.get(&peer)?;
+        if packets.all < MAX_PACKETS || of_peer < PEER_PACKETS {
             return None;
         }
-        let most = *packets.of.iter().max_by_key(|(_, n)| **n)?.0;
+        // Of several with as many, the one that adds another: it must not take from the others.
+        let (&most, _) = packets
+            .of
+            .iter()
+            .max_by_key(|(other, n)| (**n, **other == peer))?;
         let mut line = self.line.iter();
         let oldest = line.position(|entry| entry.packet() == Some((ty, most)))?;
         self.remove(oldest)
@@ -174,7 +198,7 @@ impl Entries {
 
 struct Queue {
     /// `None` if the actor has stopped.
-    entries: Mutex<Option<Entries>>,
+    entries: Mutex<Option<Entries<Box<dyn AnyEntry>>>>,
     added: Notify,
 }
 
@@ -246,7 +270,7 @@ impl Outbox {
                 return;
             }
         }
-        let entry = Box::new(Entry {
+        let entry: Box<dyn AnyEntry> = Box::new(Entry {
             message,
             recipient: recipient.clone(),
             undelivered,

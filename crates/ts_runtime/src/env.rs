@@ -15,14 +15,16 @@ use kameo::{
 use kameo_actors::scheduler::Scheduler;
 use smol_str::SmolStr;
 use tokio::sync::mpsc;
-use ts_disco_protocol::SharedKey;
+use ts_disco_protocol::{MessageType, SharedKey};
 use ts_keys::DiscoPublicKey;
 use ts_kv_store::Owner;
 use zerocopy::{Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 use crate::{
     Error, ErrorKind,
-    disco::Disco,
+    dataplane::IncomingDiscoMsg,
+    disco::{Disco, SendDisco},
+    disco_lines::DiscoLines,
     error::ResultExt,
     kv,
     netmon::NetworkWatch,
@@ -46,6 +48,8 @@ pub struct Env {
     pub network: NetworkWatch,
     /// The [`SharedKey`] with each peer that disco messages came from or went to.
     disco_shared: Arc<Mutex<HashMap<DiscoPublicKey, Arc<SharedKey>>>>,
+    /// The ways of disco messages that don't take the bus.
+    pub disco_lines: Arc<DiscoLines>,
 
     notifier: ts_kv_store_kameo::Notifier<kv::KvStore>,
 }
@@ -60,6 +64,7 @@ impl Env {
             keys: Arc::new(keys),
             network: Default::default(),
             disco_shared: Default::default(),
+            disco_lines: Default::default(),
             notifier,
         }
     }
@@ -99,6 +104,34 @@ impl Env {
     {
         let ours = self.keys.disco_keys.public;
         Disco::seal(payload_size, ours, &self.disco_shared(peer), f)
+    }
+
+    /// Sends a disco message: straight to the direct transport, or for a peer behind DERP to who has the connections
+    /// to it.
+    pub async fn send_disco(&self, msg: SendDisco) -> Result<(), Error> {
+        if msg.ep.as_derp().is_some() {
+            return self.publish_noretain(msg).await;
+        }
+        self.disco_lines.send(msg);
+        Ok(())
+    }
+
+    /// Gives a disco message from a peer, already opened, to those that need it.
+    pub async fn disco_arrived(&self, msg: IncomingDiscoMsg) -> Result<(), Error> {
+        let ty = msg.packet.get().ty();
+        let to_answer = matches!(ty, Some(MessageType::Ping | MessageType::CallMeMaybe));
+        if to_answer || ty == Some(MessageType::Pong) {
+            self.disco_lines.to_peer(self.kv_store(), &msg);
+        }
+        // What isn't between the peers alone is the relay manager's.
+        let relayed = msg.sender.as_udp_relay().is_some();
+        if relayed || !(to_answer || ty == Some(MessageType::Pong)) {
+            self.publish_noretain(msg.clone()).await?;
+        }
+        if to_answer {
+            self.disco_lines.answer(msg);
+        }
+        Ok(())
     }
 
     pub fn kv_store(&self) -> &Arc<kv::KvStore> {

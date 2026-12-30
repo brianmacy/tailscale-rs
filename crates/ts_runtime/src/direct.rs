@@ -41,6 +41,7 @@ use itertools::{Either, Itertools};
 use kameo::{
     actor::{ActorRef, WeakActorRef},
     error::ActorStopReason,
+    mailbox::{MailboxReceiver, Signal},
     message::{Context, Message},
 };
 use kameo_actors::scheduler::SetInterval;
@@ -56,6 +57,7 @@ use ts_dataplane::{
     GeneveHeader,
     async_tokio::{Arrivals, ToUnderlay},
 };
+use ts_disco_protocol::MessageType;
 use ts_keys::DiscoPublicKey;
 use ts_netcheck::Report;
 use ts_packet::PacketMut;
@@ -64,6 +66,7 @@ use ts_transport::{DynEndpoint, UnderlayTransportId};
 use crate::{
     dataplane::{self, DataplaneActor},
     disco::SendDisco,
+    disco_lines::ToDirect,
     endpoint_tracker::EndpointTracker,
     env::Env,
     netmon::{self, Network, is_tailscale},
@@ -212,32 +215,9 @@ pub struct DirectActor {
 /// blocked. Anything else that comes from an address, which anyone can send from, says nothing of the kind.
 ///
 /// The actor must hear of each: one lost leaves an address that answered on trial, on a socket of its own. So none is
-/// dropped, and one waits per address at most. These come only from pongs to our own pings, so there are no more of
-/// those than the addresses that this node pings. With the disco key of the peer that answered.
+/// dropped. These come only from pongs to our own pings. With the disco key of the peer that answered.
 #[derive(Clone, Copy, Debug)]
 pub struct Answered(pub SocketAddr, pub DiscoPublicKey);
-
-impl BusMessage for Answered {
-    const WAITING: Waiting = Waiting::Merge;
-
-    fn can_merge(&self, newer: &Self) -> bool {
-        self.0 == newer.0
-    }
-}
-
-/// An address from which a peer pinged us, as its disco key sealed the ping, and which we answer: from then on it
-/// counts as the peer's, as an [`Answered`] one does. We send there anyway, so the empty datagram that its socket
-/// sends first tells someone who repeats a ping nothing new. Only pings from known peers' keys come so far.
-#[derive(Clone, Copy, Debug)]
-pub struct Pinged(pub SocketAddr, pub DiscoPublicKey);
-
-impl BusMessage for Pinged {
-    const WAITING: Waiting = Waiting::Merge;
-
-    fn can_merge(&self, newer: &Self) -> bool {
-        self.0 == newer.0
-    }
-}
 
 /// The port of the IPv4 socket.
 #[derive(Clone, Copy, Debug)]
@@ -1013,6 +993,24 @@ impl kameo::Actor for DirectActor {
     type Args = (Env, u16);
     type Error = crate::Error;
 
+    /// Sends the disco messages that wait in their line, between its other messages.
+    async fn next(
+        &mut self,
+        _: WeakActorRef<Self>,
+        mailbox: &mut MailboxReceiver<Self>,
+    ) -> Result<Option<Signal<Self>>, Self::Error> {
+        loop {
+            let msg = tokio::select! {
+                signal = mailbox.recv() => return Ok(signal),
+                msg = self.env.disco_lines.to_direct.next() => msg,
+            };
+            match msg {
+                ToDirect::Send(msg) => self.send_disco(msg).await,
+                ToDirect::Answered(msg) => self.answered(msg).await,
+            }
+        }
+    }
+
     async fn on_start((env, port): Self::Args, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         let (id, rx, tx) = env
             .ask::<DataplaneActor, _>(
@@ -1045,9 +1043,6 @@ impl kameo::Actor for DirectActor {
 
         env.subscribe::<Arc<Report>>(&slf).await?;
         env.subscribe::<Arc<netmon::State>>(&slf).await?;
-        env.subscribe::<SendDisco>(&slf).await?;
-        env.subscribe::<Answered>(&slf).await?;
-        env.subscribe::<Pinged>(&slf).await?;
         env.subscribe::<PortMapped>(&slf).await?;
         env.publish(LocalPort(sock4.sock.local_addr().unwrap().port()))
             .await?;
@@ -1632,21 +1627,31 @@ async fn until_stuck(
     }
 }
 
-impl Message<Answered> for DirectActor {
-    type Reply = ();
-
-    async fn handle(&mut self, msg: Answered, _: &mut Context<Self, Self::Reply>) {
-        self.heard_from(msg.0);
-        self.proven(msg.0, msg.1).await;
+impl DirectActor {
+    async fn answered(&mut self, Answered(addr, peer): Answered) {
+        self.heard_from(addr);
+        self.proven(addr, peer).await;
         self.publish_paths();
     }
 }
 
-impl Message<Pinged> for DirectActor {
+/// These come over the [line][crate::disco_lines] instead. The tests wait until they are handled.
+#[cfg(test)]
+impl Message<Answered> for DirectActor {
     type Reply = ();
 
-    async fn handle(&mut self, Pinged(addr, peer): Pinged, _: &mut Context<Self, Self::Reply>) {
-        self.proven(addr, peer).await;
+    async fn handle(&mut self, msg: Answered, _: &mut Context<Self, Self::Reply>) {
+        self.answered(msg).await;
+    }
+}
+
+/// See [`Answered`].
+#[cfg(test)]
+impl Message<SendDisco> for DirectActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SendDisco, _: &mut Context<Self, Self::Reply>) {
+        self.send_disco(msg).await;
     }
 }
 
@@ -1675,14 +1680,19 @@ impl Message<ReceiveFailed> for DirectActor {
     }
 }
 
-impl Message<SendDisco> for DirectActor {
-    type Reply = ();
+impl DirectActor {
+    async fn send_disco(&mut self, msg: SendDisco) {
+        // The peer pinged us from there. We send there anyway, so the empty datagram that the address's own socket
+        // sends first tells someone who repeats a ping nothing new. Over a relay, the address is the relay's.
+        let pinged = (msg.ty == MessageType::Pong).then(|| msg.ep.as_udp().zip(msg.peer));
+        self.send_message(msg).await;
+        // After the pong, which would otherwise wait for it.
+        if let Some((addr, peer)) = pinged.flatten() {
+            self.proven(addr, peer).await;
+        }
+    }
 
-    async fn handle(
-        &mut self,
-        SendDisco { ep, buf, asks, .. }: SendDisco,
-        _: &mut Context<Self, Self::Reply>,
-    ) {
+    async fn send_message(&mut self, SendDisco { ep, buf, asks, .. }: SendDisco) {
         let (ep, buf) = match (ep.as_udp(), ep.as_udp_relay()) {
             (Some(ep), _) => (ep, buf),
             // To a peer through a relay server (#38), in a Geneve header. Disco is small and rare: copied.
@@ -2197,6 +2207,7 @@ mod tests {
                 .ask(SendDisco {
                     ep,
                     buf,
+                    ty: MessageType::Ping,
                     asks: true,
                     peer: None,
                 })
@@ -2256,6 +2267,18 @@ mod tests {
     /// With the buffers that our sockets have. The system's are too small for the larger tests: past them, it drops
     /// datagrams.
     /// A peer's disco key.
+    /// Our answer to a ping that `peer` sent from there.
+    #[cfg(target_os = "macos")]
+    fn pong_to(addr: SocketAddr, peer: DiscoPublicKey) -> SendDisco {
+        SendDisco {
+            ep: DynEndpoint::udp(addr),
+            ty: MessageType::Pong,
+            buf: Bytes::from_static(b"pong"),
+            asks: false,
+            peer: Some(peer),
+        }
+    }
+
     fn a_peer() -> DiscoPublicKey {
         ts_keys::DiscoKeyPair::random().public
     }
@@ -2705,6 +2728,7 @@ mod tests {
                 .ask(SendDisco {
                     ep: ep.clone(),
                     buf,
+                    ty: MessageType::Ping,
                     asks: true,
                     peer: None,
                 })
@@ -2786,6 +2810,7 @@ mod tests {
                 .ask(SendDisco {
                     ep,
                     buf,
+                    ty: MessageType::Ping,
                     asks: true,
                     peer: None,
                 })
@@ -3072,7 +3097,7 @@ mod tests {
             let peer = local_peer().await;
             setup
                 .direct
-                .ask(Pinged(addr(&peer), a_peer()))
+                .ask(pong_to(addr(&peer), a_peer()))
                 .await
                 .unwrap();
             let busy = BusyAddress {
@@ -3092,10 +3117,10 @@ mod tests {
             let setup = Setup::new().await;
             let (one, many) = (a_peer(), a_peer());
             let ones = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
-            setup.direct.ask(Pinged(ones, one)).await.unwrap();
+            setup.direct.ask(pong_to(ones, one)).await.unwrap();
             for port in 2..2 + 2 * MAX_PROVEN as u16 {
                 let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-                setup.direct.ask(Pinged(at, many)).await.unwrap();
+                setup.direct.ask(pong_to(at, many)).await.unwrap();
             }
             assert!(setup.direct.ask(IsProven(ones)).await.unwrap());
             assert_eq!(
@@ -3486,7 +3511,7 @@ mod tests {
             let other = udp::connect_from(&shared, us, true).unwrap();
             match proof {
                 Proof::Answered => setup.direct.ask(Answered(them, a_peer())).await.unwrap(),
-                Proof::Pinged => setup.direct.ask(Pinged(them, a_peer())).await.unwrap(),
+                Proof::Pinged => setup.direct.ask(pong_to(them, a_peer())).await.unwrap(),
                 Proof::None => {}
             }
 
@@ -3660,9 +3685,9 @@ mod tests {
             // Behind what fills the mailbox, among more than can wait.
             for port in 1..=500 {
                 let other = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), port));
-                setup.env.publish_noretain(answered(other)).await.unwrap();
+                setup.env.disco_lines.answered(answered(other));
                 if port == 100 {
-                    setup.env.publish_noretain(answered(silent)).await.unwrap();
+                    setup.env.disco_lines.answered(answered(silent));
                 }
             }
             tokio::time::sleep(WAIT).await;
@@ -3688,6 +3713,7 @@ mod tests {
             let pong = SendDisco {
                 ep,
                 buf,
+                ty: MessageType::Pong,
                 asks: false,
                 peer: None,
             };
@@ -3878,6 +3904,7 @@ mod tests {
                     .ask(SendDisco {
                         ep,
                         buf,
+                        ty: MessageType::Ping,
                         asks: true,
                         peer: None,
                     })
@@ -3926,6 +3953,7 @@ mod tests {
                 .ask(SendDisco {
                     ep,
                     buf,
+                    ty: MessageType::Ping,
                     asks: true,
                     peer: None,
                 })
