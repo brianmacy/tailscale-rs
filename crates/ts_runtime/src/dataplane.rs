@@ -280,7 +280,7 @@ impl DataplaneActor {
         self.env
             .publish_noretain(ping)
             .await
-            .sent("publishing a ping to answer");
+            .sent(&self.env, "publishing a ping to answer");
     }
 
     /// The node key of the only peer with a disco key, and whether the netmap has the address for it.
@@ -557,7 +557,7 @@ impl Message<StreamMessage<DiscoInternal, (), ()>> for DataplaneActor {
                 self.env
                     .publish_noretain(pkt)
                     .await
-                    .sent("publishing a disco message");
+                    .sent(&self.env, "publishing a disco message");
             }
         }
     }
@@ -598,7 +598,7 @@ impl Message<StreamMessage<StunInternal, (), ()>> for DataplaneActor {
                     received,
                 })
                 .await;
-            if !published.sent("publishing a STUN message") {
+            if !published.sent(&self.env, "publishing a STUN message") {
                 return;
             }
         }
@@ -631,7 +631,7 @@ impl Message<StreamMessage<ActivePeers, (), ()>> for DataplaneActor {
         self.env
             .publish(peers)
             .await
-            .sent("publishing the active peers");
+            .sent(&self.env, "publishing the active peers");
     }
 }
 

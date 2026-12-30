@@ -116,7 +116,10 @@ impl Message<IncomingDiscoMsg> for Disco {
                             peer: Some(*pkt.sender_pubkey()),
                         })
                         .await
-                        .sent("publishing the ping that answers a call-me-maybe");
+                        .sent(
+                            &self.env,
+                            "publishing the ping that answers a call-me-maybe",
+                        );
                 }
             }
             Some(MessageType::Ping) => {
@@ -149,7 +152,7 @@ impl Message<IncomingDiscoMsg> for Disco {
                         peer: Some(*pkt.sender_pubkey()),
                     })
                     .await
-                    .sent("publishing a pong");
+                    .sent(&self.env, "publishing a pong");
 
                 // The address is the peer's from now on: see Pinged. Over a relay it is the relay's. After the pong,
                 // which would otherwise wait behind it for the direct transport.

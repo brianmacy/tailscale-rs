@@ -131,7 +131,7 @@ impl Multiderp {
             ))
             .await
             .with_actor_info(&self.env.scheduler);
-        if !scheduled.sent("scheduling the DERP map's publish") {
+        if !scheduled.sent(&self.env, "scheduling the DERP map's publish") {
             return;
         }
 
@@ -142,7 +142,7 @@ impl Multiderp {
         self.env
             .publish(DerpTransportMap(Arc::new(self.region_map.clone())))
             .await
-            .sent("publishing the DERP map");
+            .sent(&self.env, "publishing the DERP map");
 
         self.debounce_state.last_publish = Some(Instant::now());
     }
@@ -274,6 +274,6 @@ impl Message<SendDisco> for Multiderp {
             .await;
 
         tracing::trace!(?sent, %nodekey, ?derp_region, "disco send result");
-        sent.sent("sending a disco message over DERP");
+        sent.sent(&self.env, "sending a disco message over DERP");
     }
 }

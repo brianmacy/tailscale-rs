@@ -9,8 +9,9 @@ Put changes for the upcoming release here!
 ### New in 0.8.0+brianmacy.40
 
 - Fixed (`ts_runtime`): stopping a node with active peers no longer panics or logs errors (#71). Messages and
-  publishes that find the other side already stopped, as all do while the node stops, end quietly at debug level;
-  any other failure is still an error. A dataplane that is gone while the node runs is still an error.
+  publishes that find the other side already stopped, as all do while the node stops, end quietly at debug level, as
+  do those to an actor that may rightly go while it runs, such as a removed peer's. The node's bus, scheduler,
+  registry or dataplane gone while the node runs is still an error; so is any other failure.
 - Added (`ts_capabilityversion`): `V153` and `V154`, with what they mean. `CURRENT` stays at `V152`: it is raised only
   once every app on the fork routes `ts.net` names that MagicDNS doesn't know to the host's own resolvers.
 - Changed (`ts_runtime`, `ts_dataplane`): a direct path that loses full packets but carries 1280 bytes on the wire

@@ -172,7 +172,7 @@ impl RouteUpdater {
                 inner: inner.clone(),
             })
             .await;
-        if published.sent("publishing peer route update") {
+        if published.sent(&self.env, "publishing peer route update") {
             self.published = Some(inner);
         }
     }
@@ -333,7 +333,7 @@ impl RouteUpdater {
                 overlay_in_routes: Arc::new(routes),
             })
             .await
-            .sent("publishing self route update");
+            .sent(&self.env, "publishing self route update");
     }
 }
 

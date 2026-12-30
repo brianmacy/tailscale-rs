@@ -62,7 +62,7 @@ impl Message<Arc<ts_control::StateUpdate>> for PacketfilterUpdater {
         self.env
             .publish(PacketFilterState(Arc::new(self.pf_state.clone())))
             .await
-            .sent("publishing packet filter state");
+            .sent(&self.env, "publishing packet filter state");
     }
 }
 

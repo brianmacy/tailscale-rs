@@ -207,7 +207,7 @@ impl Message<Finished> for Stunner {
         self.env
             .publish(report)
             .await
-            .sent("publishing the STUN report");
+            .sent(&self.env, "publishing the STUN report");
 
         if self.again {
             self.start(ctx.actor_ref());

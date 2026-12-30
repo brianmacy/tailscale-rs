@@ -1007,7 +1007,7 @@ impl DirectActor {
             self.env
                 .publish(LocalPort(port))
                 .await
-                .sent("publishing the port of a new socket");
+                .sent(&self.env, "publishing the port of a new socket");
         }
         if addrs.iter().all(|addr| addr.endpoint.port() == port) {
             return Ok(());
@@ -1830,7 +1830,7 @@ impl Message<Arc<netmon::State>> for DirectActor {
 
         self.publish_endpoints()
             .await
-            .sent("publishing our endpoints");
+            .sent(&self.env, "publishing our endpoints");
     }
 }
 
@@ -1844,7 +1844,7 @@ impl Message<PortMapped> for DirectActor {
         });
         self.publish_endpoints()
             .await
-            .sent("publishing our endpoints");
+            .sent(&self.env, "publishing our endpoints");
     }
 }
 
@@ -1923,7 +1923,7 @@ impl Message<Arc<Report>> for DirectActor {
         self.outside = self.tracker.update(&found);
         self.publish_endpoints()
             .await
-            .sent("publishing our endpoints");
+            .sent(&self.env, "publishing our endpoints");
     }
 }
 
@@ -1947,34 +1947,6 @@ mod tests {
         test_util::{self, arrives},
     };
 
-    /// What this thread logged at `level` and above while `run` ran, without colours.
-    async fn logged<F: Future<Output = ()>>(level: tracing::Level, run: F) -> String {
-        let log = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let writer = log.clone();
-        let logs = tracing_subscriber::fmt()
-            .with_writer(move || WriteTo(writer.clone()))
-            .with_ansi(false)
-            .with_max_level(level)
-            .finish();
-        let guard = tracing::subscriber::set_default(logs);
-        run.await;
-        drop(guard);
-        String::from_utf8(log.lock().unwrap().clone()).unwrap()
-    }
-
-    struct WriteTo(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for WriteTo {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// A dataplane that is gone while the node runs has broken, which is an error; one that is gone because the
     /// node stops is not (#71).
     #[tokio::test]
@@ -1985,14 +1957,16 @@ mod tests {
                 .filter(|line| line.contains(level) && line.contains("the dataplane is gone"))
                 .count()
         };
-        let running = logged(tracing::Level::DEBUG, async { dataplane_gone(&env) }).await;
+        let running =
+            test_util::logged(tracing::Level::DEBUG, async { dataplane_gone(&env) }).await;
         assert_eq!(
             (count(&running, "ERROR"), count(&running, "DEBUG")),
             (1, 0),
             "{running}"
         );
         env.begin_stop();
-        let stopping = logged(tracing::Level::DEBUG, async { dataplane_gone(&env) }).await;
+        let stopping =
+            test_util::logged(tracing::Level::DEBUG, async { dataplane_gone(&env) }).await;
         assert_eq!(
             (count(&stopping, "ERROR"), count(&stopping, "DEBUG")),
             (0, 1),

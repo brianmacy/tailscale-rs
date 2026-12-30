@@ -542,7 +542,9 @@ impl PeerTracker {
                 .with_actor_info(&self.env.scheduler)
             {
                 Ok(timer) => self.expiry_timer = Some(timer),
-                Err(error) => error.report("scheduling the next check for expired peers"),
+                Err(error) => {
+                    error.report(&self.env, "scheduling the next check for expired peers")
+                }
             }
         }
 
@@ -551,7 +553,7 @@ impl PeerTracker {
             self.env
                 .publish(Arc::new(changes))
                 .await
-                .sent("publishing peer state update");
+                .sent(&self.env, "publishing peer state update");
         }
     }
 

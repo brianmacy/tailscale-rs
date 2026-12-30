@@ -252,7 +252,7 @@ impl PathDiscoverer {
             Arc::new(self.best_paths.clone()),
             Arc::new(self.small_paths.clone()),
         ));
-        published.await.sent("publishing the best paths");
+        published.await.sent(&self.env, "publishing the best paths");
     }
 }
 
@@ -776,7 +776,7 @@ impl PeerPd {
                 small: best.is_some_and(|best| self.carries(&best.ep) != Carries::Full),
             })
             .await
-            .sent("publishing the peer's best path");
+            .sent(&self.env, "publishing the peer's best path");
     }
 
     /// Withdraws the best path if its trust has run out.
@@ -873,7 +873,7 @@ impl PeerPd {
                     peer: Some(disco_key),
                 })
                 .await
-                .sent("publishing a call-me-maybe");
+                .sent(&self.env, "publishing a call-me-maybe");
 
             tracing::trace!(?ep, sent_eps = ?self.this_node_endpoints, "sent callmemaybe");
         }
@@ -974,7 +974,7 @@ impl PeerPd {
             .tell(timer)
             .await
             .with_actor_info(&self.env.scheduler)
-            .sent("scheduling the check of DERP");
+            .sent(&self.env, "scheduling the check of DERP");
     }
 
     /// Notes a pong that came over DERP.
@@ -1091,7 +1091,7 @@ impl PeerPd {
             .tell(timer)
             .await
             .with_actor_info(&self.env.scheduler)
-            .sent("scheduling a size check");
+            .sent(&self.env, "scheduling a size check");
     }
 
     /// Sends a ping of `bytes` in all, its padding zeros, and returns its transaction id.
@@ -1118,7 +1118,7 @@ impl PeerPd {
             peer: Some(disco_key),
         })
         .await
-        .sent("publishing a padded ping");
+        .sent(env, "publishing a padded ping");
         tx_id
     }
 
@@ -1279,7 +1279,7 @@ impl PeerPd {
             peer: Some(disco_key),
         })
         .await
-        .sent("publishing a ping");
+        .sent(env, "publishing a ping");
 
         tracing::trace!(tx_id = ?format_args!("{:x?}", IterFmt::contiguous(&tx_id)), "sent disco ping");
 
@@ -1357,7 +1357,7 @@ impl PeerPd {
             .tell(timer)
             .await
             .with_actor_info(&self.env.scheduler)
-            .sent("scheduling a sooner probe");
+            .sent(&self.env, "scheduling a sooner probe");
     }
 }
 

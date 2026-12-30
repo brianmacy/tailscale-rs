@@ -612,7 +612,7 @@ impl RelayManager {
             .with_actor_info(&self.env.scheduler)
         {
             Ok(timer) => self.wake = Some((next, timer)),
-            Err(error) => error.report("scheduling the relay manager's next deadline"),
+            Err(error) => error.report(&self.env, "scheduling the relay manager's next deadline"),
         }
     }
 

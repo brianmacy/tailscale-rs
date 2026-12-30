@@ -445,7 +445,7 @@ impl Message<StreamMessage<Vec<io::Result<Event>>, (), ()>> for NetmonActor {
         self.env
             .publish(state)
             .await
-            .sent("publishing the network's state");
+            .sent(&self.env, "publishing the network's state");
     }
 }
 

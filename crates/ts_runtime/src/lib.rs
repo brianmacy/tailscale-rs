@@ -114,6 +114,7 @@ mod test_util;
 mod udp;
 
 pub(crate) use env::Env;
+pub use env::StopMark;
 pub use error::{Error, ErrorKind};
 pub use kameo::actor::{ActorRef, Spawn};
 pub use registry::Registry;
@@ -419,6 +420,17 @@ impl kameo::message::Message<SetAppInfo> for Runtime {
     }
 }
 
+/// What marks the node as stopping once it is dropped: see [`StopMark`].
+pub struct GetStopMark;
+
+impl kameo::message::Message<GetStopMark> for Runtime {
+    type Reply = StopMark;
+
+    async fn handle(&mut self, _: GetStopMark, _: &mut Context<Self, Self::Reply>) -> StopMark {
+        self.env.stop_mark()
+    }
+}
+
 /// The node begins to stop: its parts may go in any order now.
 struct BeginStop;
 
@@ -550,7 +562,7 @@ impl Runtime {
             self.env
                 .ask::<DataplaneActor, _>(None, remove, true)
                 .await
-                .sent("removing the packet tunnel before this one");
+                .sent(&self.env, "removing the packet tunnel before this one");
         }
 
         Ok((id, up, down))

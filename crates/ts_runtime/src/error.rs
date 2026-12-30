@@ -26,18 +26,16 @@ where
 
 /// What a publish, ask or tell came to, where only its sending matters.
 pub(crate) trait Sent {
-    /// Whether it was sent. If not, it says so as an error, except where the other side has stopped
-    /// ([`Error::is_gone`]): every actor, and the node's bus, stop when the node does, so a message that finds them
-    /// gone then is no fault, and it is said at debug level only (#71).
-    fn sent(self, what: &str) -> bool;
+    /// Whether it was sent. If not, it says so as [`Error::report`] does for the node of `env`.
+    fn sent(self, env: &crate::env::Env, what: &str) -> bool;
 }
 
 impl<T> Sent for Result<T, Error> {
-    fn sent(self, what: &str) -> bool {
+    fn sent(self, env: &crate::env::Env, what: &str) -> bool {
         match self {
             Ok(_) => true,
             Err(error) => {
-                error.report(what);
+                error.report(env, what);
                 false
             }
         }
@@ -68,14 +66,28 @@ impl Error {
         self.kind == ErrorKind::ActorGone
     }
 
-    /// Says that `what` failed: as an error, except where the other side has stopped ([`Self::is_gone`]), as all do
-    /// when the node stops, and then at debug level only (#71).
-    pub(crate) fn report(&self, what: &str) {
-        if self.is_gone() {
-            tracing::debug!(error = %self, "{what}: the other side has stopped, as when the node stops");
+    /// Says that `what` failed, for the node of `env`: as an error, except where the other side has stopped
+    /// ([`Self::is_gone`]) and that is no fault, and then at debug level only (#71). It is none once the node stops,
+    /// when all its actors go in no set order, nor while it runs for actors that may rightly go then, such as a
+    /// removed peer's. The node's bus, scheduler and registry live as long as the node: one gone while it runs has
+    /// broken, and that is an error.
+    pub(crate) fn report(&self, env: &crate::env::Env, what: &str) {
+        if self.is_gone() && (env.stopping() || !self.went_to_the_node_itself()) {
+            tracing::debug!(error = %self, "{what}: the other side has stopped");
         } else {
             tracing::error!(error = %self, "{what}");
         }
+    }
+
+    /// Whether it went to one of the actors that live as long as the node: its bus, scheduler or registry.
+    fn went_to_the_node_itself(&self) -> bool {
+        let node = [
+            core::any::type_name::<crate::retained_bus::RetainedBus>(),
+            core::any::type_name::<kameo_actors::scheduler::Scheduler>(),
+            core::any::type_name::<crate::Registry>(),
+        ];
+        self.target_actor
+            .is_some_and(|actor| node.contains(&actor.ty))
     }
 
     /// Attach information about a destination actor to this error.
@@ -243,5 +255,100 @@ impl<M, E> From<SendError<M, E>> for ErrorKind {
             SendError::MailboxFull(..) => ErrorKind::MailboxFull,
             SendError::Timeout(_) => ErrorKind::Timeout,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kameo::actor::Spawn as _;
+    use ts_keys::NodeState;
+
+    use super::Sent as _;
+    use crate::{env::Env, test_util::logged};
+
+    /// What a publish to `env`'s bus logs, once the bus has stopped.
+    async fn publish_to_a_stopped_bus(env: &Env) -> String {
+        logged(tracing::Level::DEBUG, async {
+            assert!(
+                !env.publish(crate::direct::LocalPort(1))
+                    .await
+                    .sent(env, "publishing a number")
+            );
+        })
+        .await
+    }
+
+    fn lines(log: &str, level: &str) -> usize {
+        log.lines()
+            .filter(|line| line.contains(level) && line.contains("publishing a number"))
+            .count()
+    }
+
+    /// The bus lives as long as the node: gone while the node runs, it has broken, which is an error; gone once the
+    /// node stops, it is not (#71).
+    #[tokio::test]
+    async fn a_bus_gone_is_an_error_unless_the_node_stops() {
+        let env = Env::new(NodeState::generate());
+        env.bus.stop_gracefully().await.unwrap();
+        env.bus.wait_for_shutdown().await;
+
+        let running = publish_to_a_stopped_bus(&env).await;
+        assert_eq!(
+            (lines(&running, "ERROR"), lines(&running, "DEBUG")),
+            (1, 0),
+            "{running}"
+        );
+        env.begin_stop();
+        let stopping = publish_to_a_stopped_bus(&env).await;
+        assert_eq!(
+            (lines(&stopping, "ERROR"), lines(&stopping, "DEBUG")),
+            (0, 1),
+            "{stopping}"
+        );
+    }
+
+    /// A peer's actor, say: it may rightly go while the node runs.
+    #[derive(kameo::Actor)]
+    struct Peer;
+
+    impl kameo::message::Message<()> for Peer {
+        type Reply = ();
+
+        async fn handle(&mut self, _: (), _: &mut kameo::message::Context<Self, Self::Reply>) {}
+    }
+
+    /// An actor that may rightly go while the node runs, as a removed peer's does, is no fault when it has gone.
+    #[tokio::test]
+    async fn another_actor_gone_while_the_node_runs_is_no_error() {
+        let env = Env::new(NodeState::generate());
+        let peer = Peer::spawn(Peer);
+        peer.stop_gracefully().await.unwrap();
+        peer.wait_for_shutdown().await;
+        let log = logged(tracing::Level::DEBUG, async {
+            let told = peer.tell(()).await.map_err(super::Error::from);
+            assert!(!told.sent(&env, "publishing a number"));
+        })
+        .await;
+        assert_eq!(
+            (lines(&log, "ERROR"), lines(&log, "DEBUG")),
+            (0, 1),
+            "{log}"
+        );
+    }
+
+    /// A node that stops because its last handle goes is marked as stopping first.
+    #[test]
+    fn a_stop_mark_dropped_marks_the_node_as_stopping() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let env = Env::new(NodeState::generate());
+            let mark = env.stop_mark();
+            assert!(!env.stopping());
+            drop(mark);
+            assert!(env.stopping());
+        });
     }
 }

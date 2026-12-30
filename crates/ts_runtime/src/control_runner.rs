@@ -547,7 +547,7 @@ impl kameo::Actor for ControlRunner {
             slf.tell(UseKeptMap)
                 .await
                 .with_actor_info(&slf)
-                .sent("could not ask for the kept network map");
+                .sent(&params.env, "could not ask for the kept network map");
         }
 
         // In a task, also the dialing: until this function is done, the actor neither answers nor can be
@@ -765,7 +765,7 @@ async fn sign_in(
                     .tell(AuthRequired(u))
                     .await
                     .with_actor_info(&alive)
-                    .sent("failed to tell control runner required auth");
+                    .sent(&params.env, "failed to tell control runner required auth");
             }
             Next::AwaitApproval => {
                 let alive = runner.upgrade()?;
@@ -773,7 +773,10 @@ async fn sign_in(
                     .tell(ApprovalRequired)
                     .await
                     .with_actor_info(&alive)
-                    .sent("failed to tell control runner approval is needed");
+                    .sent(
+                        &params.env,
+                        "failed to tell control runner approval is needed",
+                    );
                 followup = None;
                 tokio::time::sleep(APPROVAL_POLL).await;
             }
@@ -1339,7 +1342,7 @@ impl Message<UpdateMessage> for ControlRunner {
                 self.params
                     .tell_connected(false)
                     .await
-                    .sent("could not tell that control is gone");
+                    .sent(&self.params.env, "could not tell that control is gone");
                 self.reconnect(ctx);
                 return;
             }
@@ -1424,7 +1427,7 @@ impl ControlRunner {
             .env
             .publish(msg)
             .await
-            .sent("publishing netmap update");
+            .sent(&self.params.env, "publishing netmap update");
 
         let kept = &mut *self.params.kept();
         if let Some(node) = &kept.self_node {
