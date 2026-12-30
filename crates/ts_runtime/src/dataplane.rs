@@ -62,6 +62,10 @@ pub struct PeerHealth {
     pub handshake_failed: Option<Instant>,
     /// How the peer is reached, idle or not; `None` if there is no way to it.
     pub path: Option<PeerPath>,
+    /// Whether `path` is a direct one that takes small packets only, so that what goes to the peer is kept to
+    /// [`ts_dataplane::SMALL_PATH_INNER`] bytes in the tunnel (brianmacy/tailscale-rs#69). Shown as "direct (small
+    /// packets)".
+    pub small_packets: bool,
 }
 
 pub struct DataplaneActor {
@@ -129,27 +133,31 @@ impl DataplaneActor {
                 .map(|(id, key, health)| {
                     let id = PeerId(id.0);
                     let way = dp.ur_out.table.get(&id).map(|(_, ep)| ep.clone());
-                    (id, key, health, way)
+                    let small = dp.ur_out.small.contains_key(&id);
+                    (id, key, health, way, small)
                 })
                 .collect()
         };
         let store = self.env.kv_store();
-        let health = known.into_iter().map(|(id, key, health, way)| {
-            let path = way.map(|endpoint| {
-                let region = store.Peers.with(KV_OWNER, &id, |node| node.derp_region);
-                PeerPath::new(store, Some(&endpoint), region.flatten())
+        let health = known
+            .into_iter()
+            .map(|(id, key, health, way, small_packets)| {
+                let path = way.map(|endpoint| {
+                    let region = store.Peers.with(KV_OWNER, &id, |node| node.derp_region);
+                    PeerPath::new(store, Some(&endpoint), region.flatten())
+                });
+                let health = PeerHealth {
+                    last_received: health.last_received,
+                    last_sent: health.last_sent,
+                    unanswered_since: health.unanswered_since,
+                    handshake_pending: health.handshake_pending,
+                    last_handshake: health.last_handshake,
+                    handshake_failed: health.handshake_failed,
+                    path,
+                    small_packets,
+                };
+                (key, health)
             });
-            let health = PeerHealth {
-                last_received: health.last_received,
-                last_sent: health.last_sent,
-                unanswered_since: health.unanswered_since,
-                handshake_pending: health.handshake_pending,
-                last_handshake: health.last_handshake,
-                handshake_failed: health.handshake_failed,
-                path,
-            };
-            (key, health)
-        });
         health.collect()
     }
 
@@ -659,7 +667,7 @@ impl DataplaneActor {
         dp.or_out.set(overlay);
         dp.set_underlay_routes(underlay);
         dp.ur_out.handshake_retries = retries;
-        dp.ur_out.small = routes.small.clone();
+        dp.set_small_paths(routes.small.clone());
         dp.wireguard.set_peer_addresses(addresses);
     }
 }

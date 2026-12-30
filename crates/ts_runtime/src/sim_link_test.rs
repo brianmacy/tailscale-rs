@@ -607,8 +607,29 @@ async fn a_path_that_turns_small_under_open_connections() {
     })
     .await
     .expect("the connection doesn't carry data before the path turns small");
+    let mut changes = a.runtime.ask(crate::PeerHealthChanges).await.unwrap();
     link.set_mtu(1300);
     let small = Instant::now();
+    // Told as a change of the peer's health, whose path says "small packets" then.
+    let told = tokio::spawn({
+        let runtime = a.runtime.clone();
+        let key = b.keys.node_keys.public;
+        async move {
+            loop {
+                changes.borrow_and_update();
+                let all = runtime.ask(crate::GetPeerHealth).await.unwrap();
+                let health = all
+                    .into_iter()
+                    .find_map(|(of, health)| (of == key).then_some(health));
+                if health.is_some_and(|health| {
+                    health.small_packets && matches!(health.path, Some(PeerPath::Direct(_)))
+                }) {
+                    return;
+                }
+                changes.changed().await.unwrap();
+            }
+        }
+    });
     let mut at = read_before;
     let mut last = small;
     let mut stall = Duration::ZERO;
@@ -628,6 +649,10 @@ async fn a_path_that_turns_small_under_open_connections() {
     timeout(Duration::from_secs(10), writing)
         .await
         .expect("the writer doesn't finish")
+        .unwrap();
+    timeout(Duration::from_secs(5), told)
+        .await
+        .expect("the peer's health doesn't tell of the small path")
         .unwrap();
     let paths = a.runtime.ask(PeerPaths).await.unwrap();
     eprintln!(

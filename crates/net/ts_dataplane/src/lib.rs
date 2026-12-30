@@ -215,6 +215,17 @@ impl DataPlane {
         self.note_ways();
     }
 
+    /// Sets the peers whose path takes small packets only, with the largest packet in the tunnel for each
+    /// (brianmacy/tailscale-rs#69). A change for a peer with a session counts as a change of its health.
+    pub fn set_small_paths(&mut self, small: HashMap<PeerId, u16>) {
+        let is_news = self.wireguard.peer_health(Instant::now()).any(|(id, ..)| {
+            let id = PeerId(id.0);
+            self.ur_out.small.contains_key(&id) != small.contains_key(&id)
+        });
+        self.path_changes += u64::from(is_news);
+        self.ur_out.small = small;
+    }
+
     /// Tells the tunnel which peers have a way, a route: data for those without one waits there, unsealed, until
     /// [`Self::send_unrouted`] sends it, rather than being sealed for nowhere (brianmacy/tailscale-rs#63).
     fn note_ways(&mut self) {

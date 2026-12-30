@@ -45,6 +45,10 @@ Put changes for the upcoming release here!
   that are both lost, and four in a row are needed, so that a full queue or random loss doesn't look like a small
   path: with 5 %, 20 % and 50 % of pings lost under a bulk flow for 10 simulated minutes, no path was taken to be
   small. Go doesn't look for such a path, so a connection whose packets no longer fit stays stuck there. (#69)
+- Added (`ts_runtime`, `tailscale`): `PeerHealth::small_packets`, beside `path`: whether the direct path takes small
+  packets only, so that what goes to the peer is kept small. Apps can show it as "direct (small packets)"; `PeerPath`
+  is as it was. A change of it counts as a change of the peer's health. Breaking for code that builds a `PeerHealth`
+  field by field; `..Default::default()` keeps it building. (#69)
 
 ### New in 0.8.0+brianmacy.39
 
