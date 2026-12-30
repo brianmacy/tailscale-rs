@@ -32,7 +32,7 @@
 //! ([`Flows::sent`]).
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     hash::Hash,
     net::{IpAddr, Ipv4Addr},
     time::{Duration, Instant},
@@ -163,6 +163,16 @@ struct First {
     rules: Option<u64>,
 }
 
+/// The first fragments that a peer has remembered.
+#[derive(Default)]
+struct OwnFragments {
+    /// How many.
+    kept: usize,
+    /// Their keys, oldest first, each with its [`Lru::stamp`] when it was added. One whose stamp is no longer its
+    /// entry's was used again since, or is gone; it is passed over.
+    keys: VecDeque<(u64, Fragmented)>,
+}
+
 /// Why a packet is let in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Grounds {
@@ -237,6 +247,11 @@ impl<K: Copy + Eq + Hash, V> Lru<K, V> {
         self.used.get(key).map(|(_, value)| value)
     }
 
+    /// When `key` was last used, by this table's clock: unique to that use.
+    fn stamp(&self, key: &K) -> Option<u64> {
+        self.used.get(key).map(|(at, _)| *at)
+    }
+
     fn remove(&mut self, key: &K) {
         if let Some((at, _)) = self.used.remove(key) {
             self.by_age.remove(&at);
@@ -265,8 +280,8 @@ pub struct Flows {
     /// `peers`, and until when.
     lost: HashMap<(Option<IpAddr>, u8), Instant>,
     fragments: Lru<Fragmented, First>,
-    /// How many of `fragments` are each peer's.
-    fragments_of: HashMap<PeerId, usize>,
+    /// Which of `fragments` are each peer's.
+    fragments_of: HashMap<PeerId, OwnFragments>,
 }
 
 impl Default for Flows {
@@ -455,40 +470,43 @@ impl Flows {
         let peer = first.peer;
         let known = self.fragments.get(&key).map(|known| known.peer);
         if known.is_none()
-            && self
-                .fragments_of
-                .get(&peer)
-                .is_some_and(|n| *n >= FRAGMENTS_PER_PEER)
+            && let Some(own) = self.fragments_of.get_mut(&peer)
+            && own.kept >= FRAGMENTS_PER_PEER
         {
-            let oldest = self
-                .fragments
-                .by_age
-                .values()
-                .find(|key| {
-                    self.fragments
-                        .get(key)
-                        .is_some_and(|first| first.peer == peer)
-                })
-                .copied();
-            if let Some(oldest) = oldest {
+            // Those passed over were used again since or are gone: each key is passed over once.
+            let fragments = &self.fragments;
+            let oldest = std::iter::from_fn(|| own.keys.pop_front())
+                .find(|(stamp, key)| fragments.stamp(key) == Some(*stamp));
+            if let Some((_, oldest)) = oldest {
                 self.fragments.remove(&oldest);
                 self.fragment_gone(peer);
             }
         }
         if known != Some(peer) {
             known.inspect(|known| self.fragment_gone(*known));
-            *self.fragments_of.entry(peer).or_default() += 1;
+            self.fragments_of.entry(peer).or_default().kept += 1;
         }
         if let Some((_, out)) = self.fragments.insert(key, first) {
             self.fragment_gone(out.peer);
+        }
+        let Some(stamp) = self.fragments.stamp(&key) else {
+            return;
+        };
+        let fragments = &self.fragments;
+        let own = self.fragments_of.entry(peer).or_default();
+        own.keys.push_back((stamp, key));
+        // Those pushed out by others, or used again, would pile up: dropping them costs no more than adding them did.
+        if own.keys.len() > 2 * own.kept + 16 {
+            own.keys
+                .retain(|(stamp, key)| fragments.stamp(key) == Some(*stamp));
         }
     }
 
     /// Counts one of `peer`'s first fragments as forgotten.
     fn fragment_gone(&mut self, peer: PeerId) {
-        if let Some(n) = self.fragments_of.get_mut(&peer) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(own) = self.fragments_of.get_mut(&peer) {
+            own.kept -= 1;
+            if own.kept == 0 {
                 self.fragments_of.remove(&peer);
             }
         }
@@ -1173,5 +1191,47 @@ mod tests {
         assert!(!lets_in(&mut flows, &fragment(PEER, ME, 0, false), now));
         assert!(lets_in(&mut flows, &fragment(PEER, ME, 1, false), now));
         assert!(lets_in(&mut flows, &fragment(PEER, ME, many, false), now));
+    }
+
+    /// A peer at its share of first fragments, behind all that three others have kept, loses its own oldest without
+    /// looking at theirs (#69).
+    #[test]
+    fn a_peer_at_its_share_of_fragments_costs_the_same_behind_others() {
+        let now = Instant::now();
+        let mut flows = keeping(KEPT);
+        let many = u16::try_from(FRAGMENTS_PER_PEER).unwrap();
+        for other in 3..=5u8 {
+            for id in 0..many {
+                let first = fragment([100, 64, 0, other], ME, id, true);
+                flows.let_in(&first, now, Grounds::Reply, PeerId(other.into()));
+            }
+        }
+        assert_eq!(flows.fragments.len(), 3 * FRAGMENTS_PER_PEER);
+        let start = Instant::now();
+        for i in 0..100_000u32 {
+            let id = u16::try_from(i % 65_536).unwrap();
+            flows.let_in(&fragment(PEER, ME, id, true), now, Grounds::Reply, FROM);
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(flows.fragments.len(), FRAGMENTS_KEPT);
+        for other in 3..=5u8 {
+            assert!(lets_in(
+                &mut flows,
+                &fragment([100, 64, 0, other], ME, 0, false),
+                now
+            ));
+        }
+        // The last of its own are kept, the earlier ones are gone.
+        let last = u16::try_from(99_999 % 65_536).unwrap();
+        assert!(lets_in(&mut flows, &fragment(PEER, ME, last, false), now));
+        assert!(!lets_in(
+            &mut flows,
+            &fragment(PEER, ME, last - many, false),
+            now
+        ));
     }
 }
