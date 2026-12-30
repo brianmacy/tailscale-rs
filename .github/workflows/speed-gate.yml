@@ -2,10 +2,12 @@
 # mode, run in turns. CPU time counts what the work costs, not how long packets waited: it catches costs, not
 # longer pings; those the bench of each tag measures.
 #
-# It only reports for now: each run also measures the base against itself, and writes both to the job summary.
-# Once about ten ordinary pushes have shown that spread, a limit is set below (`--limit`), and only then may it
-# fail a run. The base is what main had before a push, or the merge base of a pull request; without one, it says
-# so and measures nothing.
+# Each run also measures the base against itself, and writes both to the job summary. It also counts the
+# allocations of every thread per packet and the bytes they ask for, which don't depend on the machine: a change
+# that copies each packet into a buffer of its own costs no CPU time beyond the noise of a shared runner, but more
+# than one allocation and about 900 bytes more per packet. The limits below fail a run; how they were set is in
+# tools/speed-gate/gate.py. The base is what main had before a push, or the merge base of a pull request; without
+# one, it says so and measures nothing.
 name: speed-gate
 
 on:
@@ -40,6 +42,11 @@ env:
   # How many packets each measurement sends, and how many rounds of base, head and base again.
   TS_GATE_PACKETS: "1000000"
   ROUNDS: "5"
+  # The highest median head/base of CPU time that passes.
+  LIMIT: "1.05"
+  # The most allocations, and bytes allocated, per packet that head may add to base's, in medians.
+  MORE_ALLOCATIONS: "0.5"
+  MORE_BYTES: "640"
 
 defaults:
   run:
@@ -47,7 +54,7 @@ defaults:
 
 jobs:
   speed-gate:
-    name: speed gate (reports only)
+    name: speed gate
     runs-on: ubuntu-latest
     # Two release builds of ts_runtime's tests, and 15 measurements of a few seconds each.
     timeout-minutes: 60
@@ -89,10 +96,14 @@ jobs:
           BASE: ${{ steps.base.outputs.sha }}
         run: |-
           git worktree add --detach ../base "$BASE"
-          cp crates/ts_runtime/src/cpu_gate_test.rs ../base/crates/ts_runtime/src/
+          cp crates/ts_runtime/src/cpu_gate_test.rs crates/ts_runtime/src/counting_alloc.rs \
+            ../base/crates/ts_runtime/src/
           if ! grep -q '^mod cpu_gate_test;' ../base/crates/ts_runtime/src/lib.rs; then
             printf '\n#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]\nmod cpu_gate_test;\n' \
               >> ../base/crates/ts_runtime/src/lib.rs
+          fi
+          if ! grep -q '^mod counting_alloc;' ../base/crates/ts_runtime/src/lib.rs; then
+            printf '\n#[cfg(test)]\nmod counting_alloc;\n' >> ../base/crates/ts_runtime/src/lib.rs
           fi
       - name: Install Rust (rust-toolchain.toml, of each)
         if: steps.base.outputs.skip == 'false'
@@ -120,4 +131,6 @@ jobs:
           echo "BASE_BIN=$base" >> "$GITHUB_ENV"
       - name: Measure, in turns
         if: steps.base.outputs.skip == 'false'
-        run: python3 tools/speed-gate/gate.py --base "$BASE_BIN" --head "$HEAD_BIN" --rounds "$ROUNDS"
+        run: |-
+          python3 tools/speed-gate/gate.py --base "$BASE_BIN" --head "$HEAD_BIN" --rounds "$ROUNDS" \
+            --limit "$LIMIT" --allocations "$MORE_ALLOCATIONS" --bytes "$MORE_BYTES"

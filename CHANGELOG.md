@@ -8,6 +8,12 @@ Put changes for the upcoming release here!
 
 ### New in 0.8.0+brianmacy.38
 
+- Added (CI): the speed gate fails a change, no longer only reports. Its limits: a median CPU time per packet at most
+  1.05 times the base's, and at most 0.5 more allocations and 640 more bytes allocated per packet, counted over all
+  threads. The counts don't depend on the machine, so they catch a change that copies each packet into a buffer of
+  its own: a throwaway branch that did so in the dataplane's outbound task cost no more CPU time than the noise
+  (1.002 of base), but 1.25 more allocations and 926 more bytes per packet, and failed. The measurement now hands
+  the tunnel packets with room in front for its header, as an embedder's buffers have. (#35)
 - Added (tests, `ts_runtime`): a direct path whose MTU is lower than a full datagram, which loses the larger ones
   without a word, as where ICMP is dropped; and a peer that goes quiet for longer than it counts as active, after DERP
   went, which is reached directly again each time. Over 1300 the larger datagrams are lost, a TCP transfer stands
