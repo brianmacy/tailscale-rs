@@ -8,11 +8,14 @@ use alloc::{
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::{
+    mem,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use spin::Mutex;
 
-use super::{Duration, Instant, IpAddress, SocketBuffer, TcpSeqNumber};
+use super::{Duration, Instant, IpAddress, SocketBuffer, TcpSeqNumber, ranges};
 
 /// The least memory that a buffer takes.
 const LEAST: usize = 4096;
@@ -303,6 +306,8 @@ pub(super) struct Buffers {
     memory: Account,
     rx: Usage,
     tx: Usage,
+    /// How much of the memory is for the ranges that arrived out of order.
+    ranges_taken: usize,
     arrival: Option<Arrival>,
     /// Whether a buffer was used since the last review, up to where the application had read then, and when the next
     /// one is.
@@ -328,6 +333,7 @@ impl Buffers {
             memory: Account { memory, peer: None },
             rx: Usage::default(),
             tx: Usage::default(),
+            ranges_taken: 0,
             arrival: None,
             used: false,
             read: None,
@@ -358,11 +364,37 @@ impl Buffers {
 
     /// Says who the remote is, whose connections share what one peer may have.
     pub(super) fn set_peer(&mut self, address: IpAddress) {
-        self.memory.set_peer(address, self.rx.taken + self.tx.taken);
+        let taken = self.rx.taken + self.tx.taken + self.ranges_taken;
+        self.memory.set_peer(address, taken);
     }
 
     pub(super) fn rx_max(&self) -> usize {
         self.rx_max
+    }
+
+    pub(super) fn tx_max(&self) -> usize {
+        self.tx_max
+    }
+
+    /// Takes memory for `count` ranges, both ways together. The least that there may be always have some, so only what
+    /// is beyond those counts. Returns whether there is enough.
+    pub(super) fn reserve_ranges(&mut self, count: usize) -> bool {
+        let needed = (count.saturating_sub(2 * ranges::LEAST) * ranges::RANGE_SIZE).next_multiple_of(LEAST);
+        if needed > self.ranges_taken {
+            if !self.memory.take(self.ranges_taken, needed) {
+                return false;
+            }
+            self.ranges_taken = needed;
+        }
+        true
+    }
+
+    /// Gives back the memory for ranges, as there are none.
+    pub(super) fn release_ranges(&mut self) {
+        // Mostly there were none, and the memory is shared with other threads.
+        if self.ranges_taken > 0 {
+            self.memory.give_back(mem::take(&mut self.ranges_taken));
+        }
     }
 
     pub(super) fn rx_limit(&self) -> usize {
@@ -551,6 +583,7 @@ impl Buffers {
         tx_buffer.clear();
         self.rx.review(&self.memory, rx_buffer, rx_buffer.len());
         self.tx.review(&self.memory, tx_buffer, 0);
+        self.release_ranges();
     }
 
     /// Gives everything back, for another connection.
@@ -561,6 +594,7 @@ impl Buffers {
     ) {
         self.rx.release(&self.memory, rx_buffer);
         self.tx.release(&self.memory, tx_buffer);
+        self.release_ranges();
         self.far_since = None;
         self.rx_limit = self.first_limit;
         self.arrival = None;
@@ -572,6 +606,7 @@ impl Buffers {
 
 impl Drop for Buffers {
     fn drop(&mut self) {
-        self.memory.give_back(self.rx.taken + self.tx.taken);
+        let taken = self.rx.taken + self.tx.taken + self.ranges_taken;
+        self.memory.give_back(taken);
     }
 }

@@ -21,6 +21,10 @@ Put changes for the upcoming release here!
   without a word, as where ICMP is dropped; and a peer that goes quiet for longer than it counts as active, after DERP
   went, which is reached directly again each time. Over 1300 the larger datagrams are lost, a TCP transfer stands
   still, and without DERP no session comes up: that is printed, not checked. (#69, #33 of Taillight)
+- Fixed (`ts_netstack_smoltcp`): when many packets of a large window were lost, far more than those were sent again. A
+  receiver threw away what arrived beyond 32 gaps, and a sender forgot what the other side had beyond 32. Both now
+  remember one range for each two full segments of the largest buffer, about 1,700 at 4 MiB, within `buffer_memory`. In
+  a simulated window of 8 MiB, 642 lost packets lead to 642 sent again, before 6,519. (#66)
 
 ### New in 0.8.0+brianmacy.38
 

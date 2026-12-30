@@ -52,6 +52,8 @@ struct Wire {
     longest_wait: Duration,
     /// Whether the far end is away, so that nothing arrives.
     is_down: bool,
+    /// By their number, packets of which a tenth is lost.
+    bad: core::ops::Range<u64>,
 }
 
 impl Wire {
@@ -66,6 +68,7 @@ impl Wire {
             dropped: 0,
             longest_wait: Duration::ZERO,
             is_down: false,
+            bad: 0..0,
         }
     }
 
@@ -77,7 +80,12 @@ impl Wire {
         self.sent += 1;
         let segment = Ipv4Packet::new_checked(&packet).unwrap().payload();
         self.data += TcpPacket::new_checked(segment).unwrap().payload().len() as u64;
-        if self.is_down || self.rng.random_bool(self.link.loss) {
+        let loss = if self.bad.contains(&self.sent) {
+            0.1
+        } else {
+            self.link.loss
+        };
+        if self.is_down || self.rng.random_bool(loss) {
             self.dropped += 1;
             return;
         }
@@ -273,6 +281,37 @@ fn transfer(link: Link, megabytes: usize) -> Outcome {
         sent: wire.sent,
         dropped: wire.dropped,
         again: wire.data as f64 / (megabytes * 1_000_000) as f64 - 1.0,
+    }
+}
+
+/// If a large window loses many segments, only those are sent again, and the link stays busy.
+#[test]
+fn only_what_a_large_window_lost_is_sent_again() {
+    let link = Link {
+        rate: 1_000_000_000,
+        rtt: Duration::from_millis(60),
+        queue: 16_000_000,
+        loss: 0.0,
+        seed: 1,
+    };
+    // As much as fits the link, and the default.
+    for (window, bad) in [(8 << 20, 25_000..31_700), (4 << 20, 25_000..28_300)] {
+        let mut config = Config::default();
+        config.tcp.receive_buffer_max = window;
+        config.tcp.send_buffer_max = window;
+        let mut simulation = Simulation::new(link, &config);
+        simulation.client.wire.bad = bad;
+        const SIZE: usize = 60_000_000;
+        exchange(&mut simulation, SIZE);
+        let wire = &simulation.client.wire;
+        let segment = wire.data / wire.sent;
+        let again = (wire.data - SIZE as u64) / segment;
+        assert!(wire.dropped > 250, "{} lost", wire.dropped);
+        assert!(
+            again <= wire.dropped * 3 / 2,
+            "{window}: {again} sent again, {} lost",
+            wire.dropped
+        );
     }
 }
 

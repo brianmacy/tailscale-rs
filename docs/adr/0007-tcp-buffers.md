@@ -48,6 +48,12 @@ way, which costs either packets or ping.
 - **An offered window is never taken back.** What the remote was offered is accepted, also after the limit has gone
   down. The header holds the window in steps of 256 octets, so an ACK can name an end up to 255 octets before
   that of an earlier one; the higher one counts.
+- **Enough gaps are remembered for the window** (`ts_smoltcp`'s `socket/tcp/ranges.rs`). What arrives out of order is kept
+  as ranges: one for each two full segments of the largest buffer, about 1,700 at 4 MiB, and 32 at least. That is enough
+  if every other segment is lost. With 32, a receiver threw away what came after the 32nd gap: 642 segments lost of a
+  window of 8 MiB had 6,519 sent again. A range takes at most about 48 octets, so 80 KiB each way at 4 MiB. Beyond the
+  first 32 of each side they count as memory of the buffers, and it goes back once no gap is left. A remote that sends
+  tiny pieces gets no more of them, as segments count as 536 octets at least.
 - **Slow start ends before a queue overflows** (`congestion/hystart.rs`). With larger windows, doubling until packets
   are lost drops up to half a window. ACKs that come without a pause for half a round trip slow the growth down, and a
   longer round trip as well ends it. HyStart++ (RFC 9406) goes by the round trip alone, which was only long enough once

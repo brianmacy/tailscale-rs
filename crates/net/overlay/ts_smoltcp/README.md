@@ -15,8 +15,10 @@ of its own):
 - A connection begins with 10 segments under way (RFC 6928).
 - What the remote lacks by its selective ACKs is sent again (RFC 6675), spread over the round trip (RFC 6937), also if
   it's lost once more, however many are in one round trip. That goes on until everything that was under way has arrived, and counts as one loss. An ACK we
-  send names up to 3 ranges, and 32 gaps in what we received are remembered instead of 4. A remote without selective ACK
-  is treated as before.
+  send names up to 3 ranges. A remote without selective ACK is treated as before.
+- On both sides, enough ranges are remembered for a window in which every other segment is lost, instead of 4: one for
+  each two full segments of the largest buffer, and 32 at least (`src/socket/tcp/ranges.rs`). Beyond 32 for each side,
+  they count as memory of the buffers.
 - If segments turn out to arrive out of order on a path, a missing one gets a quarter of a round trip before it counts as
   lost, and the cut of the window that was made for nothing is taken back.
 - The retransmission timer waits for 200 ms at least instead of 1 s, and doesn't send again what has arrived.

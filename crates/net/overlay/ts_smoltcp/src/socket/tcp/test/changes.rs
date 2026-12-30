@@ -264,23 +264,71 @@ fn acks_tell_of_several_ranges() {
     assert_eq!(ranges, [range(40), range(30), range(20)]);
 }
 
-/// What is left after an advance is counted from there, whether it ends in a hole, in data or after all of it.
+/// However many gaps a remote tells of, nothing that it has is sent again.
 #[test]
-fn an_assembler_advances() {
-    for (size, left) in [
-        (0, &[(10, 20), (30, 35)][..]),
-        (4, &[(6, 16), (26, 31)]),
-        (13, &[(0, 7), (17, 22)]),
-        (20, &[(10, 15)]),
-        (32, &[(0, 3)]),
-        (50, &[]),
-    ] {
-        let mut assembler = Assembler::new();
-        assembler.add(10, 10).unwrap();
-        assembler.add(30, 5).unwrap();
-        assembler.advance(size);
-        assert_eq!(assembler.iter_data().collect::<Vec<_>>(), left, "{size}");
+fn many_gaps_are_remembered() {
+    const SEGMENTS: usize = 400;
+    let mut s = sending(SEGMENTS * MSS);
+    s.remote_win_len = SEGMENTS * MSS;
+    s.remote_mss = MSS;
+    s.set_congestion_control(CongestionControl::None);
+    // The limit is for segments of 536 octets at least.
+    s.tx_buffer = SocketBuffer::new(vec![0; 1 << 20]);
+    s.send_slice(&vec![0; SEGMENTS * MSS]).unwrap();
+    assert_eq!(sent_whole(&mut s, 0), (0..SEGMENTS).collect::<Vec<_>>());
+    // Every other one is lost.
+    let mut again = vec![];
+    for segment in (1..SEGMENTS).step_by(2) {
+        ack(&mut s, 100, 0, &[(segment, segment + 1)]);
+        again.extend(sent_whole(&mut s, 100));
     }
+    for time in 101..200 {
+        again.extend(sent_whole(&mut s, time));
+    }
+    // The last ones may only be late.
+    let lost = (0..SEGMENTS - 4).step_by(2).collect::<Vec<_>>();
+    assert_eq!(again, lost);
+}
+
+/// A remote that sends tiny pieces with gaps between them gets only so many ranges, all of them count as memory, and
+/// that is given back once the gaps are filled.
+#[test]
+fn tiny_pieces_take_little_memory() {
+    const WINDOW: usize = 1 << 20;
+    let memory = BufferMemory::new(1 << 24);
+    let mut s = growing(WINDOW, WINDOW, &memory);
+    let limit = Ranges::limit(WINDOW, DEFAULT_MSS);
+    for i in 0..2 * limit {
+        arrive(&mut s, 0, 2 * i + 1, 1);
+    }
+    assert_eq!(s.assembler.count(), limit);
+    let ranges = memory.used() - s.rx_buffer.capacity();
+    assert!(
+        (limit - 2 * ranges::LEAST..=2 * limit).contains(&(ranges / ranges::RANGE_SIZE)),
+        "{ranges} octets for {limit} ranges"
+    );
+
+    // What comes next in order is taken all the same.
+    arrive(&mut s, 0, 0, 1);
+    assert_eq!(s.recv_queue(), 2);
+    arrive(&mut s, 0, 2, 2 * limit);
+    assert!(s.assembler.is_empty());
+    assert_eq!(memory.used(), s.rx_buffer.capacity());
+}
+
+/// If there is no memory for more ranges, there are no more, but the first ones always have some.
+#[test]
+fn ranges_need_memory() {
+    let memory = BufferMemory::new(1 << 16);
+    let mut s = growing(1 << 20, 1 << 20, &memory);
+    for i in 0..1000 {
+        arrive(&mut s, 0, 2 * i + 1, 1);
+    }
+    let count = s.assembler.count();
+    assert!((2 * ranges::LEAST..1000).contains(&count), "{count}");
+    assert!(memory.used() <= memory.limit());
+    drop(s);
+    assert_eq!(memory.used(), 0);
 }
 
 /// A socket whose handshake took `timeouts` retransmissions, and that has data to send now, to a remote that takes 100
