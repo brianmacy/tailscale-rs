@@ -79,6 +79,14 @@ Put changes for the upcoming release here!
   data goes directly. Known limits: a Go peer older than the filter that steps over an IPv6 fragment header drops our
   large IPv6 packets other than TCP on such a path (Go 1.106.8 takes them); and a Go peer's own large packets other
   than TCP toward us are lost on it, as Go doesn't look for such a path. (#69)
+- Changed (`ts_runtime`): a direct path that doesn't take even the tunnel's small packets is left for DERP only while
+  DERP is seen to deliver to the peer. While such a path is known, two disco pings go to the peer over DERP each
+  round; two rounds in a row unanswered, or the handshake's initiations unanswered, and the direct path is used again,
+  small as it is, as DERP that takes packets and passes none on is worse. Two answered rounds, and the peer goes back
+  to DERP. Until the first round is judged, DERP counts as delivering, as before. Over a simulated path the peer is
+  back on the direct path 12 s after DERP stops delivering. No pings go over DERP where its health makes no
+  difference: on a path that takes small packets or full ones, or with no direct path at all. Go pings the peer over
+  DERP only for `tailscale ping`. (#69)
 
 ### New in 0.8.0+brianmacy.38
 

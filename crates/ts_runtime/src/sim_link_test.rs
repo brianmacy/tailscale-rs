@@ -532,6 +532,53 @@ async fn a_path_that_loses_large_datagrams_without_a_word() {
     }
 }
 
+/// A peer left for DERP, as its direct path doesn't take even the tunnel's small packets, comes back to that path once
+/// DERP stops delivering to it without a word: pings over DERP go unanswered, and what still fits arrives again (#69).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_comes_back_from_derp_that_stops_delivering() {
+    let relay = Relay::default();
+    let (a, b, _link) = direct_over_mtu(1250, Some(&relay)).await;
+    let _echo = b.echo().await;
+    small_echo(&a, &b, Duration::from_secs(20))
+        .await
+        .expect("no echo");
+    // Left for DERP once the size checks are judged, and still there a while later.
+    let relayed = async || {
+        let paths = a.runtime.ask(PeerPaths).await.unwrap();
+        paths
+            .iter()
+            .all(|(_, path)| matches!(path, PeerPath::Relay(_)))
+    };
+    timeout(Duration::from_secs(20), async {
+        while !relayed().await {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("not left for DERP");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(
+        relayed().await,
+        "back on the direct path while DERP delivers"
+    );
+
+    relay.cut();
+    let cut = Instant::now();
+    let echo = small_echo(&a, &b, Duration::from_secs(60)).await;
+    let back = cut.elapsed();
+    let paths = a.runtime.ask(PeerPaths).await.unwrap();
+    eprintln!("DERP cut: an echo {back:?} later, {echo:?}; paths {paths:?}");
+    assert!(echo.is_some(), "no echo once DERP was cut");
+    assert!(
+        paths
+            .iter()
+            .all(|(_, path)| matches!(path, PeerPath::Direct(_))),
+        "{paths:?}"
+    );
+    crate::Runtime::stop(&a.runtime).await;
+    crate::Runtime::stop(&b.runtime).await;
+}
+
 /// A path that turns small while TCP connections are open over it (#69): their segments are still of the full size,
 /// as their MSS was agreed before, so they are split inside the tunnel and still arrive. A new MSS helps only new
 /// connections. The path in use is asked about full packets once a minute, so the connection stands still until
