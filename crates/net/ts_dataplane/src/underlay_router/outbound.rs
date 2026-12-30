@@ -30,6 +30,15 @@ pub struct Router {
 pub type Result = HashMap<(UnderlayTransportId, DynEndpoint), Vec<PacketMut>>;
 
 impl Router {
+    /// Sets the transport for each peer. The size watches of peers without one are dropped, but for one that a path
+    /// discoverer still holds: it is dropped at a later change, after the discoverer has let it go, and one that asks
+    /// again gets a new one.
+    pub fn set_table(&mut self, table: HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>) {
+        self.watch
+            .retain(|peer, watch| table.contains_key(peer) || Arc::strong_count(watch) > 1);
+        self.table = table;
+    }
+
     /// Assigns a batch of packets to their next hop.
     ///
     /// Packets that don't match any routes are dropped.
@@ -138,6 +147,33 @@ mod tests {
         want.sort();
 
         assert_eq!(got, want);
+    }
+
+    /// The size watch of a peer that has no route any more is dropped, unless its path discoverer still holds it; then
+    /// it stays, and is dropped at a later change once the discoverer has let it go (#69).
+    #[test]
+    fn size_watches_of_peers_that_are_gone_are_dropped() {
+        let now = std::time::Instant::now();
+        let route = (
+            UnderlayTransportId::from(5),
+            DynEndpoint::from(DummyEndpoint("abc")),
+        );
+        let (kept, gone, held) = (PeerId(1), PeerId(2), PeerId(3));
+        let mut router = Router::default();
+        for peer in [kept, gone, held] {
+            router
+                .watch
+                .insert(peer, Arc::new(crate::SizeWatch::new(now)));
+        }
+        let holder = router.watch[&held].clone();
+        router.set_table([(kept, route.clone())].into());
+        let mut left: Vec<_> = router.watch.keys().copied().collect();
+        left.sort_by_key(|peer| peer.0);
+        assert_eq!(left, [kept, held]);
+
+        drop(holder);
+        router.set_table([(kept, route)].into());
+        assert_eq!(router.watch.keys().copied().collect::<Vec<_>>(), [kept]);
     }
 
     #[test]

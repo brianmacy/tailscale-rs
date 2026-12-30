@@ -211,7 +211,7 @@ impl DataPlane {
             self.ur_out.table.get(&id) != routes.get(&id)
         });
         self.path_changes += u64::from(is_news);
-        self.ur_out.table = routes;
+        self.ur_out.set_table(routes);
         self.note_ways();
     }
 
