@@ -8,6 +8,9 @@ Put changes for the upcoming release here!
 
 ### New in 0.8.0+brianmacy.39
 
+- Fixed (`ts_runtime`): while a way through a peer relay was being set up, a challenge of an earlier handshake that came
+  late was answered as if it were the current one's. The server refused that answer, and the valid challenge after it
+  was ignored, so this way failed until the next try. As Go since tailscale/tailscale 3e71d675f.
 - Fixed (`ts_runtime`): while a stranger flooded us, a peer's pings took 11-15 % longer at p99 than before
   0.8.0+brianmacy.38: the pong to each waited behind the note that its address is a peer's. The pong now goes first.
   (#67)

@@ -527,7 +527,8 @@ impl RelayManager {
             let Some(handshake) = self.handshakes.get_mut(&key) else {
                 return;
             };
-            if challenge.vni.get() != handshake.endpoint.vni
+            if challenge.generation.get() != handshake.generation
+                || challenge.vni.get() != handshake.endpoint.vni
                 || challenge.remote_key != handshake.peer_disco
                 || handshake.answered
             {
