@@ -119,6 +119,8 @@ test-util = [
     "tokio-util/codec",
     "tokio-util/io",
 ]
+# For looking into a running node only: kameo's registry of actors then keeps those that have stopped, with their
+# children's arguments, for 5 minutes and until enough new ones have started. So a stopped runtime's memory stays that long.
 console = ["kameo/console"]
 otel = ["kameo/otel", "kameo/tracing"]
 # Also build WireGuard's classical handshake, for peers without the hybrid post-quantum one.

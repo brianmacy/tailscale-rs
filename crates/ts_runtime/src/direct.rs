@@ -2314,9 +2314,11 @@ mod tests {
         None
     }
 
-    /// With the buffers that our sockets have. The system's are too small for the larger tests: past them, it drops
-    /// datagrams.
     /// A peer's disco key.
+    fn a_peer() -> DiscoPublicKey {
+        ts_keys::DiscoKeyPair::random().public
+    }
+
     /// Our answer to a ping that `peer` sent from there.
     #[cfg(target_os = "macos")]
     fn pong_to(addr: SocketAddr, peer: DiscoPublicKey) -> SendDisco {
@@ -2329,10 +2331,8 @@ mod tests {
         }
     }
 
-    fn a_peer() -> DiscoPublicKey {
-        ts_keys::DiscoKeyPair::random().public
-    }
-
+    /// With the buffers that our sockets have. The system's are too small for the larger tests: past them, it drops
+    /// datagrams.
     async fn local_peer() -> UdpSocket {
         udp::bind(Ipv4Addr::LOCALHOST.into(), 0).unwrap()
     }

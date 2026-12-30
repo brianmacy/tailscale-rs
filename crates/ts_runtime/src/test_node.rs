@@ -314,6 +314,7 @@ fn spawn(
     keys: &NodeState,
     port: u16,
     kept_netmap_file: Option<&std::path::Path>,
+    auth_key: Option<&str>,
 ) -> ActorRef<Runtime> {
     Runtime::spawn(Config {
         control_config: ts_control::Config {
@@ -324,7 +325,7 @@ fn spawn(
             tailnet_lock_dir: kept_netmap_file.and_then(|file| Some(file.parent()?.join("tka"))),
             ..Default::default()
         },
-        auth_key: None,
+        auth_key: auth_key.map(Into::into),
         keys: keys.clone(),
         udp_buffer_size: ts_netstack_smoltcp::netcore::UDP_BUFFER_SIZE,
         udp_message_count: ts_netstack_smoltcp::netcore::UDP_MESSAGE_COUNT,
@@ -359,8 +360,28 @@ impl TestNode {
     /// Starts node `id` without a relay, for a test that connects it to one of its own, or that has no DERP: then its
     /// peers are reached only directly, once their paths are found.
     pub async fn start_alone(id: u8, keys: NodeState, port: u16) -> Self {
+        Self::start_with(id, keys, port, None).await
+    }
+
+    /// Starts node `id` as [`start`](Self::start) does, with an auth key.
+    #[cfg(all(test, not(feature = "console")))]
+    pub(crate) async fn start_with_auth_key(
+        id: u8,
+        keys: NodeState,
+        port: u16,
+        relay: &Relay,
+        auth_key: &str,
+    ) -> Self {
+        let node = Self::start_with(id, keys, port, Some(auth_key)).await;
+        relay
+            .connect(&node.runtime, node.keys.node_keys.public)
+            .await;
+        node
+    }
+
+    async fn start_with(id: u8, keys: NodeState, port: u16, auth_key: Option<&str>) -> Self {
         let control = TestControl::start().await;
-        let runtime = spawn(&control, &keys, port, None);
+        let runtime = spawn(&control, &keys, port, None, auth_key);
         control.wait_for(|requests| requests.streams == 1).await;
         Self {
             id,
@@ -382,7 +403,7 @@ impl TestNode {
         kept_netmap_file: &std::path::Path,
     ) -> Self {
         let control = TestControl::start().await;
-        let runtime = spawn(&control, &keys, port, Some(kept_netmap_file));
+        let runtime = spawn(&control, &keys, port, Some(kept_netmap_file), None);
         control.wait_for(|requests| requests.streams == 1).await;
         relay.connect(&runtime, keys.node_keys.public).await;
         Self {
@@ -406,7 +427,7 @@ impl TestNode {
             disco_keys: NodeState::generate().disco_keys,
             ..self.keys
         };
-        let runtime = spawn(&self.control, &keys, self.port, kept_netmap_file);
+        let runtime = spawn(&self.control, &keys, self.port, kept_netmap_file, None);
         relay.connect(&runtime, keys.node_keys.public).await;
         Self {
             keys,
