@@ -158,7 +158,7 @@ pub type BestPathMap = HashMap<PeerId, (UnderlayTransportId, DynEndpoint)>;
 pub type SmallPaths = HashSet<PeerId>;
 
 #[derive(Clone)]
-pub struct BestPaths(pub Arc<BestPathMap>, pub Arc<HashSet<PeerId>>);
+pub struct BestPaths(pub Arc<BestPathMap>, pub Arc<SmallPaths>);
 
 impl BusMessage for BestPaths {
     const WAITING: Waiting = Waiting::Merge;

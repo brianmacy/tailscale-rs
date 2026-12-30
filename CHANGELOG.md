@@ -16,17 +16,17 @@ Put changes for the upcoming release here!
   included, is split with plain IP fragments before it is sealed, the first fragment first, and the receiving system
   puts it together: IPv4 keeps the packet's identification unless it says "don't fragment", IPv6 gets a fragment
   header with ours, and ours count for each peer on its own. What can't be split cleanly goes whole and is lost on
-  such a path, never sent broken: IPv4 with options, IPv6 with extension headers before its payload. Only a path
-  that loses the 1280 bytes too is left for DERP, as before. Our filter keeps at most 128 of the 512 first fragments
-  it remembers for one peer, so that one peer can't push out another's. On a path that carries full packets nothing
-  is done per packet, and over IPv6, or where fragments are dropped, the handshake still doesn't fit: it comes up through DERP's retries, and then the
-  data goes directly. Known limits: a Go peer older than the filter that steps over an IPv6 fragment header drops our
-  large IPv6 packets other than TCP on such a path (Go 1.106.8 takes them); and a Go peer's own large packets other
-  than TCP toward us are lost on it, as Go doesn't look for such a path; and IPv4's identifications are 16 bits, so at
-  more than about 2,000 split packets a second to one peer, some 25 Mbit/s, ours come round within the time a
-  receiver keeps pieces to put together (30 s on Linux), and a piece left over from a lost one can be put with a
-  later packet: only the inner checksum, TCP's or UDP's, then tells the wrong pieces apart. Connections opened while
-  the path takes small packets only are not split at all. (#69)
+  such a path, never sent broken: IPv4 with options, IPv6 with extension headers before its payload. Only a path that
+  loses the 1280 bytes too is left for DERP, as before. Our filter keeps at most 128 of the 512 first fragments it
+  remembers for one peer, so that one peer can't push out another's. On a path that carries full packets nothing is
+  done per packet, and over IPv6, or where fragments are dropped, the handshake still doesn't fit: it comes up through
+  DERP's retries, and then the data goes directly. Known limits: a Go peer older than the filter that steps over an
+  IPv6 fragment header drops our large IPv6 packets other than TCP on such a path (Go 1.106.8 takes them); and a Go
+  peer's own large packets other than TCP toward us are lost on it, as Go doesn't look for such a path; and IPv4's
+  identifications are 16 bits, so at more than about 2,000 split packets a second to one peer, some 25 Mbit/s, ours
+  come round within the time a receiver keeps pieces to put together (30 s on Linux), and a piece left over from a
+  lost one can be put with a later packet: only the inner checksum, TCP's or UDP's, then tells the wrong pieces apart.
+  Connections opened while the path takes small packets only are not split at all. (#69)
 - Changed (`ts_runtime`): a direct path that doesn't take even the tunnel's small packets is left for DERP only while
   DERP is seen to deliver to the peer. While such a path is known, two disco pings go to the peer over DERP each
   round; two rounds in a row unanswered, or the handshake's initiations unanswered, and the direct path is used again,
