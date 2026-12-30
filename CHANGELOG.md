@@ -8,6 +8,8 @@ Put changes for the upcoming release here!
 
 ### New in 0.8.0+brianmacy.40
 
+- Added (`ts_capabilityversion`): `V153` and `V154`, with what they mean. `CURRENT` stays at `V152`: it is raised only
+  once every app on the fork routes `ts.net` names that MagicDNS doesn't know to the host's own resolvers.
 - Changed (`ts_runtime`, `ts_dataplane`): a direct path that loses full packets but carries 1280 bytes on the wire
   is no longer left for DERP: it stays direct, which is far faster than DERP across the internet. Beside the large
   ping goes one of 1280 bytes on the wire (1260 over IPv4); while that one is answered, what goes into the tunnel to
