@@ -83,6 +83,7 @@ impl CommonArgs {
             None,
             &key_state,
             &conn,
+            core::time::Duration::from_secs(30),
         )
         .await?;
 

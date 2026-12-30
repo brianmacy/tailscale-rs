@@ -48,6 +48,12 @@ const APPROVAL_POLL: Duration = Duration::from_secs(10);
 /// How long to wait for control to answer a request.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long control has to answer a registration that doesn't wait on a sign-in URL.
+#[cfg(not(test))]
+const REGISTER_TIMEOUT: Duration = ANSWER_TIMEOUT;
+#[cfg(test)]
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Why signing out fails just when the sign-in has finished.
 const SIGN_IN_ENDS: &str = "the sign-in has just finished; try again";
 
@@ -723,11 +729,23 @@ async fn sign_in(
             followup.clone(),
             &params.env.keys,
             &client.conn,
+            REGISTER_TIMEOUT,
         );
         let result = tokio::select! {
             result = register => result,
             () = client.lost() => {
                 tracing::info!("the network has changed: signing in over a new connection");
+                *client = dial(params).await;
+                continue;
+            }
+            // Control holds a request that waits on a sign-in URL until the user has signed in; it answers others
+            // soon.
+            () = tokio::time::sleep(REGISTER_TIMEOUT), if !waited => {
+                tracing::warn!(
+                    after = ?REGISTER_TIMEOUT,
+                    "control did not answer the registration; registering again over a new connection"
+                );
+                backoff.wait(Duration::ZERO).await;
                 *client = dial(params).await;
                 continue;
             }
@@ -2213,7 +2231,7 @@ mod tests {
     use super::*;
     use crate::{
         home_region, netmon,
-        test_control::{Requests, TestControl, TkaAnswers},
+        test_control::{Requests, Silent, TestControl, TkaAnswers},
         test_node::{Relay, TestNode, free_port},
         test_util,
     };
@@ -2362,6 +2380,63 @@ mod tests {
         env.network.set(&network("192.0.2.1/24"));
         let requests = control.wait_for(|requests| requests.followups == 2).await;
         assert_eq!(requests.registers, 3, "it asked for another URL");
+    }
+
+    /// A registration that control takes and never answers is given up after a while, and made again over a new
+    /// connection.
+    #[tokio::test]
+    async fn a_registration_that_control_does_not_answer_is_made_again() {
+        let control = TestControl::start().await;
+        control.keep_silent(1, Silent::Any);
+        let env = Env::new(NodeState::generate());
+        let config = ts_control::Config {
+            server_url: control.url.clone(),
+            ..Default::default()
+        };
+        let _node = Node::spawn(Params::new(config, None, env));
+        let requests = control.wait_for(|requests| requests.streams == 1).await;
+        assert_eq!(requests.registers, 2);
+    }
+
+    /// While the node waits on a sign-in URL, control holds the request until the user has signed in, which takes
+    /// longer than control may take for an answer otherwise.
+    #[tokio::test]
+    async fn a_sign_in_that_takes_long_is_waited_for() {
+        let control = TestControl::start().await;
+        control.finish_sign_ins_after(REGISTER_TIMEOUT * 3);
+        let env = Env::new(NodeState::generate());
+        let config = ts_control::Config {
+            server_url: control.url.clone(),
+            ..Default::default()
+        };
+        let _node = Node::spawn(Params::new(config, None, env));
+        let requests = control.wait_for(|requests| requests.streams == 1).await;
+        assert_eq!(requests.followups, 1, "the sign-in was given up");
+        assert_eq!(requests.registers, 2);
+    }
+
+    /// The request that sends a re-signed Tailnet Lock signature has a limit of its own, also when the one before
+    /// waited on a sign-in URL as long as the user took.
+    #[tokio::test]
+    async fn a_re_signed_registration_that_control_does_not_answer_is_made_again() {
+        let old = NodeState::generate();
+        let control = TestControl::start().await;
+        control.hold_node_key_signature(&signature_of(&old).0.encode());
+        control.finish_sign_ins_after(Duration::ZERO);
+        control.keep_silent(1, Silent::ReSignedFollowups);
+        let mut new = old.clone();
+        new.node_keys = ts_keys::NodeKeyPair::random();
+        let _node = Node::spawn(Params::new(
+            ts_control::Config {
+                server_url: control.url.clone(),
+                old_node_key: Some(old.node_keys.public),
+                ..Default::default()
+            },
+            None,
+            Env::new(new),
+        ));
+        let requests = control.wait_for(|requests| requests.streams == 1).await;
+        assert_eq!(requests.followups, 1, "the silent one isn't counted");
     }
 
     /// A node that was offline for long is back soon after there is a network again.
@@ -3597,25 +3672,8 @@ mod tests {
     async fn a_new_node_key_keeps_its_tailnet_lock_signature() {
         use ts_keys::ExportableKey;
 
-        let authority = ts_keys::NetworkLockKeyPair::random();
         let old = NodeState::generate();
-        let mut first = ts_tka::NodeKeySignature {
-            kind: ts_tka::SigKind::DIRECT,
-            key_id: authority.public.to_bytes().to_vec(),
-            pubkey: ts_tka::node_key_bytes(old.node_keys.public.export().as_bytes()),
-            wrapping_pubkey: old.network_lock_keys.public.to_bytes().to_vec(),
-            ..Default::default()
-        };
-        first.signature = authority.sign(&first.sig_hash()).to_vec();
-        let trusted = ts_tka::State {
-            keys: Some(vec![ts_tka::Key {
-                kind: ts_tka::KEY_25519,
-                votes: 1,
-                public: Some(authority.public.to_bytes().to_vec()),
-                meta: None,
-            }]),
-            ..Default::default()
-        };
+        let (first, trusted) = signature_of(&old);
 
         let control = TestControl::start().await;
         control.hold_node_key_signature(&first.encode());
@@ -3645,6 +3703,31 @@ mod tests {
             )]
         );
         assert_eq!(details.initial, first);
+    }
+
+    /// A Tailnet Lock signature of `node`'s node key, made directly by a trusted key, and the state that trusts it.
+    fn signature_of(node: &NodeState) -> (ts_tka::NodeKeySignature, ts_tka::State) {
+        use ts_keys::ExportableKey;
+
+        let authority = ts_keys::NetworkLockKeyPair::random();
+        let mut signature = ts_tka::NodeKeySignature {
+            kind: ts_tka::SigKind::DIRECT,
+            key_id: authority.public.to_bytes().to_vec(),
+            pubkey: ts_tka::node_key_bytes(node.node_keys.public.export().as_bytes()),
+            wrapping_pubkey: node.network_lock_keys.public.to_bytes().to_vec(),
+            ..Default::default()
+        };
+        signature.signature = authority.sign(&signature.sig_hash()).to_vec();
+        let trusted = ts_tka::State {
+            keys: Some(vec![ts_tka::Key {
+                kind: ts_tka::KEY_25519,
+                votes: 1,
+                public: Some(authority.public.to_bytes().to_vec()),
+                meta: None,
+            }]),
+            ..Default::default()
+        };
+        (signature, trusted)
     }
 
     /// Control may send this node without addresses and say why in `Health`, as it does when the node's OS changed

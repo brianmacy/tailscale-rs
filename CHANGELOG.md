@@ -86,6 +86,11 @@ Put changes for the upcoming release here!
   answer, about 195 had one after 10 s, and 650 after 30 s. Beyond 256, the pings waiting to be sent were dropped, and
   so were those of each next round. Each peer can now have 16 waiting, however many others do, and all 1,000 have a
   direct path within 10 s. (Part of #36)
+- Fixed (`ts_runtime`, `ts_control`): a registration that control took and never answered held up the sign-in for
+  good. Control now has 30 s to answer one that doesn't wait on a sign-in URL; after that the node connects again and
+  retries with the growing delay. A request that waits on a sign-in URL still waits as long as the user takes, and
+  the second request that sends a re-signed Tailnet Lock signature has 30 s of its own. Breaking:
+  `ts_control::register` takes that limit as a last argument. (#70)
 
 ### New in 0.8.0+brianmacy.38
 
