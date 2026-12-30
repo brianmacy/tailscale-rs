@@ -6,7 +6,7 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
-### For after 0.8.0+brianmacy.38
+### New in 0.8.0+brianmacy.40
 
 - Changed (`ts_dataplane`): the queue from the overlays holds 1 MiB of packets behind its express side, not 4 MiB.
   Where sealing is the limit, as on Linux, a flood to one peer fills it, and packets to another that don't go
