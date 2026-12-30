@@ -8,6 +8,8 @@ Put changes for the upcoming release here!
 
 ### New in 0.8.0+brianmacy.39
 
+- Fixed (`ts_runtime`): the state of a node that has stopped, or whose last `Device` is dropped, no longer stays in
+  memory until the process ends. The task that signs in kept it.
 - Changed (`ts_dataplane`): the queue from the overlays holds 1 MiB of packets behind its express side, not 4 MiB.
   Where sealing is the limit, as on Linux, a flood to one peer fills it, and packets to another that don't go
   ahead, such as UDP for a call, a game or DNS, wait behind it. (#44)

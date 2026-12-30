@@ -61,6 +61,54 @@ async fn cut_off_after_restart(new_port: bool, told: bool) -> Duration {
     cut_off
 }
 
+/// Ends `node`, by stopping it or only by dropping it, and checks that nothing keeps its environment.
+#[cfg(not(feature = "console"))]
+async fn leaves_nothing(node: TestNode, stopped: bool) {
+    let left = std::sync::Arc::downgrade(&node.env().await.disco_lines);
+    if stopped {
+        Runtime::stop(&node.runtime).await;
+    }
+    drop(node);
+    let gone = async {
+        while left.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let gone = timeout(Duration::from_secs(20), gone).await;
+    let holders = left.strong_count();
+    assert!(gone.is_ok(), "stopped: {stopped}, {holders} still hold it");
+}
+
+/// A node that is stopped, or whose last handle is dropped, leaves nothing behind: all of its actors stop, also those that
+/// hold a reference to themselves, and nothing keeps its environment. Not with the `console` feature: kameo's
+/// registry of actors then keeps the stopped ones for minutes, with their children's arguments.
+#[cfg(not(feature = "console"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_node_that_has_ended_leaves_nothing_behind() {
+    for stopped in [true, false] {
+        let node = TestNode::start_alone(1, NodeState::generate(), free_port().await).await;
+        leaves_nothing(node, stopped).await;
+    }
+}
+
+/// Nor does one that signed in with an auth key and has an actor for its peer.
+#[cfg(not(feature = "console"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_with_a_peer_that_has_ended_leaves_nothing_behind() {
+    for stopped in [true, false] {
+        let relay = Relay::default();
+        let (keys, port) = (NodeState::generate(), free_port().await);
+        let a = TestNode::start_with_auth_key(1, keys, port, &relay, "for-a-test").await;
+        let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+        a.knows(&b);
+        b.knows(&a);
+        let _echo = b.echo().await;
+        until_answered(&a, &b, Duration::from_secs(30)).await;
+        leaves_nothing(a, stopped).await;
+        Runtime::stop(&b.runtime).await;
+    }
+}
+
 /// Control tells two nodes of each other one after the other. What the first sends before the second knows it is
 /// answered as soon as it does, not when the first repeats its handshake after 5 s (#63).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

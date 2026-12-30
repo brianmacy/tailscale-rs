@@ -93,6 +93,8 @@ pub struct ControlRunner {
     updates_since: Option<Instant>,
     /// Reaches the task that signs in, until it has finished.
     signing_in: mpsc::Sender<SignOut>,
+    /// What the task that signs in needs, here so that it goes with this actor.
+    _sign_in: Option<Arc<SignIn>>,
     /// Signed out during the sign-in: what the task that signed in still says comes too late.
     signed_out: bool,
     /// Brings Tailnet Lock's chain in step with control, which can take long.
@@ -158,6 +160,9 @@ struct Kept {
     /// How far tests set this node's clock ahead, to age the kept map without waiting.
     #[cfg(test)]
     clock_ahead: jiff::SignedDuration,
+    /// Has the task that signs in panic, once.
+    #[cfg(test)]
+    sign_in_panics: bool,
     /// How long tests make each write of the kept map take, as a slow disk would.
     #[cfg(test)]
     write_delay: Duration,
@@ -479,6 +484,17 @@ struct SignOut {
     done: oneshot::Sender<LoggedOut>,
 }
 
+/// What the task that signs in needs, also when its supervisor starts it again.
+///
+/// The supervisor keeps the closure that makes the task's future, which holds this weakly. Holding `runner` there
+/// would be a cycle: a kameo reference to an actor, even a weak one, keeps what the actor supervises, and with it the
+/// closure. All of this would then stay in memory after the node has stopped.
+struct SignIn {
+    runner: WeakActorRef<ControlRunner>,
+    params: Params,
+    sign_outs: tokio::sync::Mutex<mpsc::Receiver<SignOut>>,
+}
+
 /// Control knows the node but an admin has not approved it yet.
 struct ApprovalRequired;
 
@@ -553,22 +569,38 @@ impl kameo::Actor for ControlRunner {
         // In a task, also the dialing: until this function is done, the actor neither answers nor can be
         // stopped.
         let (signing_in, sign_outs) = mpsc::channel::<SignOut>(1);
-        let sign_outs = Arc::new(tokio::sync::Mutex::new(sign_outs));
+        let to_sign_in = Arc::new(SignIn {
+            runner: slf.downgrade(),
+            params: params.clone(),
+            sign_outs: tokio::sync::Mutex::new(sign_outs),
+        });
         Task::supervise_with(&slf, {
-            let aref = slf.downgrade();
-            let params = params.clone();
+            let to_sign_in = Arc::downgrade(&to_sign_in);
 
             move || {
-                let aref = aref.clone();
-                let params = params.clone();
-                let sign_outs = sign_outs.clone();
+                let to_sign_in = to_sign_in.upgrade();
 
                 async move {
+                    // Without it, the actor has stopped.
+                    let Some(to_sign_in) = to_sign_in else {
+                        return;
+                    };
+                    let SignIn {
+                        runner,
+                        params,
+                        sign_outs,
+                    } = &*to_sign_in;
                     let mut sign_outs = sign_outs.lock().await;
+                    #[cfg(test)]
+                    if std::mem::take(&mut params.kept().sign_in_panics) {
+                        // Not in the actor's `on_start`, so that it is the running actor that starts the task again.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        panic!("the test has the sign-in panic");
+                    }
                     let mut client = None;
                     let signing_in = async {
-                        let client = client.insert(dial(&params).await);
-                        let result = sign_in(&params, client, &aref).await;
+                        let client = client.insert(dial(params).await);
+                        let result = sign_in(params, client, runner).await;
                         result.map(|r| r.map(|()| client.clone()))
                     };
                     let result = tokio::select! {
@@ -582,17 +614,17 @@ impl kameo::Actor for ControlRunner {
                     match result {
                         Ok(result) => {
                             if let Some(result) = result
-                                && let Some(aref) = aref.upgrade()
+                                && let Some(runner) = runner.upgrade()
                             {
-                                drop(aref.tell(RegisterResult(result)).await);
+                                drop(runner.tell(RegisterResult(result)).await);
                             }
                         }
                         // Whatever control answers, the sign-in is over.
                         Err(sign_out) => {
                             tracing::info!("signing out, which ends the sign-in");
                             let answer = match client {
-                                Some(client) => expire_key(&params, &client.conn).await,
-                                None => expire_key_dialing(&params).await,
+                                Some(client) => expire_key(params, &client.conn).await,
+                                None => expire_key_dialing(params).await,
                             };
                             if sign_out.done.send(answer).is_err() {
                                 tracing::debug!("nobody waits for the sign-out any more");
@@ -635,6 +667,7 @@ impl kameo::Actor for ControlRunner {
             peerapi_port: None,
             updates_since: None,
             signing_in,
+            _sign_in: Some(to_sign_in),
             signed_out: false,
             tailnet_lock_sync: None,
             kept_map_write,
@@ -2963,6 +2996,34 @@ mod tests {
         assert_eq!(control.requests().logouts, 1);
     }
 
+    /// The task that signs in starts again after a panic, with all it needs, and can still be told to end.
+    #[tokio::test]
+    async fn a_sign_in_that_panics_starts_again() {
+        for signs_out in [false, true] {
+            let control = TestControl::start().await;
+            if signs_out {
+                control.fail_sign_ins();
+            }
+            let env = Env::new(NodeState::generate());
+            let config = ts_control::Config {
+                server_url: control.url.clone(),
+                ..Default::default()
+            };
+            let params = Params::new(config, None, env.clone());
+            params.kept().sign_in_panics = true;
+            let _node = Node::spawn(params.clone());
+            if signs_out {
+                control.wait_for(|requests| requests.registers >= 2).await;
+                let logged_out = env.ask::<ControlRunner, _>(None, Logout, true).await;
+                assert_eq!(logged_out.unwrap(), LoggedOut::Yes);
+                assert_eq!(control.requests().logouts, 1);
+            } else {
+                control.wait_for(|requests| requests.streams == 1).await;
+            }
+            assert!(!params.kept().sign_in_panics, "it did not panic");
+        }
+    }
+
     /// Signing out while the user could still sign in ends that: the node does not ask control again.
     #[tokio::test]
     async fn signing_out_ends_a_sign_in() {
@@ -3675,6 +3736,7 @@ mod tests {
             peerapi_port: None,
             updates_since: None,
             signing_in: mpsc::channel(1).0,
+            _sign_in: None,
             signed_out: false,
             tailnet_lock_sync: None,
             kept_map_write: None,
