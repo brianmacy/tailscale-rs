@@ -15,11 +15,14 @@ rust-version.workspace = true
 hashbrown.workspace = true
 ipnet.workspace = true
 static_assertions.workspace = true
+serde = { workspace = true, optional = true }
 tracing.workspace = true
 
 [features]
 checking-filter = []
 std = []
+# Serialize and deserialize rules, to keep them on disk.
+serde = ["dep:serde", "ipnet/serde"]
 
 [lints]
 workspace = true

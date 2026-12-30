@@ -308,6 +308,32 @@ impl Message<crate::disco::SendDisco> for DerpDisco {
     }
 }
 
+/// Starts the runtime of a test node.
+fn spawn(
+    control: &TestControl,
+    keys: &NodeState,
+    port: u16,
+    kept_netmap_file: Option<&std::path::Path>,
+) -> ActorRef<Runtime> {
+    Runtime::spawn(Config {
+        control_config: ts_control::Config {
+            server_url: control.url.clone(),
+            kept_netmap_file: kept_netmap_file.map(Into::into),
+            // Beside the kept map, as an application keeps both in its state: a restart then trusts the chain it
+            // had, not control afresh.
+            tailnet_lock_dir: kept_netmap_file.and_then(|file| Some(file.parent()?.join("tka"))),
+            ..Default::default()
+        },
+        auth_key: None,
+        keys: keys.clone(),
+        udp_buffer_size: ts_netstack_smoltcp::netcore::UDP_BUFFER_SIZE,
+        udp_message_count: ts_netstack_smoltcp::netcore::UDP_MESSAGE_COUNT,
+        tcp: Default::default(),
+        udp_port: port,
+        port_mapping: false,
+    })
+}
+
 /// A node with a control server of its own.
 pub struct TestNode {
     id: u8,
@@ -334,19 +360,7 @@ impl TestNode {
     /// peers are reached only directly, once their paths are found.
     pub async fn start_alone(id: u8, keys: NodeState, port: u16) -> Self {
         let control = TestControl::start().await;
-        let runtime = Runtime::spawn(Config {
-            control_config: ts_control::Config {
-                server_url: control.url.clone(),
-                ..Default::default()
-            },
-            auth_key: None,
-            keys: keys.clone(),
-            udp_buffer_size: ts_netstack_smoltcp::netcore::UDP_BUFFER_SIZE,
-            udp_message_count: ts_netstack_smoltcp::netcore::UDP_MESSAGE_COUNT,
-            tcp: Default::default(),
-            udp_port: port,
-            port_mapping: false,
-        });
+        let runtime = spawn(&control, &keys, port, None);
         control.wait_for(|requests| requests.streams == 1).await;
         Self {
             id,
@@ -354,6 +368,50 @@ impl TestNode {
             port,
             control,
             runtime,
+        }
+    }
+
+    /// Starts node `id` as [`start`](Self::start) does, keeping its network map in `kept_netmap_file`, and Tailnet
+    /// Lock's chain in `tka` beside it.
+    #[cfg(test)]
+    pub(crate) async fn start_keeping(
+        id: u8,
+        keys: NodeState,
+        port: u16,
+        relay: &Relay,
+        kept_netmap_file: &std::path::Path,
+    ) -> Self {
+        let control = TestControl::start().await;
+        let runtime = spawn(&control, &keys, port, Some(kept_netmap_file));
+        control.wait_for(|requests| requests.streams == 1).await;
+        relay.connect(&runtime, keys.node_keys.public).await;
+        Self {
+            id,
+            keys,
+            port,
+            control,
+            runtime,
+        }
+    }
+
+    /// Starts the stopped node again with the same control server, keys and port, but a new disco key, as a node that
+    /// starts again with its saved keys does. Waits for nothing from control.
+    #[cfg(test)]
+    pub(crate) async fn start_again(
+        self,
+        relay: &Relay,
+        kept_netmap_file: Option<&std::path::Path>,
+    ) -> Self {
+        let keys = NodeState {
+            disco_keys: NodeState::generate().disco_keys,
+            ..self.keys
+        };
+        let runtime = spawn(&self.control, &keys, self.port, kept_netmap_file);
+        relay.connect(&runtime, keys.node_keys.public).await;
+        Self {
+            keys,
+            runtime,
+            ..self
         }
     }
 

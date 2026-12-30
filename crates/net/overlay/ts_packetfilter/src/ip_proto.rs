@@ -2,6 +2,7 @@
 ///
 /// Typically, these would be `u8`, but Tailscale packet filters accept arbitrary `int`
 /// values beyond the `u8` range to define Tailscale-specific semantics.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IpProto(i64);
 

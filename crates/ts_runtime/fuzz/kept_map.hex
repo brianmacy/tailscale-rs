@@ -1,0 +1,10 @@
+# Inputs for the fuzz target `fuzz_kept_map` (src/kept_map.rs): the file of a kept network map, in hex.
+# Add each input that the target ever failed on.
+# Empty, not an object, null, and versions that are no number or out of range.
+7b7d
+5b5d
+6e756c6c
+7b2276657273696f6e223a2231227d
+7b2276657273696f6e223a343239343936373239367d
+7b2276657273696f6e223a317d
+7b2276657273696f6e223a312c226d6170223a6e756c6c7d

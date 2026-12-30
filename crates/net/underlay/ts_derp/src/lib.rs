@@ -44,7 +44,9 @@ impl From<Nonce> for crypto_box::aead::Nonce<crypto_box::SalsaBox> {
 }
 
 /// Unique identifier for a derp region.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct RegionId(pub NonZeroU32);
 
 impl fmt::Display for RegionId {
@@ -54,7 +56,7 @@ impl fmt::Display for RegionId {
 }
 
 /// Info about a region.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RegionInfo {
     /// The name of the region.
     pub name: String,
@@ -69,7 +71,7 @@ pub struct RegionInfo {
 }
 
 /// Info about a specific derp server.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ServerConnInfo {
     /// The hostname of the server.
     pub hostname: String,
@@ -172,7 +174,9 @@ impl ServerConnInfo {
 }
 
 /// Specifies the usage mode for an IP addressing type.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum IpUsage<T> {
     /// Disable this IP addressing mode entirely.
     Disable,
@@ -183,7 +187,7 @@ pub enum IpUsage<T> {
 }
 
 /// Configuration for TLS certificate validation.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum TlsValidationConfig {
     /// The certificate is self-signed and has this SHA256 signature.
     SelfSigned {

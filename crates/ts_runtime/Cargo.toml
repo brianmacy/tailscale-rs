@@ -57,7 +57,9 @@ rand.workspace = true
 ts_capabilityversion.workspace = true
 bytes.workspace = true
 itertools.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
 zerocopy.workspace = true
 socket2 = { version = "0.6", features = ["all"] }
 
@@ -66,9 +68,11 @@ base64 = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, optional = true, features = ["tokio"] }
-serde_json = { workspace = true, optional = true }
 ts_control_noise = { workspace = true, optional = true }
 ts_noise = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
@@ -83,6 +87,7 @@ quinn-udp = { version = "0.5.16", default-features = false, features = ["tracing
 rustix = { version = "1", features = ["fs", "thread"] }
 
 [dev-dependencies]
+ts_test_util.workspace = true
 ts_control = { workspace = true, features = ["insecure-keyfetch"] }
 ts_control_noise.workspace = true
 ts_noise.workspace = true
@@ -108,7 +113,6 @@ test-util = [
     "dep:http-body-util",
     "dep:hyper",
     "dep:hyper-util",
-    "dep:serde_json",
     "dep:ts_control_noise",
     "dep:ts_noise",
     "ts_control/insecure-keyfetch",

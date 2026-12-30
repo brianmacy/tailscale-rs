@@ -17,7 +17,7 @@ pub type Id = i64;
 pub type UserId = i64;
 
 /// A Tailscale user.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct UserProfile {
     /// The user's id.
     pub id: UserId,
@@ -38,7 +38,9 @@ impl From<&ts_control_serde::UserProfile<'_>> for UserProfile {
 }
 
 /// The stable ID of a node.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct StableId(pub String);
 
 /// Timestamps indicating when an offline node was last connected to the control plane. Only applies
@@ -47,7 +49,7 @@ pub struct StableId(pub String);
 /// If populated, most `control` timestamp values are only accurate to a resolution of ~10 minutes
 /// for privacy reasons. See each variant for important information on comparison of timestamp
 /// values and which clock is used to generate a timestamp.
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct NodeLastSeen {
     /// The last time the node was connected to the control plane, as reported by the control plane
     /// itself. In some cases, the control plane does not report a "last seen" timestamp, just that
@@ -115,7 +117,9 @@ impl NodeLastSeen {
 
 /// Whether a node is online (connected to the control plane) or offline (disconnected from the
 /// control plane).
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Default, Copy, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum NodeStatus {
     /// The node may be online or offline; the control plane hasn't informed us yet.
     #[default]
@@ -164,7 +168,7 @@ impl NodeStatus {
 }
 
 /// A node in a tailnet.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Node {
     /// The node's id.
     pub id: Id,
@@ -388,7 +392,7 @@ fn if_expires(expiry: Timestamp) -> Option<Timestamp> {
 /// Addresses for a node within a tailnet. Usually one of each family, but control may send fewer, or none, such as
 /// for a node whose OS changed since its last connection (brianmacy/tailscale-rs#59). A node without them carries no
 /// traffic until control sends them.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct TailnetAddress {
     /// The IPv4 address of the node in the tailnet, if it has one.
     pub ipv4: Option<ipnet::Ipv4Net>,
