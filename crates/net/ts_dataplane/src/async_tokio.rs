@@ -45,6 +45,12 @@ pub use crate::{
 /// those of wireguard-go.
 const TRAFFIC_LIMIT: u32 = 4 << 20;
 
+/// How many bytes of packets can wait in the queue from the overlays, behind its express side. Less than
+/// [`TRAFFIC_LIMIT`]: where sealing is the limit, as on Linux, what floods one peer fills it, and a peer's packets
+/// that don't go ahead (UDP: a call, a game, DNS) wait behind it. At 1 MiB they waited about 1 ms on Linux
+/// beside a flood, and 11 ms on a Mac, against 3.3 and 19 ms at 4 MiB, with as much throughput (#44).
+const FROM_OVERLAY_LIMIT: u32 = 1 << 20;
+
 /// The same for disco and STUN packets. These are small, and nobody needs an answer that comes late.
 const CONTROL_LIMIT: u32 = 256 << 10;
 
@@ -443,7 +449,7 @@ impl DataPlane {
         // Pings and the acknowledgements of other flows go ahead of the bulk data from the overlays.
         let (overlay_up, overlay_down) = queue::express_channel(
             Dropped::new("from overlay"),
-            TRAFFIC_LIMIT,
+            FROM_OVERLAY_LIMIT,
             express::LIMIT,
             Some(express::plain),
             usize::MAX,
@@ -1549,6 +1555,25 @@ mod tests {
         DynEndpoint::udp("192.0.2.1:41641".parse().unwrap())
     }
 
+    /// A flood from an overlay that the dataplane doesn't keep up with: a packet that doesn't go ahead, sent
+    /// after it, waits behind no more than [`FROM_OVERLAY_LIMIT`] of it, and the rest is dropped.
+    #[tokio::test]
+    async fn a_flood_from_an_overlay_queues_at_most_a_mebibyte() {
+        let (dp, ..) = DataPlane::new(NodeKeyPair::random());
+        let (overlay, up, _down) = dp.new_overlay_transport().await;
+        let mut queued = 0;
+        while up.dropped() == 0 {
+            up.send_or_drop((overlay, vec![packet()])).unwrap();
+            queued += 1200;
+        }
+        queued -= 1200;
+        assert!(
+            queued <= 1 << 20,
+            "{queued} bytes wait ahead of the next packet"
+        );
+        assert!(queued >= (1 << 20) * 3 / 4, "only {queued} bytes fit");
+    }
+
     /// Fills an underlay's queue until it has no [`ROOM`].
     async fn fill(dp: &DataPlane, id: UnderlayTransportId) {
         let queue = dp.core_state.lock().await.underlay_transports[&id].clone();
@@ -1560,7 +1585,7 @@ mod tests {
     /// Runs the dataplane until it has taken what waits from overlays, and says how long that took.
     async fn until_taken(dp: &DataPlane, up: &Tx<FromOverlay>) -> Duration {
         let start = tokio::time::Instant::now();
-        while !up.has_room(TRAFFIC_LIMIT) {
+        while !up.has_room(FROM_OVERLAY_LIMIT) {
             dp.step_out().await;
         }
         start.elapsed()

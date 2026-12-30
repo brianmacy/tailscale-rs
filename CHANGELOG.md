@@ -6,8 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
-### New in 0.8.0+brianmacy.40
+### New in 0.8.0+brianmacy.39
 
+- Changed (`ts_dataplane`): the queue from the overlays holds 1 MiB of packets behind its express side, not 4 MiB.
+  Where sealing is the limit, as on Linux, a flood to one peer fills it, and packets to another that don't go
+  ahead, such as UDP for a call, a game or DNS, wait behind it. (#44)
 - Fixed (`ts_runtime`): stopping a node with active peers no longer panics or logs errors (#71). Messages and
   publishes that find the other side already stopped, as all do while the node stops, end quietly at debug level, as
   do those to an actor that may rightly go while it runs, such as a removed peer's. The node's bus, scheduler,
@@ -65,9 +68,6 @@ Put changes for the upcoming release here!
   packets only, so that what goes to the peer is kept small. Apps can show it as "direct (small packets)"; `PeerPath`
   is as it was. A change of it counts as a change of the peer's health. Breaking for code that builds a `PeerHealth`
   field by field; `..Default::default()` keeps it building. (#69)
-
-### New in 0.8.0+brianmacy.39
-
 - Fixed (`ts_runtime`): while a way through a peer relay was being set up, a challenge of an earlier handshake that came
   late was answered as if it were the current one's. The server refused that answer, and the valid challenge after it
   was ignored, so this way failed until the next try. As Go since tailscale/tailscale 3e71d675f.
