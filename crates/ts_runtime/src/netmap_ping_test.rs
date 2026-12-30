@@ -380,6 +380,9 @@ const STOPS: usize = 12;
 /// #71's fix logged errors in every run; the issue's 1,000 take about four times as long.
 const STOP_PEERS: u32 = 300;
 
+/// The DERP regions of the nodes that are stopped.
+const STOP_REGIONS: std::ops::Range<u32> = 901..909;
+
 /// A node with many active peers whose paths change, stopped again and again (#71): nothing panics, and nothing is
 /// said as an error. Every actor, and the node's bus, stop then, so whatever is still sent to them finds them gone.
 #[test]
@@ -414,12 +417,22 @@ fn stopping_a_node_with_active_peers_is_quiet() {
 
     let keys: Vec<_> = (0..STOP_PEERS).map(|_| DiscoKeyPair::random()).collect();
     let others = runtime.block_on(Answerers::start(keys.clone()));
+    let derp = runtime
+        .block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
+        .unwrap();
+    let derp_port = derp.local_addr().unwrap().port();
+    runtime.spawn(async move {
+        let mut kept = vec![];
+        loop {
+            kept.push(derp.accept().await.unwrap());
+        }
+    });
     let mut stopped_after = vec![];
     for round in 0..STOPS {
         runtime.block_on(async {
             let relay = Relay::default();
             let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
-            let home = a.describe()["HomeDERP"].clone();
+            let home = json!(STOP_REGIONS.start);
             let peers: Vec<_> = (0..STOP_PEERS)
                 .map(|i| {
                     let mut peer = other_peer(i, &NodeKeyPair::random(), round as u32, &home);
@@ -428,25 +441,39 @@ fn stopping_a_node_with_active_peers_is_quiet() {
                     peer
                 })
                 .collect();
+            // Of DERP regions too, each with an actor that stops with the node. Their server never answers.
+            let regions: serde_json::Map<_, _> = STOP_REGIONS
+                .map(|id| {
+                    let server = json!({
+                        "Name": "1", "RegionID": id, "HostName": "127.0.0.1", "IPv4": "127.0.0.1", "IPv6": "none",
+                        "DERPPort": derp_port, "STUNPort": -1,
+                    });
+                    let region = json!({"RegionID": id, "RegionCode": "t", "RegionName": "t", "Nodes": [server]});
+                    (id.to_string(), region)
+                })
+                .collect();
             a.send(&json!({
                 "Node": a.describe(),
                 "Peers": peers,
+                "DERPMap": {"Regions": regions},
                 "PacketFilter": [{"SrcIPs": ["*"], "DstPorts": [{"IP": "*", "Ports": {"First": 0, "Last": 65535}}]}],
             }));
             let env = a.env().await;
             let ids = loop {
-                let store = env.kv_store();
-                let peers = &store.begin_ro_transaction(crate::peer_tracker::KV_OWNER).Peers;
-                let ids: Vec<PeerId> = keys
-                    .iter()
-                    .filter_map(|keys| {
-                        peers
-                            .indexes()
-                            .disco_key
-                            .with(&keys.public, |found| found.map(|(id, _)| *id).next())
-                            .flatten()
-                    })
-                    .collect();
+                // The store's lock goes before the wait: the node's threads need it, and one of them wakes this.
+                let ids: Vec<PeerId> = {
+                    let store = env.kv_store();
+                    let peers = &store.begin_ro_transaction(crate::peer_tracker::KV_OWNER).Peers;
+                    keys.iter()
+                        .filter_map(|keys| {
+                            peers
+                                .indexes()
+                                .disco_key
+                                .with(&keys.public, |found| found.map(|(id, _)| *id).next())
+                                .flatten()
+                        })
+                        .collect()
+                };
                 if ids.len() == keys.len() {
                     break ids;
                 }

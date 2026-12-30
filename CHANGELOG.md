@@ -14,7 +14,8 @@ Put changes for the upcoming release here!
 - Fixed (`ts_runtime`): stopping a node with active peers no longer panics or logs errors (#71). Messages and
   publishes that find the other side already stopped, as all do while the node stops, end quietly at debug level, as
   do those to an actor that may rightly go while it runs, such as a removed peer's. The node's bus, scheduler,
-  registry or dataplane gone while the node runs is still an error; so is any other failure.
+  registry or dataplane gone while the node runs is still an error; so is any other failure. The DERP connections
+  no longer say that they panicked when they end after the bus.
 - Fixed (tests, `ts_runtime`): the UDP ports that tests give to nodes and to the Go relay server no longer come from the
   range that the system picks from, where another test's socket could take one before it was used.
 - Added (`ts_capabilityversion`): `V153` and `V154`, with what they mean. `CURRENT` stays at `V152`: it is raised only

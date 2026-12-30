@@ -66,7 +66,10 @@ impl kameo::Actor for Multiderp {
         _: WeakActorRef<Self>,
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
-        self.env.publish(DerpTransportMap::default()).await?;
+        let published = self.env.publish(DerpTransportMap::default());
+        published
+            .await
+            .sent(&self.env, "publishing that no DERP region is left");
 
         Ok(())
     }
@@ -275,5 +278,29 @@ impl Message<SendDisco> for Multiderp {
 
         tracing::trace!(?sent, %nodekey, ?derp_region, "disco send result");
         sent.sent(&self.env, "sending a disco message over DERP");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kameo::actor::Spawn;
+
+    use super::*;
+
+    /// While a node stops, kameo may end the bus before this actor's own end: it has nobody left to tell then, which
+    /// is no error (#71).
+    #[tokio::test]
+    async fn stops_quietly_after_the_bus() {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let multiderp = Multiderp::spawn(env.clone());
+        multiderp.wait_for_startup().await;
+
+        env.begin_stop();
+        env.bus.stop_gracefully().await.unwrap();
+        env.bus.wait_for_shutdown().await;
+        multiderp.stop_gracefully().await.unwrap();
+        multiderp
+            .wait_for_shutdown_with_result(|result| assert!(result.is_ok(), "{result:?}"))
+            .await;
     }
 }

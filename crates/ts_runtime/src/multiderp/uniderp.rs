@@ -27,6 +27,7 @@ use crate::{
     backoff::Backoff,
     dataplane::{DataplaneActor, NewUnderlayTransport},
     env::Env,
+    error::Sent as _,
     home_region::home_region,
     kv,
     multiderp::{
@@ -215,12 +216,11 @@ impl kameo::Actor for Uniderp {
     ) -> Result<(), Self::Error> {
         // A link doesn't end it when the supervisor stops this.
         self.task.kill();
+        let gone = SetRegionTransportId(self.runner_state.region_id, None);
         self.env
-            .tell::<Multiderp, _>(
-                None,
-                SetRegionTransportId(self.runner_state.region_id, None),
-            )
-            .await?;
+            .tell::<Multiderp, _>(None, gone)
+            .await
+            .sent(&self.env, "saying that a DERP region's connection is gone");
 
         Ok(())
     }
