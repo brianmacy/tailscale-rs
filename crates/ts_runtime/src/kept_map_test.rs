@@ -141,9 +141,9 @@ async fn a_sign_in_asked_for_ends_the_kept_map() {
     let relay = Relay::default();
     let (a, b) = two_nodes(&relay, &file).await;
 
-    // The first registration is never answered, the one sent again after its timeout asks for a sign-in.
+    // No registration is answered until a is let in. The next one after that asks for a sign-in.
     Runtime::stop(&b.runtime).await;
-    b.control.keep_silent(1, Silent::Any);
+    b.control.keep_silent(usize::MAX, Silent::Any);
     b.control.hold_sign_ins();
     let b = b.start_again(&relay, Some(&file)).await;
     b.echo().await;
@@ -151,6 +151,7 @@ async fn a_sign_in_asked_for_ends_the_kept_map() {
         .await
         .expect("the kept map lets a in while control is silent");
     assert!(kept_map(&b).await.is_some(), "b runs on the kept map");
+    b.control.keep_silent(0, Silent::Any);
 
     let start = Instant::now();
     while kept_map(&b).await.is_some() {
