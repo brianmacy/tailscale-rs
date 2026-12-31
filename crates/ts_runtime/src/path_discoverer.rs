@@ -29,7 +29,7 @@
 //! The best path is only trusted for a while after the last pong that arrived over it
 //! (`TRUST_DURATION`), and pinged more often than others to keep that up (`HEARTBEAT_INTERVAL`).
 //! When the trust runs out, the path is withdrawn, so that traffic goes through DERP again until
-//! another one is found.
+//! another one is found. When the system refuses to send on it, it is withdrawn at once ([`SendFailed`]).
 //!
 //! While traffic waits because there is no way at all to the peer, neither a path nor DERP, the probes go sooner
 //! (brianmacy/tailscale-rs#65): after `FIRST_PAUSE`, then after pauses that double up to `PROBE_PERIOD`, and from
@@ -65,7 +65,7 @@ use ts_util::fmt::IterFmt;
 use crate::{
     Error,
     dataplane::IncomingDiscoMsg,
-    direct::NewEndpoints,
+    direct::{NewEndpoints, SendFailed},
     disco::{Disco, SendDisco},
     env::Env,
     error::{ResultExt as _, Sent as _},
@@ -193,6 +193,7 @@ impl kameo::Actor for PathDiscoverer {
     async fn on_start(env: Env, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         env.subscribe::<ActivePeers>(&slf).await?;
         env.subscribe::<PeerBestPath>(&slf).await?;
+        env.subscribe::<SendFailed>(&slf).await?;
         env.register(None, &slf).await?;
 
         Ok(Self {
@@ -307,6 +308,27 @@ impl Message<ActivePeers> for PathDiscoverer {
         }
 
         self.active_peers = msg;
+    }
+}
+
+impl Message<SendFailed> for PathDiscoverer {
+    type Reply = ();
+
+    /// Passes it on to the actors of the peers that are reached through it: several may be, behind one relay
+    /// server. Without waiting: one whose mailbox is full leaves the path when its trust runs out.
+    async fn handle(&mut self, failed: SendFailed, _: &mut Context<Self, Self::Reply>) {
+        for (id, _) in self
+            .best_paths
+            .iter()
+            .filter(|(_, (_, ep))| *ep == failed.0)
+        {
+            let Some(pd) = self.peer_pds.get(id) else {
+                continue;
+            };
+            if let Err(error) = pd.tell(failed.clone()).try_send() {
+                tracing::debug!(peer = ?id, %error, "a failed send not passed on");
+            }
+        }
     }
 }
 
@@ -611,6 +633,8 @@ struct PeerPd {
     tx_lookup: HashMap<TxId, (DynEndpoint, Instant)>,
     /// The path in use, if there is one.
     best: Option<Best>,
+    /// When the system last refused to send on the best path.
+    send_failed: Option<Instant>,
     /// Heartbeats that were sent over the best path, and when.
     heartbeats: HashMap<TxId, Instant>,
     /// Whether each address carries a full packet, and the checks under way (#69).
@@ -1431,6 +1455,7 @@ impl kameo::Actor for PeerPd {
             sooner_timers: 0,
             rounds: 0,
             best: None,
+            send_failed: None,
             heartbeats: Default::default(),
             sizes: Default::default(),
             size_checks: Default::default(),
@@ -1704,6 +1729,31 @@ impl Message<JudgeSizes> for PeerPd {
                 self.tx_lookup.insert(tx_id, (ep.clone(), now));
                 self.ask_size(ep, tx_id, disco_key).await;
             }
+        }
+    }
+}
+
+impl Message<SendFailed> for PeerPd {
+    type Reply = ();
+
+    /// Withdraws the best path if it is the one that failed, and looks for another at once. If one failed within
+    /// the last round, only with the next: where pings go out and packets don't, each pong would bring the path
+    /// back to lose more of them (#68).
+    async fn handle(&mut self, failed: SendFailed, _: &mut Context<Self, Self::Reply>) {
+        let Some(best) = self.best.take_if(|best| best.ep == failed.0) else {
+            return;
+        };
+        tracing::debug!(peer_id = ?self.peer_id, ep = ?best.ep, "nothing can be sent on the best path, giving it up");
+        self.heartbeats.clear();
+        // A pong to an earlier ping doesn't say that we can send now.
+        self.tx_lookup.retain(|_, (ep, _)| *ep != best.ep);
+        self.publish_best().await;
+        let again = self
+            .send_failed
+            .replace(Instant::now())
+            .is_some_and(|at| at.elapsed() < PROBE_PERIOD * 2);
+        if !again {
+            self.start_probes().await;
         }
     }
 }
@@ -2921,6 +2971,57 @@ mod tests {
             .unwrap();
         let took = moved.elapsed();
         assert!(took < TRUST_DURATION + PROBE_PERIOD / 10, "{took:?}");
+    }
+
+    /// A path on which a send fails is left at once, and another address that answers is used right away (#68).
+    #[tokio::test(start_paused = true)]
+    async fn a_path_that_cannot_send_is_replaced_at_once() {
+        const SECOND: &str = "198.51.100.1:41641";
+        let mut setup = start_with(ADDRESS, true, &[ADDRESS, SECOND]).await;
+        setup
+            .path
+            .wait_for(|p| p == &Some(udp(ADDRESS)))
+            .await
+            .unwrap();
+        tokio::time::sleep(PROBE_PERIOD * 2).await;
+
+        // A failure elsewhere is none of this path's.
+        let elsewhere = SendFailed(udp(SECOND));
+        setup.env.publish_noretain(elsewhere).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*setup.path.borrow(), Some(udp(ADDRESS)));
+
+        setup.address.send_replace(udp(SECOND));
+        let failed = SendFailed(udp(ADDRESS));
+        setup.env.publish_noretain(failed).await.unwrap();
+        let replaced = setup.path.wait_for(|p| p == &Some(udp(SECOND)));
+        tokio::time::timeout(Duration::from_millis(100), replaced)
+            .await
+            .expect("no new path")
+            .unwrap();
+    }
+
+    /// Where pings get through and the peer's packets don't, the path is not taken up again with each pong: that
+    /// would lose packets each time. After a second failure, only the usual rounds look for it (#68).
+    #[tokio::test(start_paused = true)]
+    async fn a_path_that_fails_again_and_again_is_tried_with_the_usual_rounds() {
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        tokio::time::sleep(PROBE_PERIOD * 2).await;
+
+        // A packet each 100 ms, which fails whenever the path is in use.
+        let start = Instant::now();
+        let mut failures = 0;
+        while start.elapsed() < PROBE_PERIOD * 10 {
+            if setup.path.borrow().is_some() {
+                let failed = SendFailed(udp(ADDRESS));
+                setup.env.publish_noretain(failed).await.unwrap();
+                failures += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Twice at the start, then at most one for each round.
+        assert!((2..=12).contains(&failures), "{failures} times");
     }
 
     /// Every address is probed while there is no trusted path, and once a minute if the best one is slow.

@@ -220,6 +220,19 @@ pub struct DirectActor {
 #[derive(Clone, Copy, Debug)]
 pub struct Answered(pub SocketAddr, pub DiscoPublicKey);
 
+/// The system refuses to send to this endpoint, whose address may be a peer's or a relay server's: nothing goes out
+/// there for now, however fresh the last pong from it is. Each peer that is reached through it leaves the path (#68).
+#[derive(Clone, Debug)]
+pub struct SendFailed(pub DynEndpoint);
+
+impl BusMessage for SendFailed {
+    const WAITING: Waiting = Waiting::Merge;
+
+    fn can_merge(&self, newer: &Self) -> bool {
+        self.0 == newer.0
+    }
+}
+
 /// The port of the IPv4 socket.
 #[derive(Clone, Copy, Debug)]
 pub struct LocalPort(pub u16);
@@ -1388,6 +1401,8 @@ async fn send(
 ) {
     let progress = rx.progress();
     let mut recent = Recent::new();
+    // The addresses that the system refused last time, so that the log says so once.
+    let mut refusing = HashSet::new();
     let mut batches = core::pin::pin!(dataplane::stream(rx));
     // The batch counts in the dataplane's queue until it has gone.
     while let Some(((ep, mut pkts), _space)) = batches.next().await {
@@ -1456,6 +1471,7 @@ async fn send(
         // How many went, or were given up on. It is known only after a batch call returns, so if the socket is
         // replaced during one, what it sent before is counted as unsent too.
         let done = AtomicUsize::new(0);
+        let mut refusals = Refusals::default();
         let sending = async {
             if by_actor.is_some() {
                 return;
@@ -1489,22 +1505,25 @@ async fn send(
                     &rest[sent..]
                 }
             };
-            for pkt in rest {
+            let mut at = 0;
+            while let Some(pkt) = rest.get(at) {
                 udp::called();
-                match sock.send_to(pkt, addr).await {
-                    Ok(_) => {}
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            ErrorKind::BrokenPipe | ErrorKind::NotConnected
-                        ) =>
-                    {
-                        by_actor = Some(done.load(Relaxed));
-                        return;
-                    }
-                    Err(error) => tracing::error!(%error, "sending packet"),
+                let sent = sock.send_to(pkt, addr).await.map(|_| ());
+                if let Err(error) = &sent
+                    && matches!(
+                        error.kind(),
+                        ErrorKind::BrokenPipe | ErrorKind::NotConnected
+                    )
+                {
+                    by_actor = Some(done.load(Relaxed));
+                    return;
                 }
-                done.fetch_add(1, Relaxed);
+                let dropped = refusals.dropped(sent, rest.len() - at);
+                if dropped > 0 {
+                    unsent.count(dropped);
+                }
+                at += dropped.max(1);
+                done.fetch_add(dropped.max(1), Relaxed);
             }
         };
         // A socket that the system never lets us write to again, as on an interface that is gone, mustn't
@@ -1544,9 +1563,12 @@ async fn send(
                     pkts,
                     progress: progress.clone(),
                 });
-                let Ok(rest) = ask.await else {
+                let Ok(SentSlowly { rest, refused }) = ask.await else {
                     return;
                 };
+                unsent.count(refused.packets);
+                refusals.packets += refused.packets;
+                refusals.path = refused.path;
                 if rest.len() == before {
                     tracing::warn!(%addr, packets = before, "udp socket takes nothing, dropping packets");
                     unsent.add(before);
@@ -1555,10 +1577,68 @@ async fn send(
                 pkts = rest;
             }
         }
+
+        if let Some(error) = refusals.path {
+            if refusing.len() >= MAX_COUNTED {
+                refusing.clear();
+            }
+            if refusing.insert(addr) {
+                tracing::warn!(%addr, %error, packets = refusals.packets, "the system refuses to send there, dropping packets");
+            } else {
+                tracing::debug!(%addr, %error, packets = refusals.packets, "the system still refuses to send there");
+            }
+            // The path needn't wait for its trust to run out (#68).
+            if let Some(actor) = actor.upgrade()
+                && let Err(error) = actor.tell(SendFailed(ep)).try_send()
+            {
+                // It is told again with the next batch.
+                tracing::debug!(%addr, %error, "the actor can't take a failed path now");
+            }
+        } else if refusals.packets > 0 {
+            tracing::debug!(%addr, packets = refusals.packets, "the system took not all from the shared udp socket");
+        } else if !refusing.is_empty() {
+            refusing.remove(&addr);
+        }
     }
     tracing::warn!("udp tx stream shut down, closing");
     if let Some(actor) = actor.upgrade() {
         let _ = actor.stop_gracefully().await;
+    }
+}
+
+/// What the system refused of a batch that is sent packet by packet.
+#[derive(Debug, Default)]
+struct Refusals {
+    /// How many packets it refused, or were given up on after that.
+    packets: usize,
+    /// How many it refused one after the other, for a reason that lies in the path.
+    in_a_row: usize,
+    /// Why the path takes nothing, unless it took a packet since.
+    path: Option<io::Error>,
+}
+
+impl Refusals {
+    /// Notes how a send went, with `left` packets to send, this one included. Returns how many of them are dropped:
+    /// this one, or all when more tries are no use. That is so with the interface's queue full (see
+    /// [`udp::GivenUp`]), and when the path refuses a second one in a row. The first alone may be about a packet
+    /// sent earlier.
+    fn dropped(&mut self, sent: io::Result<()>, left: usize) -> usize {
+        let Err(error) = sent else {
+            self.in_a_row = 0;
+            self.path = None;
+            return 0;
+        };
+        let dropped = match udp::GivenUp::of(&error) {
+            Some(udp::GivenUp::This) => 1,
+            Some(udp::GivenUp::Rest) => left,
+            None => {
+                self.in_a_row += 1;
+                self.path = Some(error);
+                if self.in_a_row > 1 { left } else { 1 }
+            }
+        };
+        self.packets += dropped;
+        dropped
     }
 }
 
@@ -1578,6 +1658,17 @@ impl Message<BusyAddress> for DirectActor {
     }
 }
 
+/// From the sending task: tells the path discoverer.
+impl Message<SendFailed> for DirectActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: SendFailed, _: &mut Context<Self, Self::Reply>) {
+        if let Err(error) = self.env.publish_noretain(msg).await {
+            tracing::debug!(%error, "telling of a path that can't send");
+        }
+    }
+}
+
 /// Packets that the actor sends one at a time, as they may need a new socket. It tells the dataplane of each, and
 /// gives back those that it didn't get to within SEND_TIMEOUT: it has other work.
 struct SendSlowly {
@@ -1586,14 +1677,19 @@ struct SendSlowly {
     progress: ts_dataplane::queue::Progress,
 }
 
-impl Message<SendSlowly> for DirectActor {
-    type Reply = Vec<PacketMut>;
+/// What became of the packets of a [`SendSlowly`].
+#[derive(Debug, kameo::Reply)]
+struct SentSlowly {
+    /// Those that the actor didn't get to.
+    rest: Vec<PacketMut>,
+    /// Those that the system refused, which nobody has counted yet.
+    refused: Refusals,
+}
 
-    async fn handle(
-        &mut self,
-        msg: SendSlowly,
-        _: &mut Context<Self, Self::Reply>,
-    ) -> Vec<PacketMut> {
+impl Message<SendSlowly> for DirectActor {
+    type Reply = SentSlowly;
+
+    async fn handle(&mut self, msg: SendSlowly, _: &mut Context<Self, Self::Reply>) -> SentSlowly {
         let SendSlowly {
             addr,
             mut pkts,
@@ -1603,17 +1699,18 @@ impl Message<SendSlowly> for DirectActor {
         self.busy_failed(addr).await;
         let until = tokio::time::Instant::now() + SEND_TIMEOUT;
         let mut done = 0;
-        for pkt in &pkts {
+        let mut refused = Refusals::default();
+        while let Some(pkt) = pkts.get(done) {
             let Ok(sent) = tokio::time::timeout_at(until, self.send(pkt, addr)).await else {
                 break;
             };
-            if let Err(e) = sent {
-                tracing::error!(error = %e, "sending packet");
-            }
-            done += 1;
+            done += refused.dropped(sent, pkts.len() - done).max(1);
             progress.made();
         }
-        pkts.split_off(done)
+        SentSlowly {
+            rest: pkts.split_off(done),
+            refused,
+        }
     }
 }
 
@@ -2131,7 +2228,8 @@ mod tests {
                 progress: rx.progress(),
             })
             .await
-            .unwrap();
+            .unwrap()
+            .rest;
         let took = start.elapsed();
         assert!(took <= SEND_TIMEOUT + crawl / 2, "{took:?}");
         let sent = 20 - rest.len();
@@ -2152,13 +2250,257 @@ mod tests {
         type Reply = ();
 
         async fn handle(&mut self, msg: Break, _: &mut Context<Self, Self::Reply>) {
-            let sock = &self.sock4.sock;
-            // Only a connected socket can be shut down.
-            sock.connect((Ipv4Addr::LOCALHOST, 9)).await.unwrap();
-            let fd = sock.as_fd().try_clone_to_owned().unwrap();
-            TcpStream::from(fd).shutdown(Shutdown::Write).unwrap();
+            shut_down(&self.sock4.sock).await;
             self.is_defunct = if msg.defunct { |_| true } else { |_| false };
         }
+    }
+
+    async fn shut_down(sock: &UdpSocket) {
+        // Only a connected socket can be shut down.
+        let nobody = SocketAddr::new(
+            match sock.local_addr().unwrap() {
+                SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+            },
+            9,
+        );
+        sock.connect(nobody).await.unwrap();
+        let fd = sock.as_fd().try_clone_to_owned().unwrap();
+        TcpStream::from(fd).shutdown(Shutdown::Write).unwrap();
+    }
+
+    /// The same for IPv4 and IPv6, and no new socket is opened for a while either: a network on which nothing goes
+    /// out.
+    struct BreakForAWhile;
+
+    impl Message<BreakForAWhile> for DirectActor {
+        type Reply = ();
+
+        async fn handle(&mut self, _: BreakForAWhile, _: &mut Context<Self, Self::Reply>) {
+            for ipv4 in [true, false] {
+                if self.sock(ipv4).is_none() {
+                    continue;
+                }
+                // A new one on the same port: on macOS, the one that a whole node has used still sends after a
+                // shutdown, for a reason that we don't know. The refusal is the system's own.
+                self.rebind(ipv4).await.unwrap();
+                self.publish_paths_without(Some(ipv4));
+                let sock = self.sock(ipv4).unwrap();
+                shut_down(sock).await;
+                let sent = sock.send(b"").await;
+                assert_eq!(sent.unwrap_err().kind(), ErrorKind::BrokenPipe);
+                self.publish_paths();
+            }
+            self.is_defunct = |_| true;
+            self.rebound = [Some(Instant::now()); 2];
+        }
+    }
+
+    /// Reports the endpoints to which nothing can be sent.
+    #[derive(kameo::Actor)]
+    struct Failures(mpsc::UnboundedSender<DynEndpoint>);
+
+    impl Message<SendFailed> for Failures {
+        type Reply = ();
+
+        async fn handle(&mut self, msg: SendFailed, _: &mut Context<Self, Self::Reply>) {
+            self.0.send(msg.0).unwrap();
+        }
+    }
+
+    /// What the sending task has: tests start one of their own with it, fed by a queue of theirs.
+    struct Sending;
+
+    impl Message<Sending> for DirectActor {
+        type Reply = SharedPaths;
+
+        async fn handle(&mut self, _: Sending, _: &mut Context<Self, Self::Reply>) -> SharedPaths {
+            self.receiving.paths.clone()
+        }
+    }
+
+    /// A sending task of the actor's, fed by the queue returned.
+    async fn sender(setup: &Setup) -> ts_dataplane::queue::Tx<ToUnderlay> {
+        let (tx, rx) = ts_dataplane::queue::channel::<ToUnderlay>("test", 16 << 20);
+        let paths = setup.direct.ask(Sending).await.unwrap();
+        let unsent = rx.dropped();
+        tokio::spawn(send(rx, paths, setup.direct.downgrade(), unsent));
+        tx
+    }
+
+    /// The endpoints to which nothing can be sent, as the path discoverer hears of them.
+    async fn failures(setup: &Setup) -> mpsc::UnboundedReceiver<DynEndpoint> {
+        let (tx, failures) = mpsc::unbounded_channel();
+        let to = Failures::spawn(Failures(tx));
+        setup.env.subscribe::<SendFailed>(&to).await.unwrap();
+        failures
+    }
+
+    /// Sends datagrams of these lengths as one batch, and waits until the sending task has dropped `dropped` in all.
+    async fn send_batch(
+        tx: &ts_dataplane::queue::Tx<ToUnderlay>,
+        ep: &DynEndpoint,
+        lengths: &[usize],
+        dropped: u64,
+    ) {
+        let pkts = lengths
+            .iter()
+            .map(|&len| PacketMut::from(vec![7; len]))
+            .collect();
+        tx.send((ep.clone(), pkts)).await.unwrap();
+        let counted = async {
+            while tx.dropped() < dropped {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(ARRIVAL, counted)
+            .await
+            .unwrap_or_else(|_| panic!("{} counted as dropped, not {dropped}", tx.dropped()));
+    }
+
+    /// What the system refuses for an address, as a firewall or a missing route does, is counted as dropped, with only
+    /// a few system calls for a whole batch; and the path discoverer hears of it (#68). It refuses broadcasts
+    /// from a socket that hasn't asked for them.
+    #[tokio::test]
+    async fn what_the_system_refuses_is_counted_and_told() {
+        let setup = Setup::new().await;
+        let mut failures = failures(&setup).await;
+        let tx = sender(&setup).await;
+        let ep = DynEndpoint::udp((Ipv4Addr::BROADCAST, 9).into());
+
+        let before = udp::calls();
+        send_batch(&tx, &ep, &[100; 60], 60).await;
+        let calls = udp::calls() - before;
+        assert!(calls < 10, "{calls} system calls");
+        let told = tokio::time::timeout(ARRIVAL, failures.recv()).await;
+        assert_eq!(told.expect("nobody was told"), Some(ep.clone()));
+
+        // Others get theirs.
+        let peer = DynEndpoint::udp(setup.peer.local_addr().unwrap());
+        send_batch(&tx, &peer, &[20], 60).await;
+        assert!(receive(&setup.peer).await.is_some());
+        assert_eq!(tx.dropped(), 60);
+    }
+
+    /// A datagram that is too long is counted as dropped, those around it arrive, and it says nothing of the path
+    /// (#68).
+    #[tokio::test]
+    async fn a_datagram_that_is_too_long_is_only_counted() {
+        let setup = Setup::new().await;
+        let mut failures = failures(&setup).await;
+        let tx = sender(&setup).await;
+        let peer = DynEndpoint::udp(setup.peer.local_addr().unwrap());
+
+        send_batch(&tx, &peer, &[20, 65_530, 21], 1).await;
+        for len in [20, 21] {
+            let (msg, _) = receive(&setup.peer).await.expect("it goes on");
+            assert_eq!(msg.len(), len);
+        }
+        // Alone, too, with nothing after it that would show that the path is good.
+        send_batch(&tx, &peer, &[65_530], 2).await;
+        assert_eq!(tx.dropped(), 2);
+        assert!(tokio::time::timeout(WAIT, failures.recv()).await.is_err());
+    }
+
+    /// The same through the actor, which has the packets when the socket itself fails. If it can mend that, nothing is
+    /// lost and the path is good; otherwise they are counted, and the path discoverer hears of the path: one
+    /// through a relay server here, not the server's address (#68).
+    #[tokio::test]
+    async fn what_fails_through_the_actor_is_counted_and_told() {
+        let setup = Setup::new().await;
+        let mut failures = failures(&setup).await;
+        let tx = sender(&setup).await;
+        let ep = DynEndpoint::udp_relay(setup.peer.local_addr().unwrap(), 5);
+
+        setup.direct.ask(Break { defunct: true }).await.unwrap();
+        send_batch(&tx, &ep, &[20; 3], 0).await;
+        for _ in 0..3 {
+            assert!(receive(&setup.peer).await.is_some(), "a new socket sends");
+        }
+        assert_eq!(tx.dropped(), 0);
+        assert!(tokio::time::timeout(WAIT, failures.recv()).await.is_err());
+
+        setup.direct.ask(BreakForAWhile).await.unwrap();
+        send_batch(&tx, &ep, &[20; 3], 3).await;
+        let told = tokio::time::timeout(ARRIVAL, failures.recv()).await;
+        assert_eq!(told.expect("nobody was told"), Some(ep));
+        assert_eq!(tx.dropped(), 3);
+    }
+
+    /// When nothing goes out on the direct path any more, the packets go through DERP at once, not only when the
+    /// path's trust runs out; and directly again once that works (#68).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn traffic_leaves_a_path_that_cannot_send() {
+        use crate::{
+            dataplane::DroppedPackets,
+            path_discoverer::{PathDiscoverer, PeerPath, PeerPaths},
+            test_node::{ECHO_PORT, Relay, TestNode, free_port},
+        };
+
+        let relay = Relay::default();
+        let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+        let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+        a.knows(&b);
+        b.knows(&a);
+        let socket = a.bind(1000).await;
+        // Only one way: B's answers would go to A's broken socket until B's own trust in the path runs out.
+        let at_b = b.bind(ECHO_PORT).await;
+        // How long it takes until a packet arrives, with one each 20 ms.
+        let arrival = async || {
+            let start = Instant::now();
+            let sending = async {
+                loop {
+                    let to = (b.address(), ECHO_PORT).into();
+                    socket.send_to(to, b"hello").await.unwrap();
+                    let packet = at_b.recv_from_bytes();
+                    if let Ok(packet) =
+                        tokio::time::timeout(Duration::from_millis(20), packet).await
+                    {
+                        packet.unwrap();
+                        return start.elapsed();
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), sending)
+                .await
+                .expect("nothing arrives")
+        };
+        let env = a.env().await;
+        let path = async || {
+            let paths = env.ask::<PathDiscoverer, _>(None, PeerPaths, true).await;
+            paths.unwrap().pop().map(|(_, path)| path)
+        };
+        let until_direct = async || {
+            let waiting = async {
+                while !matches!(path().await, Some(PeerPath::Direct(_))) {
+                    arrival().await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(30), waiting)
+                .await
+                .expect("no direct path");
+        };
+        until_direct().await;
+        arrival().await;
+
+        let dropped = async || a.runtime.ask(DroppedPackets).await.unwrap().0.to_underlay;
+        let before = dropped().await;
+        env.ask::<DirectActor, _>(None, BreakForAWhile, true)
+            .await
+            .unwrap();
+        // Earlier packets may still come: one that is sent now has to arrive.
+        while tokio::time::timeout(Duration::from_millis(20), at_b.recv_from_bytes())
+            .await
+            .is_ok()
+        {}
+        let took = arrival().await;
+        // The path would be trusted for some seconds more. This leaves room for a busy machine.
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(matches!(path().await, Some(PeerPath::Relay(_))));
+        assert!(dropped().await > before, "the drop is not counted");
+
+        until_direct().await;
     }
 
     /// Returns a copy of the IPv4 socket, which keeps the port taken. A process that is being started has those.
@@ -2874,21 +3216,6 @@ mod tests {
             repaired
         }
 
-        /// What the sending task has: tests start one of their own with it, fed by a queue of theirs.
-        struct Sending;
-
-        impl Message<Sending> for DirectActor {
-            type Reply = SharedPaths;
-
-            async fn handle(
-                &mut self,
-                _: Sending,
-                _: &mut Context<Self, Self::Reply>,
-            ) -> SharedPaths {
-                self.receiving.paths.clone()
-            }
-        }
-
         /// The busy addresses with a socket of their own.
         struct BusyOpen;
 
@@ -3002,15 +3329,6 @@ mod tests {
                 let fd = socket.sock.as_fd().try_clone_to_owned().unwrap();
                 TcpStream::from(fd).shutdown(Shutdown::Write).unwrap();
             }
-        }
-
-        /// A sending task of the actor's, fed by the queue returned.
-        async fn sender(setup: &Setup) -> ts_dataplane::queue::Tx<ToUnderlay> {
-            let (tx, rx) = ts_dataplane::queue::channel::<ToUnderlay>("test", 16 << 20);
-            let paths = setup.direct.ask(Sending).await.unwrap();
-            let unsent = rx.dropped();
-            tokio::spawn(send(rx, paths, setup.direct.downgrade(), unsent));
-            tx
         }
 
         const DATAGRAM: usize = 1000;

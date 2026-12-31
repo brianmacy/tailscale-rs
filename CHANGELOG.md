@@ -6,6 +6,15 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+### New in 0.8.0+brianmacy.40
+
+- Fixed (`ts_runtime`): a packet that the system refused to send directly, as without a route or behind a firewall, was
+  logged as an error and counted as sent, and the path stayed in use until its trust ran out after 6.5 s. It now
+  counts in `DroppedPackets::to_underlay`, and the peer is reached another way at once: at another address or
+  through DERP. A batch to such an address ends after two refusals in a row, no longer after one system call per
+  packet. A packet that is too long, or that finds the interface's queue full, is counted too, and the path stays.
+  (#68)
+
 ### New in 0.8.0+brianmacy.39
 
 - Fixed (`ts_runtime`): the state of a node that has stopped, or whose last `Device` is dropped, no longer stays in
