@@ -131,13 +131,14 @@ impl Config {
     /// external modification isn't supported, and we may unilaterally overwrite any
     /// permissions on the specified file, failing if we can't do so. This generally means
     /// unique access to the user `tailscale-rs` is running as, with no group or other ACL
-    /// permissions (`0600` on unix). A file of root's is loaded as it is, so that an administrator can
-    /// provide it to a service that runs as another user.
+    /// permissions (`0600` on unix). A file that its group or others can change is refused, as its keys
+    /// may be theirs. A file of root's is loaded as it is, so that an administrator can provide it to a
+    /// service that runs as another user.
     ///
     /// If you need more control over the permissions on the key file, you should manage
     /// loading and saving of [`PersistState`] yourself and construct [`Config`] directly.
     ///
-    /// This function currently emits a warning if it can't apply expected permissions. This
+    /// This function currently logs an error if it can't apply expected permissions. This
     /// will become a hard error in the future.
     ///
     /// As a usability compromise for alternate (non-unix, non-Windows) platforms which
@@ -195,13 +196,14 @@ pub fn auth_key_from_env() -> Option<String> {
 /// file: external modification isn't supported, and we may unilaterally overwrite any
 /// permissions on the specified file, failing if we can't do so. This generally means
 /// unique access to the user `tailscale-rs` is running as, with no group or other ACL
-/// permissions (`0600` on unix). A file of root's is loaded as it is, so that an administrator can
-/// provide it to a service that runs as another user.
+/// permissions (`0600` on unix). A file that its group or others can change is refused, as its keys may
+/// be theirs. A file of root's is loaded as it is, so that an administrator can provide it to a service
+/// that runs as another user.
 ///
 /// If you need more control over the permissions on the key file, you should manage loading
 /// and saving of [`PersistState`] yourself and construct [`Config`] directly.
 ///
-/// This function currently emits a warning if it can't apply expected permissions. This
+/// This function currently logs an error if it can't apply expected permissions. This
 /// will become a hard error in the future.
 ///
 /// As a usability compromise for alternate (non-unix, non-Windows) platforms which support
@@ -386,9 +388,15 @@ async fn read_file(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
                         return Err(std::io::ErrorKind::PermissionDenied.into());
                     }
                 }
+            } else if unix::others_can_write(&f).await? {
+                tracing::error!(
+                    "tailscale-rs keyfile can be changed by other users (expected 0600), so its keys may be theirs: \
+                     refusing to load. If you trust its contents, set its mode to 0600"
+                );
+                return Err(std::io::ErrorKind::PermissionDenied.into());
             } else if !unix::check_perms(&mut f).await? {
-                tracing::warn!(
-                    "tailscale-rs keyfile has dangerous permissions (expected 0600): fixing (this will become a hard error in the future)"
+                tracing::error!(
+                    "tailscale-rs keyfile has dangerous permissions (expected 0600), other users may have read its keys: fixing (this will become a hard error in the future)"
                 );
 
                 if let Err(e) = unix::fix_perms(&mut f).await {

@@ -68,6 +68,11 @@ impl RootFile {
     }
 }
 
+/// Whether the file's group or other users can change it.
+pub async fn others_can_write(f: &tokio::fs::File) -> std::io::Result<bool> {
+    Ok(f.metadata().await?.permissions().mode() & 0o022 != 0)
+}
+
 /// Check perms on the given file, emitting a warning (and returning `false`) if not `0600`.
 pub async fn check_perms(f: &mut tokio::fs::File) -> std::io::Result<bool> {
     let meta = f.metadata().await?;
@@ -124,6 +129,34 @@ mod test {
         assert_eq!(RootFile::of_mode(0o100660), RootFile::GroupCanWrite);
         for mode in [0o100644, 0o100666, 0o100602, 0o100601] {
             assert_eq!(RootFile::of_mode(mode), RootFile::OpenToOthers, "{mode:o}");
+        }
+    }
+
+    /// Another user may have put their keys into a file of ours that they can change, so it is refused, as it is
+    /// (brianmacy/tailscale-rs#74). One that they can only read still loads, and is made private.
+    #[tokio::test]
+    async fn a_file_of_ours_that_others_can_change_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("keys");
+        try_write(&path, &"abc").await.unwrap();
+        for (mode, loads) in [
+            (0o666, false),
+            (0o660, false),
+            (0o602, false),
+            (0o644, true),
+            (0o640, true),
+        ] {
+            let mode_of = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            let read = crate::config::read_file(&path).await;
+            if loads {
+                assert_eq!(read.unwrap(), br#""abc""#, "{mode:o}");
+                assert_eq!(mode_of(), 0o600, "{mode:o}");
+            } else {
+                let kind = read.map_err(|error| error.kind());
+                assert_eq!(kind, Err(std::io::ErrorKind::PermissionDenied), "{mode:o}");
+                assert_eq!(mode_of(), mode, "left as it is");
+            }
         }
     }
 
