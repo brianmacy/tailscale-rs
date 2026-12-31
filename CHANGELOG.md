@@ -35,6 +35,10 @@ Put changes for the upcoming release here!
 - Fixed (`ts_runtime`): binding to a peer relay waits until the node takes the relay server's messages. On a busy
   machine its answer could be there first and was dropped as a stranger's, and the peer stayed on DERP until the next
   try, 30 s later. (#76)
+- Changed (`ts_capabilityversion`): the node tells control the capability version 154 (it was 152). 153 is about
+  conn25 connectors only, which the fork is not. With 154, control may leave out the DNS route for `ts.net`: an
+  application that sets the system's DNS from `Device::dns_config` has to send `ts.net` to MagicDNS itself, and what
+  MagicDNS doesn't know there to the system's own resolvers. One that doesn't touch DNS needs no change.
 
 ### New in 0.8.0+brianmacy.40
 

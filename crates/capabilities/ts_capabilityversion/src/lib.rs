@@ -357,7 +357,7 @@ impl CapabilityVersion {
     pub const V154: Self = Self(154);
 
     /// The current capability version of this Tailscale node.
-    pub const CURRENT: Self = Self::V152;
+    pub const CURRENT: Self = Self::V154;
 
     /// Create a new [`CapabilityVersion`] instance from a `u16`. Note that the versions 0, 1, 2,
     /// and 35 are undefined and will result in an error.
