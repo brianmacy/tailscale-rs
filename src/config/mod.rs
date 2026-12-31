@@ -135,6 +135,9 @@ impl Config {
     /// may be theirs. A file of root's is loaded as it is, so that an administrator can provide it to a
     /// service that runs as another user.
     ///
+    /// The keys are then in a plain file, so [`AppInfo::state_encrypted`] is `Some(false)`. Keep that when you set
+    /// the rest of [`app_info`](Config::app_info).
+    ///
     /// If you need more control over the permissions on the key file, you should manage
     /// loading and saving of [`PersistState`] yourself and construct [`Config`] directly.
     ///
@@ -147,6 +150,10 @@ impl Config {
     pub async fn default_with_key_file(p: impl AsRef<Path>) -> Result<Self, crate::Error> {
         Ok(Config {
             key_state: load_key_file(p, Default::default()).await?,
+            app_info: AppInfo {
+                state_encrypted: Some(false),
+                ..Default::default()
+            },
             ..Default::default()
         })
     }
@@ -568,6 +575,15 @@ mod test {
             loaded.key_state.network_lock_key.as_bytes(),
             state.key_state.network_lock_key.as_bytes()
         );
+    }
+
+    /// The keys are in a plain file, which is what control is told (brianmacy/tailscale-rs#74).
+    #[tokio::test]
+    async fn keys_from_a_file_are_not_said_to_be_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::default_with_key_file(dir.path().join("keys.json")).await;
+        assert_eq!(config.unwrap().app_info.state_encrypted, Some(false));
+        assert_eq!(Config::default().app_info.state_encrypted, None);
     }
 
     fn dir_entries(dir: &Path) -> Vec<String> {

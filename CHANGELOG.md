@@ -17,6 +17,8 @@ Put changes for the upcoming release here!
   others can only read still loads and is set to `0600`, but that is logged as an error now. (#74)
 - Fixed (`ts_dataplane`): `DataPlane::set_small_paths` with a limit too small for a piece of a packet no longer panics
   or loops forever; the packets go whole. The runtime sets 1200 only. (#74)
+- Fixed (`tailscale`): `Config::default_with_key_file` sets `AppInfo::state_encrypted` to `Some(false)`, as the keys
+  are in a plain file. It was unset. (#74)
 
 ### New in 0.8.0+brianmacy.40
 
