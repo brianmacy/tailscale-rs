@@ -1507,3 +1507,55 @@ fn three_small_pieces_show_a_loss() {
         assert_eq!(sent, again, "piece {piece}");
     }
 }
+
+/// A remote with tiny segments that reports only the last ones, and goes on doing so, has us send all others again, but
+/// what is remembered of them is bounded and counts as memory, which is given back in the end (#74).
+#[test]
+fn what_is_sent_again_takes_little_memory() {
+    const WINDOW: usize = 1 << 20;
+    const TINY: usize = 48;
+    const SEGMENTS: usize = WINDOW / TINY;
+    let memory = BufferMemory::new(1 << 24);
+    let mut s = growing(WINDOW, WINDOW, &memory);
+    s.set_congestion_control(CongestionControl::None);
+    s.set_nagle_enabled(false);
+    s.remote_mss = TINY;
+    assert_eq!(s.send_slice(&vec![0; SEGMENTS * TINY]), Ok(SEGMENTS * TINY));
+    let segments = |s: &mut TestSocket, time| {
+        let octets = |len: f32| (len * MSS as f32).round() as usize;
+        sent(s, time).iter().map(|it| octets(it.1)).sum::<usize>() / TINY
+    };
+    assert_eq!(segments(&mut s, 0), SEGMENTS);
+    let buffers = memory.used();
+
+    let first = s.local_seq_no;
+    let place = |segment: usize| (first + segment * TINY).0 as u32;
+    let (mut again, mut most) = (0, 0);
+    for _ in 0..SEGMENTS {
+        ack_with_range(&mut s, 100, place(SEGMENTS - 3), place(SEGMENTS));
+        again += segments(&mut s, 100);
+        let count = s.recovery.as_ref().unwrap().resends.count();
+        most = most.max(count);
+        let paid = memory.used() - buffers;
+        let needed = count.saturating_sub(ranges::LEAST) * resends::SEGMENT_SIZE;
+        assert!(paid >= needed, "{paid} octets for {count} segments");
+    }
+    assert_eq!(again, SEGMENTS - 3);
+    assert_eq!(most, WINDOW / DEFAULT_MSS + ranges::LEAST);
+
+    // A timeout ends the notes, and gives their memory back, also if no ACK ever comes.
+    assert!(memory.used() > buffers);
+    s.resend_all();
+    assert_eq!(s.recovery.as_ref().unwrap().resends.count(), 0);
+    assert_eq!(memory.used(), buffers);
+
+    let repr = TcpRepr {
+        seq_number: REMOTE_SEQ + 1,
+        ack_number: Some(first + SEGMENTS * TINY),
+        window_len: 60_000,
+        ..SEND_TEMPL
+    };
+    send(&mut s, Instant::from_millis(200), &repr);
+    assert!(s.recovery.is_none());
+    assert_eq!(memory.used(), buffers);
+}

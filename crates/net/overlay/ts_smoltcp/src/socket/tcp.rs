@@ -552,6 +552,25 @@ struct Recovery {
     allowance: usize,
 }
 
+impl Recovery {
+    /// Whether one more segment that is sent again can be noted. There is room for a whole buffer of segments, but the
+    /// remote chooses their size: tiny ones don't get it more.
+    fn reserve_resend(
+        &self,
+        buffers: &mut Option<Buffers>,
+        tx_capacity: usize,
+        remote_mss: usize,
+    ) -> bool {
+        let needed = self.resends.count() + 1;
+        let buffer = buffers.as_ref().map_or(tx_capacity, Buffers::tx_max);
+        let limit = buffer / remote_mss.max(DEFAULT_MSS) + ranges::LEAST;
+        needed <= limit
+            && buffers
+                .as_mut()
+                .is_none_or(|buffers| buffers.reserve_resends(needed))
+    }
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -816,6 +835,7 @@ impl<'a> Socket<'a> {
         self.tuple = None;
         self.assembler.clear();
         self.remote_sacked.clear();
+        self.recovery = None;
         if let Some(buffers) = &mut self.buffers {
             buffers.on_end(&mut self.rx_buffer, &mut self.tx_buffer);
         }
@@ -865,6 +885,15 @@ impl<'a> Socket<'a> {
             && let Some(buffers) = &mut self.buffers
         {
             buffers.release_ranges();
+        }
+    }
+
+    /// Gives back the memory of the notes on what was sent again once there are none.
+    fn release_resends(&mut self) {
+        if self.recovery.is_none()
+            && let Some(buffers) = &mut self.buffers
+        {
+            buffers.release_resends();
         }
     }
 
@@ -1914,6 +1943,8 @@ impl<'a> Socket<'a> {
     fn recover(&mut self, timeout: bool, lost_to: TcpSeqNumber) {
         self.probe_at = None;
         self.probe = None;
+        self.recovery = None;
+        self.release_resends();
         self.recovery = Some(Recovery {
             end: self.local_seq_no + self.sent_len(),
             lost_to,
@@ -2113,6 +2144,8 @@ impl<'a> Socket<'a> {
                 recovery.first_due |= first_lost.is_some_and(|(start, _)| start <= ack_number);
             }
         }
+
+        self.release_resends();
 
         let pipe = self.pipe();
         let window = self.congestion_controller.inner().window();
@@ -3678,8 +3711,13 @@ impl<'a> Socket<'a> {
             if let Some(recovery) = &mut self.recovery {
                 if let Some((offset, end)) = resent {
                     recovery.next = recovery.next.max(end);
+                    let has_memory = recovery.reserve_resend(
+                        &mut self.buffers,
+                        self.tx_buffer.capacity(),
+                        self.remote_mss,
+                    );
                     let start = repr.seq_number;
-                    recovery.resends.on_send(start, end, self.remote_last_seq);
+                    recovery.resends.on_send(start, end, self.remote_last_seq, has_memory);
                     if recovery.first_due && recovery.sent == 0 {
                         recovery.began = Some(cx.now());
                     }

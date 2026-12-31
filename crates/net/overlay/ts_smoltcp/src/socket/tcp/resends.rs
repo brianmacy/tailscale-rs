@@ -5,8 +5,12 @@
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::LOST_AFTER;
+use super::{LOST_AFTER, ranges};
 use crate::wire::TcpSeqNumber;
+
+/// The memory that a segment takes at most, more or less, while it is noted: in a queue that may be half empty, and in
+/// each of the others that it is in then.
+pub(super) const SEGMENT_SIZE: usize = 128;
 
 /// A segment that was sent again. Its place is relative to [`Resends::base`].
 #[derive(Debug)]
@@ -34,6 +38,8 @@ pub(super) struct Resends {
     /// What was lost once more, as the start and end of each piece.
     lost: BTreeMap<usize, usize>,
     lost_len: usize,
+    /// For how many there was memory so far.
+    room: usize,
 }
 
 impl Resends {
@@ -48,13 +54,25 @@ impl Resends {
             latest_len: 0,
             lost: BTreeMap::new(),
             lost_len: 0,
+            room: ranges::LEAST,
         }
     }
 
-    /// Notes that a segment is sent again.
-    pub fn on_send(&mut self, start: TcpSeqNumber, end: TcpSeqNumber, sent_to: TcpSeqNumber) {
+    /// Notes that a segment is sent again. Without memory for one more, it isn't noted: if it is lost once more, the
+    /// retransmission timer finds that.
+    pub fn on_send(
+        &mut self,
+        start: TcpSeqNumber,
+        end: TcpSeqNumber,
+        sent_to: TcpSeqNumber,
+        has_memory: bool,
+    ) {
         let (start, end) = (self.place(start), self.place(end));
         self.remove_lost(start, end);
+        if !has_memory {
+            return;
+        }
+        self.room = self.room.max(self.count() + 1);
         self.awaited
             .insert((start, self.done + self.segments.len()));
         self.segments.push_back(Segment {
@@ -104,6 +122,11 @@ impl Resends {
             self.done += 1;
         }
         found
+    }
+
+    /// How many segments and pieces are noted.
+    pub fn count(&self) -> usize {
+        self.segments.len() + self.latest.len() + self.lost.len()
     }
 
     /// The first piece that was lost once more.
@@ -171,6 +194,10 @@ impl Resends {
         while let Some((&from, &to)) = self.lost.range(..end).next_back()
             && to > start
         {
+            // The remote could have it cut to pieces of one octet. Without memory for them, it goes again as a whole.
+            if from < start && end < to && self.count() >= self.room {
+                break;
+            }
             self.lost.remove(&from);
             self.lost_len -= to - from;
             // What sticks out on either side stays.
@@ -248,7 +275,7 @@ mod tests {
                     };
                     next = next.max(segment.end);
                     sent_to = sent_to.max(next) + rng.random_range(0..20);
-                    fast.on_send(BASE + segment.start, BASE + segment.end, BASE + sent_to);
+                    fast.on_send(BASE + segment.start, BASE + segment.end, BASE + sent_to, true);
                     simple.lost.retain(|it| !segment.contains(it));
                     simple.sent.push((segment, sent_to, false));
                 }
@@ -280,7 +307,7 @@ mod tests {
     #[test]
     fn ranges_that_make_no_sense_do_nothing() {
         let mut resends = Resends::new(BASE);
-        resends.on_send(BASE + 10, BASE + 20, BASE + 100);
+        resends.on_send(BASE + 10, BASE + 20, BASE + 100, true);
         let ranges = [
             (BASE - 50, BASE - 10),
             (BASE + 40, BASE + 5),
@@ -290,6 +317,23 @@ mod tests {
         assert_eq!(resends.awaited.len(), 1);
     }
 
+    /// A remote that reports single octets of what was lost once more doesn't get a piece noted for each.
+    #[test]
+    fn a_lost_segment_is_not_cut_to_ever_more_pieces() {
+        const LEN: usize = 1000;
+        let mut resends = Resends::new(BASE);
+        resends.on_send(BASE, BASE + LEN, BASE + LEN, true);
+        assert!(resends.on_ack(BASE, &[], Some(BASE + LEN), LEN));
+        for i in (1..LEN).step_by(2) {
+            resends.on_ack(BASE, &[Some((BASE + i, BASE + i + 1))], None, LEN);
+        }
+        assert_eq!(resends.count(), ranges::LEAST);
+        // What is left goes again.
+        assert!(resends.lost_len() >= LEN / 2);
+        resends.on_ack(BASE + LEN, &[], None, LEN);
+        assert_eq!((resends.count(), resends.lost_len()), (0, 0));
+    }
+
     /// An ACK takes no longer with many segments under way: a look at each of them for each ACK would take minutes.
     #[test]
     fn many_segments_dont_make_an_ack_slower() {
@@ -297,7 +341,7 @@ mod tests {
         let mut resends = Resends::new(BASE);
         let start = Instant::now();
         for i in 0..SEGMENTS {
-            resends.on_send(BASE + i * MSS, BASE + (i + 1) * MSS, BASE + SEGMENTS * MSS);
+            resends.on_send(BASE + i * MSS, BASE + (i + 1) * MSS, BASE + SEGMENTS * MSS, true);
         }
         // Every other one is lost once more, and sent again.
         for i in (1..SEGMENTS).step_by(2) {
@@ -306,7 +350,7 @@ mod tests {
         }
         assert!(resends.lost_len() > (SEGMENTS / 2 - 10) * MSS);
         while let Some((start, end)) = resends.first_lost() {
-            resends.on_send(start, end, BASE + SEGMENTS * MSS);
+            resends.on_send(start, end, BASE + SEGMENTS * MSS, true);
         }
         for i in 0..SEGMENTS {
             resends.on_ack(BASE + (i + 1) * MSS, &[], None, MSS);

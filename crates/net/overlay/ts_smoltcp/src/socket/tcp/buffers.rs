@@ -15,7 +15,7 @@ use core::{
 
 use spin::Mutex;
 
-use super::{Duration, Instant, IpAddress, SocketBuffer, TcpSeqNumber, ranges};
+use super::{Duration, Instant, IpAddress, SocketBuffer, TcpSeqNumber, ranges, resends};
 
 /// The least memory that a buffer takes.
 const LEAST: usize = 4096;
@@ -203,6 +203,18 @@ impl Account {
         is_taken
     }
 
+    /// Raises what is `taken` to `needed` octets, in whole [`LEAST`]s. Returns whether there is enough.
+    fn raise(&self, taken: &mut usize, needed: usize) -> bool {
+        let needed = needed.next_multiple_of(LEAST);
+        if needed > *taken {
+            if !self.take(*taken, needed) {
+                return false;
+            }
+            *taken = needed;
+        }
+        true
+    }
+
     fn give_back(&self, size: usize) {
         if let Some(peer) = &self.peer {
             peer.used.fetch_sub(size, Ordering::Relaxed);
@@ -308,6 +320,8 @@ pub(super) struct Buffers {
     tx: Usage,
     /// How much of the memory is for the ranges that arrived out of order.
     ranges_taken: usize,
+    /// How much of it is for the notes on what was sent again.
+    resends_taken: usize,
     arrival: Option<Arrival>,
     /// Whether a buffer was used since the last review, up to where the application had read then, and when the next
     /// one is.
@@ -334,6 +348,7 @@ impl Buffers {
             rx: Usage::default(),
             tx: Usage::default(),
             ranges_taken: 0,
+            resends_taken: 0,
             arrival: None,
             used: false,
             read: None,
@@ -364,7 +379,7 @@ impl Buffers {
 
     /// Says who the remote is, whose connections share what one peer may have.
     pub(super) fn set_peer(&mut self, address: IpAddress) {
-        let taken = self.rx.taken + self.tx.taken + self.ranges_taken;
+        let taken = self.rx.taken + self.tx.taken + self.ranges_taken + self.resends_taken;
         self.memory.set_peer(address, taken);
     }
 
@@ -379,14 +394,22 @@ impl Buffers {
     /// Takes memory for `count` ranges, both ways together. The least that there may be always have some, so only what
     /// is beyond those counts. Returns whether there is enough.
     pub(super) fn reserve_ranges(&mut self, count: usize) -> bool {
-        let needed = (count.saturating_sub(2 * ranges::LEAST) * ranges::RANGE_SIZE).next_multiple_of(LEAST);
-        if needed > self.ranges_taken {
-            if !self.memory.take(self.ranges_taken, needed) {
-                return false;
-            }
-            self.ranges_taken = needed;
+        let needed = count.saturating_sub(2 * ranges::LEAST) * ranges::RANGE_SIZE;
+        self.memory.raise(&mut self.ranges_taken, needed)
+    }
+
+    /// Takes memory for the notes on `count` segments that were sent again. The first ones always have some. Returns
+    /// whether there is enough.
+    pub(super) fn reserve_resends(&mut self, count: usize) -> bool {
+        let needed = count.saturating_sub(ranges::LEAST) * resends::SEGMENT_SIZE;
+        self.memory.raise(&mut self.resends_taken, needed)
+    }
+
+    /// Gives back the memory for those notes, as there are none.
+    pub(super) fn release_resends(&mut self) {
+        if self.resends_taken > 0 {
+            self.memory.give_back(mem::take(&mut self.resends_taken));
         }
-        true
     }
 
     /// Gives back the memory for ranges, as there are none.
@@ -584,6 +607,7 @@ impl Buffers {
         self.rx.review(&self.memory, rx_buffer, rx_buffer.len());
         self.tx.review(&self.memory, tx_buffer, 0);
         self.release_ranges();
+        self.release_resends();
     }
 
     /// Gives everything back, for another connection.
@@ -595,6 +619,7 @@ impl Buffers {
         self.rx.release(&self.memory, rx_buffer);
         self.tx.release(&self.memory, tx_buffer);
         self.release_ranges();
+        self.release_resends();
         self.far_since = None;
         self.rx_limit = self.first_limit;
         self.arrival = None;
@@ -606,7 +631,7 @@ impl Buffers {
 
 impl Drop for Buffers {
     fn drop(&mut self) {
-        let taken = self.rx.taken + self.tx.taken + self.ranges_taken;
+        let taken = self.rx.taken + self.tx.taken + self.ranges_taken + self.resends_taken;
         self.memory.give_back(taken);
     }
 }
