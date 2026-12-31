@@ -522,7 +522,8 @@ pub enum CongestionControl {
     Cubic,
 }
 
-/// How many segments the remote must have received after a missing one before that counts as lost, and not as late.
+/// How many segments the remote must have received after a missing one before that counts as lost, and not as late. As
+/// many pieces with gaps between them are enough too, however small (RFC 6675 section 4).
 const LOST_AFTER: usize = 3;
 
 /// The segments that the remote lacks are sent again, as its selective ACKs tell which they are (RFC 6675).

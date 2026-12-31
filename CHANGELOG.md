@@ -23,6 +23,9 @@ Put changes for the upcoming release here!
   of its own to where the replay came from. It is kept, and goes to the peer once there is a route. (#74)
 - Fixed (`ts_runtime`): a peer's offers of peer relay endpoints start at most 8 handshakes within 5 s. Each newer offer
   of an endpoint started one more, with up to 32 messages to addresses that the peer names. (#74)
+- Fixed (`ts_netstack_smoltcp`): a peer that reports thousands of tiny received pieces no longer makes each of its ACKs
+  cost a look at all of them. Three pieces after a gap now show a loss, however small, as RFC 6675 has it; so losses
+  among small segments are repaired sooner. (#74)
 
 ### New in 0.8.0+brianmacy.40
 

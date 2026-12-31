@@ -1493,3 +1493,17 @@ fn ranges_from_the_remote_never_reach_beyond_what_was_sent() {
         }
     }
 }
+
+/// Once three pieces after it have arrived, a segment is lost, however small they are (RFC 6675 section 4).
+#[test]
+fn three_small_pieces_show_a_loss() {
+    let mut s = sending(10 * MSS);
+    assert_eq!(sent_whole(&mut s, 0), (0..10).collect::<Vec<_>>());
+    let first = s.local_seq_no.0 as u32;
+    for (piece, again) in [(1, &[][..]), (2, &[]), (3, &[0])] {
+        let start = first + (2 * piece * MSS) as u32;
+        ack_with_range(&mut s, 100, start, start + 1);
+        let sent: Vec<_> = sent(&mut s, 100).iter().map(|it| it.0).collect();
+        assert_eq!(sent, again, "piece {piece}");
+    }
+}

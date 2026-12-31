@@ -6,6 +6,8 @@
 
 use alloc::collections::BTreeMap;
 
+use super::LOST_AFTER;
+
 /// How many ranges there may be at least, however small the buffer is.
 pub(super) const LEAST: usize = 32;
 
@@ -158,13 +160,17 @@ impl Ranges {
             .sum()
     }
 
-    /// The place from which on `len` octets are in ranges, more than 0, and the start of the range that it is in. It
-    /// looks at no more ranges than have those octets.
+    /// The place from which on `len` octets are in ranges, more than 0, or else that from which on there are
+    /// [`LOST_AFTER`] ranges, whichever is later, and the start of the range that it is in. It looks at no more ranges
+    /// than those, so many tiny ones cost no more.
     pub fn before_last(&self, len: usize) -> Option<(usize, usize)> {
         let mut rest = len as u64;
-        for (start, end) in self.last_first() {
+        for (nth, (start, end)) in (1..).zip(self.last_first()) {
             if rest <= end - start {
                 return Some((self.offset(end - rest), self.offset(start)));
+            }
+            if nth == LOST_AFTER {
+                return Some((self.offset(start), self.offset(start)));
             }
             rest -= end - start;
         }
@@ -366,6 +372,9 @@ mod tests {
                     (gap, simple.range(gap..).next().copied())
                 );
                 let place = simple.iter().rev().nth(at / 4).copied();
+                // That many ranges are enough, however small they are.
+                let third = all.iter().rev().nth(LOST_AFTER - 1).map(|it| it.0);
+                let place = place.max(third);
                 let start = |place| all.iter().rev().find(|it| it.0 <= place).unwrap().0;
                 assert_eq!(
                     fast.before_last(at / 4 + 1),
@@ -379,6 +388,19 @@ mod tests {
             }
         }
         assert!(refused > 100, "{refused}");
+    }
+
+    /// What is lost is found from the last ranges, not from all of them, also if each has one octet (#74).
+    #[test]
+    fn many_small_ranges_need_no_look_at_each() {
+        const RANGES: usize = 3912;
+        let mut ranges = Ranges::default();
+        for i in 0..RANGES {
+            ranges.add(2 * i + 1, 1, RANGES).unwrap();
+        }
+        let start = 2 * (RANGES - LOST_AFTER) + 1;
+        assert_eq!(ranges.before_last(1608), Some((start, start)));
+        assert_eq!(ranges.len_after(start), LOST_AFTER);
     }
 
     #[test]
