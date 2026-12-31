@@ -27,6 +27,11 @@ pub struct Channel {
 }
 
 impl Channel {
+    /// Whether the netstack is gone, so that every request fails.
+    pub fn is_closed(&self) -> bool {
+        self.commands.upgrade().is_none()
+    }
+
     /// Puts a request in the queue. The response arrives at the returned end.
     pub(super) fn submit(
         &self,

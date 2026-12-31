@@ -40,6 +40,8 @@ mod expiry;
 mod flood_test;
 #[cfg(test)]
 mod handshake_flood_test;
+#[cfg(test)]
+mod heard_test;
 mod home_region;
 #[cfg(target_os = "linux")]
 mod host_watch;
@@ -116,6 +118,7 @@ pub(crate) use env::Env;
 pub use env::StopMark;
 pub use error::{Error, ErrorKind};
 pub use kameo::actor::{ActorRef, Spawn};
+pub use netstack_actor::netstack_restarts_after_panic;
 pub use registry::Registry;
 pub use task::{ErasedTask, Task};
 /// Whether the classical WireGuard handshake was left out, as it is unless `classical-fallback` is on.
@@ -152,6 +155,8 @@ pub struct Config {
     pub udp_port: u16,
     /// Whether to ask the router for a port through which peers can reach us.
     pub port_mapping: bool,
+    /// The login names of the users whose devices are heard; `None` for all devices.
+    pub allowed_users: Option<Vec<String>>,
 }
 
 impl kameo::Actor for Runtime {
@@ -159,7 +164,8 @@ impl kameo::Actor for Runtime {
     type Args = Config;
 
     async fn on_start(config: Config, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let env = Env::new(config.keys);
+        let mut env = Env::new(config.keys);
+        env.allowed_users = config.allowed_users.map(Into::into);
 
         env.bus.link(&slf).await;
         env.scheduler.link(&slf).await;
@@ -175,7 +181,11 @@ impl kameo::Actor for Runtime {
             };
         }
 
-        DataplaneActor::supervise(&slf, env.clone()).spawn().await;
+        DataplaneActor::supervise(&slf, env.clone())
+            // The others hold the queues of this one, so the node ends with it.
+            .restart_limit(0, Duration::ZERO)
+            .spawn()
+            .await;
 
         let (netstack_id, netstack_up, netstack_down) = env
             .ask::<DataplaneActor, _>(None, dataplane::NewOverlayTransport, true)
@@ -239,8 +249,10 @@ impl kameo::Actor for Runtime {
                 netstack_id,
                 netstack_up,
                 Arc::new(Mutex::new(netstack_down)),
+                Default::default(),
             ),
         )
+        .restart_limit(netstack_actor::RESTARTS, netstack_actor::QUIET)
         .spawn()
         .await;
 

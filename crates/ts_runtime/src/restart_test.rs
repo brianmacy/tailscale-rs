@@ -10,6 +10,7 @@ use ts_keys::NodeState;
 
 use crate::{
     Runtime,
+    dataplane::{DataplaneActor, Fail},
     test_node::{ECHO_PORT, Relay, TestNode, free_port},
 };
 
@@ -59,6 +60,28 @@ async fn cut_off_after_restart(new_port: bool, told: bool) -> Duration {
     Runtime::stop(&a.runtime).await;
     Runtime::stop(&b.runtime).await;
     cut_off
+}
+
+/// A dataplane that fails ends the node, which its application sees: the others hold the queues of the one that failed,
+/// so with a new one the node would look well and hear nobody.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_dataplane_fails_ends() {
+    for fail in [Fail::Actor, Fail::Path] {
+        let relay = Relay::default();
+        let a = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+        let b = TestNode::start(2, NodeState::generate(), free_port().await, &relay).await;
+        a.knows(&b);
+        b.knows(&a);
+        let _echo = b.echo().await;
+        until_answered(&a, &b, Duration::from_secs(30)).await;
+
+        let env = a.env().await;
+        let failed = env.ask::<DataplaneActor, _>(None, fail, true).await;
+        println!("{fail:?}: {failed:?}");
+        let ended = timeout(Duration::from_secs(5), a.runtime.wait_for_shutdown()).await;
+        assert!(ended.is_ok(), "{fail:?}: the node goes on");
+        Runtime::stop(&b.runtime).await;
+    }
 }
 
 /// Ends `node`, by stopping it or only by dropping it, and checks that nothing keeps its environment.

@@ -528,6 +528,7 @@ mod tests {
             tcp: Default::default(),
             udp_port: PORT,
             port_mapping: true,
+            allowed_users: None,
         });
         timeout(Duration::from_secs(20), async {
             while control.net_info()["HavePortMap"] != true {

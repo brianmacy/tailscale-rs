@@ -315,6 +315,7 @@ fn spawn(
     port: u16,
     kept_netmap_file: Option<&std::path::Path>,
     auth_key: Option<&str>,
+    allowed_users: Option<&[&str]>,
 ) -> ActorRef<Runtime> {
     Runtime::spawn(Config {
         control_config: ts_control::Config {
@@ -332,6 +333,7 @@ fn spawn(
         tcp: Default::default(),
         udp_port: port,
         port_mapping: false,
+        allowed_users: allowed_users.map(|users| users.iter().map(|&it| it.into()).collect()),
     })
 }
 
@@ -360,7 +362,7 @@ impl TestNode {
     /// Starts node `id` without a relay, for a test that connects it to one of its own, or that has no DERP: then its
     /// peers are reached only directly, once their paths are found.
     pub async fn start_alone(id: u8, keys: NodeState, port: u16) -> Self {
-        Self::start_with(id, keys, port, None).await
+        Self::start_with(id, keys, port, None, None).await
     }
 
     /// Starts node `id` as [`start`](Self::start) does, with an auth key.
@@ -372,16 +374,37 @@ impl TestNode {
         relay: &Relay,
         auth_key: &str,
     ) -> Self {
-        let node = Self::start_with(id, keys, port, Some(auth_key)).await;
+        let node = Self::start_with(id, keys, port, Some(auth_key), None).await;
         relay
             .connect(&node.runtime, node.keys.node_keys.public)
             .await;
         node
     }
 
-    async fn start_with(id: u8, keys: NodeState, port: u16, auth_key: Option<&str>) -> Self {
+    /// Starts node `id` as [`start`](Self::start) does, which hears only the devices of these users.
+    pub async fn start_for_users(
+        id: u8,
+        keys: NodeState,
+        port: u16,
+        relay: &Relay,
+        allowed_users: &[&str],
+    ) -> Self {
+        let node = Self::start_with(id, keys, port, None, Some(allowed_users)).await;
+        relay
+            .connect(&node.runtime, node.keys.node_keys.public)
+            .await;
+        node
+    }
+
+    async fn start_with(
+        id: u8,
+        keys: NodeState,
+        port: u16,
+        auth_key: Option<&str>,
+        allowed_users: Option<&[&str]>,
+    ) -> Self {
         let control = TestControl::start().await;
-        let runtime = spawn(&control, &keys, port, None, auth_key);
+        let runtime = spawn(&control, &keys, port, None, auth_key, allowed_users);
         control.wait_for(|requests| requests.streams == 1).await;
         Self {
             id,
@@ -403,7 +426,7 @@ impl TestNode {
         kept_netmap_file: &std::path::Path,
     ) -> Self {
         let control = TestControl::start().await;
-        let runtime = spawn(&control, &keys, port, Some(kept_netmap_file), None);
+        let runtime = spawn(&control, &keys, port, Some(kept_netmap_file), None, None);
         control.wait_for(|requests| requests.streams == 1).await;
         relay.connect(&runtime, keys.node_keys.public).await;
         Self {
@@ -427,7 +450,14 @@ impl TestNode {
             disco_keys: NodeState::generate().disco_keys,
             ..self.keys
         };
-        let runtime = spawn(&self.control, &keys, self.port, kept_netmap_file, None);
+        let runtime = spawn(
+            &self.control,
+            &keys,
+            self.port,
+            kept_netmap_file,
+            None,
+            None,
+        );
         relay.connect(&runtime, keys.node_keys.public).await;
         Self {
             keys,

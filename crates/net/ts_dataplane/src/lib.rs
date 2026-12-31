@@ -3,7 +3,7 @@
 extern crate ts_disco_protocol as disco;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
@@ -90,6 +90,9 @@ pub struct DataPlane {
     /// The packet filter. Set it with [`DataPlane::set_packet_filter`].
     pub packet_filter: Arc<dyn ts_packetfilter::Filter + Send + Sync>,
 
+    /// The peers whose packets the rules may let in; `None` for all. Set it with [`DataPlane::set_heard_peers`].
+    heard_peers: Option<HashSet<PeerId>>,
+
     /// The flows this node sent or the rules let in, whose later packets the packet filter lets in. Behind
     /// a lock of its own, as the outbound task notes what it sends without the dataplane's.
     flows: Arc<Mutex<flows::Flows>>,
@@ -146,6 +149,7 @@ impl DataPlane {
             or_in: Default::default(),
             events: Default::default(),
             packet_filter: Arc::new(ts_packetfilter::DropAllFilter),
+            heard_peers: None,
             flows: Default::default(),
             peer_api: Vec::new(),
             path_changes: 0,
@@ -186,6 +190,13 @@ impl DataPlane {
     /// Puts in a new source filter. As with new rules, the flows that peers opened go to the rules again.
     pub fn set_source_filter(&mut self, filter: Arc<ts_bart::Table<PeerId>>) {
         self.src_filter_in = filter;
+        self.flows().rules_changed();
+    }
+
+    /// Hears only these peers from now on, or all with `None`: whatever the rules say, nothing gets in from another but
+    /// replies to what this node sent. As with new rules, the flows that peers opened go to the rules again.
+    pub fn set_heard_peers(&mut self, peers: Option<HashSet<PeerId>>) {
+        self.heard_peers = peers;
         self.flows().rules_changed();
     }
 
@@ -639,6 +650,7 @@ impl DataPlane {
 
         let mut flows = lock(&self.flows);
         let peer_api = &self.peer_api;
+        let heard_peers = self.heard_peers.as_ref();
         let to_local = to_local
             .into_iter()
             .filter_map(
@@ -689,6 +701,7 @@ impl DataPlane {
             .map(|(peer_id, mut v)| {
                 let _span =
                     tracing::trace_span!("packet_filter_inbound", n_packet = v.len()).entered();
+                let heard = heard_peers.is_none_or(|heard| heard.contains(&PeerId(peer_id.0)));
 
                 v.retain(|pkt| {
                     let Some(header) = header::Header::of(pkt.as_ref()) else {
@@ -707,7 +720,10 @@ impl DataPlane {
                         flows.let_in(&header, now, grounds, peer_id);
                         return true;
                     }
-                    let verdict = if is_for_peer_api(&header, peer_api) {
+                    let verdict = if !heard {
+                        tracing::trace!("from a peer that is not heard");
+                        false
+                    } else if is_for_peer_api(&header, peer_api) {
                         // Go lets every peer through and leaves it to the peer API. Here the rules
                         // decide: the port itself, or as Go's exit node does for its DNS proxy,
                         // "the internet" on port 53.

@@ -95,13 +95,20 @@ where
 ///
 /// A link alone doesn't end it when the owner is stopped by its supervisor, which kameo tells only the
 /// supervisor, not the actors linked to the owner; and the task keeps itself alive.
-pub struct OwnedTask(Box<dyn Fn() + Send + Sync>);
+pub struct OwnedTask {
+    end: Box<dyn Fn() + Send + Sync>,
+    /// Which actor it is; `None` for none.
+    id: Option<ActorId>,
+}
 
 impl OwnedTask {
     /// One that owns no task, for actors that tests make by hand.
     #[cfg(test)]
     pub(crate) fn none() -> Self {
-        Self(Box::new(|| ()))
+        Self {
+            end: Box::new(|| ()),
+            id: None,
+        }
     }
 }
 
@@ -109,7 +116,22 @@ impl OwnedTask {
     /// Ends the task. For the owner's `on_stop`: kameo may keep a stopped actor's state, so dropping it is
     /// not enough.
     pub fn end(&self) {
-        (self.0)();
+        (self.end)();
+    }
+
+    /// For the `on_link_died` of an actor with these tasks: it stops if one of them died, and only then. A supervisor
+    /// starts an actor again with the same id and mailbox, where the ends of the earlier tasks may arrive after that:
+    /// they would stop the new actor, and so on until the supervisor gives up.
+    pub fn died(
+        tasks: &[Self],
+        id: ActorId,
+        reason: ActorStopReason,
+    ) -> ControlFlow<ActorStopReason> {
+        if reason.is_normal() || tasks.iter().all(|task| task.id != Some(id)) {
+            return ControlFlow::Continue(());
+        }
+        let reason = Box::new(reason);
+        ControlFlow::Break(ActorStopReason::LinkDied { id, reason })
     }
 }
 
@@ -126,7 +148,10 @@ where
     /// Spawns a task linked to `owner`, which is to hold the result as long as the task is to run.
     pub async fn spawn_owned<A: kameo::Actor>(owner: &ActorRef<A>, fut: Fut) -> OwnedTask {
         let task = <Self as kameo::actor::Spawn>::spawn_link(owner, fut).await;
-        OwnedTask(Box::new(move || task.kill()))
+        OwnedTask {
+            id: Some(task.id()),
+            end: Box::new(move || task.kill()),
+        }
     }
 }
 

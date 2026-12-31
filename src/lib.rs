@@ -178,6 +178,7 @@ pub use ts_packet::PacketMut;
 /// feature is on: then only peers with hybrid post-quantum handshakes can connect. An embedder that must
 /// never use the classical handshake can check it at compile time: `const { assert!(tailscale::POST_QUANTUM_ONLY) }`.
 pub use ts_runtime::POST_QUANTUM_ONLY;
+pub use ts_runtime::netstack_restarts_after_panic;
 /// A control server and whole nodes, for tests of programs built on this crate (feature `test-util`).
 /// Never for a program.
 #[cfg(feature = "test-util")]
@@ -234,7 +235,6 @@ pub struct Device {
     /// Marks the runtime as stopping when the last clone goes, before its last reference: it is dropped first.
     _stop_mark: Arc<ts_runtime::StopMark>,
     runtime: ts_runtime::ActorRef<ts_runtime::Runtime>,
-    channel: Channel,
     shutting_down: Arc<AtomicBool>,
 }
 
@@ -304,14 +304,10 @@ impl Device {
             tcp: config.tcp.clone(),
             udp_port: config.udp_port,
             port_mapping: config.port_mapping,
+            allowed_users: config.allowed_users.clone(),
         });
 
         rt.wait_for_startup_result()
-            .await
-            .map_err(ts_runtime::Error::from)?;
-
-        let (channel,) = rt
-            .ask(ts_runtime::GetChannel)
             .await
             .map_err(ts_runtime::Error::from)?;
 
@@ -323,7 +319,6 @@ impl Device {
         Ok(Self {
             _stop_mark: Arc::new(stop_mark),
             runtime: rt,
-            channel,
             shutting_down: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -363,7 +358,8 @@ impl Device {
 
     /// Bind a UDP socket to the specified [`SocketAddr`].
     pub async fn udp_bind(&self, socket_addr: SocketAddr) -> Result<netstack::UdpSocket, Error> {
-        self.channel()?
+        self.channel()
+            .await?
             .udp_bind(socket_addr)
             .await
             .map_err(Into::into)
@@ -374,7 +370,8 @@ impl Device {
         &self,
         socket_addr: SocketAddr,
     ) -> Result<netstack::TcpListener, Error> {
-        self.channel()?
+        self.channel()
+            .await?
             .tcp_listen(socket_addr)
             .await
             .map_err(Into::into)
@@ -390,7 +387,8 @@ impl Device {
         // TODO(npry): collision checking
         let ephemeral_port = rand::random_range(49152..=u16::MAX);
 
-        self.channel()?
+        self.channel()
+            .await?
             .tcp_connect((ip, ephemeral_port).into(), remote)
             .await
             .map_err(Into::into)
@@ -784,7 +782,7 @@ impl Device {
             .ask(ts_runtime::DroppedPackets)
             .await
             .map_err(ts_runtime::Error::from)?;
-        let channel = self.channel()?;
+        let channel = self.channel().await?;
         let tcp_memory = channel.tcp_memory().await?;
         let udp_sockets = channel.dropped_datagrams().await?;
 
@@ -841,10 +839,21 @@ impl Device {
         Ok(&self.runtime)
     }
 
-    /// Get the netstack channel, or [`Error::DeviceShutdown`] if this device has been shut down.
-    fn channel(&self) -> Result<&Channel, Error> {
-        self.check_shutdown()?;
-        Ok(&self.channel)
+    /// Get the netstack channel, or [`Error::DeviceShutdown`] if this device has been shut down. If the netstack has
+    /// failed, this waits for the one that replaces it, and fails if none does.
+    async fn channel(&self) -> Result<Channel, Error> {
+        loop {
+            let (channel,) = self
+                .runtime()?
+                .ask(ts_runtime::GetChannel)
+                .await
+                .map_err(ts_runtime::Error::from)?;
+            if !channel.is_closed() {
+                return Ok(channel);
+            }
+            // Either comes within milliseconds.
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Prefer using [`Device::runtime`] and [`Device::channel`] to calling this directly.

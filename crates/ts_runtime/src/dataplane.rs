@@ -30,7 +30,7 @@ use crate::{
     outbox::{BusMessage, Waiting},
     packetfilter::PacketFilterState,
     path_discoverer::PeerPath,
-    peer_tracker::PeerState,
+    peer_tracker::{HeardPeers, PeerState},
     route_updater::{PeerRouteUpdate, SelfRouteUpdate},
     src_filter::SourceFilterState,
 };
@@ -384,6 +384,11 @@ impl kameo::Actor for DataplaneActor {
             ts_dataplane::async_tokio::DataPlane::new(env.keys.node_keys.clone());
 
         let dataplane = Arc::new(dataplane);
+        if env.allowed_users.is_some() {
+            // Nobody until the peer tracker says who.
+            let nobody = Some(Default::default());
+            dataplane.inner().await.set_heard_peers(nobody);
+        }
 
         slf.attach_stream(stream(disco).map(DiscoInternal).boxed(), (), ());
 
@@ -404,6 +409,7 @@ impl kameo::Actor for DataplaneActor {
         env.subscribe::<SelfRouteUpdate>(&slf).await?;
         env.subscribe::<PacketFilterState>(&slf).await?;
         env.subscribe::<SourceFilterState>(&slf).await?;
+        env.subscribe::<HeardPeers>(&slf).await?;
         env.subscribe::<Arc<PeerState>>(&slf).await?;
         env.subscribe::<crate::PeerApiPort>(&slf).await?;
         env.subscribe::<Arc<ts_control::StateUpdate>>(&slf).await?;
@@ -725,6 +731,16 @@ impl Message<SourceFilterState> for DataplaneActor {
     }
 }
 
+impl Message<HeardPeers> for DataplaneActor {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: HeardPeers, _ctx: &mut Context<Self, Self::Reply>) {
+        let heard = Some(Arc::unwrap_or_clone(msg.0));
+        self.dataplane.inner().await.set_heard_peers(heard);
+        tracing::trace!("applied who is heard");
+    }
+}
+
 impl Message<Arc<PeerState>> for DataplaneActor {
     type Reply = ();
 
@@ -857,6 +873,26 @@ impl Message<GetDataplane> for DataplaneActor {
 
     async fn handle(&mut self, _: GetDataplane, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
         self.dataplane.clone()
+    }
+}
+
+/// Makes the dataplane fail: the actor itself, or the task that moves the packets.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Fail {
+    Actor,
+    Path,
+}
+
+#[cfg(test)]
+impl Message<Fail> for DataplaneActor {
+    type Reply = ();
+
+    async fn handle(&mut self, fail: Fail, _: &mut Context<Self, Self::Reply>) {
+        match fail {
+            Fail::Actor => panic!("a test's panic"),
+            Fail::Path => self.run.end(),
+        }
     }
 }
 

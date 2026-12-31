@@ -107,6 +107,7 @@ async fn a_stranger_gets_no_answer() {
         tcp: Default::default(),
         udp_port: port,
         port_mapping: false,
+        allowed_users: None,
     });
     control.wait_for(|requests| requests.streams == 1).await;
     let node = |id: u8, keys: &NodeState| {
