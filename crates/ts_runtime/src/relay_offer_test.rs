@@ -4,8 +4,13 @@
 
 use std::{net::SocketAddr, time::Duration};
 
+use kameo::{
+    actor::{ActorRef, Spawn},
+    mailbox,
+    message::{Context, Message},
+};
 use serde_json::json;
-use tokio::{net::UdpSocket, time::timeout};
+use tokio::{net::UdpSocket, sync::oneshot, time::timeout};
 use ts_dataplane::GeneveHeader;
 use ts_disco_protocol::{
     BindUdpRelayEndpoint, BindUdpRelayEndpointAnswer, BindUdpRelayEndpointChallenge, CHALLENGE_LEN,
@@ -17,7 +22,8 @@ use ts_packet::PacketMut;
 use crate::{
     disco::Disco,
     relay_manager::{
-        MAX_ADDRESSES, MAX_OFFERED_HANDSHAKES, NextWake, OFFERS_WITHIN, RelayManager, sorted,
+        MAX_ADDRESSES, MAX_OFFERED_HANDSHAKES, NextWake, OFFERS_WITHIN, RelayManager,
+        RelayServerKeys, sorted,
     },
     test_node::{Relay, TestNode, free_port},
 };
@@ -193,6 +199,66 @@ async fn a_peers_offers_are_bounded_and_end_on_time() {
     assert_eq!(count(&listen, Duration::from_millis(500)).await, 1);
     let next = env.ask::<RelayManager, _>(None, NextWake, true).await;
     assert!(next.unwrap().is_some(), "no wake for the handshake's end");
+
+    crate::Runtime::stop(&node.runtime).await;
+}
+
+/// Holds up what is sent to it until it is told to begin.
+struct Held;
+
+impl kameo::Actor for Held {
+    type Args = oneshot::Receiver<()>;
+    type Error = std::convert::Infallible;
+
+    async fn on_start(begin: Self::Args, _: ActorRef<Self>) -> Result<Self, Self::Error> {
+        begin.await.unwrap();
+        Ok(Self)
+    }
+}
+
+impl Message<RelayServerKeys> for Held {
+    type Reply = ();
+
+    async fn handle(&mut self, _: RelayServerKeys, _: &mut Context<Self, ()>) {}
+}
+
+/// A bind goes out only once all who take the server's messages by its key have the key: its challenge can be there at
+/// once, would be dropped as a stranger's, and is not sent again (#76).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bind_waits_until_the_servers_key_is_known() {
+    let relay = Relay::default();
+    let node = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+    let peer = NodeState::generate();
+    let _from_node = relay.tap(peer.node_keys.public);
+    node.knows_described(describe(&peer), 0..=u16::MAX);
+    let sock = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let at = sock.local_addr().unwrap();
+
+    // Once the node knows the peer, an offer gets a bind.
+    let mut bound = false;
+    for _ in 0..50 {
+        offer(&relay, &node, &peer, vec![at]).await;
+        if count(&sock, Duration::from_millis(200)).await > 0 {
+            bound = true;
+            break;
+        }
+    }
+    assert!(bound, "no bind for the peer's offer");
+
+    // Another one that wants the keys, as the dataplane does, but whose mailbox is full.
+    let (begin, begun) = oneshot::channel();
+    let held = Held::spawn_with_mailbox(begun, mailbox::bounded(1));
+    let env = node.env().await;
+    env.subscribe::<RelayServerKeys>(&held).await.unwrap();
+    while held.tell(RelayServerKeys::default()).try_send().is_ok() {}
+
+    offer(&relay, &node, &peer, vec![at]).await;
+    let early = count(&sock, Duration::from_millis(500)).await;
+    assert_eq!(early, 0, "a bind before the server's key is known");
+    begin.send(()).unwrap();
+    let mut buf = [0; 2048];
+    let bind = timeout(PATIENCE, sock.recv_from(&mut buf)).await;
+    assert!(bind.is_ok(), "no bind once the server's key is known");
 
     crate::Runtime::stop(&node.runtime).await;
 }

@@ -132,7 +132,9 @@ impl BusMessage for RelayPathFound {
 pub struct RelayServerKeys(pub Arc<HashSet<DiscoPublicKey>>);
 
 impl BusMessage for RelayServerKeys {
-    const WAITING: Waiting = Waiting::Merge;
+    // The bind goes out only once the dataplane has the key: what the server answers can be there at once, and isn't
+    // sent again. The dataplane never waits for the relay manager.
+    const WAITING: Waiting = Waiting::Block;
 }
 
 /// A node that may relay for us.

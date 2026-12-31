@@ -32,6 +32,9 @@ Put changes for the upcoming release here!
 - Fixed (`ts_netstack_smoltcp`): how many lost segments and gaps a TCP connection remembers is by the size of the
   segments that are really sent, no longer by what the peer says it takes. With a peer that takes jumbo frames, a large
   window lost at once was more than it could note, and what was lost again waited for the retransmission timer. (#74)
+- Fixed (`ts_runtime`): binding to a peer relay waits until the node takes the relay server's messages. On a busy
+  machine its answer could be there first and was dropped as a stranger's, and the peer stayed on DERP until the next
+  try, 30 s later. (#76)
 
 ### New in 0.8.0+brianmacy.40
 
