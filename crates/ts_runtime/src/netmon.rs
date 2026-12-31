@@ -385,7 +385,7 @@ impl Actor for NetmonActor {
 
         env.register(Some(mon.ty().as_ref().to_smolstr()), &slf)
             .await
-            .unwrap();
+            .map_err(io::Error::other)?;
 
         Ok(Self {
             env,
@@ -592,6 +592,27 @@ impl NetmonActor {
 mod tests {
     use super::*;
     use crate::test_util;
+
+    /// When a node is dropped as it starts, its registry can be gone first. That is no reason to panic.
+    #[tokio::test]
+    async fn starting_without_the_registry_is_an_error_not_a_panic() {
+        use kameo::actor::Spawn;
+
+        let env = Env::new(ts_keys::NodeState::generate());
+        env.registry.stop_gracefully().await.unwrap();
+        env.registry.wait_for_shutdown().await;
+        let mon = ts_netmon::platform_mon().expect("a monitor on this system");
+        let netmon = NetmonActor::spawn((env, Arc::new(mon)));
+        netmon
+            .wait_for_startup_with_result(|started| {
+                let error = started.expect_err("it has no registry");
+                assert!(
+                    matches!(error, kameo::error::HookError::Error(_)),
+                    "{error}"
+                );
+            })
+            .await;
+    }
 
     #[test]
     fn only_addresses_that_reach_the_internet_count() {
