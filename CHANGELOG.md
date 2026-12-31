@@ -6,6 +6,14 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+### New in 0.8.0+brianmacy.40
+
+- Fixed (`ts_runtime`): a peer can no longer have this node send large packets to addresses that it names. One
+  call-me-maybe with 32 addresses made the node send 131 KB there; now it is one small ping each, 4 KB in all, and
+  at most one call-me-maybe of a peer is acted on every 3 s, of those that come sooner the newest, once the time is
+  up. The large pings that ask whether a path takes full packets go only to an address that has answered a small
+  one. (#73)
+
 ### New in 0.8.0+brianmacy.39
 
 - Fixed (`ts_runtime`): the state of a node that has stopped, or whose last `Device` is dropped, no longer stays in

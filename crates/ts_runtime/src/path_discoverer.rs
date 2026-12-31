@@ -611,7 +611,7 @@ struct PeerPd {
     tx_lookup: HashMap<TxId, (DynEndpoint, Instant)>,
     /// The path in use, if there is one.
     best: Option<Best>,
-    /// Heartbeats that were sent over the best path, and when.
+    /// Heartbeats and the small pings of size checks that were sent over the best path, and when.
     heartbeats: HashMap<TxId, Instant>,
     /// Whether each address carries a full packet, and the checks under way (#69).
     sizes: HashMap<DynEndpoint, Size>,
@@ -1023,19 +1023,26 @@ impl PeerPd {
         }
     }
 
-    /// Pings an endpoint. See [`Self::path_works`] for what its answer does.
+    /// Pings an endpoint. See [`Self::path_works`] for what its answer does. Only then is it asked about its size: who
+    /// names an address, or repeats a packet from it, must not have us send large packets there (#73).
     async fn probe(&mut self, ep: DynEndpoint, disco_key: DiscoPublicKey) {
         if ep.is_disco_coordinator() {
             return;
         }
         let tx_id = Self::send_disco_ping(&self.env, ep.clone(), disco_key).await;
-        self.tx_lookup.insert(tx_id, (ep.clone(), Instant::now()));
-        self.ask_size(ep, tx_id, disco_key).await;
+        self.tx_lookup.insert(tx_id, (ep, Instant::now()));
     }
 
-    /// Sends a padded ping, as large as a full tunnel packet, to a direct address beside the small one `small`
-    /// that just went there, and sets the time to judge their answers (#69). Not to DERP or a peer relay.
-    async fn ask_size(&mut self, ep: DynEndpoint, small: TxId, disco_key: DiscoPublicKey) {
+    /// Sends a padded ping, as large as a full tunnel packet, to a direct address where the peer has answered, beside
+    /// the small one `small` that just went there or was just answered, and sets the time to judge their answers
+    /// (#69). Not to DERP or a peer relay.
+    async fn ask_size(
+        &mut self,
+        ep: DynEndpoint,
+        small: TxId,
+        small_answered: bool,
+        disco_key: DiscoPublicKey,
+    ) {
         let Some(addr) = ep.as_udp() else {
             return;
         };
@@ -1068,7 +1075,7 @@ impl PeerPd {
             middle_answered: false,
             sent: now,
             due,
-            small_answered: false,
+            small_answered,
         });
         let timer = SetTimeout::new(self.me.clone(), due - now, JudgeSizes);
         self.env
@@ -1601,7 +1608,7 @@ impl PeerPd {
         if asked.is_none_or(|asked| now - asked >= SIZE_RECHECK) || self.size_signal(&ep, now).await
         {
             self.size_asked_in_use = Some(now);
-            self.ask_size(ep, tx_id, disco_key).await;
+            self.ask_size(ep, tx_id, false, disco_key).await;
         }
         self.tell_if_the_handshake_does_not_fit().await;
         // While a path that doesn't take even small packets is in use, DERP is asked whether it delivers again.
@@ -1701,8 +1708,9 @@ impl Message<JudgeSizes> for PeerPd {
                 && let Some(disco_key) = self.disco_key
             {
                 let tx_id = Self::send_disco_ping(&self.env, ep.clone(), disco_key).await;
-                self.tx_lookup.insert(tx_id, (ep.clone(), now));
-                self.ask_size(ep, tx_id, disco_key).await;
+                // Not as a probe, whose answer would start another check.
+                self.heartbeats.insert(tx_id, now);
+                self.ask_size(ep, tx_id, false, disco_key).await;
             }
         }
     }
@@ -1902,7 +1910,10 @@ impl Message<IncomingDiscoMsg> for PeerPd {
 
         let latency = now - sent;
         tracing::trace!(rtt = ?latency, endpoint = ?ep, peer_id = %self.peer_id, "measured latency");
-        self.path_works(ep, msg.transport, latency).await;
+        self.path_works(ep.clone(), msg.transport, latency).await;
+        if answered && let Some(disco_key) = self.disco_key {
+            self.ask_size(ep, pong.tx_id, true, disco_key).await;
+        }
     }
 }
 
@@ -1947,6 +1958,8 @@ mod tests {
         padded: Arc<std::sync::atomic::AtomicUsize>,
         /// How many small pings went to other peers.
         others_pings: Arc<std::sync::atomic::AtomicUsize>,
+        /// How many bytes of disco went to UDP addresses where the peer isn't.
+        elsewhere: Arc<std::sync::atomic::AtomicUsize>,
         /// Whether pings over DERP reach it, how many in a thousand are lost there, and how many came.
         derp_reachable: watch::Receiver<bool>,
         derp_loss: watch::Receiver<u32>,
@@ -2002,6 +2015,10 @@ mod tests {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 return;
+            }
+            if msg.ep.as_udp().is_some() && msg.ep != *self.address.borrow() {
+                self.elsewhere
+                    .fetch_add(msg.buf.len(), std::sync::atomic::Ordering::Relaxed);
             }
             let mut ping = msg.buf.to_vec();
             let ping = Packet::from_encrypted_bytes_mut(&mut ping).unwrap();
@@ -2069,6 +2086,7 @@ mod tests {
         loss: watch::Sender<u32>,
         padded: Arc<std::sync::atomic::AtomicUsize>,
         others_pings: Arc<std::sync::atomic::AtomicUsize>,
+        elsewhere: Arc<std::sync::atomic::AtomicUsize>,
         derp_reachable: watch::Sender<bool>,
         derp_loss: watch::Sender<u32>,
         derp_pings: Arc<std::sync::atomic::AtomicUsize>,
@@ -2106,6 +2124,7 @@ mod tests {
         let (loss, loss_rx) = watch::channel(0);
         let padded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let others_pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let elsewhere = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (derp_reachable, derp_reachable_rx) = watch::channel(true);
         let (derp_loss, derp_loss_rx) = watch::channel(0);
         let derp_pings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2124,6 +2143,7 @@ mod tests {
             rng: rand::SeedableRng::seed_from_u64(69),
             padded: padded.clone(),
             others_pings: others_pings.clone(),
+            elsewhere: elsewhere.clone(),
             derp_reachable: derp_reachable_rx,
             derp_loss: derp_loss_rx,
             derp_pings: derp_pings.clone(),
@@ -2132,6 +2152,8 @@ mod tests {
         })
         .wait_for_startup()
         .await;
+        // It gets the peer's call-me-maybes first.
+        Disco::spawn(env.clone()).wait_for_startup().await;
         let discoverer = PathDiscoverer::spawn(env.clone());
         discoverer.wait_for_startup().await;
 
@@ -2168,6 +2190,7 @@ mod tests {
             loss,
             padded,
             others_pings,
+            elsewhere,
             derp_reachable,
             derp_loss,
             derp_pings,
@@ -2178,18 +2201,33 @@ mod tests {
         }
     }
 
+    /// Tells us that the peer has these addresses.
+    async fn send_call_me_maybe(setup: &Setup, sender: DynEndpoint, addresses: &[SocketAddr]) {
+        let us = setup.env.keys.disco_keys.public;
+        let size = CallMeMaybe::size_for_endpoint_count(addresses.len());
+        let keys = setup.keys.borrow().clone();
+        let packet = Disco::mk_pkt::<CallMeMaybe>(size, &keys, &us, |cmm| {
+            for (endpoint, &address) in cmm.endpoints.iter_mut().zip(addresses) {
+                *endpoint = address.into();
+            }
+        });
+        send_us(&setup.env, sender, packet).await;
+    }
+
+    /// As many addresses as we ping for one call-me-maybe, where the peer isn't.
+    fn strangers(third: u8) -> Vec<SocketAddr> {
+        let hosts = 1..=32;
+        hosts
+            .map(|host| ([203, 0, third, host], 1).into())
+            .collect()
+    }
+
     /// Tells us that the peer has another address. Returns how long it takes until we use that.
     async fn call_me_maybe(setup: &mut Setup, sender: DynEndpoint, address: &str) -> Duration {
         // The search must have begun, and not be about to begin again.
         tokio::time::sleep(PROBE_PERIOD / 2).await;
-        let us = setup.env.keys.disco_keys.public;
-        let size = CallMeMaybe::size_for_endpoint_count(1);
-        let keys = setup.keys.borrow().clone();
-        let packet = Disco::mk_pkt::<CallMeMaybe>(size, &keys, &us, |cmm| {
-            cmm.endpoints[0] = address.parse::<SocketAddr>().unwrap().into();
-        });
         let start = Instant::now();
-        send_us(&setup.env, sender, packet).await;
+        send_call_me_maybe(setup, sender, &[address.parse().unwrap()]).await;
         let found = setup.path.wait_for(|path| *path == Some(udp(address)));
         let found = tokio::time::timeout(PROBE_PERIOD * 4, found).await;
         drop(found.map(|path| path.map(drop)));
@@ -2203,6 +2241,75 @@ mod tests {
         let node_key = ts_keys::NodeKeyPair::random().public;
         let took = call_me_maybe(&mut setup, DynEndpoint::derp(node_key), address).await;
         assert!(took < Duration::from_millis(100), "{took:?}");
+    }
+
+    /// A peer can't have us send much to addresses that it names (brianmacy/tailscale-rs#73): one small ping each, and
+    /// nothing more for what it sends within [`CALL_EVERY`](crate::disco::CALL_EVERY).
+    #[tokio::test(start_paused = true)]
+    async fn a_call_me_maybe_costs_little() {
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        // With a path that is good enough, nothing else is sent to these addresses.
+        tokio::time::sleep(PROBE_PERIOD * 2).await;
+        let sent = || setup.elsewhere.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(sent(), 0);
+
+        let derp = DynEndpoint::derp(ts_keys::NodeKeyPair::random().public);
+        send_call_me_maybe(&setup, derp.clone(), &strangers(1)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let first = sent();
+        eprintln!("{first} bytes for one call-me-maybe");
+        let ping = Packet::size_for_message(Ping::size_with_padding(0));
+        assert!((ping..=32 * ping).contains(&first), "{first} bytes");
+
+        for third in 2..100 {
+            send_call_me_maybe(&setup, derp.clone(), &strangers(third)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sent(), first, "more within the time");
+        // The last of them has its turn, and no other.
+        tokio::time::sleep(PROBE_PERIOD * 2).await;
+        let all = sent();
+        assert!((first + ping..=2 * 32 * ping).contains(&all), "{all} bytes");
+    }
+
+    /// Of the call-me-maybes that come too soon after another, the newest isn't lost: its address is used as soon as
+    /// it has its turn.
+    #[tokio::test(start_paused = true)]
+    async fn the_newest_call_me_maybe_has_its_turn() {
+        let address = "198.51.100.1:1";
+        let mut setup = start_at(address, true).await;
+        tokio::time::sleep(PROBE_PERIOD / 2).await;
+        let derp = DynEndpoint::derp(ts_keys::NodeKeyPair::random().public);
+        for third in 1..10 {
+            send_call_me_maybe(&setup, derp.clone(), &strangers(third)).await;
+        }
+        let took = call_me_maybe(&mut setup, derp, address).await;
+        // It came PROBE_PERIOD / 2 after the first.
+        let left = crate::disco::CALL_EVERY - PROBE_PERIOD / 2;
+        assert!(took >= left, "{took:?}");
+        assert!(took < left + Duration::from_millis(100), "{took:?}");
+    }
+
+    /// Whoever repeats a packet of the peer from other addresses has us send only small pings there.
+    #[tokio::test(start_paused = true)]
+    async fn repeated_packets_cost_little() {
+        let setup = start_at(ADDRESS, false).await;
+        tokio::time::sleep(PROBE_PERIOD / 2).await;
+        let us = setup.env.keys.disco_keys.public;
+        let keys = setup.keys.borrow().clone();
+        // A pong that answers nothing gets no answer itself.
+        let pong = Disco::mk_pkt::<Pong>(Pong::size(), &keys, &us, |_| {});
+        for address in strangers(1) {
+            send_us(&setup.env, DynEndpoint::udp(address), pong.clone()).await;
+        }
+        tokio::time::sleep(PROBE_PERIOD).await;
+        let sent = setup.elsewhere.load(std::sync::atomic::Ordering::Relaxed);
+        let ping = Packet::size_for_message(Ping::size_with_padding(0));
+        assert!(
+            (ping..=MAX_SEEN_ENDPOINTS * ping).contains(&sent),
+            "{sent} bytes in a round"
+        );
     }
 
     /// Only control and DERP know who sent something.
