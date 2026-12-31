@@ -3798,13 +3798,10 @@ mod tests {
             let port = setup.send_to(&peer).await.unwrap();
             let us = SocketAddr::new(addr(&peer).ip(), port);
             const COUNT: usize = 2000;
-            // How many are under way at most. A busy Mac's loopback loses some of what is sent faster than it is read,
-            // also with one socket that never moves, so it is not a flood.
-            const UNDER_WAY: usize = 50;
             let messages: Vec<_> = (0..COUNT)
                 .map(|_| ts_netcheck::stun::new_txn().1.to_vec())
                 .collect();
-            let mut missing: HashSet<_> = messages.iter().cloned().collect();
+            let mut arrivals = Arriving::new(&messages);
             for (i, msg) in messages.iter().enumerate() {
                 peer.send_to(msg, us).await.unwrap();
                 if i == COUNT / 2 {
@@ -3814,20 +3811,9 @@ mod tests {
                     };
                     setup.direct.ask(busy).await.unwrap();
                 }
-                let to_come = COUNT - 1 - i;
-                while missing.len() > to_come + UNDER_WAY.min(to_come) {
-                    let Ok(msg) = tokio::time::timeout(ARRIVAL, setup.received.recv()).await else {
-                        let lost = messages[..=i].iter().positions(|msg| missing.contains(msg));
-                        panic!(
-                            "of {} sent, these didn't arrive: {:?}; the move came after {}",
-                            i + 1,
-                            lost.collect::<Vec<_>>(),
-                            COUNT / 2
-                        );
-                    };
-                    missing.remove(&msg.unwrap().pkt[..]);
-                }
+                arrivals.all_but(UNDER_WAY, i + 1, &mut setup).await;
             }
+            arrivals.all_but(0, COUNT, &mut setup).await;
             assert_eq!(setup.direct.ask(BusyOpen).await.unwrap(), [addr(&peer)]);
         }
 
@@ -3895,6 +3881,7 @@ mod tests {
             };
             // Half of them come after the receiving task says that it sends much.
             let flood = keepalives(2000);
+            let mut arrivals = Arriving::new(&flood);
             for (i, msg) in flood.iter().enumerate() {
                 other.send(msg).await.unwrap();
                 if i == flood.len() / 2 {
@@ -3904,13 +3891,15 @@ mod tests {
                     };
                     setup.direct.ask(busy).await.unwrap();
                 }
-                if i % 50 == 0 {
+                if proof != Proof::None {
+                    arrivals.all_but(UNDER_WAY, i + 1, &mut setup).await;
+                } else if i % 50 == 0 {
                     tokio::task::yield_now().await;
                 }
             }
             assert_eq!(setup.direct.ask(BusyOpen).await.unwrap(), [them]);
             if proof != Proof::None {
-                all_arrive(&mut setup, &flood).await;
+                arrivals.all_but(0, flood.len(), &mut setup).await;
                 return;
             }
             let arrived = arrived_of(&mut setup, &flood).await;
@@ -3925,10 +3914,12 @@ mod tests {
             tx.send((DynEndpoint::udp(them), next)).await.unwrap();
             sent_from_its_own(&setup, them).await;
             let after = keepalives(200);
-            for msg in &after {
+            let mut arrivals = Arriving::new(&after);
+            for (i, msg) in after.iter().enumerate() {
                 other.send(msg).await.unwrap();
+                arrivals.all_but(UNDER_WAY, i + 1, &mut setup).await;
             }
-            all_arrive(&mut setup, &after).await;
+            arrivals.all_but(0, after.len(), &mut setup).await;
         }
 
         /// How many of `sent` come to the actor's sockets until nothing more comes for a moment.
@@ -3943,20 +3934,38 @@ mod tests {
             seen.len()
         }
 
-        /// Waits until all of `sent` have come to the actor's sockets.
-        async fn all_arrive(setup: &mut Setup, sent: &[Vec<u8>]) {
-            let sent: HashSet<_> = sent.iter().cloned().collect();
-            let mut seen = HashSet::new();
-            let counting = async {
-                while seen.len() < sent.len() {
-                    let msg = setup.received.recv().await.unwrap();
-                    if sent.contains(&msg.pkt[..]) {
-                        seen.insert(msg.pkt.to_vec());
-                    }
+        /// How many messages of a flood are under way at most where all of them have to arrive. The bus drops what an
+        /// actor doesn't take in time, here the one that tells the test, and a busy Mac's loopback loses some of what is
+        /// sent faster than it is read.
+        const UNDER_WAY: usize = 50;
+
+        /// Which of a flood's messages have come to the actor's sockets.
+        struct Arriving<'a> {
+            sent: &'a [Vec<u8>],
+            missing: HashSet<&'a [u8]>,
+        }
+
+        impl<'a> Arriving<'a> {
+            fn new(sent: &'a [Vec<u8>]) -> Self {
+                let missing = sent.iter().map(Vec::as_slice).collect();
+                Self { sent, missing }
+            }
+
+            /// Waits until all but `under_way` of the first `count` have come.
+            async fn all_but(&mut self, under_way: usize, count: usize, setup: &mut Setup) {
+                let to_come = self.sent.len() - count;
+                while self.missing.len() > to_come + under_way {
+                    let Ok(msg) = tokio::time::timeout(ARRIVAL, setup.received.recv()).await else {
+                        let sent = self.sent[..count].iter();
+                        let lost = sent.positions(|msg| self.missing.contains(&msg[..]));
+                        panic!(
+                            "of {count} sent, these didn't arrive: {:?}",
+                            lost.collect::<Vec<_>>()
+                        );
+                    };
+                    self.missing.remove(&msg.unwrap().pkt[..]);
                 }
-            };
-            let all = tokio::time::timeout(ARRIVAL, counting).await;
-            assert!(all.is_ok(), "{} of {} arrived", seen.len(), sent.len());
+            }
         }
 
         /// This Mac's address towards the outside, if its firewall blocks all incoming connections, which this
