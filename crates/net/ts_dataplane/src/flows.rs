@@ -1194,42 +1194,50 @@ mod tests {
     }
 
     /// A peer at its share of first fragments, behind all that three others have kept, loses its own oldest without
-    /// looking at theirs (#69).
+    /// looking at theirs (#69): it costs about what it does without the others, by the quickest of many short rounds, as
+    /// other work on the machine makes some of them slow.
     #[test]
     fn a_peer_at_its_share_of_fragments_costs_the_same_behind_others() {
+        const ROUND: u16 = 500;
         let now = Instant::now();
-        let mut flows = keeping(KEPT);
         let many = u16::try_from(FRAGMENTS_PER_PEER).unwrap();
+        let mut alone = keeping(KEPT);
+        let mut behind = keeping(KEPT);
         for other in 3..=5u8 {
             for id in 0..many {
                 let first = fragment([100, 64, 0, other], ME, id, true);
-                flows.let_in(&first, now, Grounds::Reply, PeerId(other.into()));
+                behind.let_in(&first, now, Grounds::Reply, PeerId(other.into()));
             }
         }
-        assert_eq!(flows.fragments.len(), 3 * FRAGMENTS_PER_PEER);
-        let start = Instant::now();
-        for i in 0..100_000u32 {
-            let id = u16::try_from(i % 65_536).unwrap();
-            flows.let_in(&fragment(PEER, ME, id, true), now, Grounds::Reply, FROM);
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "{:?}",
+        assert_eq!(behind.fragments.len(), 3 * FRAGMENTS_PER_PEER);
+
+        let round = |flows: &mut Flows, first: u16| {
+            let start = Instant::now();
+            for id in first..first + ROUND {
+                flows.let_in(&fragment(PEER, ME, id, true), now, Grounds::Reply, FROM);
+            }
             start.elapsed()
-        );
-        assert_eq!(flows.fragments.len(), FRAGMENTS_KEPT);
+        };
+        let quickest = (0..100)
+            .map(|i| [&mut alone, &mut behind].map(|flows| round(flows, i * ROUND)))
+            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1])])
+            .unwrap();
+        // A look at the others' takes more than ten times as long.
+        assert!(quickest[1] < 4 * quickest[0], "{quickest:?}");
+
+        assert_eq!(behind.fragments.len(), FRAGMENTS_KEPT);
         for other in 3..=5u8 {
             assert!(lets_in(
-                &mut flows,
+                &mut behind,
                 &fragment([100, 64, 0, other], ME, 0, false),
                 now
             ));
         }
         // The last of its own are kept, the earlier ones are gone.
-        let last = u16::try_from(99_999 % 65_536).unwrap();
-        assert!(lets_in(&mut flows, &fragment(PEER, ME, last, false), now));
+        let last = 100 * ROUND - 1;
+        assert!(lets_in(&mut behind, &fragment(PEER, ME, last, false), now));
         assert!(!lets_in(
-            &mut flows,
+            &mut behind,
             &fragment(PEER, ME, last - many, false),
             now
         ));
