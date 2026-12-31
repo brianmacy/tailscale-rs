@@ -29,6 +29,9 @@ Put changes for the upcoming release here!
 - Fixed (`ts_netstack_smoltcp`): what a TCP connection remembers of the segments it sent again counts as buffer memory
   now, and there is at most as much as a full transmit buffer needs. A peer with tiny segments could have it grow to
   megabytes. What doesn't fit is still sent again; if it is lost once more, the retransmission timer finds that. (#74)
+- Fixed (`ts_netstack_smoltcp`): how many lost segments and gaps a TCP connection remembers is by the size of the
+  segments that are really sent, no longer by what the peer says it takes. With a peer that takes jumbo frames, a large
+  window lost at once was more than it could note, and what was lost again waited for the retransmission timer. (#74)
 
 ### New in 0.8.0+brianmacy.40
 

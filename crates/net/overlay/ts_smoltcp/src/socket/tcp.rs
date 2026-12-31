@@ -552,18 +552,28 @@ struct Recovery {
     allowance: usize,
 }
 
+/// The most octets of data in a segment from `addr`, by the MTU.
+fn local_mss(cx: &mut Context, addr: IpAddress) -> usize {
+    let ip_header_len = match addr {
+        #[cfg(feature = "proto-ipv4")]
+        IpAddress::Ipv4(_) => crate::wire::IPV4_HEADER_LEN,
+        #[cfg(feature = "proto-ipv6")]
+        IpAddress::Ipv6(_) => crate::wire::IPV6_HEADER_LEN,
+    };
+    cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN
+}
+
 impl Recovery {
-    /// Whether one more segment that is sent again can be noted. There is room for a whole buffer of segments, but the
-    /// remote chooses their size: tiny ones don't get it more.
+    /// Whether one more segment that is sent again can be noted. There is room for a whole buffer of segments.
     fn reserve_resend(
         &self,
         buffers: &mut Option<Buffers>,
         tx_capacity: usize,
-        remote_mss: usize,
+        least_segment: usize,
     ) -> bool {
         let needed = self.resends.count() + 1;
         let buffer = buffers.as_ref().map_or(tx_capacity, Buffers::tx_max);
-        let limit = buffer / remote_mss.max(DEFAULT_MSS) + ranges::LEAST;
+        let limit = buffer / least_segment + ranges::LEAST;
         needed <= limit
             && buffers
                 .as_mut()
@@ -631,6 +641,8 @@ pub struct Socket<'a> {
     remote_has_sack: bool,
     /// The maximum number of data octets that the remote side may receive.
     remote_mss: usize,
+    /// The same for this side, by the device's MTU, once something is sent.
+    local_mss: usize,
     /// The timestamp of the last packet received.
     remote_last_ts: Option<Instant>,
     /// The sequence number of the last packet received, used for sACK
@@ -693,6 +705,9 @@ pub struct Socket<'a> {
 
 const DEFAULT_MSS: usize = 536;
 
+/// The most octets of options that a TCP header has room for.
+const MAX_OPTIONS_LEN: usize = 40;
+
 /// Minimum MSS we accept from the remote, same value as Linux's `TCP_MIN_SND_MSS`.
 /// Without it, a peer advertising a tiny MSS could force segments to carry little
 /// or no payload once the TCP options length is subtracted from the effective MSS,
@@ -748,6 +763,7 @@ impl<'a> Socket<'a> {
             remote_win_scale: None,
             remote_has_sack: false,
             remote_mss: DEFAULT_MSS,
+            local_mss: usize::MAX,
             remote_last_ts: None,
             local_rx_last_ack: None,
             local_rx_last_seq: None,
@@ -869,13 +885,19 @@ impl<'a> Socket<'a> {
             (None, true) => self.rx_buffer.capacity(),
             (None, false) => self.tx_buffer.capacity(),
         };
-        // The remote chooses its segment size. A tiny one doesn't get it more ranges.
-        let limit = Ranges::limit(buffer, self.remote_mss.max(DEFAULT_MSS));
+        let limit = Ranges::limit(buffer, self.least_full_segment());
         let has_memory = match &mut self.buffers {
             Some(buffers) if count < limit => buffers.reserve_ranges(counts[0] + counts[1] + 1),
             _ => true,
         };
         if has_memory { limit } else { count }
+    }
+
+    /// The least payload that a full segment has, either way: as much as both sides take, less all options. The remote
+    /// chooses its size, but a tiny one doesn't get it notes on more segments.
+    fn least_full_segment(&self) -> usize {
+        let mss = self.remote_mss.min(self.local_mss);
+        mss.saturating_sub(MAX_OPTIONS_LEN).max(DEFAULT_MSS)
     }
 
     /// Gives back the memory of the ranges once nothing is missing on either side.
@@ -3121,13 +3143,6 @@ impl<'a> Socket<'a> {
             return true;
         }
 
-        let ip_header_len = match self.tuple.unwrap().local.addr {
-            #[cfg(feature = "proto-ipv4")]
-            IpAddress::Ipv4(_) => crate::wire::IPV4_HEADER_LEN,
-            #[cfg(feature = "proto-ipv6")]
-            IpAddress::Ipv6(_) => crate::wire::IPV6_HEADER_LEN,
-        };
-
         // The effective max segment size, taking into account the options and the local and remote limits.
         let options_len = if self.tsval_generator.is_some() {
             12
@@ -3135,7 +3150,7 @@ impl<'a> Socket<'a> {
             0
         };
 
-        let local_mss = cx.ip_mtu() - ip_header_len - TCP_HEADER_LEN;
+        let local_mss = local_mss(cx, self.tuple.unwrap().local.addr);
         let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
         // Have we sent data that hasn't been ACKed yet?
@@ -3253,6 +3268,7 @@ impl<'a> Socket<'a> {
 
         // NOTE(unwrap): we check tuple is not None above.
         let tuple = self.tuple.unwrap();
+        self.local_mss = local_mss(cx, tuple.local.addr);
 
         // Check if the interface still has our source IP address.
         // If not (e.g. the interface's IP changed), reset the socket.
@@ -3471,8 +3487,7 @@ impl<'a> Socket<'a> {
                 // 3. MSS we can send, determined by our MTU.
                 // 4. Our congestion window
                 let options_len = repr.header_len() - TCP_HEADER_LEN;
-                let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
-                let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
+                let effective_mss = self.local_mss.min(self.remote_mss).saturating_sub(options_len);
 
                 let offset = if self.pending_fast_retransmit {
                     let size = effective_mss.min(self.tx_buffer.len());
@@ -3708,13 +3723,14 @@ impl<'a> Socket<'a> {
             }
             self.rtte
                 .on_send(cx.now(), repr.seq_number + repr.segment_len());
+            let least_segment = self.least_full_segment();
             if let Some(recovery) = &mut self.recovery {
                 if let Some((offset, end)) = resent {
                     recovery.next = recovery.next.max(end);
                     let has_memory = recovery.reserve_resend(
                         &mut self.buffers,
                         self.tx_buffer.capacity(),
-                        self.remote_mss,
+                        least_segment,
                     );
                     let start = repr.seq_number;
                     recovery.resends.on_send(start, end, self.remote_last_seq, has_memory);

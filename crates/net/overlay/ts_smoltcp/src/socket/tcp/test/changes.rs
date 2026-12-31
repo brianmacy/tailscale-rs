@@ -1592,3 +1592,52 @@ fn what_is_sent_again_takes_little_memory() {
     assert!(s.recovery.is_none());
     assert_eq!(memory.used(), buffers);
 }
+
+/// All of a large window of full segments can be sent again, and again, with a note on each: every time, what the remote
+/// has shows what is lost, without the retransmission timer. Also if the remote takes larger segments than we send. (#74)
+#[test]
+fn a_large_window_lost_again_and_again_is_found_each_time() {
+    // The test's device has an MTU of 1500.
+    for (remote_mss, full) in [(1240, 1240), (8960, 1460)] {
+        lose_a_large_window(remote_mss, full);
+    }
+}
+
+fn lose_a_large_window(remote_mss: usize, full: usize) {
+    const WINDOW: usize = 4 << 20;
+    let segments = WINDOW / full;
+    let memory = BufferMemory::new(1 << 25);
+    let mut s = growing(WINDOW, WINDOW, &memory);
+    s.set_congestion_control(CongestionControl::None);
+    s.set_nagle_enabled(false);
+    s.remote_mss = remote_mss;
+    s.remote_win_len = WINDOW;
+    let data = vec![0; segments * full];
+    assert_eq!(s.send_slice(&data), Ok(data.len()));
+    let octets = |s: &mut TestSocket, time| {
+        let len = |it: &(usize, f32)| (it.1 * MSS as f32).round() as usize;
+        sent(s, time).iter().map(len).sum::<usize>()
+    };
+    assert_eq!(octets(&mut s, 0), data.len());
+
+    let first = s.local_seq_no;
+    let place = |segment: usize| (first + segment * full).0 as u32;
+    let mut lost = segments;
+    for time in [100, 200, 300, 400] {
+        // Of what was sent last, only the last ones arrive that show the others to be lost.
+        let arrive = (LOST_AFTER * remote_mss).div_ceil(full);
+        lost -= arrive;
+        let mut again = 0;
+        for _ in 0..segments {
+            ack_with_range(&mut s, time, place(lost), place(lost + arrive));
+            again += octets(&mut s, time);
+            if again == lost * full {
+                break;
+            }
+        }
+        assert_eq!(again, lost * full, "at {time} ms, {remote_mss}");
+        let recovery = s.recovery.as_ref().unwrap();
+        assert!(!recovery.timeout);
+        assert!(recovery.resends.count() >= lost, "at {time} ms, {remote_mss}");
+    }
+}
