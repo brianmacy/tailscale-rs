@@ -42,6 +42,8 @@ Put changes for the upcoming release here!
 - Fixed (`ts_runtime`): a node that is started again in the same process waits up to 2 s for its UDP port. macOS
   sometimes frees a closed port only after up to a second, but the node took another one after 100 ms, and its peers
   went on sending to the old one for up to 6.5 s. (#76)
+- Fixed (`ts_runtime`): one packet that the system refuses to send no longer moves a peer from its direct path to
+  DERP. The path is given up once everything sent there is refused for 100 ms. (#78)
 
 ### New in 0.8.0+brianmacy.40
 
