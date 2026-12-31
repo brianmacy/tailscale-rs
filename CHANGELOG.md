@@ -20,6 +20,7 @@ Put changes for the upcoming release here!
   (#68)
 - Fixed (`ts_runtime`): a node that is dropped just as it starts, or as a peer becomes active, no longer panics in a
   background task when its bus or registry is gone first.
+- Fixed (`ts_runtime`): a DERP connection that ends while the node stops is no longer logged as an error (#71).
 
 ### New in 0.8.0+brianmacy.39
 
