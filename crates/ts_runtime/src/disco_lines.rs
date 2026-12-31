@@ -160,8 +160,10 @@ impl DiscoLines {
         lock(&self.peers).clear();
     }
 
-    /// Gives a message to the actor of the peer that has its sender's disco key, if that is active.
-    pub fn to_peer(&self, store: &kv::KvStore, message: &IncomingDiscoMsg) {
+    /// Gives a message to the actor of the peer that has its sender's disco key, if that is active. Returns whether
+    /// one took it.
+    pub fn to_peer(&self, store: &kv::KvStore, message: &IncomingDiscoMsg) -> bool {
+        let mut taken = false;
         let sender = *message.packet.get().sender_pubkey();
         let tables = store.begin_ro_transaction(KV_OWNER);
         tables.Peers.indexes().disco_key.with(&sender, |ids| {
@@ -171,7 +173,7 @@ impl DiscoLines {
                     continue;
                 };
                 match actor.tell(message.clone()).try_send() {
-                    Ok(()) => {}
+                    Ok(()) => taken = true,
                     Err(SendError::MailboxFull(_)) => {
                         self.count(At::PeerActor, message.packet.get().ty());
                     }
@@ -181,6 +183,7 @@ impl DiscoLines {
                 }
             }
         });
+        taken
     }
 
     fn count(&self, at: At, kind: Option<MessageType>) {

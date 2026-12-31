@@ -1,4 +1,8 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
+};
 
 use bytes::{Bytes, BytesMut};
 use itertools::Itertools;
@@ -6,6 +10,7 @@ use kameo::{
     actor::{ActorRef, WeakActorRef},
     mailbox::{MailboxReceiver, Signal},
 };
+use tokio::time::Instant;
 use ts_disco_protocol::{CallMeMaybe, MessageType, Ping, Pong, SharedKey};
 #[cfg(test)]
 use ts_keys::DiscoKeyPair;
@@ -37,6 +42,10 @@ pub struct Disco {
     env: Env,
     /// Keeps this actor running: it gets its messages from a line, and an actor that nobody has a reference to stops.
     _me: ActorRef<Self>,
+    /// When we last acted on a [`CallMeMaybe`] of each peer, if within [`CALL_EVERY`].
+    called: HashMap<DiscoPublicKey, Instant>,
+    /// The newest one of each peer that came sooner than that, and when it has its turn.
+    waiting: HashMap<DiscoPublicKey, (Instant, IncomingDiscoMsg)>,
 }
 
 impl kameo::Actor for Disco {
@@ -46,21 +55,29 @@ impl kameo::Actor for Disco {
     async fn on_start(env: Env, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
         env.register(None, &slf).await?;
 
-        Ok(Self { env, _me: slf })
+        Ok(Self {
+            env,
+            _me: slf,
+            called: Default::default(),
+            waiting: Default::default(),
+        })
     }
 
-    /// Answers what waits in its line, between its other messages.
+    /// Answers what waits in its line, between its other messages, and the call-me-maybes whose turn has come.
     async fn next(
         &mut self,
         _: WeakActorRef<Self>,
         mailbox: &mut MailboxReceiver<Self>,
     ) -> Result<Option<Signal<Self>>, Self::Error> {
         loop {
-            let msg = tokio::select! {
+            let due = self.waiting.values().map(|(due, _)| *due).min();
+            tokio::select! {
                 signal = mailbox.recv() => return Ok(signal),
-                msg = self.env.disco_lines.to_disco.next() => msg,
-            };
-            self.answer(msg).await;
+                msg = self.env.disco_lines.to_disco.next() => self.answer(msg).await,
+                () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                    self.answer_waiting().await;
+                }
+            }
         }
     }
 }
@@ -88,8 +105,17 @@ impl BusMessage for SendDisco {
 }
 
 impl Disco {
+    /// Answers the call-me-maybes whose turn has come.
+    async fn answer_waiting(&mut self) {
+        let now = Instant::now();
+        let due = self.waiting.extract_if(|_, (due, _)| *due <= now);
+        for (_, (_, msg)) in due.collect::<Vec<_>>() {
+            self.answer(msg).await;
+        }
+    }
+
     #[tracing::instrument(skip_all, fields(ty = ?msg.packet.get().ty(), sender = ?msg.sender))]
-    async fn answer(&self, msg: IncomingDiscoMsg) {
+    async fn answer(&mut self, msg: IncomingDiscoMsg) {
         let pkt = msg.packet.get();
 
         match pkt.ty() {
@@ -103,6 +129,23 @@ impl Disco {
                     tracing::debug!("malformed call me maybe");
                     return;
                 };
+
+                let peer = *pkt.sender_pubkey();
+                let now = Instant::now();
+                self.called.retain(|_, at| now - *at < CALL_EVERY);
+                if let Some(&at) = self.called.get(&peer) {
+                    tracing::debug!("call me maybe soon after another, keeping it");
+                    self.waiting.insert(peer, (at + CALL_EVERY, msg));
+                    return;
+                }
+                self.called.insert(peer, now);
+                // This one is newer.
+                self.waiting.remove(&peer);
+
+                // An active peer's actor pings the addresses itself, and measures the paths.
+                if self.env.disco_lines.to_peer(self.env.kv_store(), &msg) {
+                    return;
+                }
 
                 for addr in Self::endpoints(cmm) {
                     let ep = DynEndpoint::udp(addr);
@@ -185,6 +228,10 @@ impl Disco {
     }
 }
 
+/// How often, at most, a peer's [`CallMeMaybe`]s are acted on: the peer chooses the addresses that they have us ping.
+/// Shorter than the 5 s in which peers search for a path, so that one each round is taken at once.
+pub const CALL_EVERY: Duration = Duration::from_secs(3);
+
 /// The most endpoints of a [`CallMeMaybe`] that are pinged. A node with that many addresses has far fewer that count.
 const MAX_ENDPOINTS: usize = 32;
 
@@ -193,7 +240,9 @@ const MAX_ENDPOINTS: usize = 32;
 /// Go only leaves out IPv6 link-local addresses. Private, IPv4 link-local and public ones have to stay, even in our
 /// own networks: a peer next to us is reached at such an address, one behind the same router perhaps at our own
 /// public one, and nothing tells its addresses from a stranger's before it answers. So a peer can have us ping
-/// others, but only [`MAX_ENDPOINTS`] of them, with one small packet each every 5 s while it is active.
+/// others, but only [`MAX_ENDPOINTS`] of them at a time and others at most every [`CALL_EVERY`]. Each gets one small
+/// ping for the message, and while the peer is active one more in each round that searches for a path, usually every
+/// 5 s. Larger pings go only to an address that has answered a small one (#73).
 fn may_be_peer(ip: IpAddr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
@@ -265,8 +314,6 @@ impl Disco {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use kameo::{
         actor::Spawn,
         message::{Context, Message},
@@ -499,6 +546,9 @@ mod tests {
         us.receive(&derp, &peer.disco_keys, MessageType::CallMeMaybe, &cmm);
         us.answers(&["192.0.2.2:1"]).await;
 
+        // From the other peer: this one has had its turn.
+        let peer = us.peers[1].clone();
+        let derp = DynEndpoint::derp(peer.node_keys.public);
         let many = (1..=60).map(|port| format!("192.0.2.2:{port}"));
         let many = many.collect::<Vec<_>>();
         let many = many.iter().map(String::as_str).collect::<Vec<_>>();

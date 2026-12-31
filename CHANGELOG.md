@@ -21,6 +21,11 @@ Put changes for the upcoming release here!
 - Fixed (`ts_runtime`): a node that is dropped just as it starts, or as a peer becomes active, no longer panics in a
   background task when its bus or registry is gone first.
 - Fixed (`ts_runtime`): a DERP connection that ends while the node stops is no longer logged as an error (#71).
+- Security (`ts_runtime`): a peer can no longer have this node send large packets to addresses that it names. One
+  call-me-maybe with 32 addresses made the node send 131 KB there; now it is one small ping each, 4 KB in all, and
+  at most one call-me-maybe of a peer is acted on every 3 s, of those that come sooner the newest, once the time is
+  up. The large pings that ask whether a path takes full packets go only to an address that has answered a small
+  one. (#73)
 
 ### New in 0.8.0+brianmacy.39
 
