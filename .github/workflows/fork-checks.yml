@@ -62,6 +62,9 @@ jobs:
         run: cargo deny --workspace --all-features check all
       - name: Advisories (cargo audit)
         run: cargo audit
+      # ts_smoltcp is a renamed copy of smoltcp, which advisories don't name. Uses the database just fetched.
+      - name: Advisories for the copy of smoltcp
+        run: bin/check-upstream-advisories
       - name: Audits (cargo vet)
         run: cargo vet --locked
       # Only the fork's own: upstream's are disabled here, and zizmor cannot read python.yml.

@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Fails when RustSec has an advisory for the smoltcp release that ts_smoltcp was copied from. cargo audit and cargo deny
+# match advisories by crate name, and the copy has another name, so they never see one for smoltcp.
+#
+# The release comes from ts_smoltcp's description, "smoltcp X.Y.Z ...", so it is stated once. cargo audit then checks a
+# lockfile with only that release, against the database that it has already fetched and with the exceptions in
+# .cargo/audit.toml.
+#
+# Usage: bin/check-upstream-advisories [CARGO_AUDIT_OPTION...]
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+metadata=$(cargo metadata --format-version 1 --locked --no-deps)
+description=$(jq -r '.packages[] | select(.name == "ts_smoltcp") | .description' <<<"$metadata")
+if ! [[ "$description" =~ ^smoltcp\ ([0-9]+\.[0-9]+\.[0-9]+)(\ |$) ]]; then
+    echo "ts_smoltcp's description doesn't start with \"smoltcp X.Y.Z\": \"$description\"" >&2
+    exit 1
+fi
+version="${BASH_REMATCH[1]}"
+
+# In the target directory, which isn't kept: the file is written again each time.
+dir="$(jq -r .target_directory <<<"$metadata")/upstream-advisories"
+mkdir -p "$dir"
+cat >"$dir/Cargo.lock" <<EOF
+version = 4
+
+[[package]]
+name = "smoltcp"
+version = "$version"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+EOF
+
+echo "ts_smoltcp is smoltcp $version: its advisories"
+cargo audit --no-fetch --file "$dir/Cargo.lock" "$@"

@@ -1,5 +1,7 @@
 [package]
 name = "ts_smoltcp"
+# Goes on starting with "smoltcp X.Y.Z", the release that this is a copy of: bin/check-upstream-advisories and Taillight's
+# CI take it from here, to look for that release's advisories.
 description = "smoltcp 0.14.0 with changes to its TCP for ts_netstack_smoltcp"
 categories = ["network-programming"]
 keywords = ["ip", "tcp", "udp", "network", "netstack"]
