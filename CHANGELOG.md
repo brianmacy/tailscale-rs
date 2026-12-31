@@ -14,6 +14,8 @@ Put changes for the upcoming release here!
   through DERP. A batch to such an address ends after two refusals in a row, no longer after one system call per
   packet. A packet that is too long, or that finds the interface's queue full, is counted too, and the path stays.
   (#68)
+- Fixed (`ts_runtime`): a node that is dropped just as it starts, or as a peer becomes active, no longer panics in a
+  background task when its bus or registry is gone first.
 
 ### New in 0.8.0+brianmacy.39
 

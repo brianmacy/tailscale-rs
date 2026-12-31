@@ -289,7 +289,15 @@ impl Message<ActivePeers> for PathDiscoverer {
                 .spawn()
                 .await;
 
-            aref.wait_for_startup_result().await.unwrap();
+            let started = aref.wait_for_startup_result().await;
+            // Without the bus or the registry, no other starts either: the node stops.
+            if let Err(kameo::error::HookError::Error(error)) = &started
+                && error.is_gone()
+            {
+                error.report(&self.env, "starting to look for a peer's paths");
+                return;
+            }
+            started.unwrap();
             let line = aref.clone().recipient::<IncomingDiscoMsg>().downgrade();
             self.env.disco_lines.add_peer(to_create, line);
             self.peer_pds.insert(to_create, aref);
@@ -2971,6 +2979,22 @@ mod tests {
             .unwrap();
         let took = moved.elapsed();
         assert!(took < TRUST_DURATION + PROBE_PERIOD / 10, "{took:?}");
+    }
+
+    /// When a node is dropped, its bus can be gone before a peer that has just become active has its actor. That
+    /// is no reason to panic.
+    #[tokio::test]
+    async fn a_peer_that_comes_after_the_bus_is_gone_is_left_out() {
+        let env = Env::new(NodeState::generate());
+        let discoverer = PathDiscoverer::spawn(env.clone());
+        discoverer.wait_for_startup().await;
+        env.begin_stop();
+        env.bus.stop_gracefully().await.unwrap();
+        env.bus.wait_for_shutdown().await;
+
+        let active: ActivePeers = Arc::new([PEER].into());
+        discoverer.tell(active).await.unwrap();
+        discoverer.ask(PeerPaths).await.expect("it goes on");
     }
 
     /// A path on which a send fails is left at once, and another address that answers is used right away (#68).
