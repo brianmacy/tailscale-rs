@@ -153,7 +153,8 @@ impl Env {
     pub async fn disco_arrived(&self, msg: IncomingDiscoMsg) -> Result<(), Error> {
         let ty = msg.packet.get().ty();
         let to_answer = matches!(ty, Some(MessageType::Ping | MessageType::CallMeMaybe));
-        if to_answer || ty == Some(MessageType::Pong) {
+        // A call-me-maybe gets to the peer's actor from the one that answers, which limits how many do.
+        if matches!(ty, Some(MessageType::Ping | MessageType::Pong)) {
             self.disco_lines.to_peer(self.kv_store(), &msg);
         }
         // What isn't between the peers alone is the relay manager's.

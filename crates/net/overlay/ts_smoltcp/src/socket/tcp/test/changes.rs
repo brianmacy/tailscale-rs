@@ -1447,24 +1447,51 @@ fn ack_with_range(s: &mut TestSocket, time: i64, start: u32, end: u32) {
     send(s, Instant::from_millis(time), &repr);
 }
 
-/// A range that goes around all sequence numbers, as a hostile remote can send, says nothing, also while nothing is on
-/// its way (#72).
+/// The numbers of the socket's first octet to try: its usual one, and those shortly before a comparison of sequence
+/// numbers turns.
+const FIRST_NUMBERS: [u32; 3] = [LOCAL_SEQ.0 as u32 + 1, (1 << 31) - 500, u32::MAX - 500];
+
+/// As [`sending`], but its first octet has the number `first`.
+fn sending_from(first: u32, len: usize) -> TestSocket {
+    let mut s = sending(len);
+    s.local_seq_no = TcpSeqNumber(first as i32);
+    s.remote_last_seq = s.local_seq_no;
+    s
+}
+
+/// Sends what the socket has to send at `time`, whatever that is.
+fn send_all(s: &mut TestSocket, time: i64) {
+    s.cx.set_now(Instant::from_millis(time));
+    let mut is_sent = true;
+    while is_sent {
+        is_sent = false;
+        s.socket
+            .dispatch(&mut s.cx, |_, _, _| {
+                is_sent = true;
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+    }
+}
+
+/// A range that goes around all sequence numbers, or begins half of them away, as a hostile remote can send, says
+/// nothing, also while nothing is on its way (#72, #75).
 #[test]
-fn a_range_around_all_sequence_numbers_is_ignored() {
-    for is_sent in [false, true] {
-        let mut s = sending(10 * MSS);
-        if is_sent {
-            sent(&mut s, 0);
+fn a_range_around_the_sequence_numbers_is_ignored() {
+    for first in FIRST_NUMBERS {
+        for sent_len in [0, 10 * MSS as u32] {
+            let half = 0x7fff_ffff_u32;
+            for end in [u32::MAX - 1, half + 2, half.wrapping_add(sent_len + 2)] {
+                let mut s = sending_from(first, 10 * MSS);
+                if sent_len > 0 {
+                    send_all(&mut s, 0);
+                }
+                let after = |offset: u32| first.wrapping_add(offset);
+                ack_with_range(&mut s, 10, after(half), after(end));
+                assert!(s.remote_sacked.is_empty(), "{first} {sent_len} {end}");
+                assert!(s.recovery.is_none(), "{first} {sent_len} {end}");
+            }
         }
-        let ack = s.local_seq_no.0 as u32;
-        ack_with_range(
-            &mut s,
-            10,
-            ack.wrapping_add(0x7fff_ffff),
-            ack.wrapping_sub(2),
-        );
-        assert!(s.remote_sacked.is_empty());
-        assert!(s.recovery.is_none());
     }
 }
 
@@ -1472,24 +1499,30 @@ fn a_range_around_all_sequence_numbers_is_ignored() {
 /// received, before a loss is seen and after.
 #[test]
 fn ranges_from_the_remote_never_reach_beyond_what_was_sent() {
+    use rand::{RngExt, SeedableRng};
+
     let turns = [0, 10 * MSS as u32, 1 << 31, u32::MAX];
-    let number = |ack: u32| {
-        let near = turns[rand::random_range(0..turns.len())];
-        let off = rand::random_range(0..20 * MSS as u32);
-        match rand::random_range(0..3) {
-            0 => ack.wrapping_add(near).wrapping_add(off),
-            1 => ack.wrapping_add(near).wrapping_sub(off),
-            _ => rand::random(),
-        }
-    };
-    for _ in 0..300 {
-        let mut s = sending(10 * MSS);
-        sent(&mut s, 0);
+    for seed in 0..300 {
+        // Shown only if it fails.
+        println!("seed {seed}");
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut number = |ack: u32| {
+            let near = turns[rng.random_range(0..turns.len())];
+            let off = rng.random_range(0..20 * MSS as u32);
+            match rng.random_range(0..3) {
+                0 => ack.wrapping_add(near).wrapping_add(off),
+                1 => ack.wrapping_add(near).wrapping_sub(off),
+                _ => rng.random(),
+            }
+        };
+        let first = FIRST_NUMBERS[seed as usize % FIRST_NUMBERS.len()];
+        let mut s = sending_from(first, 10 * MSS);
+        send_all(&mut s, 0);
         for time in 1..100 {
             let ack = s.local_seq_no.0 as u32;
             ack_with_range(&mut s, time, number(ack), number(ack));
             assert!(s.remote_sacked.end() <= 10 * MSS);
-            sent(&mut s, time);
+            send_all(&mut s, time);
         }
     }
 }

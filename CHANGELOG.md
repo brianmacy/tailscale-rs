@@ -33,9 +33,23 @@ Put changes for the upcoming release here!
 ### New in 0.8.0+brianmacy.40
 
 - Security (`ts_netstack_smoltcp`): a peer with a TCP connection to the netstack could stop it for all peers with one
-  packet. A selective ACK whose range went around all sequence numbers was taken as valid, and the sender then
-  panicked. Only what was sent and isn't ACKed counts now. In `.39` only; before it, such a packet disturbed no more
-  than its own connection. (#72)
+  packet, in `.37`, `.38` and `.39`. A selective ACK whose range went half or all the way around the sequence numbers
+  was taken as valid, and the sender then panicked. Only what was sent and isn't ACKed counts now. Every
+  application that accepts or opens TCP connections through the netstack should move to `.40`. (#72, #75)
+- Fixed (`ts_runtime`): a packet that the system refused to send directly, as without a route or behind a firewall, was
+  logged as an error and counted as sent, and the path stayed in use until its trust ran out after 6.5 s. It now
+  counts in `DroppedPackets::to_underlay`, and the peer is reached another way at once: at another address or
+  through DERP. A batch to such an address ends after two refusals in a row, no longer after one system call per
+  packet. A packet that is too long, or that finds the interface's queue full, is counted too, and the path stays.
+  (#68)
+- Fixed (`ts_runtime`): a node that is dropped just as it starts, or as a peer becomes active, no longer panics in a
+  background task when its bus or registry is gone first.
+- Fixed (`ts_runtime`): a DERP connection that ends while the node stops is no longer logged as an error (#71).
+- Security (`ts_runtime`): a peer can no longer have this node send large packets to addresses that it names. One
+  call-me-maybe with 32 addresses made the node send 131 KB there; now it is one small ping each, 4 KB in all, and
+  at most one call-me-maybe of a peer is acted on every 3 s, of those that come sooner the newest, once the time is
+  up. The large pings that ask whether a path takes full packets go only to an address that has answered a small
+  one. (#73)
 
 ### New in 0.8.0+brianmacy.39
 

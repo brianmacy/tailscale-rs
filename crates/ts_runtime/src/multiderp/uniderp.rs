@@ -86,7 +86,7 @@ impl Uniderp {
     }
 }
 
-async fn start_runner(mut runner: Runner) {
+async fn start_runner(mut runner: Runner, env: Env) {
     let mut backoff = Backoff::default();
     let mut network = runner.network.changes();
 
@@ -96,7 +96,11 @@ async fn start_runner(mut runner: Runner) {
         let mut queue = runner.queue.lock().await;
         queue.set_connected(false);
         runner.connected_tx.send_replace(false);
-        tracing::error!(error = %e, region_id = %runner.region_id, "derp client failed, will reconnect");
+        if env.stopping() {
+            tracing::debug!(error = %e, region_id = %runner.region_id, "derp client ended with the node");
+        } else {
+            tracing::error!(error = %e, region_id = %runner.region_id, "derp client failed, will reconnect");
+        }
         tokio::select! {
             () = backoff.wait(started.elapsed()) => {}
             // What failed may work from here.
@@ -187,7 +191,8 @@ impl kameo::Actor for Uniderp {
             network: args.env.network.clone(),
         };
 
-        let task = Task::spawn_link(&slf, start_runner(runner.clone()).boxed()).await;
+        let task =
+            Task::spawn_link(&slf, start_runner(runner.clone(), args.env.clone()).boxed()).await;
         Task::spawn_link(
             &slf,
             tell_home_derp(args.env.clone(), home_derp_rx, connected_rx).boxed(),
@@ -278,7 +283,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
 
                         self.task = Task::spawn_link(
                             ctx.actor_ref(),
-                            start_runner(self.runner_state.clone()).boxed(),
+                            start_runner(self.runner_state.clone(), self.env.clone()).boxed(),
                         )
                         .await;
                     }
@@ -673,6 +678,32 @@ mod tests {
             network,
         };
         (runner, to_server)
+    }
+
+    /// A connection that fails is an error, but not once the node stops: then the server or our own end may be gone
+    /// first (#71).
+    #[tokio::test]
+    async fn a_failed_connection_is_an_error_unless_the_node_stops() {
+        let env = Env::new(ts_keys::NodeState::generate());
+        for (stopping, level) in [(false, "ERROR"), (true, "DEBUG")] {
+            if stopping {
+                env.begin_stop();
+            }
+            // Its region has no server, so it fails at once.
+            let (runner, _to_server) = runner(NodeKeyPair::random(), NetworkWatch::default()).await;
+            let log = test_util::logged(tracing::Level::DEBUG, async {
+                let running = start_runner(runner, env.clone());
+                let running = timeout(Duration::from_millis(200), running).await;
+                running.expect_err("it goes on");
+            })
+            .await;
+            let said: Vec<_> = log.lines().filter(|l| l.contains("derp client")).collect();
+            assert!(!said.is_empty(), "{log}");
+            assert!(
+                said.iter().all(|l| l.contains(level)),
+                "stopping: {stopping}, {said:?}"
+            );
+        }
     }
 
     /// Without its address, nothing of the connection arrives any more, which would take two minutes to notice.
