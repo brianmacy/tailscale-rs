@@ -588,8 +588,11 @@ impl DirectActor {
 
     /// Sends a packet, if necessary from a new socket.
     async fn send(&mut self, buf: &[u8], addr: SocketAddr) -> io::Result<()> {
+        // Even a sleep of no time takes 1 ms, for each send.
         #[cfg(test)]
-        tokio::time::sleep(self.crawl).await;
+        if !self.crawl.is_zero() {
+            tokio::time::sleep(self.crawl).await;
+        }
         // Disco goes this way too: a pong that answers what floods us is the send that it waits for.
         if self.waiting.contains(&addr) || self.quiet.contains(&addr) {
             self.open_busy(addr, true).await;
@@ -3565,6 +3568,7 @@ mod tests {
         #[tokio::test]
         async fn an_idle_busy_socket_is_closed() {
             let setup = Setup::new().await;
+            after_the_first_look(&setup).await;
             let tx = sender(&setup).await;
             let peer = local_peer().await;
             let port = flood(&tx, &peer, BUSY_BYTES.div_ceil(DATAGRAM)).await;
@@ -3707,6 +3711,7 @@ mod tests {
         #[tokio::test]
         async fn what_comes_keeps_a_socket_in_use() {
             let mut setup = Setup::new().await;
+            after_the_first_look(&setup).await;
             let peer = local_peer().await;
             let port = setup.send_to(&peer).await.unwrap();
             let us = SocketAddr::new(addr(&peer).ip(), port);

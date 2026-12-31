@@ -473,6 +473,15 @@ impl TestNode {
         })
     }
 
+    /// The node as the control server describes it once the node has said its endpoints, which are then in it too.
+    pub async fn describe_with_endpoints(&self) -> Value {
+        let said = self.control.wait_for_endpoint(self.port).await;
+        let mut node = self.describe();
+        let endpoints = node["Endpoints"].as_array_mut().unwrap();
+        endpoints.extend(said.iter().map(|endpoint| json!(endpoint)));
+        node
+    }
+
     /// Tells the node of a peer, with which every port is open.
     pub fn knows(&self, peer: &Self) {
         self.knows_with_ports(peer, 0..=u16::MAX);

@@ -81,8 +81,8 @@ struct State {
     refuse: watch::Sender<usize>,
     /// Whether updates are answered, or wait until they are.
     answer: watch::Sender<bool>,
-    /// The ports of the endpoints in the last update.
-    endpoints: watch::Sender<Vec<u16>>,
+    /// The endpoints in the last update.
+    endpoints: watch::Sender<Vec<SocketAddr>>,
     /// The stream of netmaps. As with the real server, a node has only one: a new one ends it.
     netmaps: Mutex<Option<mpsc::UnboundedSender<Bytes>>>,
     /// How many registrations, then requests for a stream, to answer by asking to wait, and how.
@@ -252,12 +252,14 @@ impl TestControl {
         *requests.await.expect("the node did not ask").unwrap()
     }
 
-    /// Waits until the last update has an endpoint with this port.
-    pub async fn wait_for_endpoint(&self, port: u16) {
+    /// Waits until the last update has an endpoint with this port, and returns its endpoints.
+    pub async fn wait_for_endpoint(&self, port: u16) -> Vec<SocketAddr> {
         let mut endpoints = self.state.endpoints.subscribe();
-        let endpoints = endpoints.wait_for(|ports| ports.contains(&port));
+        let endpoints =
+            endpoints.wait_for(|all| all.iter().any(|endpoint| endpoint.port() == port));
         let endpoints = tokio::time::timeout(Duration::from_secs(30), endpoints);
-        endpoints.await.expect("the node did not say it").unwrap();
+        let endpoints = endpoints.await.expect("the node did not say it");
+        endpoints.unwrap().clone()
     }
 
     /// Asks the node to wait `retry_after` (the header's value) at its next `registers`
@@ -638,11 +640,8 @@ async fn http2_request(
     }
 
     let endpoints = body["Endpoints"].as_array().into_iter().flatten();
-    let ports = endpoints.filter_map(|endpoint| {
-        let endpoint: SocketAddr = endpoint.as_str()?.parse().ok()?;
-        Some(endpoint.port())
-    });
-    state.endpoints.send_replace(ports.collect());
+    let endpoints = endpoints.filter_map(|endpoint| endpoint.as_str()?.parse().ok());
+    state.endpoints.send_replace(endpoints.collect());
     *state.host_info.lock().unwrap() = body["Hostinfo"].clone();
     state.requests.send_modify(|requests| requests.updates += 1);
     let refuse = state.refuse.send_if_modified(|refuse| {
