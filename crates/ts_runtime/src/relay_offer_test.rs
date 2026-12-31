@@ -28,11 +28,19 @@ const BIND_LIFETIME: Duration = Duration::from_secs(5);
 
 /// The peer as control describes it to the node.
 fn describe(peer: &NodeState) -> serde_json::Value {
-    let addresses = ["100.64.0.2/32", "fd7a:115c:a1e0::2/128"];
+    describe_as(2, peer)
+}
+
+/// As [`describe`], a peer with this ID.
+fn describe_as(id: u8, peer: &NodeState) -> serde_json::Value {
+    let addresses = [
+        format!("100.64.0.{id}/32"),
+        format!("fd7a:115c:a1e0::{id}/128"),
+    ];
     json!({
-        "ID": 2,
-        "StableID": "n2",
-        "Name": "peer.example.ts.net.",
+        "ID": id,
+        "StableID": format!("n{id}"),
+        "Name": format!("peer{id}.example.ts.net."),
         "User": 1,
         "Cap": 152,
         "Key": peer.node_keys.public,
@@ -61,10 +69,22 @@ async fn offer_on(
     server_disco: DiscoPublicKey,
     addresses: Vec<SocketAddr>,
 ) {
+    offer_newer(relay, node, peer, server_disco, 1, addresses).await;
+}
+
+/// As [`offer_on`], with this Lamport ID.
+async fn offer_newer(
+    relay: &Relay,
+    node: &TestNode,
+    peer: &NodeState,
+    server_disco: DiscoPublicKey,
+    lamport_id: u64,
+    addresses: Vec<SocketAddr>,
+) {
     let endpoint = RelayEndpoint {
         server_disco,
         client_disco: sorted(node.keys.disco_keys.public, peer.disco_keys.public),
-        lamport_id: 1,
+        lamport_id,
         vni: VNI,
         bind_lifetime: BIND_LIFETIME,
         steady_state_lifetime: Duration::from_secs(300),
@@ -247,6 +267,90 @@ async fn only_the_challenge_of_the_current_handshake_is_answered() {
     .await
     .expect("an answer to the valid challenge");
     assert_eq!(answer, (generation, valid));
+
+    crate::Runtime::stop(&node.runtime).await;
+}
+
+/// A peer's offer that names the server and VNI of another peer's handshake, with whatever Lamport ID, neither ends that
+/// handshake nor keeps it from starting (brianmacy/tailscale-rs#74).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peers_offer_leaves_another_peers_handshake_alone() {
+    let relay = Relay::default();
+    let node = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+    let (peer, other) = (NodeState::generate(), NodeState::generate());
+    let _to_peer = relay.tap(peer.node_keys.public);
+    let _to_other = relay.tap(other.node_keys.public);
+    node.knows_described(describe(&peer), 0..=u16::MAX);
+    node.send(&json!({"PeersChanged": [describe_as(3, &other)]}));
+
+    // The other peer's offers reach the node first in one case, and second in the other.
+    for other_first in [false, true] {
+        let server = NodeState::generate().disco_keys;
+        let [sock, others]: [UdpSocket; 2] = sockets(2).await.try_into().unwrap();
+        let at = sock.local_addr().unwrap();
+        let others_at = others.local_addr().unwrap();
+        let mut buf = [0; 2048];
+        let mut bind = None;
+        // Until the node knows both.
+        for _ in 0..50 {
+            if other_first {
+                offer_newer(
+                    &relay,
+                    &node,
+                    &other,
+                    server.public,
+                    u64::MAX,
+                    vec![others_at],
+                )
+                .await;
+                if count(&others, Duration::from_millis(200)).await == 0 {
+                    continue;
+                }
+            }
+            offer_on(&relay, &node, &peer, server.public, vec![at]).await;
+            if let Ok(got) = timeout(Duration::from_millis(500), sock.recv_from(&mut buf)).await {
+                bind = Some(got.unwrap());
+                break;
+            }
+        }
+        let (len, from) = bind.expect("a bind for the peer's offer");
+        let packet = Packet::from_encrypted_bytes_mut(&mut buf[GeneveHeader::LEN..len]).unwrap();
+        let packet = packet.decrypt_in_place(&server.private).unwrap();
+        let bind = packet.as_msg::<BindUdpRelayEndpoint>().expect("a bind");
+        assert_eq!(bind.remote_key, peer.disco_keys.public);
+        let generation = bind.generation.get();
+        if !other_first {
+            offer_newer(
+                &relay,
+                &node,
+                &other,
+                server.public,
+                u64::MAX,
+                vec![others_at],
+            )
+            .await;
+            assert_eq!(count(&others, Duration::from_millis(500)).await, 1);
+        }
+
+        // The peer's handshake goes on.
+        let shared = SharedKey::new(&server.private, &node.keys.disco_keys.public);
+        let sealed = Disco::seal::<BindUdpRelayEndpointChallenge>(
+            BindUdpRelayEndpointChallenge::SIZE,
+            server.public,
+            &shared,
+            |msg| {
+                msg.vni.set(VNI);
+                msg.generation.set(generation);
+                msg.remote_key = peer.disco_keys.public;
+                msg.challenge = [3; CHALLENGE_LEN];
+            },
+        );
+        let header = GeneveHeader::encode(GeneveHeader::PROTO_DISCO, VNI, true);
+        let challenge = [&header[..], &sealed[..]].concat();
+        sock.send_to(&challenge, from).await.unwrap();
+        let answered = timeout(PATIENCE, sock.recv_from(&mut buf)).await;
+        assert!(answered.is_ok(), "no answer, other first: {other_first}");
+    }
 
     crate::Runtime::stop(&node.runtime).await;
 }

@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+### New in 0.8.0+brianmacy.41
+
+- Fixed (`ts_runtime`): a peer's offer of a peer relay endpoint can no longer end this node's handshake with another
+  peer at the same relay server, nor keep it from starting, which left that peer on DERP. (#74)
+
 ### New in 0.8.0+brianmacy.40
 
 - Security (`ts_netstack_smoltcp`): a peer with a TCP connection to the netstack could stop it for all peers with one

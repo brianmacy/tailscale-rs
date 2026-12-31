@@ -162,6 +162,10 @@ struct Handshake {
     offered: bool,
 }
 
+/// Which handshake: the server's disco key, the endpoint's VNI, and the peer's disco key, so that a peer's offer that
+/// names the endpoint of a handshake with another peer has nothing to do with that one (#74).
+type Key = (DiscoPublicKey, u32, DiscoPublicKey);
+
 /// See the [module](self).
 pub struct RelayManager {
     env: Env,
@@ -171,8 +175,8 @@ pub struct RelayManager {
     grants: ts_control::CapGrants,
     /// Allocations being asked for, by generation.
     allocations: HashMap<u32, Allocation>,
-    /// Handshakes under way, by the server's disco key and the endpoint's VNI.
-    handshakes: HashMap<(DiscoPublicKey, u32), Handshake>,
+    /// Handshakes under way.
+    handshakes: HashMap<Key, Handshake>,
     /// When each peer's relay paths were last looked for.
     searched: HashMap<PeerId, Instant>,
     /// The last generation of allocations and handshakes.
@@ -429,7 +433,7 @@ impl RelayManager {
             tracing::debug!(?peer, "a relay endpoint without a usable address");
             return;
         }
-        let key = (endpoint.server_disco, endpoint.vni);
+        let key = (endpoint.server_disco, endpoint.vni, peer_disco);
         if self
             .handshakes
             .get(&key)
@@ -517,7 +521,7 @@ impl RelayManager {
     }
 
     /// Pings the peer through the server, if the handshake may send more.
-    async fn ping(&mut self, key: (DiscoPublicKey, u32), at: SocketAddr) {
+    async fn ping(&mut self, key: Key, at: SocketAddr) {
         let ours = self.env.keys.node_keys.public;
         let Some(handshake) = self.handshakes.get_mut(&key) else {
             return;
@@ -553,13 +557,12 @@ impl RelayManager {
         let from = *pkt.sender_pubkey();
         let at = relay.server();
         if let Some(challenge) = pkt.as_msg::<BindUdpRelayEndpointChallenge>() {
-            let key = (from, relay.vni());
+            let key = (from, relay.vni(), challenge.remote_key);
             let Some(handshake) = self.handshakes.get_mut(&key) else {
                 return;
             };
             if challenge.generation.get() != handshake.generation
                 || challenge.vni.get() != handshake.endpoint.vni
-                || challenge.remote_key != handshake.peer_disco
                 || handshake.answered
             {
                 return;
@@ -653,7 +656,7 @@ impl RelayManager {
 
     /// Tells the dataplane whose messages to take, if that has changed.
     async fn publish_keys(&mut self) {
-        let keys: HashSet<_> = self.handshakes.keys().map(|(server, _)| *server).collect();
+        let keys: HashSet<_> = self.handshakes.keys().map(|(server, ..)| *server).collect();
         if self.published.as_ref() == Some(&keys) {
             return;
         }
