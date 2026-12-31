@@ -44,6 +44,8 @@ Put changes for the upcoming release here!
   went on sending to the old one for up to 6.5 s. (#76)
 - Fixed (`ts_runtime`): one packet that the system refuses to send no longer moves a peer from its direct path to
   DERP. The path is given up once everything sent there is refused for 100 ms. (#78)
+- Fixed (`ts_runtime`): when a second address of a peer fails soon after a first, a third one is tried at once, not
+  only with the next round of probes, up to 5 s later. (#78)
 
 ### New in 0.8.0+brianmacy.40
 

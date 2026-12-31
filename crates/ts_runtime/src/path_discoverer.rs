@@ -641,8 +641,9 @@ struct PeerPd {
     tx_lookup: HashMap<TxId, (DynEndpoint, Instant)>,
     /// The path in use, if there is one.
     best: Option<Best>,
-    /// When the system last refused to send on the best path.
-    send_failed: Option<Instant>,
+    /// The addresses on which the system refused to send while they were the best path, within the last round, and
+    /// when it last did.
+    send_failed: HashMap<DynEndpoint, Instant>,
     /// Heartbeats and the small pings of size checks that were sent over the best path, and when.
     heartbeats: HashMap<TxId, Instant>,
     /// Whether each address carries a full packet, and the checks under way (#69).
@@ -824,6 +825,13 @@ impl PeerPd {
         }
     }
 
+    /// Where the peer may be, from all that say so.
+    fn known_endpoints(&self) -> HashSet<DynEndpoint> {
+        let seen = self.seen_peer_endpoints.keys();
+        let told = self.endpoints_cmm.iter().chain(&self.endpoints_ctrl);
+        seen.chain(told).cloned().collect()
+    }
+
     async fn start_probes(&mut self) {
         let Some(disco_key) = self.disco_key else {
             tracing::trace!("no disco key known for peer, can't send pings");
@@ -856,11 +864,7 @@ impl PeerPd {
         // Pings go to all endpoints that are not disco coordinators, and they go first: when the peer
         // gets our `CallMeMaybe` and answers it with pings, our router lets those in. As in Go
         // (`sendDiscoPingsLocked`).
-        let mut eps = self.seen_peer_endpoints.keys().collect::<HashSet<_>>();
-        eps.extend(&self.endpoints_cmm);
-        eps.extend(&self.endpoints_ctrl);
-        let eps: Vec<_> = eps.into_iter().cloned().collect();
-        for ep in eps {
+        for ep in self.known_endpoints() {
             self.probe(ep, disco_key).await;
         }
 
@@ -1470,7 +1474,7 @@ impl kameo::Actor for PeerPd {
             sooner_timers: 0,
             rounds: 0,
             best: None,
-            send_failed: None,
+            send_failed: HashMap::new(),
             heartbeats: Default::default(),
             sizes: Default::default(),
             size_checks: Default::default(),
@@ -1752,9 +1756,9 @@ impl Message<JudgeSizes> for PeerPd {
 impl Message<SendFailed> for PeerPd {
     type Reply = ();
 
-    /// Withdraws the best path if it is the one that failed, and looks for another at once. If one failed within
-    /// the last round, only with the next: where pings go out and packets don't, each pong would bring the path
-    /// back to lose more of them (#68).
+    /// Withdraws the best path if it is the one that failed, and looks for another at once. One that also failed
+    /// within the last round is itself tried again only with the next: where pings go out and packets don't, each
+    /// pong would bring the path back to lose more of them (#68). The others that didn't fail are pinged at once (#78).
     async fn handle(&mut self, failed: SendFailed, _: &mut Context<Self, Self::Reply>) {
         let Some(best) = self.best.take_if(|best| best.ep == failed.0) else {
             return;
@@ -1764,12 +1768,17 @@ impl Message<SendFailed> for PeerPd {
         // A pong to an earlier ping doesn't say that we can send now.
         self.tx_lookup.retain(|_, (ep, _)| *ep != best.ep);
         self.publish_best().await;
-        let again = self
-            .send_failed
-            .replace(Instant::now())
-            .is_some_and(|at| at.elapsed() < PROBE_PERIOD * 2);
+        self.send_failed
+            .retain(|_, at| at.elapsed() < PROBE_PERIOD * 2);
+        let again = self.send_failed.insert(best.ep, Instant::now()).is_some();
         if !again {
             self.start_probes().await;
+        } else if let Some(disco_key) = self.disco_key {
+            for ep in self.known_endpoints() {
+                if !self.send_failed.contains_key(&ep) {
+                    self.probe(ep, disco_key).await;
+                }
+            }
         }
     }
 }
@@ -3130,6 +3139,40 @@ mod tests {
             .await
             .expect("no new path")
             .unwrap();
+    }
+
+    /// A second address that fails soon after a first doesn't put off the search for a third, and neither does one that
+    /// still answers pings but fails again (brianmacy/tailscale-rs#78).
+    #[tokio::test(start_paused = true)]
+    async fn each_address_that_fails_is_replaced_at_once() {
+        const SECOND: &str = "198.51.100.1:41641";
+        const THIRD: &str = "198.51.100.2:41641";
+        async fn replaced(setup: &mut Setup, failed: &str, by: &str) {
+            // Not just before a usual round, which would find it too.
+            setup.address.send_replace(udp(by));
+            let failed = SendFailed(udp(failed));
+            setup.env.publish_noretain(failed).await.unwrap();
+            let replaced = setup.path.wait_for(|p| p == &Some(udp(by)));
+            tokio::time::timeout(Duration::from_millis(100), replaced)
+                .await
+                .unwrap_or_else(|_| panic!("{by} is not used"))
+                .unwrap();
+        }
+        let mut setup = start_with(ADDRESS, true, &[ADDRESS, SECOND, THIRD]).await;
+        let first = setup.path.wait_for(|p| p == &Some(udp(ADDRESS)));
+        first.await.unwrap();
+        tokio::time::sleep(PROBE_PERIOD * 3).await;
+        replaced(&mut setup, ADDRESS, SECOND).await;
+        replaced(&mut setup, SECOND, THIRD).await;
+
+        tokio::time::sleep(PROBE_PERIOD * 3).await;
+        // Its pings still get through, so it is back at once.
+        setup.path.borrow_and_update();
+        let failed = SendFailed(udp(THIRD));
+        setup.env.publish_noretain(failed).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*setup.path.borrow(), Some(udp(THIRD)));
+        replaced(&mut setup, THIRD, ADDRESS).await;
     }
 
     /// Where pings get through and the peer's packets don't, the path is not taken up again with each pong: that
