@@ -11,7 +11,8 @@
 //! - We split rather than answer with ICMP "too big": to the system, the tunnel is a link of 1280 bytes, and QUIC can't
 //!   go below 1200 bytes of UDP payload, more than fits; an IPv6 host ignores a "too big" below 1280 (RFC 8200).
 //! - What can't be split cleanly goes whole: an IPv4 packet with options, an IPv6 packet with extension headers
-//!   before its payload, or one whose lengths don't add up. It is never sent broken.
+//!   before its payload, or one whose lengths don't add up; and all if the limit has no room for a piece. It is never
+//!   sent broken.
 
 use std::{
     hash::{BuildHasher, RandomState},
@@ -212,7 +213,7 @@ fn split_v4(packet: &mut PacketMut, limit: usize, ids: &Ids) -> Vec<PacketMut> {
     }
     let more = field & MF != 0;
     let start = field & OFFSET;
-    let chunk = (limit - HEADER) & !7;
+    let chunk = limit.saturating_sub(HEADER) & !7;
     let payload_len = packet.len() - HEADER;
     if chunk == 0 || usize::from(start) * 8 + payload_len > 0xffff {
         return Vec::new();
@@ -251,7 +252,8 @@ fn split_v6(packet: &mut PacketMut, limit: usize, ids: &Ids) -> Vec<PacketMut> {
         return Vec::new();
     }
     let next = packet[6];
-    if UNFRAGMENTABLE_V6.contains(&next) {
+    let chunk = limit.saturating_sub(BASE + FRAGMENT) & !7;
+    if chunk == 0 || UNFRAGMENTABLE_V6.contains(&next) {
         return Vec::new();
     }
     // Already a fragment: its pieces keep its identification, and the last keeps its "more fragments".
@@ -271,7 +273,6 @@ fn split_v6(packet: &mut PacketMut, limit: usize, ids: &Ids) -> Vec<PacketMut> {
         packet.copy_within(FRAGMENT..FRAGMENT + BASE, 0);
         (next, 0, false, ids.next(), BASE + FRAGMENT)
     };
-    let chunk = (limit - BASE - FRAGMENT) & !7;
     let payload_len = packet.len() - payload;
     let set = |out: &mut [u8], at: usize, len: usize, last: bool| {
         let offset = start + (at / 8) as u16;
@@ -546,6 +547,28 @@ mod tests {
         fit_to(&mut packets, LIMIT, &Ids::new());
         assert_eq!(packets.len(), 1);
         assert_eq!(&packets[0][..], &bytes[..]);
+    }
+
+    /// A limit that leaves no room for a piece of 8 bytes behind the headers splits nothing: the packets go whole
+    /// (brianmacy/tailscale-rs#74).
+    #[test]
+    fn a_limit_without_room_for_a_piece_leaves_packets_whole() {
+        for (bytes, headers) in [(udp_v4(1300, 0), 20), (udp_v6(1300), 48)] {
+            for limit in [0, 1, headers - 1, headers, headers + 7] {
+                let mut packets = vec![packet(&bytes)];
+                fit_to(&mut packets, limit, &Ids::new());
+                assert_eq!(packets.len(), 1, "limit {limit}");
+                assert_eq!(&packets[0][..], &bytes[..], "limit {limit}");
+            }
+            let mut packets = vec![packet(&bytes)];
+            fit_to(&mut packets, headers + 8, &Ids::new());
+            assert!(
+                packets.len() > 100
+                    && packets
+                        .iter()
+                        .all(|p| p.len() == headers + 8 || p.len() < headers + 8)
+            );
+        }
     }
 
     #[test]
