@@ -298,6 +298,10 @@ post-quantum-only = []
 name = "dropped_packets"
 required-features = ["test-util"]
 
+[[test]]
+name = "netstack_restart"
+required-features = ["test-util"]
+
 [[example]]
 name = "axum"
 required-features = ["axum"]

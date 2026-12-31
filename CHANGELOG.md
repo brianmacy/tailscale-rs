@@ -12,6 +12,12 @@ Put changes for the upcoming release here!
   packets from any other device are dropped before the TCP/IP stack sees them, except replies to what the node sent.
   An application that checks the user of each connection anyway can so keep others away from the stack as well.
   Struct literals of `ts_runtime::Config` need the new field.
+- Changed (`tailscale`): a panic in the TCP/IP stack no longer ends the node. The node starts a new stack with the same
+  addresses, three times, and again after an hour without a panic; the next panic ends the node, as any did so far.
+  The sockets, listeners and connections of the old stack fail with an error and have to be opened again, for which
+  the `Device` waits for the new stack. Each restart is logged as an error.
+- Added (`tailscale`): `netstack_restarts_after_panic`, for programs with a panic hook that ends the process: whether
+  the panic is one that the node survives in this way.
 - Fixed (`ts_runtime`): a node whose data plane failed could go on without sending or receiving anything. It ends now,
   so that the program sees it.
 

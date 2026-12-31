@@ -118,6 +118,7 @@ pub(crate) use env::Env;
 pub use env::StopMark;
 pub use error::{Error, ErrorKind};
 pub use kameo::actor::{ActorRef, Spawn};
+pub use netstack_actor::netstack_restarts_after_panic;
 pub use registry::Registry;
 pub use task::{ErasedTask, Task};
 /// Whether the classical WireGuard handshake was left out, as it is unless `classical-fallback` is on.
@@ -248,8 +249,10 @@ impl kameo::Actor for Runtime {
                 netstack_id,
                 netstack_up,
                 Arc::new(Mutex::new(netstack_down)),
+                Default::default(),
             ),
         )
+        .restart_limit(netstack_actor::RESTARTS, netstack_actor::QUIET)
         .spawn()
         .await;
 
