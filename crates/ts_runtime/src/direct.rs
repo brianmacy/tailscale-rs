@@ -1405,7 +1405,8 @@ async fn send(
     let progress = rx.progress();
     let mut recent = Recent::new();
     // The addresses that the system refused last time, so that the log says so once.
-    let mut refusing = HashSet::new();
+    // And since when, with nothing sent there in between.
+    let mut refusing = HashMap::new();
     let mut batches = core::pin::pin!(dataplane::stream(rx));
     // The batch counts in the dataplane's queue until it has gone.
     while let Some(((ep, mut pkts), _space)) = batches.next().await {
@@ -1585,13 +1586,16 @@ async fn send(
             if refusing.len() >= MAX_COUNTED {
                 refusing.clear();
             }
-            if refusing.insert(addr) {
+            let now = Instant::now();
+            let since = *refusing.entry(addr).or_insert(now);
+            if since == now {
                 tracing::warn!(%addr, %error, packets = refusals.packets, "the system refuses to send there, dropping packets");
             } else {
                 tracing::debug!(%addr, %error, packets = refusals.packets, "the system still refuses to send there");
             }
-            // The path needn't wait for its trust to run out (#68).
-            if let Some(actor) = actor.upgrade()
+            // The path needn't wait for its trust to run out (#68). But one refusal may be for the moment only (#78).
+            if now - since >= REFUSED_FOR
+                && let Some(actor) = actor.upgrade()
                 && let Err(error) = actor.tell(SendFailed(ep)).try_send()
             {
                 // It is told again with the next batch.
@@ -1608,6 +1612,10 @@ async fn send(
         let _ = actor.stop_gracefully().await;
     }
 }
+
+/// How long the system must have refused all that we send to an address before its path is given up. Until then, what
+/// is refused is lost, which a tunnel's connections make good; a direct path that is given up too soon costs more.
+const REFUSED_FOR: Duration = Duration::from_millis(100);
 
 /// What the system refused of a batch that is sent packet by packet.
 #[derive(Debug, Default)]
@@ -2299,6 +2307,19 @@ mod tests {
         }
     }
 
+    /// The IPv4 socket works again after a [`BreakForAWhile`].
+    struct Mend;
+
+    impl Message<Mend> for DirectActor {
+        type Reply = ();
+
+        async fn handle(&mut self, _: Mend, _: &mut Context<Self, Self::Reply>) {
+            self.is_defunct = udp::is_defunct;
+            self.rebind(true).await.unwrap();
+            self.publish_paths();
+        }
+    }
+
     /// Reports the endpoints to which nothing can be sent.
     #[derive(kameo::Actor)]
     struct Failures(mpsc::UnboundedSender<DynEndpoint>);
@@ -2375,14 +2396,17 @@ mod tests {
         send_batch(&tx, &ep, &[100; 60], 60).await;
         let calls = udp::calls() - before;
         assert!(calls < 10, "{calls} system calls");
+        // Once may be for the moment only. The direct path stays for that.
+        assert!(tokio::time::timeout(WAIT, failures.recv()).await.is_err());
+        send_batch(&tx, &ep, &[100], 61).await;
         let told = tokio::time::timeout(ARRIVAL, failures.recv()).await;
         assert_eq!(told.expect("nobody was told"), Some(ep.clone()));
 
         // Others get theirs.
         let peer = DynEndpoint::udp(setup.peer.local_addr().unwrap());
-        send_batch(&tx, &peer, &[20], 60).await;
+        send_batch(&tx, &peer, &[20], 61).await;
         assert!(receive(&setup.peer).await.is_some());
-        assert_eq!(tx.dropped(), 60);
+        assert_eq!(tx.dropped(), 61);
     }
 
     /// A datagram that is too long is counted as dropped, those around it arrive, and it says nothing of the path
@@ -2425,9 +2449,31 @@ mod tests {
 
         setup.direct.ask(BreakForAWhile).await.unwrap();
         send_batch(&tx, &ep, &[20; 3], 3).await;
+        tokio::time::sleep(REFUSED_FOR).await;
+        send_batch(&tx, &ep, &[20; 3], 6).await;
         let told = tokio::time::timeout(ARRIVAL, failures.recv()).await;
         assert_eq!(told.expect("nobody was told"), Some(ep));
+        assert_eq!(tx.dropped(), 6);
+    }
+
+    /// Refusals with a packet that went out between them are no reason to leave the path, however far apart they are
+    /// (brianmacy/tailscale-rs#78).
+    #[tokio::test]
+    async fn refusals_for_a_moment_keep_the_path() {
+        let setup = Setup::new().await;
+        let mut failures = failures(&setup).await;
+        let tx = sender(&setup).await;
+        let ep = DynEndpoint::udp(setup.peer.local_addr().unwrap());
+        for refused in 1..=3 {
+            setup.direct.ask(BreakForAWhile).await.unwrap();
+            send_batch(&tx, &ep, &[20], refused).await;
+            setup.direct.ask(Mend).await.unwrap();
+            send_batch(&tx, &ep, &[20], refused).await;
+            assert!(receive(&setup.peer).await.is_some(), "it goes on");
+            tokio::time::sleep(REFUSED_FOR).await;
+        }
         assert_eq!(tx.dropped(), 3);
+        assert!(tokio::time::timeout(WAIT, failures.recv()).await.is_err());
     }
 
     /// When nothing goes out on the direct path any more, the packets go through DERP at once, not only when the

@@ -5,8 +5,10 @@
 //! socket still works for all others. A second socket on the same port gets through, if it sends first.
 
 use std::{
+    collections::HashSet,
     io,
     net::{IpAddr, SocketAddr},
+    sync::{LazyLock, Mutex, MutexGuard},
     time::Duration,
 };
 
@@ -22,7 +24,16 @@ use ts_packet::PacketMut;
 pub fn bind(ip: IpAddr, port: u16) -> io::Result<UdpSocket> {
     let sock = new_socket(ip.is_ipv6())?;
     sock.bind(&SocketAddr::new(ip, port).into())?;
-    UdpSocket::from_std(sock.into())
+    let sock = UdpSocket::from_std(sock.into())?;
+    had().insert((ip.is_ipv4(), sock.local_addr()?.port()));
+    Ok(sock)
+}
+
+/// The ports that this process has had, for IPv4 (`true`) and IPv6.
+fn had() -> MutexGuard<'static, HashSet<(bool, u16)>> {
+    static HAD: LazyLock<Mutex<HashSet<(bool, u16)>>> = LazyLock::new(Mutex::default);
+    // Nobody panics while holding it.
+    HAD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The size asked for each socket's receive and send buffers, as Go's `socketBufferSize`. The system's
@@ -162,18 +173,34 @@ fn set_buffer_size(sock: &Socket, direction: Direction) -> io::Result<()> {
     }
 }
 
-/// How long a port may stay taken after we have closed it.
-const PORT_CLOSES_WITHIN: Duration = Duration::from_millis(100);
+/// How long a port that this process had may stay taken after we have closed it. On a busy Mac, it was up to half a
+/// second or so.
+const PORT_CLOSES_WITHIN: Duration = Duration::from_secs(2);
+
+/// The same for a port that this process hasn't had: one that ends may have.
+const OTHER_PORT_CLOSES_WITHIN: Duration = Duration::from_millis(100);
 
 /// Like [`bind`], for a port that we may just have closed.
 ///
-/// It can stay taken for a moment: a process that is being started has copies of our sockets until it runs
-/// its own program.
+/// It can stay taken for a moment. macOS sometimes frees it late, when no process has the socket any more (#76), and a
+/// process that is being started has copies of our sockets until it runs its own program. Neither tells when it is done.
+/// With another port, our peers would send to the old one until they give it up, after 6.5 s.
 pub async fn bind_again(ip: IpAddr, port: u16) -> io::Result<UdpSocket> {
-    let deadline = Instant::now() + PORT_CLOSES_WITHIN;
+    let key = (ip.is_ipv4(), port);
+    let closes_within = if had().contains(&key) {
+        PORT_CLOSES_WITHIN
+    } else {
+        OTHER_PORT_CLOSES_WITHIN
+    };
+    let deadline = Instant::now() + closes_within;
     loop {
         match bind(ip, port) {
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                if Instant::now() >= deadline {
+                    // Somebody else has it, so the next time isn't worth a long wait.
+                    had().remove(&key);
+                    return Err(error);
+                }
                 sleep(Duration::from_millis(5)).await;
             }
             result => return result,
@@ -1184,6 +1211,32 @@ mod linux {
 mod tests {
     use super::*;
     use crate::test_util::arrives;
+
+    /// A port that we had is waited for while the system still has it, but not for ever, and only once if it went to
+    /// somebody else. Another one isn't waited for as long.
+    #[tokio::test]
+    async fn a_port_of_ours_is_waited_for() {
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let ours = bind(ip, 0).unwrap();
+        let port = ours.local_addr().unwrap().port();
+        // As the copy that a process has which is being started: it closes after ours.
+        let copy = socket2::SockRef::from(&ours).try_clone().unwrap();
+        drop(ours);
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(500)).await;
+            drop(copy);
+        });
+        let ours = bind_again(ip, port).await.expect("the port is ours again");
+        drop(ours);
+
+        let _theirs = std::net::UdpSocket::bind((ip, port)).unwrap();
+        let start = Instant::now();
+        assert!(bind_again(ip, port).await.is_err());
+        assert!(start.elapsed() >= PORT_CLOSES_WITHIN);
+        let start = Instant::now();
+        assert!(bind_again(ip, port).await.is_err());
+        assert!(start.elapsed() < PORT_CLOSES_WITHIN);
+    }
 
     /// A connected socket sends a batch whole, in order; that nobody listened at its address, which the system
     /// reports about an earlier datagram, ends nothing.

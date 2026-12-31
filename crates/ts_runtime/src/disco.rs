@@ -556,4 +556,32 @@ mod tests {
         us.receive(&derp, &peer.disco_keys, MessageType::CallMeMaybe, &cmm);
         us.answers(&many[..MAX_ENDPOINTS]).await;
     }
+
+    /// A peer that isn't active has no actor of its own, and this one answers its call-me-maybes: one in
+    /// [`CALL_EVERY`], and of those that come sooner only the newest, when it has its turn (#73).
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_is_not_active_has_us_ping_at_most_every_few_seconds() {
+        let mut us = Us::start().await;
+        let peer = us.peers[0].clone();
+        let derp = DynEndpoint::derp(peer.node_keys.public);
+        let call = |us: &Us, address: &str| {
+            let cmm = call_me_maybe(&[address]);
+            us.receive(&derp, &peer.disco_keys, MessageType::CallMeMaybe, &cmm);
+        };
+
+        let start = Instant::now();
+        call(&us, "192.0.2.2:1");
+        us.answers(&["192.0.2.2:1"]).await;
+        for port in 2..=20 {
+            tokio::time::sleep(CALL_EVERY / 25).await;
+            call(&us, &format!("192.0.2.2:{port}"));
+            us.answers(&[]).await;
+        }
+        tokio::time::sleep_until(start + CALL_EVERY - Duration::from_millis(50)).await;
+        us.answers(&[]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        us.answers(&["192.0.2.2:20"]).await;
+        tokio::time::sleep(CALL_EVERY * 2).await;
+        us.answers(&[]).await;
+    }
 }

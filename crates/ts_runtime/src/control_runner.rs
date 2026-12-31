@@ -1103,17 +1103,33 @@ impl ControlRunner {
             return;
         };
 
-        let update = self.with_map_request(false, async |req| {
-            send_map_request(
-                req,
-                &self.params.config.server_url.join("machine/map").unwrap(),
-                &dialed.conn,
-            )
-            .await
-        });
+        let answer = self.map_request(false, dialed).await;
+        self.updated(answer.map(|answer| answer.map(drop)), ctx);
+    }
 
-        match dialed.answer(update).await {
-            Ok(Ok(_)) => {}
+    /// Sends control a map request, for the netmap stream or to tell it of this node.
+    async fn map_request(
+        &self,
+        stream: bool,
+        dialed: &Dialed,
+    ) -> Result<Result<impl tokio::io::AsyncRead + 'static + use<>, MapStreamError>, Unanswered>
+    {
+        self.with_map_request(stream, async |req| {
+            let map_url = self.params.config.server_url.join("machine/map").unwrap();
+            let request = send_map_request(req, &map_url, &dialed.conn);
+            dialed.answer(request).await
+        })
+        .await
+    }
+
+    /// Reconnects if control didn't take what it was told of this node.
+    fn updated(
+        &mut self,
+        answer: Result<Result<(), MapStreamError>, Unanswered>,
+        ctx: &mut Context<Self, ()>,
+    ) {
+        match answer {
+            Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 tracing::error!(error = %e, "could not update control, will reconnect");
                 self.reconnect_after(&e, ctx);
@@ -1305,14 +1321,12 @@ impl Message<RegisterResult> for ControlRunner {
             AuthResponse::Authorized,
         );
 
-        let reader = self
-            .with_map_request(true, async |req| {
-                let map_url = self.params.config.server_url.join("machine/map").unwrap();
-
-                let request = send_map_request(req, &map_url, &dialed.conn);
-                dialed.answer(request).await
-            })
-            .await;
+        // Control ignores what the request for the stream says of this node (`MapRequest.Stream` in Go's `tailcfg`).
+        // It may not know yet what changed while we were not registered, so it is told at the same time, as in Go.
+        let (reader, told) = tokio::join!(
+            self.map_request(true, &dialed),
+            self.map_request(false, &dialed)
+        );
         let reader = match reader {
             Ok(Ok(reader)) => reader,
             Ok(Err(e)) => {
@@ -1349,6 +1363,7 @@ impl Message<RegisterResult> for ControlRunner {
         if let Err(error) = connected {
             tracing::error!(%error, "could not tell that control is connected");
         }
+        self.updated(told.map(|answer| answer.map(drop)), ctx);
     }
 }
 
@@ -2328,7 +2343,9 @@ mod tests {
             None,
             env.clone(),
         ));
-        control.wait_for(|requests| requests.streams == 1).await;
+        control
+            .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+            .await;
         (node, env, control)
     }
 
@@ -2370,6 +2387,29 @@ mod tests {
         async fn handle(&mut self, msg: ControlConnected, _: &mut Context<Self, Self::Reply>) {
             self.0.lock().unwrap().push(msg.0);
         }
+    }
+
+    /// Control takes nothing about the node from the request for the netmap stream. So the node says on its own what
+    /// changed before it was registered: at the start, and while it had no connection.
+    #[tokio::test]
+    async fn control_hears_what_changed_before_the_registration() {
+        let control = TestControl::start().await;
+        control.keep_silent(1, Silent::Any);
+        let env = Env::new(NodeState::generate());
+        let config = ts_control::Config {
+            server_url: control.url.clone(),
+            ..Default::default()
+        };
+        let _node = Node::spawn(Params::new(config, None, env.clone()));
+        control.wait_for(|requests| requests.registers == 1).await;
+        env.publish(endpoints(1)).await.unwrap();
+        control.wait_for_endpoint(1).await;
+
+        control.keep_silent(1, Silent::Any);
+        control.end_stream();
+        control.wait_for(|requests| requests.registers == 3).await;
+        env.publish(endpoints(2)).await.unwrap();
+        control.wait_for_endpoint(2).await;
     }
 
     #[tokio::test]
@@ -2418,7 +2458,7 @@ mod tests {
         let (_node, env, control) = start().await;
         control.answer_updates(false);
         env.publish(endpoints(1)).await.unwrap();
-        control.wait_for(|requests| requests.updates == 1).await;
+        control.wait_for(|requests| requests.updates == 2).await;
         env.network.set(&network("127.0.0.1/8"));
         env.network.set(&network("192.0.2.1/24"));
         let start = tokio::time::Instant::now();
@@ -2456,7 +2496,9 @@ mod tests {
             ..Default::default()
         };
         let _node = Node::spawn(Params::new(config, None, env));
-        let requests = control.wait_for(|requests| requests.streams == 1).await;
+        let requests = control
+            .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+            .await;
         assert_eq!(requests.registers, 2);
     }
 
@@ -2472,7 +2514,9 @@ mod tests {
             ..Default::default()
         };
         let _node = Node::spawn(Params::new(config, None, env));
-        let requests = control.wait_for(|requests| requests.streams == 1).await;
+        let requests = control
+            .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+            .await;
         assert_eq!(requests.followups, 1, "the sign-in was given up");
         assert_eq!(requests.registers, 2);
     }
@@ -2497,7 +2541,9 @@ mod tests {
             None,
             Env::new(new),
         ));
-        let requests = control.wait_for(|requests| requests.streams == 1).await;
+        let requests = control
+            .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+            .await;
         assert_eq!(requests.followups, 1, "the silent one isn't counted");
     }
 
@@ -2622,7 +2668,7 @@ mod tests {
     async fn a_reconnect_keeps_what_the_bus_has_said() {
         let (_node, env, control) = start().await;
         env.publish(crate::PeerApiPort(Some(4242))).await.unwrap();
-        control.wait_for(|requests| requests.updates == 1).await;
+        control.wait_for(|requests| requests.updates == 2).await;
         control.end_stream();
         control.wait_for(|requests| requests.streams == 2).await;
         // The first request of the new connection or an update after it has the port.
@@ -2693,7 +2739,9 @@ mod tests {
             None,
             env.clone(),
         ));
-        control.wait_for(|requests| requests.streams == 1).await;
+        control
+            .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+            .await;
 
         let node_json = |id: u8, key: String, sig: Option<String>| {
             let addresses = [
@@ -3018,7 +3066,9 @@ mod tests {
                 assert_eq!(logged_out.unwrap(), LoggedOut::Yes);
                 assert_eq!(control.requests().logouts, 1);
             } else {
-                control.wait_for(|requests| requests.streams == 1).await;
+                control
+                    .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+                    .await;
             }
             assert!(!params.kept().sign_in_panics, "it did not panic");
         }
@@ -3113,7 +3163,7 @@ mod tests {
             env.clone(),
         ));
         control
-            .wait_for(|requests| requests.asked_to_wait == 1)
+            .wait_for(|requests| requests.asked_to_wait == 1 && requests.updates == 1)
             .await;
 
         let answer = env.ask::<ControlRunner, _>(None, AuthUrl, true);
@@ -3129,7 +3179,8 @@ mod tests {
         env.publish(endpoints(1)).await.unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(control.requests().registers, 1);
-        assert_eq!(control.requests().updates, 0);
+        // The one that went out with the request that control refused.
+        assert_eq!(control.requests().updates, 1);
         assert_eq!(control.requests().streams, 0);
 
         node.stop_gracefully().await.unwrap();
@@ -3144,7 +3195,7 @@ mod tests {
         for streams in 2..=6 {
             control.end_stream();
             control
-                .wait_for(|requests| requests.streams == streams)
+                .wait_for(|requests| requests.streams == streams && requests.updates == streams)
                 .await;
         }
 
@@ -3284,7 +3335,9 @@ mod tests {
         let params = Params::new(config, None, env.clone());
         let advertise_routes = params.advertise_routes.clone();
         let _node = Node::spawn(params);
-        control.wait_for(|requests| requests.streams == 1).await;
+        control
+            .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+            .await;
         let mut updates = control.requests().updates;
 
         // The DNS proxy is only for those who may use this node as their exit node.
@@ -3374,7 +3427,9 @@ mod tests {
             None,
             Env::new(NodeState::generate()),
         ));
-        control.wait_for(|requests| requests.streams == 1).await;
+        control
+            .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+            .await;
         assert_eq!(
             control.host_info()["RoutableIPs"],
             serde_json::json!(["0.0.0.0/0", "::/0"])
@@ -3396,7 +3451,9 @@ mod tests {
         );
         let routes = params.advertise_routes.clone();
         let _node = Node::spawn(params);
-        control.wait_for(|requests| requests.streams == 1).await;
+        control
+            .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+            .await;
         let updates = control.requests().updates;
 
         // Withdrawn: Go leaves the field out.
@@ -3450,7 +3507,9 @@ mod tests {
         );
         let app_info = params.app_info.clone();
         let _node = Node::spawn(params);
-        control.wait_for(|requests| requests.streams == 1).await;
+        control
+            .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+            .await;
 
         let facts = HostFacts::read("/".as_ref());
         assert!(!facts.os.is_empty());
@@ -3533,7 +3592,9 @@ mod tests {
         let params = Params::new(config, None, env.clone());
         let app_info = params.app_info.clone();
         let _node = Node::spawn(params);
-        control.wait_for(|requests| requests.streams == 1).await;
+        control
+            .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+            .await;
         let before = control.requests();
 
         let mut info = AppInfo {
@@ -3655,7 +3716,9 @@ mod tests {
         let mut params = Params::new(config, None, Env::new(NodeState::generate()));
         params.host_root = root.path().into();
         let _node = Node::spawn(params);
-        control.wait_for(|requests| requests.streams == 1).await;
+        control
+            .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+            .await;
         assert_eq!(control.host_info()["DistroVersion"], "12.5");
         let updates = control.requests().updates;
 
@@ -3780,7 +3843,9 @@ mod tests {
             None,
             Env::new(new),
         ));
-        let requests = control.wait_for(|requests| requests.streams == 1).await;
+        let requests = control
+            .wait_for(|requests| requests.streams == 1 && requests.updates == 1)
+            .await;
 
         assert_eq!(requests.registers, 2);
         let held = control.node_key_signature().unwrap();
