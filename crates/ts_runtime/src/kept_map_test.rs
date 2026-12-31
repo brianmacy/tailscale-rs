@@ -68,7 +68,8 @@ async fn two_nodes(relay: &Relay, file: &Path) -> (TestNode, TestNode) {
     let b = TestNode::start_keeping(2, NodeState::generate(), free_port().await, relay, file).await;
     let since = file_time(file);
     a.knows(&b);
-    b.knows(&a);
+    // Once b has started again, it answers soon only to an address of a's that it knows, and a may use any of its own.
+    b.knows_described(a.describe_with_endpoints().await, 0..=u16::MAX);
     b.echo().await;
     answered_within(&a, &b, Duration::from_secs(30))
         .await
