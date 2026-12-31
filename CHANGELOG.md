@@ -9,9 +9,9 @@ Put changes for the upcoming release here!
 ### New in 0.8.0+brianmacy.40
 
 - Security (`ts_netstack_smoltcp`): a peer with a TCP connection to the netstack could stop it for all peers with one
-  packet. A selective ACK whose range went around all sequence numbers was taken as valid, and the sender then
-  panicked. Only what was sent and isn't ACKed counts now. In `.39` only; before it, such a packet disturbed no more
-  than its own connection. (#72)
+  packet, in `.37`, `.38` and `.39`. A selective ACK whose range went half or all the way around the sequence numbers
+  was taken as valid, and the sender then panicked. Only what was sent and isn't ACKed counts now. Every
+  application that accepts or opens TCP connections through the netstack should move to `.40`. (#72, #75)
 - Fixed (`ts_runtime`): a packet that the system refused to send directly, as without a route or behind a firewall, was
   logged as an error and counted as sent, and the path stayed in use until its trust ran out after 6.5 s. It now
   counts in `DroppedPackets::to_underlay`, and the peer is reached another way at once: at another address or
