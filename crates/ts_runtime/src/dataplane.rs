@@ -876,6 +876,26 @@ impl Message<GetDataplane> for DataplaneActor {
     }
 }
 
+/// Makes the dataplane fail: the actor itself, or the task that moves the packets.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Fail {
+    Actor,
+    Path,
+}
+
+#[cfg(test)]
+impl Message<Fail> for DataplaneActor {
+    type Reply = ();
+
+    async fn handle(&mut self, fail: Fail, _: &mut Context<Self, Self::Reply>) {
+        match fail {
+            Fail::Actor => panic!("a test's panic"),
+            Fail::Path => self.run.end(),
+        }
+    }
+}
+
 /// Asks which addresses the dataplane takes for this node's own.
 #[cfg(test)]
 struct OwnAddresses;

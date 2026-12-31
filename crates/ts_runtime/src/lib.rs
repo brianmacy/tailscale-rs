@@ -180,7 +180,11 @@ impl kameo::Actor for Runtime {
             };
         }
 
-        DataplaneActor::supervise(&slf, env.clone()).spawn().await;
+        DataplaneActor::supervise(&slf, env.clone())
+            // The others hold the queues of this one, so the node ends with it.
+            .restart_limit(0, Duration::ZERO)
+            .spawn()
+            .await;
 
         let (netstack_id, netstack_up, netstack_down) = env
             .ask::<DataplaneActor, _>(None, dataplane::NewOverlayTransport, true)

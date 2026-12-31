@@ -12,6 +12,8 @@ Put changes for the upcoming release here!
   packets from any other device are dropped before the TCP/IP stack sees them, except replies to what the node sent.
   An application that checks the user of each connection anyway can so keep others away from the stack as well.
   Struct literals of `ts_runtime::Config` need the new field.
+- Fixed (`ts_runtime`): a node whose data plane failed could go on without sending or receiving anything. It ends now,
+  so that the program sees it.
 
 ### New in 0.8.0+brianmacy.40
 
