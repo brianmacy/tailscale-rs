@@ -19,6 +19,8 @@ Put changes for the upcoming release here!
   or loops forever; the packets go whole. The runtime sets 1200 only. (#74)
 - Fixed (`tailscale`): `Config::default_with_key_file` sets `AppInfo::state_encrypted` to `Some(false)`, as the keys
   are in a plain file. It was unset. (#74)
+- Fixed (`ts_dataplane`): for a replayed handshake of a peer that has no route yet, the node no longer sends a handshake
+  of its own to where the replay came from. It is kept, and goes to the peer once there is a route. (#74)
 
 ### New in 0.8.0+brianmacy.40
 

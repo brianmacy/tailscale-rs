@@ -15,8 +15,15 @@ const PEER: PeerId = PeerId(1);
 
 /// A node, another that sends it a handshake, and that.
 fn node_and_handshake() -> (DataPlane, NodeKeyPair, PacketMut) {
-    let (key, peer_key) = (NodeKeyPair::random(), NodeKeyPair::random());
+    let key = NodeKeyPair::random();
     let node = DataPlane::new(key.clone());
+    let (peer_key, handshake) = handshake_to(&key);
+    (node, peer_key, handshake)
+}
+
+/// Another node, and a handshake that it sends to the one with this key.
+fn handshake_to(key: &NodeKeyPair) -> (NodeKeyPair, PacketMut) {
+    let peer_key = NodeKeyPair::random();
     let mut peer = DataPlane::new(peer_key.clone());
     let id = ts_tunnel::PeerId(PEER.0);
     peer.wireguard
@@ -24,7 +31,7 @@ fn node_and_handshake() -> (DataPlane, NodeKeyPair, PacketMut) {
     let data = PacketMut::from(vec![0; 16]);
     let sent = peer.wireguard.send(Instant::now(), [(id, vec![data])]);
     let handshake = sent.to_peers.into_values().flatten().next().unwrap();
-    (node, peer_key, handshake)
+    (peer_key, handshake)
 }
 
 fn learn_peer(node: &mut DataPlane, key: &NodeKeyPair) {
@@ -110,6 +117,39 @@ fn a_handshake_before_the_way_is_known_is_answered_where_it_came_from() {
     let from = DynEndpoint::derp(key.public);
     let result = node.process_inbound(transport(), &from, [handshake]);
     assert_eq!(result.to_source.len(), 1);
+}
+
+/// A handshake that is refused as a replay, here one from before the node started, of a peer without a route: the one
+/// that the node starts instead goes to the peer once there is a route, and never to where the replay came from, which
+/// anyone can choose (brianmacy/tailscale-rs#74).
+#[test]
+fn a_replayed_handshake_has_nothing_sent_to_its_source() {
+    for peer_known in [true, false] {
+        let node_key = NodeKeyPair::random();
+        let (key, handshake) = handshake_to(&node_key);
+        // Longer than the steps of a handshake's timestamp.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut node = DataPlane::new(node_key);
+        if peer_known {
+            learn_peer(&mut node, &key);
+        }
+        let replayer = DynEndpoint::udp(([198, 51, 100, 9], 41641).into());
+        let result = node.process_inbound(transport(), &replayer, [handshake]);
+        assert!(result.to_peers.is_empty() && result.to_source.is_empty());
+        if !peer_known {
+            learn_peer(&mut node, &key);
+            assert_eq!(sent(&mut node), []);
+        }
+
+        assert_eq!(node.waiting_for_a_way().collect::<Vec<_>>(), [PEER]);
+        let route = DynEndpoint::udp(([192, 0, 2, 8], 41641).into());
+        learn_route(&mut node, &route);
+        let sent = node.process_events();
+        assert_eq!(ways(&sent), [route]);
+        let sent = flat(sent);
+        assert_eq!(sent.len(), 1);
+        assert!(ts_tunnel::is_handshake_initiation(sent[0].as_ref()));
+    }
 }
 
 /// Someone on the path who sends a kept handshake again from another address doesn't get the answer: it goes

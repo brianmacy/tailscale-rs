@@ -774,7 +774,9 @@ impl DataPlane {
             all
         };
         let to_local = self.or_in.route(to_local);
-        // A peer may be known before the way to it is: it gets its answer where it sent from.
+        // A peer may be known before the way to it is: it gets its answer where it sent from. Not a handshake that the
+        // node starts for one that it refused: whoever has seen a peer's can send it again from anywhere. That one is
+        // kept until there is a way (#74).
         let routes = &self.ur_out.table;
         let to_peers: Vec<_> = to_peers
             .filter_map(|(id, packets)| {
@@ -782,8 +784,9 @@ impl DataPlane {
                     return Some((id, packets));
                 }
                 tracing::debug!(peer_id = %id, "no route to the peer yet, answering where it sent from");
-                to_source.extend(packets);
-                None
+                let (initiations, answers) = split_initiations(packets);
+                to_source.extend(answers);
+                (!initiations.is_empty()).then_some((id, initiations))
             })
             .collect();
         let to_peers = self.route_to_peers(to_peers);
@@ -839,7 +842,18 @@ impl DataPlane {
                             self.active_peers.insert(id, now);
                             match &way {
                                 None => to_peers.entry(id).or_insert_with(Vec::new).extend(packets),
-                                Some(way) => back.entry(way.clone()).or_default().extend(packets),
+                                Some(way) => {
+                                    let (initiations, answers) = split_initiations(packets);
+                                    if !answers.is_empty() {
+                                        back.entry(way.clone()).or_default().extend(answers);
+                                    }
+                                    if !initiations.is_empty() {
+                                        to_peers
+                                            .entry(id)
+                                            .or_insert_with(Vec::new)
+                                            .extend(initiations);
+                                    }
+                                }
                             }
                         }
                     }
@@ -956,6 +970,12 @@ pub struct OutboundResult {
 
     /// Packets to be looped back and delivered to overlay transports.
     pub loopback: overlay_router::inbound::Result,
+}
+
+/// The handshake initiations among `packets`, and the rest.
+fn split_initiations(packets: Vec<PacketMut>) -> (Vec<PacketMut>, Vec<PacketMut>) {
+    let is_initiation = |packet: &PacketMut| ts_tunnel::is_handshake_initiation(packet.as_ref());
+    packets.into_iter().partition(is_initiation)
 }
 
 /// The result of processing inbound packets.
