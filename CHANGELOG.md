@@ -6,6 +6,10 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+### New in 0.8.0+brianmacy.40
+
+- Fixed (`ts_runtime`): a DERP connection that ends while the node stops is no longer logged as an error (#71).
+
 ### New in 0.8.0+brianmacy.39
 
 - Fixed (`ts_runtime`): the state of a node that has stopped, or whose last `Device` is dropped, no longer stays in
