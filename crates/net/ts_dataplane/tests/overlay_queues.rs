@@ -10,7 +10,7 @@ use std::{
     net::IpAddr,
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -415,9 +415,27 @@ async fn a_queue_that_is_gone_holds_up_nothing() {
 
 /// While A's tunnel is full and not read, so that A takes nothing from its lanes and the socket's reader waits,
 /// a new peer's handshake, which comes through the same socket, still gets through, and A still sends: to the
-/// new peer, and to B.
+/// new peer, and to B. A round in which the machine kept the tunnel's reader from running for long is run again, as
+/// above (#76).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn handshakes_and_sending_go_on_while_a_tunnel_is_behind() {
+    for _ in 0..10 {
+        let (dropped, longest) = handshake_and_send_while_a_tunnel_is_behind().await;
+        if dropped > 0 && longest >= PAUSED {
+            continue;
+        }
+        assert_eq!(
+            dropped, 0,
+            "it was waited for, not passed over; its reader paused for {longest:?} at most"
+        );
+        return;
+    }
+    panic!("this machine pauses the reader every time");
+}
+
+/// One round of the test above. Returns what was dropped for the tunnel, and the longest time that its reader took
+/// nothing.
+async fn handshake_and_send_while_a_tunnel_is_behind() -> (u64, Duration) {
     let (mut a, a_sent) = node("100.64.0.1/32").await;
     let (id, up, mut rxs) =
         a.dp.new_overlay_queues(NonZeroUsize::MIN, Backpressure::Wait)
@@ -503,11 +521,20 @@ async fn handshakes_and_sending_go_on_while_a_tunnel_is_behind() {
     // B floods A, whose tunnel is read slowly from now on: a batch every 20 ms, so that it is behind but never
     // passed over.
     let mut tunnel = rxs.pop().unwrap();
-    let reader = tokio::spawn(async move {
-        while tunnel.recv().await.is_some() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
+    let taken = Arc::new(Mutex::new((Instant::now(), Duration::ZERO)));
+    let reader = {
+        let taken = taken.clone();
+        tokio::spawn(async move {
+            while tunnel.recv().await.is_some() {
+                {
+                    let (last, longest) = &mut *taken.lock().unwrap();
+                    *longest = last.elapsed().max(*longest);
+                    *last = Instant::now();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
     // Until it is stopped: always more than the tunnel takes.
     let flood = {
         let (up, id) = (b.up.clone(), b.overlay_id);
@@ -562,13 +589,11 @@ async fn handshakes_and_sending_go_on_while_a_tunnel_is_behind() {
         "A sent to B and C while its tunnel was behind"
     );
     assert!(!flood.is_finished(), "the tunnel was still behind");
-    assert_eq!(
-        a.dp.dropped().await.to_overlay,
-        0,
-        "it was waited for, not passed over"
-    );
+    let dropped = a.dp.dropped().await.to_overlay;
+    let (last, longest) = *taken.lock().unwrap();
     flood.abort();
     reader.abort();
+    (dropped, longest.max(last.elapsed()))
 }
 
 /// B and C both flood A, whose tunnel is read slowly but never passed over. B's lane came first, and the tunnel's
