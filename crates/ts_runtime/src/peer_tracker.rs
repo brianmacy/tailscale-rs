@@ -60,6 +60,8 @@ pub struct PeerTracker {
     /// The peers as [`PeerTracker::peer_changes`] last counted them, and the count of changes.
     counted: Vec<Node>,
     changes: watch::Sender<u64>,
+    /// The [`HeardPeers`] published last: the same again isn't.
+    heard: Option<Arc<HashSet<PeerId>>>,
 }
 
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("peer tracker");
@@ -148,6 +150,7 @@ impl kameo::Actor for PeerTracker {
             expiry_timer: None,
             counted: Vec::new(),
             changes: watch::channel(0).0,
+            heard: None,
         })
     }
 }
@@ -347,6 +350,14 @@ impl BusMessage for Arc<PeerState> {
     }
 }
 
+/// The peers of the allowed users, if only theirs are heard.
+#[derive(Clone)]
+pub(crate) struct HeardPeers(pub Arc<HashSet<PeerId>>);
+
+impl BusMessage for HeardPeers {
+    const WAITING: Waiting = Waiting::Merge;
+}
+
 impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
     type Reply = ();
 
@@ -369,6 +380,9 @@ impl Message<Arc<ts_control::StateUpdate>> for PeerTracker {
         let Some(peer_update) = &msg.peer_update else {
             if msg.control_time.is_some() {
                 self.check_expiry(ctx.actor_ref(), None).await;
+            }
+            if !msg.user_profiles.is_empty() {
+                self.publish_heard().await;
             }
             // The first netmap of a tailnet without other devices says nothing of peers.
             if msg.node.is_some() {
@@ -550,10 +564,41 @@ impl PeerTracker {
 
         if let Some(changes) = changes {
             self.count_change();
+            // First, so that a new peer is heard as soon as the others let its packets through.
+            self.publish_heard().await;
             self.env
                 .publish(Arc::new(changes))
                 .await
                 .sent(&self.env, "publishing peer state update");
+        }
+    }
+
+    /// Publishes which peers are heard, if only those of some users are, and if that changed.
+    async fn publish_heard(&mut self) {
+        let Some(allowed) = self.env.allowed_users.as_deref() else {
+            return;
+        };
+        let mut heard = HashSet::new();
+        self.env.kv_store().Peers.for_each(KV_OWNER, |id, node| {
+            let user = (!node.expired)
+                .then(|| acting_user(node.user_id, &node.tags, &self.users))
+                .flatten();
+            // Login names are email addresses, so case doesn't matter.
+            let is_allowed = |user: &UserProfile| {
+                let login = user.login_name.as_str();
+                !login.is_empty() && allowed.iter().any(|it| it.eq_ignore_ascii_case(login))
+            };
+            if user.is_some_and(is_allowed) {
+                heard.insert(*id);
+            }
+        });
+        if self.heard.as_deref() == Some(&heard) {
+            return;
+        }
+        let heard = Arc::new(heard);
+        let sent = self.env.publish(HeardPeers(heard.clone())).await;
+        if sent.sent(&self.env, "publishing which peers are heard") {
+            self.heard = Some(heard);
         }
     }
 
@@ -1058,6 +1103,63 @@ mod tests {
         .await
         .expect("the returning peer has no user");
         assert_eq!(found, user(1));
+    }
+
+    /// With allowed users, only their devices are heard, and only until the key expires. A user without a login name is
+    /// none of them, even if the list has an empty name.
+    #[tokio::test]
+    async fn the_devices_of_allowed_users_are_heard_until_they_expire() {
+        #[derive(kameo::Actor)]
+        struct Heard(tokio::sync::mpsc::UnboundedSender<usize>);
+        impl Message<HeardPeers> for Heard {
+            type Reply = ();
+            async fn handle(&mut self, heard: HeardPeers, _: &mut Context<Self, Self::Reply>) {
+                self.0.send(heard.0.len()).unwrap();
+            }
+        }
+
+        let mut env = Env::new(NodeState::generate());
+        env.allowed_users = Some(["USER1@example.com".into(), "".into()].into());
+        let (tx, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        env.subscribe::<HeardPeers>(&Heard::spawn(Heard(tx)))
+            .await
+            .unwrap();
+        let tracker = PeerTracker::spawn(env);
+        tracker.wait_for_startup().await;
+
+        let expiry = Timestamp::now() + SignedDuration::from_secs(2);
+        let peers = [(1, 1, Some(expiry)), (2, 1, None), (3, 2, None)].map(|(id, user, expiry)| {
+            let mut node = test_util::node(id);
+            node.user_id = user;
+            node.node_key = NodeKeyPair::random().public;
+            node.node_key_expiry = expiry;
+            node
+        });
+        let mut nameless = user(2);
+        nameless.login_name.clear();
+        let update = StateUpdate {
+            derp: None,
+            dns_config: None,
+            ssh_policy: None,
+            tailnet_lock: None,
+            tailnet_lock_head: None,
+            node: None,
+            peer_update: Some(PeerUpdate::Full(peers.into())),
+            ping: None,
+            packetfilter: None,
+            cap_grants: None,
+            control_messages: None,
+            pop_browser_url: None,
+            dial_plan: None,
+            control_time: Some(Timestamp::now()),
+            user_profiles: vec![user(1), nameless],
+            exit_node_filtered_set: None,
+        };
+        tracker.ask(Arc::new(update)).await.unwrap();
+        for expected in [2, 1] {
+            let next = tokio::time::timeout(Duration::from_secs(10), heard.recv());
+            assert_eq!(next.await.expect("a change"), Some(expected));
+        }
     }
 
     /// Control may move a key or a name to another node.

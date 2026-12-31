@@ -6,6 +6,13 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+### New since 0.8.0+brianmacy.40
+
+- Added (`tailscale`): `Config::allowed_users`, off by default. With it, the node hears only the devices of these users:
+  packets from any other device are dropped before the TCP/IP stack sees them, except replies to what the node sent.
+  An application that checks the user of each connection anyway can so keep others away from the stack as well.
+  Struct literals of `ts_runtime::Config` need the new field.
+
 ### New in 0.8.0+brianmacy.40
 
 - Security (`ts_netstack_smoltcp`): a peer with a TCP connection to the netstack could stop it for all peers with one

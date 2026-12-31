@@ -304,6 +304,7 @@ impl Device {
             tcp: config.tcp.clone(),
             udp_port: config.udp_port,
             port_mapping: config.port_mapping,
+            allowed_users: config.allowed_users.clone(),
         });
 
         rt.wait_for_startup_result()

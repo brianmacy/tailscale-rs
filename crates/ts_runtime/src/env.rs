@@ -54,6 +54,10 @@ pub struct Env {
     /// The ways of disco messages that don't take the bus.
     pub disco_lines: Arc<DiscoLines>,
 
+    /// The login names of the users whose devices are heard, from [`Config::allowed_users`][crate::Config]; `None` for
+    /// all devices.
+    pub allowed_users: Option<Arc<[String]>>,
+
     notifier: ts_kv_store_kameo::Notifier<kv::KvStore>,
     /// Whether the node is stopping, from [`Runtime::stop`][crate::Runtime::stop] on.
     stopping: Arc<AtomicBool>,
@@ -82,6 +86,7 @@ impl Env {
             network: Default::default(),
             disco_shared: Default::default(),
             disco_lines: Default::default(),
+            allowed_users: None,
             notifier,
             stopping: Default::default(),
         }

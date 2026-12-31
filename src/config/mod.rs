@@ -97,6 +97,15 @@ pub struct Config {
     /// [`Device::shutdown`](crate::Device::shutdown), or otherwise by the router within two hours.
     pub port_mapping: bool,
 
+    /// Hear only the devices of these users, by login name in any case (`None`, the default: all devices that the
+    /// tailnet's rules let in).
+    ///
+    /// Packets from any other device are dropped before they reach a socket, a listener or the TCP/IP stack behind them:
+    /// from other users, from tagged devices, which act as no user, and from devices whose key has expired or whose user
+    /// control has not told this node of. Those devices get no answer at all, not even to a ping. Replies to what this
+    /// node sent to them still get in.
+    pub allowed_users: Option<Vec<String>>,
+
     /// The node key this node had before the one in [`key_state`](Config::key_state), when it is
     /// moving to a new key, as after its old key expired: control then asks the user to sign in,
     /// and moves the node to the new key. See [`PersistState::renew_node_key`].
@@ -287,6 +296,7 @@ impl Default for Config {
             tcp: Default::default(),
             udp_port: 0,
             port_mapping: false,
+            allowed_users: None,
             old_node_key: None,
             tailnet_lock_dir: None,
             kept_netmap_file: None,

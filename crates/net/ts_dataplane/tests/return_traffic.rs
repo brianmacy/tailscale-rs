@@ -541,3 +541,54 @@ async fn a_reply_to_an_address_that_is_not_ours_is_dropped() {
     let (mut a, b) = connect(&[net("0.0.0.0/0")]).await;
     assert!(!a.gets(&b, &tcp("9.9.9.9", "100.64.0.9", false, true)).await);
 }
+
+/// A peer that is not heard gets nothing in, whatever the rules say and what it had open, but it still answers what this
+/// node sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_is_not_heard_only_answers() {
+    for (me, them) in ME.into_iter().zip(THEM) {
+        let (dp, mut a, mut b) = connect_keeping(&[], &[]).await;
+        let everything = rules(&[(&[IpProto::UDP, IpProto::TCP], &["0.0.0.0/0", "::/0"])]);
+        dp.inner().await.set_packet_filter(Arc::new(everything));
+        // The packet that `gets` waits for comes as an answer.
+        a.sends(&mut b, udp(ME[0], THEM[0], (2000, 2000))).await;
+        let syn = tcp_ports(them, me, (50000, 22), true, false);
+        let ack = tcp_ports(them, me, (50000, 22), false, true);
+        let asked = udp(them, me, (50001, 7));
+        let [first, second] = fragments(them, me, (50002, 7));
+        for packet in [&syn, &ack, &asked, &first, &second] {
+            assert!(a.gets(&b, packet).await, "all are heard");
+        }
+
+        let peer = PeerId(1);
+        dp.inner().await.set_heard_peers(Some([peer].into()));
+        for packet in [&syn, &ack, &asked, &first, &second] {
+            assert!(a.gets(&b, packet).await, "it is heard");
+        }
+        dp.inner().await.set_heard_peers(Some([PeerId(2)].into()));
+        for packet in [&ack, &syn, &asked, &first, &second] {
+            assert!(!a.gets(&b, packet).await, "another one is heard");
+        }
+        // Not even once this node goes on with what the peer had opened.
+        a.sends(&mut b, tcp_ports(me, them, (22, 50000), false, true))
+            .await;
+        assert!(!a.gets(&b, &ack).await);
+
+        a.sends(&mut b, tcp_ports(me, them, (40000, 443), true, false))
+            .await;
+        a.sends(&mut b, udp(me, them, (40001, 53))).await;
+        assert!(
+            a.gets(&b, &tcp_ports(them, me, (443, 40000), true, true))
+                .await
+        );
+        assert!(
+            a.gets(&b, &tcp_ports(them, me, (443, 40000), false, true))
+                .await
+        );
+        let [first, second] = fragments(them, me, (53, 40001));
+        assert!(a.gets(&b, &first).await && a.gets(&b, &second).await);
+
+        dp.inner().await.set_heard_peers(None);
+        assert!(a.gets(&b, &asked).await, "all are heard again");
+    }
+}

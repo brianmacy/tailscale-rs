@@ -40,6 +40,8 @@ mod expiry;
 mod flood_test;
 #[cfg(test)]
 mod handshake_flood_test;
+#[cfg(test)]
+mod heard_test;
 mod home_region;
 #[cfg(target_os = "linux")]
 mod host_watch;
@@ -152,6 +154,8 @@ pub struct Config {
     pub udp_port: u16,
     /// Whether to ask the router for a port through which peers can reach us.
     pub port_mapping: bool,
+    /// The login names of the users whose devices are heard; `None` for all devices.
+    pub allowed_users: Option<Vec<String>>,
 }
 
 impl kameo::Actor for Runtime {
@@ -159,7 +163,8 @@ impl kameo::Actor for Runtime {
     type Args = Config;
 
     async fn on_start(config: Config, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let env = Env::new(config.keys);
+        let mut env = Env::new(config.keys);
+        env.allowed_users = config.allowed_users.map(Into::into);
 
         env.bus.link(&slf).await;
         env.scheduler.link(&slf).await;
