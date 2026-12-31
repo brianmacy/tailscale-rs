@@ -21,6 +21,8 @@ Put changes for the upcoming release here!
   are in a plain file. It was unset. (#74)
 - Fixed (`ts_dataplane`): for a replayed handshake of a peer that has no route yet, the node no longer sends a handshake
   of its own to where the replay came from. It is kept, and goes to the peer once there is a route. (#74)
+- Fixed (`ts_runtime`): a peer's offers of peer relay endpoints start at most 8 handshakes within 5 s. Each newer offer
+  of an endpoint started one more, with up to 32 messages to addresses that the peer names. (#74)
 
 ### New in 0.8.0+brianmacy.40
 

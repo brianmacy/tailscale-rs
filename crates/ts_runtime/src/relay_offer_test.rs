@@ -16,7 +16,9 @@ use ts_packet::PacketMut;
 
 use crate::{
     disco::Disco,
-    relay_manager::{MAX_ADDRESSES, MAX_OFFERED_HANDSHAKES, NextWake, RelayManager, sorted},
+    relay_manager::{
+        MAX_ADDRESSES, MAX_OFFERED_HANDSHAKES, NextWake, OFFERS_WITHIN, RelayManager, sorted,
+    },
     test_node::{Relay, TestNode, free_port},
 };
 
@@ -351,6 +353,42 @@ async fn a_peers_offer_leaves_another_peers_handshake_alone() {
         let answered = timeout(PATIENCE, sock.recv_from(&mut buf)).await;
         assert!(answered.is_ok(), "no answer, other first: {other_first}");
     }
+
+    crate::Runtime::stop(&node.runtime).await;
+}
+
+/// Newer and newer offers of one endpoint, each of which takes the place of the one before, start no more handshakes
+/// than others do, and once the time is up, one is taken again (brianmacy/tailscale-rs#74).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn newer_offers_of_one_endpoint_are_bounded_too() {
+    let relay = Relay::default();
+    let node = TestNode::start(1, NodeState::generate(), free_port().await, &relay).await;
+    let peer = NodeState::generate();
+    let _from_node = relay.tap(peer.node_keys.public);
+    node.knows_described(describe(&peer), 0..=u16::MAX);
+    let server = NodeState::generate().disco_keys.public;
+    let sock = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let at = sock.local_addr().unwrap();
+
+    // Once the node knows the peer, an offer gets a bind.
+    let mut lamport_id = 0;
+    let mut bound = 0;
+    while bound == 0 && lamport_id < 50 {
+        lamport_id += 1;
+        offer_newer(&relay, &node, &peer, server, lamport_id, vec![at]).await;
+        bound = count(&sock, Duration::from_millis(200)).await;
+    }
+    assert_eq!(bound, 1, "no bind for the peer's offer");
+    for _ in 0..40 {
+        lamport_id += 1;
+        offer_newer(&relay, &node, &peer, server, lamport_id, vec![at]).await;
+    }
+    let started = bound + count(&sock, Duration::from_millis(500)).await;
+    assert_eq!(started, MAX_OFFERED_HANDSHAKES);
+
+    tokio::time::sleep(OFFERS_WITHIN).await;
+    offer_newer(&relay, &node, &peer, server, lamport_id + 1, vec![at]).await;
+    assert_eq!(count(&sock, Duration::from_millis(500)).await, 1);
 
     crate::Runtime::stop(&node.runtime).await;
 }

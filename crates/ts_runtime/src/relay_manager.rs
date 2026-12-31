@@ -17,10 +17,12 @@
 //! paths are looked for at most every [`DISCOVERY_INTERVAL`]. Offers are taken only from known peers, over DERP,
 //! and a server's answer only to an allocation of ours that is under way at it, once.
 //!
-//! Ours, as Go has none: a peer's offers start at most [`MAX_OFFERED_HANDSHAKES`] handshakes at once, so that one
-//! that makes up servers can't have us send for each; of an endpoint's addresses, those that can't be a server's
-//! (port 0, and those that can't be a peer's either: this host, the tailnet, unspecified, multicast, broadcast) and
-//! repeated ones are skipped, and at most [`MAX_ADDRESSES`] of the rest get a bind.
+//! Ours, as Go has none: a peer's offers start at most [`MAX_OFFERED_HANDSHAKES`] handshakes at once, and as many
+//! within [`OFFERS_WITHIN`], so that one that makes up servers or newer offers can't have us send for each. As in Go,
+//! an offered server needn't be one that may relay for us: it may be only the peer's to use, and we may not even know
+//! it. Of an endpoint's addresses, those that can't be a server's (port 0, and those that can't be a peer's either:
+//! this host, the tailnet, unspecified, multicast, broadcast) and repeated ones are skipped, and at most
+//! [`MAX_ADDRESSES`] of the rest get a bind.
 //!
 //! Nothing runs on a timer while nothing is under way: the manager wakes at the next allocation retry or timeout,
 //! or the end of a handshake.
@@ -87,6 +89,10 @@ pub const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
 /// How many handshakes a peer's offers may have under way at once. Ours: Go starts one for each offer of a server
 /// that it has none with. A peer can have an endpoint on each relay server, and few tailnets have more.
 pub const MAX_OFFERED_HANDSHAKES: usize = 8;
+
+/// A peer's offers start at most [`MAX_OFFERED_HANDSHAKES`] handshakes within this time, those that ended or that a
+/// newer offer replaced included: each sends up to [`MAX_ADDRESSES`] binds. Ours, as Go has no limit.
+pub const OFFERS_WITHIN: Duration = Duration::from_secs(5);
 
 /// How many of an endpoint's addresses get a bind. Ours: Go sends one to each. Go's server offers its static
 /// addresses, those of its interfaces and the one seen from outside.
@@ -179,6 +185,8 @@ pub struct RelayManager {
     handshakes: HashMap<Key, Handshake>,
     /// When each peer's relay paths were last looked for.
     searched: HashMap<PeerId, Instant>,
+    /// When each peer's offers started handshakes within [`OFFERS_WITHIN`].
+    offers: HashMap<PeerId, Vec<Instant>>,
     /// The last generation of allocations and handshakes.
     generation: u32,
     /// What the dataplane was last told.
@@ -209,6 +217,7 @@ impl kameo::Actor for RelayManager {
             allocations: HashMap::new(),
             handshakes: HashMap::new(),
             searched: HashMap::new(),
+            offers: HashMap::new(),
             generation: 0,
             published: None,
             slf: slf.downgrade(),
@@ -442,6 +451,23 @@ impl RelayManager {
         {
             return;
         }
+        let now = Instant::now();
+        self.offers.retain(|_, started| {
+            started.retain(|&at| now - at < OFFERS_WITHIN);
+            !started.is_empty()
+        });
+        if offered
+            && self
+                .offers
+                .get(&peer)
+                .is_some_and(|started| started.len() >= MAX_OFFERED_HANDSHAKES)
+        {
+            tracing::debug!(
+                ?peer,
+                "too many relay endpoints offered within a short time"
+            );
+            return;
+        }
         let older = self.handshakes.iter().find_map(|(&key, known)| {
             (known.peer == peer && known.endpoint.server_disco == endpoint.server_disco)
                 .then_some((key, known.endpoint.lamport_id))
@@ -464,7 +490,10 @@ impl RelayManager {
             return;
         }
         let generation = self.next_generation();
-        let until = Instant::now() + endpoint.bind_lifetime.min(HANDSHAKE_LIFETIME);
+        let until = now + endpoint.bind_lifetime.min(HANDSHAKE_LIFETIME);
+        if offered {
+            self.offers.entry(peer).or_default().push(now);
+        }
         let handshake = Handshake {
             peer,
             peer_disco,
