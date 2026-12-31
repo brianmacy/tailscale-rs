@@ -2024,15 +2024,18 @@ impl<'a> Socket<'a> {
 
         let sacked_before = self.remote_sacked.len();
         self.remote_sacked.advance(ack_len);
-        let sent_end = ack_number + self.sent_len();
-        for (start, end) in ranges.iter().flatten() {
-            let (start, end) = (TcpSeqNumber(*start as i32), TcpSeqNumber(*end as i32));
-            if ack_number <= start && start < end && end <= sent_end {
-                let limit = self.range_limit(false);
-                let (offset, len) = (start - ack_number, end - start);
-                if self.remote_sacked.add(offset, len, limit).is_err() {
-                    net_debug!("too many gaps to remember, {} octets go again", len);
-                }
+        // Only what was sent and isn't ACKed can have arrived. How far each end is after the ACK tells that on its own:
+        // sequence numbers wrap, so by comparing them in pairs, a range around all of them would pass.
+        let sent_len = self.sent_len();
+        let ranges = ranges.map(|range| {
+            let after_ack = |number: u32| number.wrapping_sub(ack_number.0 as u32) as usize;
+            let (start, end) = range.map(|(start, end)| (after_ack(start), after_ack(end)))?;
+            (start < end && end <= sent_len).then_some((start, end))
+        });
+        for (start, end) in ranges.into_iter().flatten() {
+            let limit = self.range_limit(false);
+            if self.remote_sacked.add(start, end - start, limit).is_err() {
+                net_debug!("too many gaps to remember, {} octets go again", end - start);
             }
         }
         self.release_ranges();
@@ -2099,9 +2102,8 @@ impl<'a> Socket<'a> {
                 None => self.recover_if_lost(now),
             },
             Some(recovery) => {
-                let ranges = ranges.map(|range| {
-                    range.map(|(start, end)| (TcpSeqNumber(start as i32), TcpSeqNumber(end as i32)))
-                });
+                let ranges = ranges
+                    .map(|range| range.map(|(start, end)| (ack_number + start, ack_number + end)));
                 is_lost_again =
                     recovery
                         .resends

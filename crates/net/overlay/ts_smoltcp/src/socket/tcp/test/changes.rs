@@ -1434,3 +1434,62 @@ fn a_full_remote_is_asked_after_a_timeout() {
         );
     }
 }
+
+/// An ACK of nothing new, with one range as it comes from the wire.
+fn ack_with_range(s: &mut TestSocket, time: i64, start: u32, end: u32) {
+    let repr = TcpRepr {
+        seq_number: REMOTE_SEQ + 1,
+        ack_number: Some(s.local_seq_no),
+        window_len: 60_000,
+        sack_ranges: [Some((start, end)), None, None],
+        ..SEND_TEMPL
+    };
+    send(s, Instant::from_millis(time), &repr);
+}
+
+/// A range that goes around all sequence numbers, as a hostile remote can send, says nothing, also while nothing is on
+/// its way (#72).
+#[test]
+fn a_range_around_all_sequence_numbers_is_ignored() {
+    for is_sent in [false, true] {
+        let mut s = sending(10 * MSS);
+        if is_sent {
+            sent(&mut s, 0);
+        }
+        let ack = s.local_seq_no.0 as u32;
+        ack_with_range(
+            &mut s,
+            10,
+            ack.wrapping_add(0x7fff_ffff),
+            ack.wrapping_sub(2),
+        );
+        assert!(s.remote_sacked.is_empty());
+        assert!(s.recovery.is_none());
+    }
+}
+
+/// Whatever ranges the remote sends, at worst with numbers at which a comparison turns, only what was sent counts as
+/// received, before a loss is seen and after.
+#[test]
+fn ranges_from_the_remote_never_reach_beyond_what_was_sent() {
+    let turns = [0, 10 * MSS as u32, 1 << 31, u32::MAX];
+    let number = |ack: u32| {
+        let near = turns[rand::random_range(0..turns.len())];
+        let off = rand::random_range(0..20 * MSS as u32);
+        match rand::random_range(0..3) {
+            0 => ack.wrapping_add(near).wrapping_add(off),
+            1 => ack.wrapping_add(near).wrapping_sub(off),
+            _ => rand::random(),
+        }
+    };
+    for _ in 0..300 {
+        let mut s = sending(10 * MSS);
+        sent(&mut s, 0);
+        for time in 1..100 {
+            let ack = s.local_seq_no.0 as u32;
+            ack_with_range(&mut s, time, number(ack), number(ack));
+            assert!(s.remote_sacked.end() <= 10 * MSS);
+            sent(&mut s, time);
+        }
+    }
+}
