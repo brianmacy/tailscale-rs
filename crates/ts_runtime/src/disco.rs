@@ -194,7 +194,7 @@ const MAX_ENDPOINTS: usize = 32;
 /// own networks: a peer next to us is reached at such an address, one behind the same router perhaps at our own
 /// public one, and nothing tells its addresses from a stranger's before it answers. So a peer can have us ping
 /// others, but only [`MAX_ENDPOINTS`] of them, with one small packet each every 5 s while it is active.
-fn may_be_peer(ip: IpAddr) -> bool {
+pub fn may_be_peer(ip: IpAddr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
     }

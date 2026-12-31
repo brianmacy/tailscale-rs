@@ -10,6 +10,8 @@ Put changes for the upcoming release here!
 
 - Fixed (`ts_runtime`): a peer's offer of a peer relay endpoint can no longer end this node's handshake with another
   peer at the same relay server, nor keep it from starting, which left that peer on DERP. (#74)
+- Fixed (`ts_runtime`): of a peer relay endpoint's addresses, this host's own, those in the tailnet's ranges and IPv6
+  link-local ones get no messages any more, as with the addresses that a peer names as its own. (#74)
 
 ### New in 0.8.0+brianmacy.40
 

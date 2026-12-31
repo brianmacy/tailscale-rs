@@ -19,8 +19,8 @@
 //!
 //! Ours, as Go has none: a peer's offers start at most [`MAX_OFFERED_HANDSHAKES`] handshakes at once, so that one
 //! that makes up servers can't have us send for each; of an endpoint's addresses, those that can't be a server's
-//! (unspecified, multicast, broadcast, port 0) and repeated ones are skipped, and at most [`MAX_ADDRESSES`] of the
-//! rest get a bind.
+//! (port 0, and those that can't be a peer's either: this host, the tailnet, unspecified, multicast, broadcast) and
+//! repeated ones are skipped, and at most [`MAX_ADDRESSES`] of the rest get a bind.
 //!
 //! Nothing runs on a timer while nothing is under way: the manager wakes at the next allocation retry or timeout,
 //! or the end of a handshake.
@@ -53,7 +53,7 @@ use zerocopy::IntoBytes;
 use crate::{
     Error,
     dataplane::IncomingDiscoMsg,
-    disco::SendDisco,
+    disco::{SendDisco, may_be_peer},
     env::Env,
     error::ResultExt as _,
     outbox::{BusMessage, Waiting},
@@ -428,7 +428,8 @@ impl RelayManager {
         if *endpoint.server_disco.as_bytes() == [0; 32] {
             return;
         }
-        endpoint.addresses = usable(&endpoint.addresses);
+        // The tests' servers are on this host.
+        endpoint.addresses = usable(&endpoint.addresses, cfg!(test));
         if endpoint.addresses.is_empty() {
             tracing::debug!(?peer, "a relay endpoint without a usable address");
             return;
@@ -667,13 +668,13 @@ impl RelayManager {
     }
 }
 
-/// The addresses that may be a server's, each once, at most [`MAX_ADDRESSES`], in the order given.
-fn usable(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
+/// The addresses that may be a server's, each once, at most [`MAX_ADDRESSES`], in the order given. Those of this host
+/// itself only if `loopback`.
+fn usable(addresses: &[SocketAddr], loopback: bool) -> Vec<SocketAddr> {
     let mut usable = Vec::new();
     for &addr in addresses {
-        let ip = addr.ip();
-        let broadcast = matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast());
-        if addr.port() == 0 || ip.is_unspecified() || ip.is_multicast() || broadcast {
+        let ip = addr.ip().to_canonical();
+        if addr.port() == 0 || !(may_be_peer(ip) || loopback && ip.is_loopback()) {
             continue;
         }
         if !usable.contains(&addr) {
@@ -862,10 +863,32 @@ mod tests {
             addr("[::1]:7000"),
         ];
         given.extend((7001..7100).map(|port| SocketAddr::from(([127, 0, 0, 1], port))));
-        let usable = usable(&given);
+        let usable = usable(&given, true);
         assert_eq!(usable.len(), MAX_ADDRESSES);
         assert_eq!(&usable[..2], [addr("127.0.0.1:7000"), addr("[::1]:7000")]);
         assert_eq!(usable[2], addr("127.0.0.1:7001"), "in the order given");
+    }
+
+    /// The same that can't be a peer's: this host, the tailnet, and link-local IPv6 without its interface
+    /// (brianmacy/tailscale-rs#74).
+    #[test]
+    fn a_server_is_neither_this_host_nor_in_the_tailnet() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let given = [
+            "127.0.0.1:7000",
+            "[::1]:7000",
+            "[::ffff:127.0.0.1]:7000",
+            "100.64.0.1:7000",
+            "[::ffff:100.127.0.1]:7000",
+            "[fd7a:115c:a1e0::1]:7000",
+            "[fe80::1]:7000",
+            "192.168.1.2:7000",
+            "192.0.2.1:7000",
+            "[2001:db8::1]:7000",
+        ]
+        .map(addr);
+        assert_eq!(usable(&given, false), given[7..]);
+        assert_eq!(usable(&given, true).len(), 6, "with this host's");
     }
 
     #[test]
