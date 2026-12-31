@@ -1,5 +1,8 @@
 //! An underlay that is waited for, and sends slowly but steadily, as over a slow link, takes long for each batch.
 //! As long as it tells of its progress, it is waited for, and nothing is dropped: it is slow, not stuck.
+//!
+//! In Tokio's paused time, which moves on only when all tasks wait: on a busy machine, the underlay's task could come to
+//! its turn later than the dataplane waits for it, and would then rightly be passed over (#76).
 
 #![cfg(feature = "async_tokio")]
 
@@ -119,14 +122,14 @@ async fn send_through_slow_underlay(tells: bool) -> (usize, u64) {
 }
 
 /// It tells of its progress: all arrive, and nothing is dropped.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_slow_underlay_that_gets_on_is_waited_for() {
     let (got, dropped) = send_through_slow_underlay(true).await;
     assert_eq!((got, dropped), (usize::from(PACKETS), 0));
 }
 
 /// It doesn't, as before: between two batches it seems stuck, is passed over, and much is dropped.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(start_paused = true)]
 async fn a_slow_underlay_that_doesnt_tell_is_passed_over() {
     let (got, dropped) = send_through_slow_underlay(false).await;
     assert!(dropped > 0, "got {got}");
