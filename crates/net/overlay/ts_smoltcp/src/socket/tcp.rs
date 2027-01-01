@@ -533,8 +533,6 @@ struct Recovery {
     end: TcpSeqNumber,
     /// What is missing before this has been sent again.
     next: TcpSeqNumber,
-    /// When the segment that was missing first was sent again, until the remote has it.
-    began: Option<Instant>,
     /// The retransmission timer began it.
     timeout: bool,
     /// What the remote doesn't report before this is lost, however little it reports after it.
@@ -665,6 +663,9 @@ pub struct Socket<'a> {
     /// Whether segments have arrived later than ones sent after them. If so, a missing one gets some time before it
     /// counts as lost.
     reorders: bool,
+    /// Where the segment that was missing first was sent again from, in a recovery that the retransmission timer
+    /// didn't begin. If the remote reports it as a duplicate, the recovery was needless.
+    undoable: Option<TcpSeqNumber>,
     /// The segment that is missing first, and when it counts as lost.
     late: Option<(TcpSeqNumber, Instant)>,
 
@@ -776,6 +777,7 @@ impl<'a> Socket<'a> {
             remote_sacked: Ranges::default(),
             recovery: None,
             reorders: false,
+            undoable: None,
             late: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
@@ -1257,6 +1259,7 @@ impl<'a> Socket<'a> {
         self.remote_sacked.clear();
         self.recovery = None;
         self.reorders = false;
+        self.undoable = None;
         self.late = None;
         self.pacer = Pacer::default();
         self.probe_at = None;
@@ -1976,12 +1979,12 @@ impl<'a> Socket<'a> {
         self.probe_at = None;
         self.probe = None;
         self.recovery = None;
+        self.undoable = None;
         self.release_resends();
         self.recovery = Some(Recovery {
             end: self.local_seq_no + self.sent_len(),
             lost_to,
             next: self.local_seq_no,
-            began: None,
             timeout,
             first_due: true,
             resends: Resends::new(self.local_seq_no),
@@ -2073,6 +2076,24 @@ impl<'a> Socket<'a> {
         }
     }
 
+    /// Whether the first range of an ACK reports a duplicate of the segment sent from `first`: a range before the ACK
+    /// (RFC 2883, 4.1) that has it.
+    fn reports_duplicate(
+        ack_number: TcpSeqNumber,
+        range: Option<(u32, u32)>,
+        first: TcpSeqNumber,
+    ) -> bool {
+        let Some((start, end)) = range else {
+            return false;
+        };
+        let after = |number: u32, from: u32| number.wrapping_sub(from) as i32;
+        let first = first.0 as u32;
+        after(end, start) > 0
+            && after(end, ack_number.0 as u32) <= 0
+            && after(first, start) >= 0
+            && after(end, first) > 0
+    }
+
     /// Learns from an ACK what the remote has received.
     fn on_selective_ack(
         &mut self,
@@ -2082,7 +2103,6 @@ impl<'a> Socket<'a> {
         ranges: &[Option<(u32, u32)>; 3],
     ) {
         self.on_acked(now, ack_number);
-        let is_new = ack_number > self.local_seq_no;
         self.local_seq_no = ack_number;
         self.remote_last_seq = self.remote_last_seq.max(ack_number);
 
@@ -2091,6 +2111,7 @@ impl<'a> Socket<'a> {
         // Only what was sent and isn't ACKed can have arrived. How far each end is after the ACK tells that on its own:
         // sequence numbers wrap, so by comparing them in pairs, a range around all of them would pass.
         let sent_len = self.sent_len();
+        let reported_first = ranges[0];
         let ranges = ranges.map(|range| {
             let after_ack = |number: u32| number.wrapping_sub(ack_number.0 as u32) as usize;
             let (start, end) = range.map(|(start, end)| (after_ack(start), after_ack(end)))?;
@@ -2117,17 +2138,18 @@ impl<'a> Socket<'a> {
             self.tx_waker.wake();
         }
 
-        // An ACK for the segment that was sent again takes a round trip. If it's here much sooner, the segment was only
-        // late, and there's no reason to send slower.
-        if is_new
-            && let Some(recovery) = &mut self.recovery
-            && !recovery.timeout
-            && let Some(began) = recovery.began.take()
-            && now - began < self.rtte.last_rtt() / 2
+        // If the remote reports the segment that was sent again first as a duplicate (RFC 2883), it had the one sent
+        // before, which was only late: there's no reason to send slower (RFC 3708). An ACK alone doesn't tell, whenever
+        // it comes.
+        if let Some(first) = self.undoable
+            && Self::reports_duplicate(ack_number, reported_first, first)
         {
             net_debug!("segments arrive out of order");
+            self.undoable = None;
             self.reorders = true;
-            self.recovery = None;
+            if self.recovery.as_ref().is_some_and(|it| !it.timeout) {
+                self.recovery = None;
+            }
             self.congestion_controller
                 .inner_mut()
                 .on_needless_recovery();
@@ -3747,7 +3769,7 @@ impl<'a> Socket<'a> {
                     let start = repr.seq_number;
                     recovery.resends.on_send(start, end, self.remote_last_seq, has_memory);
                     if recovery.first_due && recovery.sent == 0 {
-                        recovery.began = Some(cx.now());
+                        self.undoable = (!recovery.timeout).then_some(start);
                     }
                     if offset == 0 || recovery.first_due {
                         recovery.first_due = false;
