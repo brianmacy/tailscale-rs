@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+### New in 0.8.0+brianmacy.42
+
+- Fixed (`ts_runtime`): a peer that keeps naming new addresses for itself, while the path to it is good, no longer has
+  the node remember every ping it sent there. They are forgotten after 5 s, and there are at most 1024. (#82)
+
 ### New in 0.8.0+brianmacy.41
 
 - Fixed (`ts_runtime`): a peer's offer of a peer relay endpoint can no longer end this node's handshake with another
