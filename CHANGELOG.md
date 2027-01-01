@@ -8,6 +8,8 @@ Put changes for the upcoming release here!
 
 ### New in 0.8.0+brianmacy.42
 
+- Fixed (`ts_runtime`): a node whose data plane failed now and then did not end, as it does since .41, but went on
+  without one: another actor that stopped with it was started again, and waited for the data plane for good. (#87)
 - Fixed (`ts_runtime`): a peer that keeps naming new addresses for itself, while the path to it is good, no longer has
   the node remember every ping it sent there. They are forgotten after 5 s, and there are at most 1024. (#82)
 - Fixed (`ts_dataplane`): a peer with more than 1024 addresses, such as a subnet router, whose flows were pushed out of

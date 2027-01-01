@@ -339,10 +339,7 @@ impl Env {
             }
 
             tracing::trace!("in ask: actor not available, wait until register");
-            self.registry
-                .ask(registry::Lookup::<A>::new(name.clone()).wait(true))
-                .await
-                .with_actor_info(&self.registry)?;
+            self.wait::<A>(name.clone()).await?;
         }
     }
 
@@ -376,26 +373,48 @@ impl Env {
     }
 
     /// Wait for a specific actor of type `A` to appear in the registry.
+    ///
+    /// Reports an error if it has ended for good ([`Env::ended`]).
     pub async fn wait<A>(&self, name: Option<SmolStr>) -> Result<(), Error>
     where
         A: kameo::Actor,
     {
-        self.registry
+        let found = self
+            .registry
             .ask(registry::Lookup::<A>::new(name).wait(true))
-            .await?;
+            .await
+            .with_actor_info(&self.registry)?;
 
-        Ok(())
+        match found {
+            Some(_) => Ok(()),
+            None => Err(self.not_registered()),
+        }
+    }
+
+    /// Says that the actor of type `A` has stopped and won't be started again, so nobody waits for it.
+    pub async fn ended<A>(&self, name: Option<SmolStr>) -> Result<(), Error>
+    where
+        A: kameo::Actor,
+    {
+        self.registry
+            .tell(registry::Ended::<A>::new(name))
+            .await
+            .with_actor_info(&self.registry)
+    }
+
+    fn not_registered(&self) -> Error {
+        Error {
+            kind: ErrorKind::ActorGone,
+            message_ty: Some("Lookup"),
+            target_actor: Some((&self.registry).into()),
+        }
     }
 
     fn resolve_aref<A>(&self, aref: Option<WeakActorRef<A>>) -> Result<ActorRef<A>, Error>
     where
         A: kameo::Actor,
     {
-        let aref = aref.ok_or_else(|| Error {
-            kind: ErrorKind::ActorGone,
-            message_ty: Some("Lookup"),
-            target_actor: Some((&self.registry).into()),
-        })?;
+        let aref = aref.ok_or_else(|| self.not_registered())?;
 
         let aref = aref.upgrade().ok_or_else(|| Error {
             kind: ErrorKind::ActorGone,
@@ -435,6 +454,29 @@ mod tests {
 
         for wait in [false, true] {
             let error = env.ask::<Target, _>(None, 1_u32, wait).await.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::ActorGone);
+        }
+    }
+
+    /// Nobody waits for an actor that has ended for good, neither who waits already nor who comes later.
+    #[tokio::test]
+    async fn nobody_waits_for_an_actor_that_has_ended() {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let target = Target::spawn(Target);
+        env.register(None, &target).await.unwrap();
+        target.kill();
+        target.wait_for_shutdown().await;
+
+        let limit = core::time::Duration::from_secs(5);
+        let ask = || tokio::time::timeout(limit, env.ask::<Target, _>(None, 1_u32, true));
+        let mut early = Box::pin(ask());
+        // Both of its requests are with the registry when this is over.
+        let short = core::time::Duration::from_millis(200);
+        assert!(tokio::time::timeout(short, &mut early).await.is_err());
+
+        env.ended::<Target>(None).await.unwrap();
+        for asked in [early.await, ask().await] {
+            let error = asked.expect("still waits").unwrap_err();
             assert_eq!(error.kind, ErrorKind::ActorGone);
         }
     }

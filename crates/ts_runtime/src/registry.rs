@@ -2,7 +2,7 @@ use core::{
     any::{Any, TypeId, type_name},
     marker::PhantomData,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use kameo::{
     Reply,
@@ -94,6 +94,8 @@ pub type ErasedWeakRef = Box<dyn Any + Send>;
 pub struct Registry {
     actors: HashMap<Id, ErasedWeakRef>,
     pending_lookups: HashMap<Id, Vec<BoxReplySender>>,
+    /// Those that won't be registered again, see [`Ended`].
+    ended: HashSet<Id>,
 }
 
 impl kameo::Actor for Registry {
@@ -184,6 +186,34 @@ where
     }
 }
 
+/// Says that an actor has stopped and no other will take its name, so that nobody waits for one: lookups that do are
+/// answered with `None`, those of the past and of the future.
+pub struct Ended<A>(Id, PhantomData<A>);
+
+impl<A> Ended<A>
+where
+    A: Any,
+{
+    /// The actor of type `A` with the given `name`, or the canonical one if `name` is `None`, has ended.
+    pub fn new(name: Option<SmolStr>) -> Self {
+        Self(Id::new::<A>(name), PhantomData)
+    }
+}
+
+impl<A> Message<Ended<A>> for Registry
+where
+    A: kameo::Actor,
+{
+    type Reply = ();
+
+    async fn handle(&mut self, msg: Ended<A>, _ctx: &mut Context<Self, Self::Reply>) {
+        for sender in self.pending_lookups.remove(&msg.0).unwrap_or_default() {
+            drop(sender.send(Ok(Box::new(None::<WeakActorRef<A>>))));
+        }
+        self.ended.insert(msg.0);
+    }
+}
+
 pub struct Lookup<A> {
     id: Id,
     wait: bool,
@@ -203,7 +233,7 @@ where
         }
     }
 
-    /// Wait until an actor is registered with the given name.
+    /// Wait until an actor is registered with the given name, or it is known that none will be ([`Ended`]).
     pub const fn wait(mut self, wait: bool) -> Self {
         self.wait = wait;
         self
@@ -232,7 +262,7 @@ where
                 .filter(|x| !msg.wait || x.upgrade().is_some_and(|actor| actor.is_alive()))
                 .cloned();
 
-            match (&aref, msg.wait) {
+            match (&aref, msg.wait && !self.ended.contains(&msg.id)) {
                 (Some(_), _) | (_, false) => {
                     sender.send(aref);
                 }

@@ -445,6 +445,11 @@ impl kameo::Actor for DataplaneActor {
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
         self.run.end();
+        // The node ends with this, but the runtime may have started an actor again that stopped for the same reason.
+        // Without this, that one would wait for a dataplane to ask, and the runtime for it.
+        if let Err(error) = self.env.ended::<Self>(None).await {
+            tracing::debug!(%error, "the registry has already stopped");
+        }
         Ok(())
     }
 }
