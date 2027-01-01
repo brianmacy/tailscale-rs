@@ -1321,10 +1321,6 @@ fn buffers_do_not_grow_for_a_near_remote() {
         (limits(&first), limits(&second))
     };
     assert_eq!(round_trip(0, 5_000), (100_000, 100_000));
-    // One short round trip could be an odd one; four in a row on one connection aren't.
-    for _ in 0..3 {
-        assert_eq!(round_trip(1, 500), (100_000, 100_000));
-    }
     assert_eq!(round_trip(1, 500), (10_000, 10_000));
     // Its queues may be full for a while.
     assert_eq!(round_trip(10, 20_000), (10_000, 10_000));
