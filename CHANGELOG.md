@@ -18,6 +18,8 @@ Put changes for the upcoming release here!
   errors from routers behind a subnet router or an exit node still get in. (#82)
 - Fixed (`ts_http_util`): a request or answer with a chunk that is longer than what came is an error now and no panic.
   (#82)
+- Security (`tailscale`): `Device::serve_ssh` and `serve_ssh_tui` serve at most 512 connections at once, and 64 of one
+  peer; more are closed at once. So is one whose client says nothing for 30 s at the start. (#82)
 
 ### New in 0.8.0+brianmacy.41
 
