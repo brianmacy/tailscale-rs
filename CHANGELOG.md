@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+### New in 0.8.0+brianmacy.42
+
+- Changed (`tailscale`, `ts_netstack_smoltcp`): the blocking `write_all` of a TCP stream copies 256 KiB at a time. It
+  copied the whole buffer first, so a program that wrote a large one needed its memory twice. (Part of #37)
+
 ### New in 0.8.0+brianmacy.41
 
 - Fixed (`ts_runtime`): a peer's offer of a peer relay endpoint can no longer end this node's handshake with another
