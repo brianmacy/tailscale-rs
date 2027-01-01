@@ -28,6 +28,9 @@ Put changes for the upcoming release here!
   loads and passes itself, it still is. (#82)
 - Fixed (`ts_control_noise`): an error message on the connection to control ends the connection, as it can be anyone's,
   and only its first 256 bytes are logged. It held up what came after it, and all of it was logged, up to 64 KiB. (#82)
+- Fixed (`ts_bart_packetfilter`): a rule for a network counts also where another rule is for a part of it, and a rule for
+  all ports but the first or the last isn't taken for all ports. The node only uses this filter to check its other one,
+  so nothing was let in or refused by this. (#82)
 
 ### New in 0.8.0+brianmacy.41
 

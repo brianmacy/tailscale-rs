@@ -195,7 +195,8 @@ impl BartFilter {
         let mut src_matches = self.caps.lookup(caps);
 
         // src cap OR src ip
-        if let Some(ip_matches) = self.srcs.lookup(info.src) {
+        // Of every prefix that has the address: a rule for a larger one applies too.
+        for ip_matches in self.srcs.lookup_all(info.src) {
             src_matches.union_inplace(ip_matches);
         }
 
@@ -430,6 +431,37 @@ mod test {
         assert!(filter.rule_freelist.is_empty());
         assert!(filter.rules_to_rulesets.is_empty());
         assert!(filter.rulesets.is_empty());
+    }
+
+    /// A rule for a large network isn't hidden by another for a part of it (brianmacy/tailscale-rs#82).
+    #[test]
+    fn every_rule_for_a_source_counts() {
+        let rule = |src: &str, port| Rule {
+            src: pf::SrcMatch {
+                pfxs: vec![src.parse().unwrap()],
+                ..Default::default()
+            },
+            protos: vec![IpProto::TCP],
+            dst: vec![pf::DstMatch {
+                ports: port..=port,
+                ips: vec!["0.0.0.0/0".parse().unwrap()],
+            }],
+        };
+        let mut filter = BartFilter::default();
+        filter.insert("a", vec![rule("10.0.0.0/8", 80), rule("10.1.0.0/16", 22)]);
+        let allowed = |src: &str, port| {
+            let info = PacketInfo {
+                src: src.parse().unwrap(),
+                dst: "1.1.1.1".parse().unwrap(),
+                ip_proto: IpProto::TCP,
+                port,
+            };
+            filter.can_access(&info, [])
+        };
+        assert!(allowed("10.1.0.1", 22));
+        assert!(allowed("10.1.0.1", 80));
+        assert!(allowed("10.2.0.1", 80));
+        assert!(!allowed("10.2.0.1", 22));
     }
 
     /// As Go's `matchIPsOnly`: the rule's ports and protocols do not matter, its addresses do.
