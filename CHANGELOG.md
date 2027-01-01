@@ -16,6 +16,8 @@ Put changes for the upcoming release here!
 - Security (`ts_dataplane`): an ICMP error gets past the packet filter only from the peer that the quoted packet went to:
   the host itself, or the subnet router or exit node on the way. Any peer that knew of a flow could send one. Path MTU
   errors from routers behind a subnet router or an exit node still get in. (#82)
+- Fixed (`ts_http_util`): a request or answer with a chunk that is longer than what came is an error now and no panic.
+  (#82)
 
 ### New in 0.8.0+brianmacy.41
 
