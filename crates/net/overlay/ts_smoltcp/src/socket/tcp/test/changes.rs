@@ -190,8 +190,8 @@ fn what_the_remote_dropped_is_sent_again() {
     assert_eq!(sent_whole(&mut s, 2000), (2..8).collect::<Vec<_>>());
 }
 
-/// Once segments were only late, as the remote reports a duplicate of one sent again, a missing one gets a quarter of a
-/// round trip before it's sent again. The congestion window is as if nothing had happened.
+/// Once segments were only late, a missing one gets a quarter of a round trip before it's sent again. The congestion
+/// window is as if nothing had happened.
 #[test]
 fn late_segments_do_not_count_as_lost() {
     let mut s = sending(40 * MSS);
@@ -203,13 +203,9 @@ fn late_segments_do_not_count_as_lost() {
     ack(&mut s, 100, 0, &[(1, 4)]);
     assert_eq!(sent_whole(&mut s, 100)[0], 0);
     assert!(window(&s) < 11 * MSS);
-    // Segment 0 was only late. An ACK soon after it was sent again doesn't tell that on its own (#82)...
     ack(&mut s, 103, 4, &[]);
-    assert!(window(&s) < 11 * MSS, "{}", window(&s));
-    // ...but the remote reports the one sent again as a duplicate (RFC 2883).
-    ack(&mut s, 104, 4, &[(0, 1)]);
     assert!(window(&s) >= 13 * MSS, "{}", window(&s));
-    sent(&mut s, 104);
+    sent(&mut s, 103);
 
     ack(&mut s, 110, 4, &[(5, 8)]);
     assert!(!sent_whole(&mut s, 110).contains(&4));
@@ -1325,10 +1321,6 @@ fn buffers_do_not_grow_for_a_near_remote() {
         (limits(&first), limits(&second))
     };
     assert_eq!(round_trip(0, 5_000), (100_000, 100_000));
-    // One short round trip could be an odd one; four in a row on one connection aren't.
-    for _ in 0..3 {
-        assert_eq!(round_trip(1, 500), (100_000, 100_000));
-    }
     assert_eq!(round_trip(1, 500), (10_000, 10_000));
     // Its queues may be full for a while.
     assert_eq!(round_trip(10, 20_000), (10_000, 10_000));
@@ -1714,4 +1706,72 @@ fn an_ack_of_what_was_sent_before_a_timeout_is_taken() {
     assert_eq!(sent_whole(&mut s, 5_000).first(), Some(&0));
     ack(&mut s, 5_010, 4, &[]);
     assert_eq!(s.tx_buffer.len(), 0);
+}
+
+/// Has the remote of `s` send `len` octets from `offset`, and returns the SACK blocks of the answer, as offsets.
+fn sacked_after(s: &mut TestSocket, offset: usize, len: usize) -> Vec<(usize, usize)> {
+    let at = |offset: usize| REMOTE_SEQ + 1 + offset;
+    let payload = vec![7; len];
+    let repr = TcpRepr {
+        seq_number: at(offset),
+        ack_number: Some(LOCAL_SEQ + 1),
+        payload: &payload,
+        ..SEND_TEMPL
+    };
+    let Some(reply) = send(s, Instant::ZERO, &repr) else {
+        return vec![];
+    };
+    let offset = |number: u32| TcpSeqNumber(number as i32) - at(0);
+    let ranges = reply.sack_ranges.into_iter().flatten();
+    ranges.map(|(start, end)| (offset(start), offset(end))).collect()
+}
+
+/// A segment that was here already is reported first in the ACK (D-SACK, RFC 2883), what came before the ACK as well as
+/// what waits after a gap.
+#[test]
+fn what_arrives_twice_is_reported() {
+    let mut s = socket_established();
+    s.remote_has_sack = true;
+    sacked_after(&mut s, 0, 10);
+    assert_eq!(sacked_after(&mut s, 0, 10), [(0, 10)], "before the ACK");
+    assert_eq!(sacked_after(&mut s, 5, 10), [(5, 10)], "partly before it");
+    assert_eq!(sacked_after(&mut s, 20, 5), [(20, 25)]);
+    assert_eq!(sacked_after(&mut s, 20, 5), [(20, 25), (20, 25)], "after a gap");
+    assert_eq!(sacked_after(&mut s, 22, 8), [(22, 25), (20, 30)], "partly after it");
+    // The option has room for three blocks: the oldest range is left out.
+    sacked_after(&mut s, 40, 5);
+    assert_eq!(sacked_after(&mut s, 40, 5), [(40, 45), (40, 45), (20, 30)]);
+    // Without SACK, there's none.
+    s.remote_has_sack = false;
+    assert_eq!(sacked_after(&mut s, 0, 5), []);
+}
+
+/// A keep-alive with an octet from before the window and a probe of a closed window aren't data sent twice.
+#[test]
+fn probes_are_not_reported_as_duplicates() {
+    let mut s = socket_established();
+    s.remote_has_sack = true;
+    sacked_after(&mut s, 0, 10);
+    assert_eq!(sacked_after(&mut s, 9, 1), []);
+    assert_eq!(sacked_after(&mut s, 10, 0), []);
+    // All 64 octets of the buffer are full.
+    sacked_after(&mut s, 10, 54);
+    assert_eq!(s.rx_buffer.window(), 0);
+    assert_eq!(sacked_after(&mut s, 64, 1), []);
+    // But a segment sent twice is, also into a closed window.
+    assert_eq!(sacked_after(&mut s, 60, 4), [(60, 64)]);
+}
+
+/// A sender takes a block before the ACK as no news: what it does next is the same as without it.
+#[test]
+fn a_block_before_the_ack_changes_nothing_for_the_sender() {
+    let sends = |ranges: &[(usize, usize)]| {
+        let mut s = sending(10 * MSS);
+        assert_eq!(sent_whole(&mut s, 0).len(), 10);
+        ack(&mut s, 100, 5, ranges);
+        let window = s.congestion_controller.inner().window();
+        (sent(&mut s, 100), sent(&mut s, 400), window, s.remote_sacked.len())
+    };
+    assert_eq!(sends(&[(2, 3), (7, 8)]), sends(&[(7, 8)]));
+    assert_eq!(sends(&[(0, 5), (7, 8), (9, 10)]), sends(&[(7, 8), (9, 10)]));
 }

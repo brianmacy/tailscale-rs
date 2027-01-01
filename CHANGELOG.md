@@ -38,10 +38,8 @@ Put changes for the upcoming release here!
   that it sent again is ACKed and the rest is lost once more. (#80)
 - Fixed (`ts_netstack_smoltcp`): an ACK of data that a TCP connection has not sent yet is answered with a challenge
   ACK and changes nothing (RFC 5961). It was taken. (#82)
-- Changed (`ts_netstack_smoltcp`): a TCP connection calls a loss recovery needless, and sends as fast again as before,
-  only once the remote reports the segment sent again as a duplicate (D-SACK, RFC 2883 and 3708); an early ACK alone
-  no longer does. A peer counts as near, with small buffers for all its connections, after four round trips under 1 ms
-  in a row on one of them, no longer after one. (#82)
+- Added (`ts_netstack_smoltcp`): a TCP connection reports a segment that it got twice first in its ACK (D-SACK,
+  RFC 2883), when the remote allows SACK, so that a sender can tell a needless resend. (#82)
 - Fixed (`ts_elixir`): `Tailscale.Tcp.Stream.send/2` and `send_all/2` take a binary, as their specs say. They raised
   an `ArgumentError`, and only `send/2` took anything, a list of bytes, which it no longer does.
 - Changed (`ts_elixir`): `Tailscale.Tcp.Stream.recv/1` and `Tailscale.Udp.recv/1` return the data as a binary, as their
