@@ -12,6 +12,9 @@ lazy_static::lazy_static! {
 
 /// What only the application knows of itself, for the tailnet's admins and their device posture rules. Unset by
 /// default: say only what is so.
+///
+/// Nothing checks it, here or at control: a posture rule on one of these fields, as on the node's hostname or version,
+/// goes by what the application claims. Don't rely on one to keep out an application that you don't trust.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AppInfo {

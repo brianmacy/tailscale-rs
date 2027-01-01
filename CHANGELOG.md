@@ -6,6 +6,33 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+### New in 0.8.0+brianmacy.42
+
+- Fixed (`ts_runtime`): a peer that keeps naming new addresses for itself, while the path to it is good, no longer has
+  the node remember every ping it sent there. They are forgotten after 5 s, and there are at most 1024. (#82)
+- Fixed (`ts_dataplane`): a peer with more than 1024 addresses, such as a subnet router, whose flows were pushed out of
+  the node's memory no longer has the node take its own flows to others for theirs, so that the replies were left to the
+  packet filter's rules. Now that counts for the flows with that peer only. (#82)
+- Security (`ts_dataplane`): an ICMP error gets past the packet filter only from the peer that the quoted packet went to:
+  the host itself, or the subnet router or exit node on the way. Any peer that knew of a flow could send one. Path MTU
+  errors from routers behind a subnet router or an exit node still get in. (#82)
+- Fixed (`ts_http_util`): a request or answer with a chunk that is longer than what came is an error now and no panic.
+  (#82)
+- Security (`tailscale`): `Device::serve_ssh` and `serve_ssh_tui` serve at most 512 connections at once, and 64 of one
+  peer; more are closed at once. So is one whose client says nothing for 30 s at the start. (#82)
+- Security (`tailscale`): on Windows, a key file that others than its owner, administrators and the system can change is
+  refused, as on Unix since .41: the keys in it may be theirs. One that others can only read still loads and is made
+  private, now by the file that was opened and not by its path. Compiled for Windows, but not run there. (#82)
+- Fixed (`ts_ffi`, `ts_elixir`): `ts_init_from_key_file` and `Tailscale.connect/2` tell control that the keys are not
+  encrypted (`AppInfo::state_encrypted`), as they are in a plain file. It was unset. With keys that the application
+  loads and passes itself, it still is. (#82)
+- Fixed (`ts_control_noise`): an error message on the connection to control ends the connection, as it can be anyone's,
+  and only its first 256 bytes are logged. It held up what came after it, and all of it was logged, up to 64 KiB. (#82)
+- Fixed (`ts_bart_packetfilter`): a rule for a network counts also where another rule is for a part of it, and a rule for
+  all ports but the first or the last isn't taken for all ports. The node only uses this filter to check its other one,
+  so nothing was let in or refused by this. (#82)
+- Fixed (`ts_packet`): copying a packet without any room no longer panics. (#82)
+
 ### New in 0.8.0+brianmacy.41
 
 - Fixed (`ts_runtime`): a peer's offer of a peer relay endpoint can no longer end this node's handshake with another

@@ -53,7 +53,7 @@ pub fn node_before_peer(
     inb.insert(me, inbound::RouteAction::ToOverlay(OVERLAY));
     dp.or_out.swap(out);
     dp.or_in.swap(inb);
-    dp.src_filter_in = Arc::new(src);
+    dp.set_source_filter(Arc::new(src));
     dp.ur_out
         .table
         .insert(PEER, (UNDERLAY, DynEndpoint::derp(their_key.public)));

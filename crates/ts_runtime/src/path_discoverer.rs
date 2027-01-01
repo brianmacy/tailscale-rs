@@ -441,6 +441,10 @@ const SIZE_UNANSWERED: Duration = Duration::from_secs(1);
 /// How many endpoints are remembered as those a peer was seen at.
 const MAX_SEEN_ENDPOINTS: usize = 16;
 
+/// How many pings to the peer's addresses can wait for their pong at once; beyond that, the oldest counts as
+/// unanswered. Far more than go out within [`PROBE_PERIOD`], after which they do anyway.
+const MAX_PROBES: usize = 1024;
+
 /// When disco traffic last came from an endpoint.
 #[derive(Clone, Copy)]
 struct Seen {
@@ -853,8 +857,7 @@ impl PeerPd {
         self.rounds += 1;
 
         // A pong to an earlier round may still come: rounds go sooner than PROBE_PERIOD while traffic waits.
-        self.tx_lookup
-            .retain(|_, (_, sent)| sent.elapsed() < PROBE_PERIOD);
+        self.forget_old_probes();
         // If there is none, not before the first probes had time for an answer.
         let probing = self.probing_since.map_or(Duration::ZERO, |at| at.elapsed());
         if self.best.is_some() || probing >= PROBE_PERIOD / 2 {
@@ -1059,6 +1062,12 @@ impl PeerPd {
         }
     }
 
+    /// Forgets the pings whose pongs no longer count.
+    fn forget_old_probes(&mut self) {
+        self.tx_lookup
+            .retain(|_, (_, sent)| sent.elapsed() < PROBE_PERIOD);
+    }
+
     /// Pings an endpoint. See [`Self::path_works`] for what its answer does. Only then is it asked about its size: who
     /// names an address, or repeats a packet from it, must not have us send large packets there (#73).
     async fn probe(&mut self, ep: DynEndpoint, disco_key: DiscoPublicKey) {
@@ -1066,6 +1075,17 @@ impl PeerPd {
             return;
         }
         let tx_id = Self::send_disco_ping(&self.env, ep.clone(), disco_key).await;
+        self.note_probe(tx_id, ep);
+    }
+
+    /// Notes a ping that was sent, so that its pong counts.
+    fn note_probe(&mut self, tx_id: TxId, ep: DynEndpoint) {
+        if self.tx_lookup.len() >= MAX_PROBES {
+            let oldest = self.tx_lookup.iter().min_by_key(|(_, (_, sent))| *sent);
+            if let Some(oldest) = oldest.map(|(tx_id, _)| *tx_id) {
+                self.tx_lookup.remove(&oldest);
+            }
+        }
         self.tx_lookup.insert(tx_id, (ep, Instant::now()));
     }
 
@@ -1272,6 +1292,8 @@ impl PeerPd {
             return;
         };
         self.endpoints_cmm = Disco::endpoints(cmm).map(DynEndpoint::udp).collect();
+        // While the best path is good enough there are no rounds, which do this otherwise (#82).
+        self.forget_old_probes();
         for ep in self.endpoints_cmm.clone() {
             self.probe(ep, disco_key).await;
         }
@@ -2338,6 +2360,35 @@ mod tests {
         tokio::time::sleep(PROBE_PERIOD * 2).await;
         let all = sent();
         assert!((first + ping..=2 * 32 * ping).contains(&all), "{all} bytes");
+    }
+
+    /// How many pings the peer's actor remembers.
+    struct Probes;
+
+    impl Message<Probes> for PeerPd {
+        type Reply = usize;
+
+        async fn handle(&mut self, _: Probes, _: &mut Context<Self, Self::Reply>) -> usize {
+            self.tx_lookup.len()
+        }
+    }
+
+    /// A peer that keeps naming addresses where it isn't, while the path to it is good enough so that there are no
+    /// rounds of probes, doesn't have us remember ever more pings (brianmacy/tailscale-rs#82).
+    #[tokio::test(start_paused = true)]
+    async fn pings_without_a_pong_are_forgotten() {
+        let mut setup = start_at(ADDRESS, true).await;
+        setup.path.wait_for(Option::is_some).await.unwrap();
+        let derp = DynEndpoint::derp(ts_keys::NodeKeyPair::random().public);
+        let mut most = 0;
+        for third in 0..200 {
+            send_call_me_maybe(&setup, derp.clone(), &strangers(third)).await;
+            tokio::time::sleep(crate::disco::CALL_EVERY).await;
+            let pd = setup.env.lookup::<PeerPd>(Some(PeerPd::actor_name(PEER)));
+            most = most.max(pd.await.unwrap().ask(Probes).await.unwrap());
+        }
+        // Those of the last PROBE_PERIOD: two messages, and the first round.
+        assert!((32..=3 * 32).contains(&most), "{most} pings remembered");
     }
 
     /// Of the call-me-maybes that come too soon after another, the newest isn't lost: its address is used as soon as

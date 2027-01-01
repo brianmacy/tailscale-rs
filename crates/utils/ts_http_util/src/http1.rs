@@ -194,11 +194,18 @@ fn parse_body(headers: &HeaderMap, body: &[u8]) -> Result<Bytes, Error> {
                 httparse::parse_chunk_size(&body[idx..])
             {
                 let start_idx = idx + start_offset;
-                let end_idx = start_idx + chunk_size as usize;
-                let chunk = &body[start_idx..end_idx];
-                tracing::trace!(start_idx, end_idx, ?chunk, "parsed chunk");
+                // The sender says how long it is, which may be more than there is.
+                let end_idx = usize::try_from(chunk_size)
+                    .ok()
+                    .and_then(|size| start_idx.checked_add(size));
+                let chunk = end_idx.and_then(|end_idx| body.get(start_idx..end_idx));
+                let Some(chunk) = chunk else {
+                    tracing::trace!(start_idx, chunk_size, "chunk is longer than the body");
+                    return Err(Error::InvalidInput);
+                };
+                tracing::trace!(start_idx, ?chunk, "parsed chunk");
                 bytes.extend_from_slice(chunk);
-                idx += start_offset + chunk_size as usize;
+                idx = start_idx + chunk.len();
             }
             Ok(bytes.freeze())
         }
@@ -219,4 +226,33 @@ pub fn parse_request(buf: &[u8]) -> Result<Request<String>, Error> {
     let bytes = parse_body(&parts.headers, &buf[offset..])?;
     let body = String::from_utf8(bytes.to_vec()).map_err(|_| Error::InvalidInput)?;
     Ok(Request::from_parts(parts, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request with this body, in chunks.
+    fn chunked(body: &str) -> Result<String, Error> {
+        let head = "POST /echo HTTP/1.1\r\nHost: \r\nTransfer-Encoding: chunked\r\n\r\n";
+        parse_request(format!("{head}{body}").as_bytes()).map(Request::into_body)
+    }
+
+    #[test]
+    fn chunks_are_joined() {
+        let body = chunked("5\r\nping=\r\n5\r\nhello\r\n0\r\n\r\n");
+        assert_eq!(body.unwrap(), "ping=hello");
+    }
+
+    /// The sender says how long a chunk is: one that is longer than what came, or than can be, is an error and no panic
+    /// (brianmacy/tailscale-rs#82).
+    #[test]
+    fn a_chunk_longer_than_the_body_is_refused() {
+        for body in ["ffff\r\nab", "1\r\n", "1\r\na\r\nffffffffffffffff\r\nb"] {
+            assert!(
+                matches!(chunked(body), Err(Error::InvalidInput)),
+                "{body:?}"
+            );
+        }
+    }
 }

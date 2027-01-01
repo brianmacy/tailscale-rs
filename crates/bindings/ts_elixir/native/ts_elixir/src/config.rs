@@ -11,6 +11,7 @@ mod atoms {
         tags,
         auth_key,
         ephemeral,
+        state_encrypted,
     }
 }
 
@@ -56,6 +57,11 @@ pub fn config_from_erl(
 
     if let Some(value) = erl_config.get(&atoms::ephemeral()) {
         config.ephemeral = value.decode()?;
+    }
+
+    // Set by `Tailscale.connect/2`, which loads the keys from a plain file.
+    if let Some(value) = erl_config.get(&atoms::state_encrypted()) {
+        config.app_info.state_encrypted = Some(value.decode()?);
     }
 
     Ok((config, auth_key))

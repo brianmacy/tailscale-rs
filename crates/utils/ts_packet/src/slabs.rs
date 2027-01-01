@@ -99,7 +99,9 @@ impl Slabs {
             self.current = Some(self.reclaim()?);
         }
         let slab = self.current.as_mut().expect("just made");
-        let n = (slab.len() / unit).clamp(1, most.max(1));
+        // Of units without a byte, there is room for all.
+        let n = slab.len().checked_div(unit).unwrap_or(most);
+        let n = n.clamp(1, most.max(1));
         Some((slab, n))
     }
 
@@ -159,6 +161,16 @@ mod tests {
         let again = slabs.packet(16, 100);
         assert_eq!(again.as_ptr(), at);
         assert_eq!(slabs.made(), 1);
+    }
+
+    /// A packet without room for a byte is cut, and copied, like any other (brianmacy/tailscale-rs#82).
+    #[test]
+    fn an_empty_packet_takes_no_room() {
+        let mut slabs = Slabs::new(256, 1);
+        assert_eq!(slabs.packet(0, 0).capacity(), 0);
+        assert_eq!(slabs.room_for(0, 3).unwrap().1, 3);
+        let empty = PacketMut::with_room(0, 0);
+        assert_eq!(empty.clone(), empty);
     }
 
     /// While a packet holds a slab, another is made, but no more than it may have: past that, a packet has a

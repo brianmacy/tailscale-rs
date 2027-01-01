@@ -58,7 +58,7 @@ async fn configure(
     }
     inner.or_out.swap(out);
     inner.or_in.swap(inb);
-    inner.src_filter_in = Arc::new(src);
+    inner.set_source_filter(Arc::new(src));
     inner
         .ur_out
         .table

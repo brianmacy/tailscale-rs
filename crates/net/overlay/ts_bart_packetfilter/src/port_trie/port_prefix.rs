@@ -103,9 +103,7 @@ impl Iterator for PortPrefixIter {
 
         match self.start.cmp(&self.end) {
             Ordering::Less => {
-                let range = self.end.saturating_sub(self.start).saturating_add(1);
-
-                if range == u16::MAX {
+                if self.start == 0 && self.end == u16::MAX {
                     // Done with iteration, we have the whole range
                     self.end = 0;
                     self.start = 1;
@@ -113,6 +111,7 @@ impl Iterator for PortPrefixIter {
                     return Some(PortPrefix::from_pfx(0, 0));
                 }
 
+                let range = self.end - self.start + 1;
                 let range_bits = 16u8
                     .saturating_sub(range.leading_zeros() as _)
                     .saturating_sub(1);
@@ -219,6 +218,14 @@ mod test {
     #[test]
     fn iter_0_2() {
         check_iter(0, 2);
+    }
+
+    /// All ports but one aren't all ports (brianmacy/tailscale-rs#82).
+    #[test]
+    fn iter_all_but_one() {
+        check_iter(1, u16::MAX);
+        check_iter(0, u16::MAX - 1);
+        check_iter(0, u16::MAX);
     }
 
     proptest::prop_compose! {
