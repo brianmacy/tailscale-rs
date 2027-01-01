@@ -1,9 +1,13 @@
 use std::sync::Arc;
 
-use rustler::{Encoder, NifResult, ResourceArc};
+use rustler::{Binary, Encoder, NifResult, ResourceArc, Term};
 
 use crate::{
-    IpOrSelf, Result, TOKIO_RUNTIME, atoms, erl_ip::ErlIp, erl_result, helpers::term_err, ok_arc,
+    IpOrSelf, Result, TOKIO_RUNTIME, atoms,
+    erl_ip::ErlIp,
+    erl_result,
+    helpers::{binary, term_err},
+    ok_arc,
 };
 
 pub(crate) struct TcpListener {
@@ -85,25 +89,25 @@ fn tcp_accept(env: rustler::Env<'_>, sock: ResourceArc<TcpListener>) -> NifResul
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
-fn tcp_send(env: rustler::Env, sock: ResourceArc<TcpStream>, msg: Vec<u8>) -> rustler::Term {
-    let inner = sock.inner.clone();
-
-    match TOKIO_RUNTIME.block_on(async move { inner.send(&msg).await }) {
+fn tcp_send<'env>(
+    env: rustler::Env<'env>,
+    sock: ResourceArc<TcpStream>,
+    msg: Binary,
+) -> Term<'env> {
+    match TOKIO_RUNTIME.block_on(sock.inner.send(&msg)) {
         Ok(n) => (atoms::ok(), n).encode(env),
         Err(e) => (atoms::error(), e.to_string()).encode(env),
     }
 }
 
 #[rustler::nif(schedule = "DirtyIo")]
-fn tcp_recv(env: rustler::Env, sock: ResourceArc<TcpStream>) -> NifResult<impl Encoder> {
-    let inner = sock.inner.clone();
+fn tcp_recv(env: rustler::Env, sock: ResourceArc<TcpStream>) -> NifResult<Term> {
+    let received: Result<_> = TOKIO_RUNTIME
+        .block_on(sock.inner.recv_bytes())
+        .map(|bytes| binary(env, &bytes))
+        .map_err(Into::into);
 
-    let buf = TOKIO_RUNTIME.block_on(async move {
-        let buf = inner.recv_bytes().await?;
-        Result::<_>::Ok(buf.to_vec())
-    });
-
-    erl_result(env, buf)
+    erl_result(env, received)
 }
 
 #[rustler::nif]

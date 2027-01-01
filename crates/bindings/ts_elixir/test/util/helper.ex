@@ -57,6 +57,25 @@ defmodule Tailscale.Test.Helpers do
     end
   end
 
+  @doc """
+  Two connected clients, and a TCP connection from the second to the first. The auth key must be
+  reusable.
+  """
+  def connected_pair(ctx) do
+    {:ok, server} = connected_client(ctx)
+    {:ok, client} = connected_client(ctx)
+
+    # A test that doesn't use the devices mustn't lose them while it runs.
+    Process.put(:devices, [server[:ts], client[:ts]])
+
+    {:ok, listener} = Tailscale.Tcp.listen(server[:ts], server[:ipv4], 1234)
+    accept = Task.async(fn -> Tailscale.Tcp.Listener.accept(listener) end)
+    {:ok, client_stream} = Tailscale.Tcp.connect(client[:ts], server[:ipv4], 1234)
+    {:ok, server_stream} = Task.await(accept)
+
+    {:ok, server: server, client: client, from: client_stream, to: server_stream}
+  end
+
   defp empty?(nil), do: true
   defp empty?(""), do: true
   defp empty?(_), do: false
