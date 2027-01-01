@@ -190,8 +190,8 @@ fn what_the_remote_dropped_is_sent_again() {
     assert_eq!(sent_whole(&mut s, 2000), (2..8).collect::<Vec<_>>());
 }
 
-/// Once segments were only late, a missing one gets a quarter of a round trip before it's sent again. The congestion
-/// window is as if nothing had happened.
+/// Once segments were only late, as the remote reports a duplicate of one sent again, a missing one gets a quarter of a
+/// round trip before it's sent again. The congestion window is as if nothing had happened.
 #[test]
 fn late_segments_do_not_count_as_lost() {
     let mut s = sending(40 * MSS);
@@ -203,9 +203,13 @@ fn late_segments_do_not_count_as_lost() {
     ack(&mut s, 100, 0, &[(1, 4)]);
     assert_eq!(sent_whole(&mut s, 100)[0], 0);
     assert!(window(&s) < 11 * MSS);
+    // Segment 0 was only late. An ACK soon after it was sent again doesn't tell that on its own (#82)...
     ack(&mut s, 103, 4, &[]);
+    assert!(window(&s) < 11 * MSS, "{}", window(&s));
+    // ...but the remote reports the one sent again as a duplicate (RFC 2883).
+    ack(&mut s, 104, 4, &[(0, 1)]);
     assert!(window(&s) >= 13 * MSS, "{}", window(&s));
-    sent(&mut s, 103);
+    sent(&mut s, 104);
 
     ack(&mut s, 110, 4, &[(5, 8)]);
     assert!(!sent_whole(&mut s, 110).contains(&4));
@@ -1321,6 +1325,10 @@ fn buffers_do_not_grow_for_a_near_remote() {
         (limits(&first), limits(&second))
     };
     assert_eq!(round_trip(0, 5_000), (100_000, 100_000));
+    // One short round trip could be an odd one; four in a row on one connection aren't.
+    for _ in 0..3 {
+        assert_eq!(round_trip(1, 500), (100_000, 100_000));
+    }
     assert_eq!(round_trip(1, 500), (10_000, 10_000));
     // Its queues may be full for a while.
     assert_eq!(round_trip(10, 20_000), (10_000, 10_000));

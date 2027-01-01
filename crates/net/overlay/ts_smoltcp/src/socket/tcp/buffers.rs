@@ -45,6 +45,10 @@ const ROUND_TRIP_COUNTS: Duration = Duration::from_secs(10);
 /// it mostly waits in queues, on both machines, and everything else with it.
 const NEAR: Duration = Duration::from_millis(1);
 
+/// How many round trips in a row, on one connection, must be shorter than [`NEAR`] before the remote counts as near
+/// for all of its connections. One could be an odd one.
+const NEAR_SAMPLES: u8 = 4;
+
 /// A remote isn't near any more when all round trips were at least this long for [`FAR_FOR`], as when its path is another
 /// one now. Queues that the first limit can fill are shorter.
 const FAR: Duration = Duration::from_millis(10);
@@ -71,7 +75,8 @@ struct Shared {
 struct Peer {
     /// How much the buffers of all connections with it have.
     used: AtomicUsize,
-    /// Whether it is [`NEAR`], as any of them found out. One that begins when the queues are full can't tell.
+    /// Whether it is [`NEAR`], as any of them found out, [`NEAR_SAMPLES`] times in a row. One that begins when the
+    /// queues are full can't tell.
     near: AtomicBool,
 }
 
@@ -330,6 +335,8 @@ pub(super) struct Buffers {
     review_at: Option<Instant>,
     /// Since when all round trips of this connection were [`FAR`].
     far_since: Option<Instant>,
+    /// How many round trips in a row were shorter than [`NEAR`].
+    near_samples: u8,
 }
 
 impl Buffers {
@@ -354,6 +361,7 @@ impl Buffers {
             read: None,
             review_at: None,
             far_since: None,
+            near_samples: 0,
         }
     }
 
@@ -362,9 +370,14 @@ impl Buffers {
         let Some(peer) = &self.memory.peer else {
             return;
         };
+        self.near_samples = if time < NEAR {
+            self.near_samples.saturating_add(1)
+        } else {
+            0
+        };
         if time < FAR {
             self.far_since = None;
-            if time < NEAR {
+            if self.near_samples >= NEAR_SAMPLES {
                 peer.near.store(true, Ordering::Relaxed);
             }
         } else if now >= *self.far_since.get_or_insert(now) + FAR_FOR {
@@ -627,6 +640,7 @@ impl Buffers {
         self.release_ranges();
         self.release_resends();
         self.far_since = None;
+        self.near_samples = 0;
         self.rx_limit = self.first_limit;
         self.arrival = None;
         self.used = false;
@@ -661,7 +675,9 @@ mod tests {
                 1200,
             );
         };
-        buffers.on_round_trip(at(0), Duration::from_micros(500)); // near
+        for _ in 0..NEAR_SAMPLES {
+            buffers.on_round_trip(at(0), Duration::from_micros(500)); // near
+        }
         received(&mut buffers, 1, 0);
         received(&mut buffers, 2, 70_000); // beyond the window: `window_time` is set
         buffers.on_round_trip(at(20_000), Duration::from_millis(20));
@@ -685,7 +701,9 @@ mod tests {
                 1200,
             );
         };
-        buffers.on_round_trip(at(0), Duration::from_micros(500)); // near
+        for _ in 0..NEAR_SAMPLES {
+            buffers.on_round_trip(at(0), Duration::from_micros(500)); // near
+        }
         received(&mut buffers, 1, 0, None);
         received(&mut buffers, 2, 1 << 30, None); // 1 GiB read while near
         buffers.on_round_trip(at(20_000), Duration::from_millis(20));
@@ -694,5 +712,30 @@ mod tests {
         received(&mut buffers, 31_001, (1 << 30) + 100_000, measured);
         // 100 kB in 31 s is slow: the limit stays where it began.
         assert_eq!(buffers.rx_limit(), 65_536);
+    }
+
+    /// One short round trip doesn't make a remote near for all its connections; a few in a row on one do.
+    #[test]
+    fn a_remote_is_near_after_a_few_short_round_trips_in_a_row() {
+        let at = Instant::from_millis;
+        let memory = BufferMemory::new(1 << 24);
+        let peer = IpAddress::v4(100, 64, 0, 1);
+        let mut one = Buffers::new(65_536, 1 << 22, 1 << 22, memory.clone());
+        one.set_peer(peer);
+        let mut other = Buffers::new(65_536, 1 << 22, 1 << 22, memory);
+        other.set_peer(peer);
+        let short = Duration::from_micros(500);
+        one.on_round_trip(at(0), short);
+        assert_eq!(other.tx_limit(1 << 20), 1 << 21, "one is no reason");
+        // Another in between starts the count again.
+        for _ in 1..NEAR_SAMPLES {
+            one.on_round_trip(at(1), Duration::from_millis(2));
+            one.on_round_trip(at(1), short);
+        }
+        assert_eq!(other.tx_limit(1 << 20), 1 << 21);
+        for _ in 0..NEAR_SAMPLES {
+            one.on_round_trip(at(2), short);
+        }
+        assert_eq!(other.tx_limit(1 << 20), 65_536);
     }
 }
