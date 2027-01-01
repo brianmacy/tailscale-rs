@@ -501,13 +501,17 @@ impl Buffers {
             arrival.window = (now, offered);
             self.on_round_trip(now, window_took);
         }
-        if self.is_near() {
-            self.rx_limit = self.first_limit;
-            return;
-        }
+        let near = self.is_near();
         let Some(arrival) = &mut self.arrival else {
             return;
         };
+        if near {
+            self.rx_limit = self.first_limit;
+            // What is read meanwhile says nothing of the rounds to come, once it is far.
+            arrival.round = (now, next);
+            arrival.last_read = 0;
+            return;
+        }
         let measured = measured.filter(|(_, at)| now < *at + ROUND_TRIP_COUNTS);
         let Some(round_trip) = measured.map(|(time, _)| time).or(arrival.window_time) else {
             return;
@@ -519,7 +523,9 @@ impl Buffers {
             return;
         }
 
-        let read = (next - arrival.round.1) as u64;
+        // Not `next - arrival.round.1`, which panics when the distance is 2 GiB or more. A round that long is
+        // wrong anyway, and its limit is no more than `rx_max` and the share of memory.
+        let read = u64::from(next.0.wrapping_sub(arrival.round.1.0) as u32);
         let speed = read * 1_000_000 / elapsed.max(round_trip).total_micros().max(1);
         let read = (speed * round_trip.total_micros()).div_ceil(1_000_000);
         let last_read = arrival.last_read;
@@ -633,5 +639,60 @@ impl Drop for Buffers {
     fn drop(&mut self) {
         let taken = self.rx.taken + self.tx.taken + self.ranges_taken + self.resends_taken;
         self.memory.give_back(taken);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A remote that was near for gigabytes and is far now is no reason to panic.
+    #[test]
+    fn much_data_from_a_near_remote_that_is_far_now() {
+        let at = Instant::from_millis;
+        let mut buffers = Buffers::new(65_536, 1 << 22, 1 << 22, BufferMemory::new(1 << 24));
+        buffers.set_peer(IpAddress::v4(100, 64, 0, 1));
+        let place = |octets: u32| TcpSeqNumber(octets as i32);
+        let received = |b: &mut Buffers, ms, read: u32| {
+            b.on_received(
+                at(ms),
+                (place(read), place(read) + 1000, place(read) + 65_536),
+                None,
+                1200,
+            );
+        };
+        buffers.on_round_trip(at(0), Duration::from_micros(500)); // near
+        received(&mut buffers, 1, 0);
+        received(&mut buffers, 2, 70_000); // beyond the window: `window_time` is set
+        buffers.on_round_trip(at(20_000), Duration::from_millis(20));
+        buffers.on_round_trip(at(31_000), Duration::from_millis(20)); // far for 10 s
+        received(&mut buffers, 31_001, 3 << 30); // 3 GiB read since the round began
+        assert!(buffers.rx_limit() <= 1 << 22);
+    }
+
+    /// What was read while the remote was near isn't counted in the first round once it is far.
+    #[test]
+    fn what_was_read_while_near_does_not_raise_the_limit_later() {
+        let at = Instant::from_millis;
+        let mut buffers = Buffers::new(65_536, 1 << 22, 1 << 22, BufferMemory::new(1 << 24));
+        buffers.set_peer(IpAddress::v4(100, 64, 0, 1));
+        let place = |octets: u32| TcpSeqNumber(octets as i32);
+        let received = |b: &mut Buffers, ms, read: u32, measured| {
+            b.on_received(
+                at(ms),
+                (place(read), place(read) + 1000, place(read) + 65_536),
+                measured,
+                1200,
+            );
+        };
+        buffers.on_round_trip(at(0), Duration::from_micros(500)); // near
+        received(&mut buffers, 1, 0, None);
+        received(&mut buffers, 2, 1 << 30, None); // 1 GiB read while near
+        buffers.on_round_trip(at(20_000), Duration::from_millis(20));
+        buffers.on_round_trip(at(31_000), Duration::from_millis(20)); // far for 10 s
+        let measured = Some((Duration::from_millis(20), at(31_000)));
+        received(&mut buffers, 31_001, (1 << 30) + 100_000, measured);
+        // 100 kB in 31 s is slow: the limit stays where it began.
+        assert_eq!(buffers.rx_limit(), 65_536);
     }
 }

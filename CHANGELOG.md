@@ -6,6 +6,11 @@ Record breaking or significant changes here. All dates are UTC.
 
 Put changes for the upcoming release here!
 
+### New in 0.8.0+brianmacy.42
+
+- Fixed (`ts_netstack_smoltcp`): the netstack no longer panics on a long transfer to this node from a peer that was
+  near and is far now. (#81)
+
 ### New in 0.8.0+brianmacy.41
 
 - Fixed (`ts_runtime`): a peer's offer of a peer relay endpoint can no longer end this node's handshake with another
