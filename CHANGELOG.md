@@ -14,6 +14,8 @@ Put changes for the upcoming release here!
   that it sent again is ACKed and the rest is lost once more. (#80)
 - Fixed (`ts_netstack_smoltcp`): an ACK of data that a TCP connection has not sent yet is answered with a challenge
   ACK and changes nothing (RFC 5961). It was taken. (#82)
+- Changed (`ts_netstack_smoltcp`): a peer counts as near, with small buffers for all its connections, after four round
+  trips under 1 ms in a row on one of them, no longer after one. (#82)
 
 ### New in 0.8.0+brianmacy.41
 
