@@ -82,8 +82,8 @@ pub struct DataPlane {
     /// Outbound underlay router.
     pub ur_out: underlay_router::outbound::Router,
 
-    /// Inbound source filter. Set it with [`DataPlane::set_source_filter`].
-    pub src_filter_in: Arc<ts_bart::Table<PeerId>>,
+    /// Inbound source filter. [`DataPlane::set_source_filter`] sets it, here and for the flows.
+    src_filter_in: Arc<ts_bart::Table<PeerId>>,
     /// Inbound overlay router.
     pub or_in: overlay_router::inbound::Router,
 
@@ -189,8 +189,8 @@ impl DataPlane {
 
     /// Puts in a new source filter. As with new rules, the flows that peers opened go to the rules again.
     pub fn set_source_filter(&mut self, filter: Arc<ts_bart::Table<PeerId>>) {
+        self.flows().set_sources(filter.clone());
         self.src_filter_in = filter;
-        self.flows().rules_changed();
     }
 
     /// Hears only these peers from now on, or all with `None`: whatever the rules say, nothing gets in from another but
@@ -714,7 +714,7 @@ impl DataPlane {
                         return false;
                     }
                     // Replies to what this node sent get in whatever the rules say.
-                    let known = flows.known(&header, now);
+                    let known = flows.known(&header, now, peer_id);
                     if let Known::LetIn(grounds) = known {
                         tracing::trace!(?grounds, "of a known flow");
                         flows.let_in(&header, now, grounds, peer_id);

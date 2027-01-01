@@ -76,7 +76,7 @@ pub async fn configure(node: &Node, peers: &[(PeerId, &Node)]) {
     inb.insert(node.addr, inbound::RouteAction::ToOverlay(node.overlay_id));
     inner.or_out.swap(out);
     inner.or_in.swap(inb);
-    inner.src_filter_in = Arc::new(src);
+    inner.set_source_filter(Arc::new(src));
     let mut filter = BTreeFilter::new();
     filter.insert(
         ts_packetfilter::DEFAULT_RULESET_NAME.into(),

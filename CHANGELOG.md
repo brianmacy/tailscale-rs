@@ -10,6 +10,12 @@ Put changes for the upcoming release here!
 
 - Fixed (`ts_runtime`): a peer that keeps naming new addresses for itself, while the path to it is good, no longer has
   the node remember every ping it sent there. They are forgotten after 5 s, and there are at most 1024. (#82)
+- Fixed (`ts_dataplane`): a peer with more than 1024 addresses, such as a subnet router, whose flows were pushed out of
+  the node's memory no longer has the node take its own flows to others for theirs, so that the replies were left to the
+  packet filter's rules. Now that counts for the flows with that peer only. (#82)
+- Security (`ts_dataplane`): an ICMP error gets past the packet filter only from the peer that the quoted packet went to:
+  the host itself, or the subnet router or exit node on the way. Any peer that knew of a flow could send one. Path MTU
+  errors from routers behind a subnet router or an exit node still get in. (#82)
 
 ### New in 0.8.0+brianmacy.41
 
