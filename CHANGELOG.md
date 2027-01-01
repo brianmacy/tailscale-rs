@@ -20,6 +20,9 @@ Put changes for the upcoming release here!
   (#82)
 - Security (`tailscale`): `Device::serve_ssh` and `serve_ssh_tui` serve at most 512 connections at once, and 64 of one
   peer; more are closed at once. So is one whose client says nothing for 30 s at the start. (#82)
+- Security (`tailscale`): on Windows, a key file that others than its owner, administrators and the system can change is
+  refused, as on Unix since .41: the keys in it may be theirs. One that others can only read still loads and is made
+  private, now by the file that was opened and not by its path. Compiled for Windows, but not run there. (#82)
 
 ### New in 0.8.0+brianmacy.41
 

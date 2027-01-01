@@ -23,10 +23,11 @@
 //! This module provides:
 //!
 //! - [`check_perms`]: validates that the ACL and owner for the given file are correct
+//! - [`others_can_write`]: whether the ACL lets anyone else change the file, whose keys may be
+//!   theirs then
 //! - [`fix_perms`]: fixes the perms (ACL + owner) for a given file
-//! - [`fix_perms_for_path`]: fixes the perms (ACL + owner) for the file at the given path
-//!   (required in some cases because [`fix_perms`] only works if the file was opened in a
-//!   specific way)
+//! - [`fix_perms_of_read_only`]: the same for a file that was opened to read, which [`fix_perms`]
+//!   can't change
 //! - [`open_for_write`]: open a file with `O_CREAT|O_WRONLY|O_TRUNC` semantics, atomically
 //!   setting the ACL while creating it, and fixing the acl/owner (via [`fix_perms`]) if the
 //!   file already existed. Use this over [`tokio::fs::File::open`] to set special Windows-
@@ -54,29 +55,34 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
+            ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_DATA, GENERIC_ALL, GENERIC_WRITE, HANDLE,
+            HLOCAL, LocalFree,
         },
         Security::{
             ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
             Authorization::{
                 EXPLICIT_ACCESS_W, GetSecurityInfo, SE_FILE_OBJECT, SET_ACCESS, SetEntriesInAclW,
-                SetNamedSecurityInfoW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
-                TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
+                SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_IS_WELL_KNOWN_GROUP,
+                TRUSTEE_W,
             },
             CopySid, CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetAce, GetLengthSid,
-            GetSecurityDescriptorControl, GetTokenInformation, INHERITED_ACE,
+            GetSecurityDescriptorControl, GetTokenInformation, INHERIT_ONLY_ACE, INHERITED_ACE,
             InitializeSecurityDescriptor, IsValidSid, NO_INHERITANCE, OWNER_SECURITY_INFORMATION,
             PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
             SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SID, SetSecurityDescriptorControl,
             SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER,
-            TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
+            TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid,
+            WinLocalSystemSid,
         },
         Storage::FileSystem::{
-            CREATE_ALWAYS, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, WRITE_DAC, WRITE_OWNER,
+            CREATE_ALWAYS, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA,
+            FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_WRITE_DATA, ReOpenFile, WRITE_DAC, WRITE_OWNER,
         },
         System::{
-            SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
+            SystemServices::{
+                ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION,
+            },
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
     },
@@ -288,6 +294,112 @@ pub enum CheckError {
     Windows(#[from] windows::core::Error),
 }
 
+/// The owner and the DACL of a file.
+struct Security {
+    /// Part of `desc`.
+    owner: PSID,
+    /// Part of `desc`; null if the file has no DACL, which lets everyone do anything.
+    dacl: *mut ACL,
+    desc: PSECURITY_DESCRIPTOR,
+}
+
+impl Security {
+    fn of(f: &tokio::fs::File) -> windows::core::Result<Self> {
+        let mut security = Self {
+            owner: PSID::default(),
+            dacl: null_mut(),
+            desc: PSECURITY_DESCRIPTOR::default(),
+        };
+
+        unsafe {
+            // SAFETY: no particular safety invariants, just the ffi
+            GetSecurityInfo(
+                HANDLE(f.as_raw_handle()),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+                Some(&mut security.owner),
+                None,
+                Some(&mut security.dacl),
+                None,
+                Some(&mut security.desc),
+            )
+            .ok()?;
+        }
+
+        Ok(security)
+    }
+}
+
+impl Drop for Security {
+    fn drop(&mut self) {
+        if !self.desc.0.is_null() {
+            // SAFETY: checked the argument isn't null, otherwise unsafe is just for ffi.
+            unsafe { LocalFree(Some(HLOCAL(self.desc.0))) };
+        }
+    }
+}
+
+/// What lets someone change what is in a file, at once or by giving themselves the right to.
+const CHANGES: u32 = FILE_WRITE_DATA.0
+    | FILE_APPEND_DATA.0
+    | WRITE_DAC.0
+    | WRITE_OWNER.0
+    | GENERIC_WRITE.0
+    | GENERIC_ALL.0;
+
+/// Whether the DACL of `f` lets anyone change it but the user that this process runs as, administrators and the
+/// system, which can change any file. What denies is not looked at: where it takes back what another entry grants, this
+/// is still true.
+pub fn others_can_write(f: &tokio::fs::File) -> windows::core::Result<bool> {
+    let mut trusted = [
+        process_owner_sid()?,
+        OwnedSid::well_known(WinBuiltinAdministratorsSid)?,
+        OwnedSid::well_known(WinLocalSystemSid)?,
+        // Stands for the owner, who is this user: see `check_perms`.
+        OwnedSid::well_known(WinCreatorOwnerRightsSid)?,
+    ];
+    let security = Security::of(f)?;
+
+    // SAFETY: as in `check_perms`: it is part of `security`, which outlives it, and nothing changes it.
+    let Some(dacl) = (unsafe { security.dacl.as_ref() }) else {
+        return Ok(true);
+    };
+
+    for i in 0..dacl.AceCount {
+        let mut ace = null_mut();
+        // SAFETY: just ffi. The index doesn't need to be valid for safety.
+        unsafe { GetAce(dacl, i as _, &mut ace)? };
+
+        // SAFETY: every ACE starts with its header, and GetAce succeeded.
+        let header = unsafe { *(ace as *const ACE_HEADER) };
+        // It is for what is made in a folder, not for this file.
+        if header.AceFlags & (INHERIT_ONLY_ACE.0 as u8) != 0 {
+            continue;
+        }
+        match u32::from(header.AceType) {
+            ACCESS_ALLOWED_ACE_TYPE => {}
+            ACCESS_DENIED_ACE_TYPE => continue,
+            // Others, such as conditional ones, aren't read here, and may grant it.
+            _ => return Ok(true),
+        }
+
+        let allowed = ace as *mut ACCESS_ALLOWED_ACE;
+        // SAFETY: GetAce succeeded and the type was ACCESS_ALLOWED_ACE_TYPE.
+        if unsafe { (*allowed).Mask } & CHANGES == 0 {
+            continue;
+        }
+        // SAFETY: as above.
+        let sid = PSID(unsafe { &raw mut (*allowed).SidStart } as *mut c_void);
+        // SAFETY: the psids just live for this call, otherwise just ffi.
+        let is_trusted = |known: &mut OwnedSid| unsafe { EqualSid(known.as_psid(), sid) }.as_bool();
+        if !trusted.iter_mut().any(is_trusted) {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
 /// Check that the DACL and owner on `f` are as we expect: one DACL entry with the
 /// current process owner sid which allows all file operations, and one for the local
 /// administrators group which allows deletion. The owner should be the current process
@@ -295,41 +407,11 @@ pub enum CheckError {
 pub fn check_perms(f: &tokio::fs::File) -> Result<(), CheckError> {
     let mut owner_psid = process_owner_sid()?;
 
-    let mut actual_owner = PSID::default();
-    let mut actual_dacl = <*mut ACL>::default();
-    let mut desc = PSECURITY_DESCRIPTOR::default();
-
-    struct DropDesc(PSECURITY_DESCRIPTOR);
-
-    impl Drop for DropDesc {
-        fn drop(&mut self) {
-            if !self.0.0.is_null() {
-                // SAFETY: checked the argument isn't null, otherwise unsafe is just for ffi.
-                unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
-            }
-        }
-    }
-
-    unsafe {
-        // SAFETY: no particular safety invariants, just the ffi
-        GetSecurityInfo(
-            HANDLE(f.as_raw_handle()),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
-            Some(&mut actual_owner),
-            None,
-            Some(&mut actual_dacl),
-            None,
-            Some(&mut desc),
-        )
-        .ok()?;
-    }
-
-    let _guard = DropDesc(desc);
+    let security = Security::of(f)?;
 
     // SAFETY: psid just lives for this function call. EqualSid doesn't have safety invariants
     // beyond that it's ffi.
-    let correct_owner = unsafe { EqualSid(owner_psid.as_psid(), actual_owner) }.as_bool();
+    let correct_owner = unsafe { EqualSid(owner_psid.as_psid(), security.owner) }.as_bool();
     if !correct_owner {
         return Err(CheckError::WrongOwner);
     }
@@ -338,7 +420,7 @@ pub fn check_perms(f: &tokio::fs::File) -> Result<(), CheckError> {
     let mut revision = 0u32;
 
     // SAFETY: just ffi, we're holding it correctly.
-    unsafe { GetSecurityDescriptorControl(desc, &mut control, &mut revision)? };
+    unsafe { GetSecurityDescriptorControl(security.desc, &mut control, &mut revision)? };
 
     if control & SE_DACL_PROTECTED.0 == 0 {
         return Err(CheckError::BadDaclProtection);
@@ -351,7 +433,7 @@ pub fn check_perms(f: &tokio::fs::File) -> Result<(), CheckError> {
     // nothing else sees it, and the lifetime is valid within this function scope (doesn't
     // escape). It's part of the allocation for PSECURITY_DESCRIPTOR, which isn't deallocated until
     // the end of the function, and isn't aliased at or after the time of construction.
-    let Some(dacl) = (unsafe { actual_dacl.as_mut() }) else {
+    let Some(dacl) = (unsafe { security.dacl.as_mut() }) else {
         tracing::trace!("empty dacl");
         return Err(CheckError::BadDaclSize);
     };
@@ -438,9 +520,7 @@ fn find_ace(dacl: &mut ACL, entry_sid: PSID, mask: u32) -> Result<Option<u32>, C
 /// of the current process, disabling DACL inheritance. Also sets the file owner.
 ///
 /// The file must have been opened with the [`WRITE_DAC`] capability or this will fail. This
-/// is separate from [`fix_perms_for_path`] because on the one hand it operates on an open
-/// file handle, but has this constraint about [`WRITE_DAC`] ([`fix_perms_for_path`]
-/// acquires this automatically because it isn't constrained to the existing handle).
+/// is separate from [`fix_perms_of_read_only`], which opens the same file again with it.
 pub fn fix_perms(f: &mut tokio::fs::File) -> std::io::Result<()> {
     let mut owner_psid = process_owner_sid()?;
     let dacl = OwnerOnlyDacl::from_owner_sid(unsafe { owner_psid.as_psid() })?;
@@ -466,38 +546,22 @@ pub fn fix_perms(f: &mut tokio::fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Set the DACL for the file at the given path to only have access granted to the owner
-/// of the current process, disabling DACL inheritance. Also sets the file owner.
-///
-/// This is separate from [`fix_perms`] because it operates on a path rather than an open
-/// handle. This allows it to automatically acquire [`WRITE_DAC`].
-pub fn fix_perms_for_path(path: impl AsRef<Path>) -> std::io::Result<()> {
-    let path = path_wide(path.as_ref());
-    let path = PCWSTR(path.as_ptr());
-
-    let mut owner_psid = process_owner_sid()?;
-    // SAFETY: PSID is lifetime-constrained to just this function call
-    let dacl = OwnerOnlyDacl::from_owner_sid(unsafe { owner_psid.as_psid() })?;
-
-    tracing::trace!("updating perms by path");
-    unsafe {
-        // SAFETY: no particular safety invariants, just the ffi
-        SetNamedSecurityInfoW(
-            path,
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION
-                | PROTECTED_DACL_SECURITY_INFORMATION
-                | OWNER_SECURITY_INFORMATION,
-            // SAFETY: the PSID only lives for this function call
-            Some(owner_psid.as_psid()),
-            None,
-            Some(dacl.dacl),
-            None,
+/// [`fix_perms`] for a file that was opened without [`WRITE_DAC`]. The file is the one that `f` is, whatever its path
+/// leads to by now.
+pub fn fix_perms_of_read_only(f: &tokio::fs::File) -> std::io::Result<()> {
+    // SAFETY: `f` is open; otherwise just the ffi
+    let handle = unsafe {
+        ReOpenFile(
+            HANDLE(f.as_raw_handle()),
+            WRITE_DAC.0 | WRITE_OWNER.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            Default::default(),
         )
-        .ok()?;
-    }
+    }?;
+    // SAFETY: this is an open handle since ReOpenFile returned Ok. It's a file so can be closed with CloseHandle.
+    let mut f = unsafe { tokio::fs::File::from_raw_handle(handle.0) };
 
-    Ok(())
+    fix_perms(&mut f)
 }
 
 /// A SID which owns and manages the allocation of its backing storage.
@@ -594,7 +658,9 @@ fn path_wide(p: &Path) -> Vec<u16> {
 mod test {
     use windows::Win32::{
         Foundation::GENERIC_READ,
-        Security::{Authorization::TRUSTEE_TYPE, UNPROTECTED_DACL_SECURITY_INFORMATION},
+        Security::{
+            Authorization::TRUSTEE_TYPE, UNPROTECTED_DACL_SECURITY_INFORMATION, WinWorldSid,
+        },
     };
 
     use super::*;
@@ -788,6 +854,41 @@ mod test {
     #[test]
     fn check_empty_dacl() -> std::io::Result<()> {
         assert_check_error([CheckError::BadDaclSize], [], false)
+    }
+
+    /// A file that everyone can change is told from one that they can only read, which is made private
+    /// (brianmacy/tailscale-rs#82).
+    #[test]
+    fn others_who_can_write_are_told() -> std::io::Result<()> {
+        let tmp = tempfile::NamedTempFile::new()?;
+        let mut f = open_for_write(tmp.path())?;
+        assert!(!others_can_write(&f)?);
+
+        let (mut user, user_ty, user_perms) = user_good()?;
+        let mut world = OwnedSid::well_known(WinWorldSid)?;
+        for (perms, can_write) in [
+            (GENERIC_READ.0, false),
+            (FILE_WRITE_DATA.0, true),
+            (WRITE_DAC.0, true),
+        ] {
+            let entries = [
+                // SAFETY: the sids outlive this call
+                (unsafe { user.as_psid() }, user_ty, user_perms),
+                // SAFETY: as above
+                (
+                    unsafe { world.as_psid() },
+                    TRUSTEE_IS_WELL_KNOWN_GROUP,
+                    perms,
+                ),
+            ];
+            set_dacl(&mut f, entries, false)?;
+            assert_eq!(others_can_write(&f)?, can_write, "{perms:x}");
+        }
+
+        let read_only = tokio::fs::File::from_std(std::fs::File::open(tmp.path())?);
+        fix_perms_of_read_only(&read_only)?;
+        check_perms(&read_only).unwrap();
+        Ok(())
     }
 
     fn assert_check_error(

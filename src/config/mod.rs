@@ -439,11 +439,21 @@ async fn read_file(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
 
                     return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e));
                 },
+                // As on unix above.
+                Err(e) if windows::others_can_write(&f)? => {
+                    tracing::error!(
+                        error = %e,
+                        "key file can be changed by other users, so its keys may be theirs: refusing to load. If you \
+                         trust its contents, let only your own user change it"
+                    );
+
+                    return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e));
+                },
                 // TODO(npry): bail with std::io::Error::other, see
                 //  https://github.com/tailscale/tailscale-rs/issues/510
                 Err(e) => {
-                    tracing::warn!(error = %e, "key file has wrong permissions, fixing (this will become a hard error in the future)");
-                    if let Err(e) = windows::fix_perms_for_path(path) {
+                    tracing::error!(error = %e, "key file has wrong permissions, other users may have read its keys: fixing (this will become a hard error in the future)");
+                    if let Err(e) = windows::fix_perms_of_read_only(&f) {
                         tracing::error!(error = %e, "failed to fix permissions for key file");
                     }
                 }
