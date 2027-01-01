@@ -140,6 +140,9 @@ where
     }
 }
 
+/// How many bytes of an error message are logged.
+const MAX_ERROR_LOGGED: usize = 256;
+
 impl Decoder for Codec<Rx> {
     type Item = BytesMut;
     type Error = std::io::Error;
@@ -186,16 +189,16 @@ impl Decoder for Codec<Rx> {
 
                 Ok(Some(body))
             }
+            // Nothing says that it is from control, as it isn't sealed: anyone on the way can send it. So it ends the
+            // connection, as they could anyway, and only the start of it is logged, with its control characters escaped.
             MessageType::Error => {
-                let error_message =
-                    core::str::from_utf8(&body).unwrap_or("<invalid utf-8 in error body>");
-
+                let start = &body[..body.len().min(MAX_ERROR_LOGGED)];
                 tracing::error!(
-                    error_message,
+                    error_message = ?String::from_utf8_lossy(start),
                     error_body_len = body.len(),
                     "error received from control"
                 );
-                Ok(None)
+                Err(ErrorKind::InvalidData.into())
             }
             typ => {
                 tracing::error!(message_type = ?typ, "unexpected message type from control");
@@ -272,6 +275,19 @@ mod test {
             let error = decrypt_codec.decode(&mut buf).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidData, "len {len}");
         }
+    }
+
+    /// An error message isn't sealed, so it could be anyone's. It ends the connection, and doesn't hold up a record that
+    /// came with it (brianmacy/tailscale-rs#82).
+    #[test]
+    fn an_error_message_ends_the_connection() {
+        let (mut encrypt_codec, mut decrypt_codec) = rand_codec_pair();
+        let mut buf = BytesMut::from(&[MessageType::Error as u8][..]);
+        buf.put_u16(u16::MAX);
+        buf.put_bytes(b'x', u16::MAX.into());
+        encrypt_codec.encode(TEST_PAYLOAD, &mut buf).unwrap();
+        let error = decrypt_codec.decode(&mut buf).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 
     static RUNTIME: LazyLock<tokio::runtime::Runtime> =

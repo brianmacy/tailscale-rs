@@ -26,6 +26,8 @@ Put changes for the upcoming release here!
 - Fixed (`ts_ffi`, `ts_elixir`): `ts_init_from_key_file` and `Tailscale.connect/2` tell control that the keys are not
   encrypted (`AppInfo::state_encrypted`), as they are in a plain file. It was unset. With keys that the application
   loads and passes itself, it still is. (#82)
+- Fixed (`ts_control_noise`): an error message on the connection to control ends the connection, as it can be anyone's,
+  and only its first 256 bytes are logged. It held up what came after it, and all of it was logged, up to 64 KiB. (#82)
 
 ### New in 0.8.0+brianmacy.41
 
