@@ -247,7 +247,9 @@ mod tests {
                 if has_arrived {
                     arrived_later += segment.len();
                 } else if arrived_later >= LOST_AFTER * MSS || sent_to <= lost_before {
-                    self.lost.extend(segment);
+                    // Not what the ACK has of it.
+                    let acked = arrived.first().map_or(0, |range| range.end);
+                    self.lost.extend(segment.start.max(acked)..segment.end);
                     continue;
                 }
                 still.push((segment, sent_to, has_arrived));
