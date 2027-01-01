@@ -1679,3 +1679,31 @@ fn the_acked_part_of_a_segment_lost_again_is_not_sent_for_ever() {
     assert_eq!(emitted, [MSS / 2]);
     assert!(!matches!(s.socket.poll_at(&mut s.cx), PollAt::Now));
 }
+
+/// The remote can ACK only what was sent: an ACK of more gets a challenge ACK and changes nothing (RFC 5961, 5.2).
+#[test]
+fn an_ack_of_data_not_sent_yet_changes_nothing() {
+    let mut s = sending(10 * MSS);
+    s.remote_win_len = 2 * MSS;
+    assert_eq!(sent_whole(&mut s, 0), [0, 1]);
+    let repr = TcpRepr {
+        seq_number: REMOTE_SEQ + 1,
+        ack_number: Some(LOCAL_SEQ + 1 + 5 * MSS),
+        window_len: 60_000,
+        ..SEND_TEMPL
+    };
+    let reply = send(&mut s, Instant::from_millis(10), &repr);
+    assert_eq!(reply.map(|reply| reply.ack_number), Some(Some(REMOTE_SEQ + 1)));
+    assert_eq!(s.tx_buffer.len(), 10 * MSS);
+}
+
+/// What was sent before the retransmission timer sent all again from the first can still be ACKed.
+#[test]
+fn an_ack_of_what_was_sent_before_a_timeout_is_taken() {
+    let mut s = sending(4 * MSS);
+    s.remote_has_sack = false;
+    assert_eq!(sent_whole(&mut s, 0), [0, 1, 2, 3]);
+    assert_eq!(sent_whole(&mut s, 5_000).first(), Some(&0));
+    ack(&mut s, 5_010, 4, &[]);
+    assert_eq!(s.tx_buffer.len(), 0);
+}

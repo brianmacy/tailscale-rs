@@ -12,6 +12,8 @@ Put changes for the upcoming release here!
   near and is far now. (#81)
 - Fixed (`ts_netstack_smoltcp`): a TCP connection no longer sends empty segments in a loop after part of a segment
   that it sent again is ACKed and the rest is lost once more. (#80)
+- Fixed (`ts_netstack_smoltcp`): an ACK of data that a TCP connection has not sent yet is answered with a challenge
+  ACK and changes nothing (RFC 5961). It was taken. (#82)
 
 ### New in 0.8.0+brianmacy.41
 

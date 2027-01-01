@@ -617,6 +617,9 @@ pub struct Socket<'a> {
     /// The last sequence number sent.
     /// I.e. in an idle socket, local_seq_no+tx_buffer.len().
     remote_last_seq: TcpSeqNumber,
+    /// The end of all that was ever sent, which [`Self::remote_last_seq`] may be before when all is sent again. An ACK
+    /// can be no later.
+    sent_to: TcpSeqNumber,
     /// The last acknowledgement number sent.
     /// I.e. in an idle socket, remote_seq_no+rx_buffer.len().
     remote_last_ack: Option<TcpSeqNumber>,
@@ -753,6 +756,7 @@ impl<'a> Socket<'a> {
             local_seq_no: TcpSeqNumber::default(),
             remote_seq_no: TcpSeqNumber::default(),
             remote_last_seq: TcpSeqNumber::default(),
+            sent_to: TcpSeqNumber::default(),
             remote_last_ack: None,
             remote_last_win: 0,
             window_end: None,
@@ -1263,6 +1267,7 @@ impl<'a> Socket<'a> {
         self.local_seq_no = TcpSeqNumber::default();
         self.remote_seq_no = TcpSeqNumber::default();
         self.remote_last_seq = TcpSeqNumber::default();
+        self.sent_to = TcpSeqNumber::default();
         self.remote_last_ack = None;
         self.remote_last_win = 0;
         self.remote_win_len = 0;
@@ -1410,6 +1415,7 @@ impl<'a> Socket<'a> {
         let seq = Self::random_seq_no(cx);
         self.local_seq_no = seq;
         self.remote_last_seq = seq;
+        self.sent_to = seq;
         Ok(())
     }
 
@@ -2377,7 +2383,6 @@ impl<'a> Socket<'a> {
             // all of the control flags we sent.
             _ => (false, false),
         };
-        let control_len = (sent_syn as usize) + (sent_fin as usize);
 
         // Reject unacceptable acknowledgements.
         match (self.state, repr.control, repr.ack_number) {
@@ -2447,11 +2452,9 @@ impl<'a> Socket<'a> {
             }
             // Every acknowledgement must be for transmitted but unacknowledged data.
             (_, _, Some(ack_number)) => {
-                let unacknowledged = self.tx_buffer.len() + control_len;
-
-                // Acceptable ACK range (both inclusive)
+                // Acceptable ACK range (both inclusive): not what is only in the buffer yet.
                 let mut ack_min = self.local_seq_no;
-                let ack_max = self.local_seq_no + unacknowledged;
+                let ack_max = self.sent_to.max(self.remote_last_seq);
 
                 // If we have sent a SYN, it MUST be acknowledged.
                 if sent_syn {
@@ -2711,6 +2714,7 @@ impl<'a> Socket<'a> {
                 self.rtte = RttEstimator::default();
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no;
+                self.sent_to = self.local_seq_no;
                 self.remote_has_sack = repr.sack_permitted;
                 self.remote_win_scale = repr.window_scale;
                 // Remote doesn't support window scaling, don't do it.
@@ -2761,6 +2765,7 @@ impl<'a> Socket<'a> {
 
                 self.remote_seq_no = repr.seq_number + 1;
                 self.remote_last_seq = self.local_seq_no + 1;
+                self.sent_to = self.sent_to.max(self.remote_last_seq);
                 self.remote_last_ack = Some(repr.seq_number);
                 self.remote_has_sack = repr.sack_permitted;
                 self.remote_win_scale = repr.window_scale;
@@ -3696,6 +3701,8 @@ impl<'a> Socket<'a> {
             self.timer.rewind_zero_window_probe(cx.now());
             // An ACK can be for either copy.
             self.rtte.on_retransmit();
+            // Its octet is sent, and the remote may ACK it.
+            self.sent_to = self.sent_to.max(repr.seq_number + repr.segment_len());
             return Ok(());
         }
 
@@ -3711,6 +3718,7 @@ impl<'a> Socket<'a> {
         self.remote_last_seq = self
             .remote_last_seq
             .max(repr.seq_number + repr.segment_len());
+        self.sent_to = self.sent_to.max(self.remote_last_seq);
         self.remote_last_ack = repr.ack_number;
         self.remote_last_win = repr.window_len;
         // That of a SYN isn't scaled.
