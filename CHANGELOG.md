@@ -10,6 +10,8 @@ Put changes for the upcoming release here!
 
 - Fixed (`ts_netstack_smoltcp`): the netstack no longer panics on a long transfer to this node from a peer that was
   near and is far now. (#81)
+- Fixed (`ts_netstack_smoltcp`): a TCP connection no longer sends empty segments in a loop after part of a segment
+  that it sent again is ACKed and the rest is lost once more. (#80)
 
 ### New in 0.8.0+brianmacy.41
 

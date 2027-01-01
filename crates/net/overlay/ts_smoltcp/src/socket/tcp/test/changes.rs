@@ -1641,3 +1641,41 @@ fn lose_a_large_window(remote_mss: usize, full: usize) {
         assert!(recovery.resends.count() >= lost, "at {time} ms, {remote_mss}");
     }
 }
+
+/// What is ACKed of a segment that was lost once more isn't noted: nothing would ever take the note away.
+#[test]
+fn the_acked_part_of_a_segment_lost_again_is_not_sent_for_ever() {
+    let mut s = sending(12 * MSS);
+    s.set_congestion_control(CongestionControl::None);
+    assert_eq!(sent_whole(&mut s, 0), (0..12).collect::<Vec<_>>());
+    ack(&mut s, 100, 0, &[(1, 2), (3, 4), (5, 6)]);
+    assert_eq!(sent_whole(&mut s, 100), [0]);
+    ack(&mut s, 110, 0, &[(7, 12)]);
+    assert_eq!(sent_whole(&mut s, 110), [2, 4, 6]);
+
+    // Half of segment 0 is ACKed; 2, 4 and 6 arrived, so what was sent again of 0 is lost once more.
+    let seq = |octets: usize| (LOCAL_SEQ + 1 + octets).0 as u32;
+    let range = |segment: usize| Some((seq(segment * MSS), seq((segment + 1) * MSS)));
+    let repr = TcpRepr {
+        seq_number: REMOTE_SEQ + 1,
+        ack_number: Some(LOCAL_SEQ + 1 + MSS / 2),
+        window_len: 60_000,
+        sack_ranges: [range(2), range(4), range(6)],
+        ..SEND_TEMPL
+    };
+    send(&mut s, Instant::from_millis(200), &repr);
+
+    // Its other half goes once more, and then the socket waits.
+    s.cx.set_now(Instant::from_millis(200));
+    let mut emitted = vec![];
+    for _ in 0..10 {
+        s.socket
+            .dispatch(&mut s.cx, |_, _, (_, repr)| {
+                emitted.push(repr.payload.len());
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+    }
+    assert_eq!(emitted, [MSS / 2]);
+    assert!(!matches!(s.socket.poll_at(&mut s.cx), PollAt::Now));
+}

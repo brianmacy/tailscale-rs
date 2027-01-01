@@ -1898,11 +1898,13 @@ impl<'a> Socket<'a> {
     }
 
     /// The offset and length of the data to send again next, if there is any, and the congestion window allows it.
+    /// Never empty: a segment without data would change nothing, and be sent again and again.
     fn data_to_resend(&self, now: Instant) -> Option<(usize, usize)> {
         let due = self.recovery.as_ref()?.first_due;
         (due || self.paced_until(now).is_none())
             .then(|| self.resend_limit())
             .flatten()
+            .filter(|&(_, len)| len > 0)
     }
 
     /// As [`Self::data_to_resend`], but also what waits for the pace.
@@ -1914,12 +1916,14 @@ impl<'a> Socket<'a> {
             let end = end.map_or(lost_to, |end| end.min(lost_to));
             (start < end).then(|| (start, end - start))
         };
-        let (offset, len) = match recovery.resends.first_lost() {
+        let lost = recovery.resends.first_lost().and_then(|(start, end)| {
+            let (start, end) = (self.offset_of(start), self.offset_of(end));
+            // Nothing of a piece that the remote has ACKed meanwhile.
+            (start < end).then_some((start, end - start))
+        });
+        let (offset, len) = match lost {
             _ if recovery.first_due => from(0),
-            Some((start, end)) => {
-                let start = self.offset_of(start);
-                Some((start, self.offset_of(end) - start))
-            }
+            Some(lost) => Some(lost),
             None => from(self.offset_of(recovery.next)),
         }?;
         let allowed = recovery.first_due || self.cwnd_remaining() >= len.min(self.remote_mss);
