@@ -420,6 +420,8 @@ impl Device {
 
     /// Replace what the application says of itself, first given in [`Config::app_info`], and tell control if that is
     /// news: for example when the user turns automatic updates on or off.
+    ///
+    /// The tailnet's device posture rules on these fields go by what is said here; nothing checks it.
     pub async fn set_app_info(&self, info: AppInfo) -> Result<(), Error> {
         self.runtime()?
             .ask(ts_runtime::SetAppInfo(info))

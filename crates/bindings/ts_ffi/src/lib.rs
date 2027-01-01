@@ -103,13 +103,23 @@ pub unsafe extern "C" fn ts_init(
         None => Default::default(),
     };
 
+    // SAFETY: `auth_token` meets the same precondition here.
+    unsafe { init(&config, auth_token) }
+}
+
+/// [`ts_init`] with this library's own config.
+///
+/// # Safety
+///
+/// `auth_token` must be `NULL` or able to be read according to [`CStr`] rules.
+unsafe fn init(config: &tailscale::Config, auth_token: *const c_char) -> Option<Box<device>> {
     let auth_token = if auth_token.is_null() {
         None
     } else {
         unsafe { util::str(auth_token).map(ToOwned::to_owned) }
     };
 
-    match TOKIO_RUNTIME.block_on(tailscale::Device::new(&config, auth_token)) {
+    match TOKIO_RUNTIME.block_on(tailscale::Device::new(config, auth_token)) {
         Ok(dev) => Some(Box::new(device(dev))),
         Err(e) => {
             tracing::error!(err = %e, "ts_init failed");
@@ -137,6 +147,16 @@ pub unsafe extern "C" fn ts_init_from_key_file(
     key_file: *const c_char,
     auth_token: *const c_char,
 ) -> Option<Box<device>> {
+    // SAFETY: both meet the CStr invariants by this function's precondition.
+    unsafe { init(&key_file_config(key_file)?, auth_token) }
+}
+
+/// The default configuration with the keys in this file, which is a plain one.
+///
+/// # Safety
+///
+/// `key_file` must be able to be read according to [`CStr`] rules.
+unsafe fn key_file_config(key_file: *const c_char) -> Option<tailscale::Config> {
     let mut state = keys::persisted_key_state::default();
 
     // SAFETY: CStr invariants maintained by function precondition
@@ -148,10 +168,10 @@ pub unsafe extern "C" fn ts_init_from_key_file(
         key_state: Some(&mut state),
         ..Default::default()
     };
-
-    // SAFETY: `auth_token` meets the CStr invariants by this function precondition. `config` is
-    // safely default-initialized, except for key state, which has no safety requirements.
-    unsafe { ts_init(Some(&config), auth_token) }
+    // SAFETY: `config` is safely default-initialized, except for key state, which has no safety requirements.
+    let mut config = unsafe { config.to_ts_config() };
+    config.app_info.state_encrypted = Some(false);
+    Some(config)
 }
 
 /// Report whether the device is authorized to connect to its tailnet. Blocks until the control-plane connection
@@ -361,5 +381,23 @@ unsafe fn _peer_by_addr(
             tracing::error!(error = %e, "looking up peer");
             -1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use super::*;
+
+    /// Control is told that the keys are in a plain file (brianmacy/tailscale-rs#82).
+    #[test]
+    fn keys_in_a_file_are_not_encrypted() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("keys.json");
+        let path = CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: the path ends with NUL.
+        let config = unsafe { key_file_config(path.as_ptr()) }.unwrap();
+        assert_eq!(config.app_info.state_encrypted, Some(false));
     }
 }

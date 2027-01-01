@@ -23,6 +23,9 @@ Put changes for the upcoming release here!
 - Security (`tailscale`): on Windows, a key file that others than its owner, administrators and the system can change is
   refused, as on Unix since .41: the keys in it may be theirs. One that others can only read still loads and is made
   private, now by the file that was opened and not by its path. Compiled for Windows, but not run there. (#82)
+- Fixed (`ts_ffi`, `ts_elixir`): `ts_init_from_key_file` and `Tailscale.connect/2` tell control that the keys are not
+  encrypted (`AppInfo::state_encrypted`), as they are in a plain file. It was unset. With keys that the application
+  loads and passes itself, it still is. (#82)
 
 ### New in 0.8.0+brianmacy.41
 

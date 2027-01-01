@@ -72,7 +72,8 @@ defmodule Tailscale do
   def connect(key_file_path, options) when is_binary(key_file_path) do
     case Tailscale.Native.load_key_file(key_file_path) do
       {:ok, keys} ->
-        Keyword.put(options, :keys, keys) |> connect()
+        # The file is a plain one, which control is told.
+        options |> Keyword.merge(keys: keys, state_encrypted: false) |> connect()
 
       err ->
         err
