@@ -16,6 +16,8 @@ Put changes for the upcoming release here!
   ACK and changes nothing (RFC 5961). It was taken. (#82)
 - Changed (`ts_netstack_smoltcp`): a peer counts as near, with small buffers for all its connections, after four round
   trips under 1 ms in a row on one of them, no longer after one. (#82)
+- Added (`ts_netstack_smoltcp`): a TCP connection reports a segment that it got twice first in its ACK (D-SACK,
+  RFC 2883), when the remote allows SACK, so that a sender can tell a needless resend. (#82)
 
 ### New in 0.8.0+brianmacy.41
 

@@ -650,6 +650,8 @@ pub struct Socket<'a> {
     remote_last_ts: Option<Instant>,
     /// The sequence number of the last packet received, used for sACK
     local_rx_last_seq: Option<TcpSeqNumber>,
+    /// What of the last segment was here already, for the next ACK to report first (D-SACK, RFC 2883).
+    received_twice: Option<(TcpSeqNumber, TcpSeqNumber)>,
     /// The ACK number of the last packet received.
     local_rx_last_ack: Option<TcpSeqNumber>,
     /// The number of packets received directly after
@@ -771,6 +773,7 @@ impl<'a> Socket<'a> {
             remote_last_ts: None,
             local_rx_last_ack: None,
             local_rx_last_seq: None,
+            received_twice: None,
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
             remote_sacked: Ranges::default(),
@@ -1253,6 +1256,7 @@ impl<'a> Socket<'a> {
             buffers.reset(&mut self.rx_buffer, &mut self.tx_buffer);
         }
         self.window_end = None;
+        self.received_twice = None;
         self.wants_memory = false;
         self.remote_sacked.clear();
         self.recovery = None;
@@ -2286,6 +2290,7 @@ impl<'a> Socket<'a> {
 
         // If the remote supports selective acknowledgement, add the option to the outgoing
         // segment.
+        let received_twice = self.received_twice.take();
         if self.remote_has_sack {
             net_debug!("sending sACK option with current assembler ranges");
 
@@ -2304,8 +2309,11 @@ impl<'a> Socket<'a> {
             // While the RFC says we SHOULD repeat the ranges that were reported last, we don't
             // keep a list of them. Segments mostly arrive in order, so they are the ones before.
             let ranges = self.assembler.from(last.map_or(0, |last| last - ack));
-            for (range, (left, right)) in reply_repr.sack_ranges.iter_mut().zip(ranges) {
-                *range = Some(((ack + left).0 as u32, (ack + right).0 as u32));
+            let ranges = ranges.map(|(left, right)| (ack + left, ack + right));
+            // What arrived twice goes first, before the range that holds it, if one does (RFC 2883, 4).
+            let ranges = received_twice.into_iter().chain(ranges);
+            for (range, (start, end)) in reply_repr.sack_ranges.iter_mut().zip(ranges) {
+                *range = Some((start.0 as u32, end.0 as u32));
             }
         }
 
@@ -2493,6 +2501,16 @@ impl<'a> Socket<'a> {
         };
         let segment_start = repr.seq_number;
         let segment_end = repr.seq_number + repr.payload.len();
+        // Data from before the window was here already. A keep-alive may carry one octet from before it, and isn't
+        // data that was sent twice.
+        let is_keep_alive = repr.payload.len() == 1 && segment_end == window_start;
+        self.received_twice = (self.remote_has_sack
+            && !matches!(self.state, State::Listen | State::SynSent)
+            && matches!(repr.control, TcpControl::None | TcpControl::Psh | TcpControl::Fin)
+            && segment_start < window_start
+            && !repr.payload.is_empty()
+            && !is_keep_alive)
+            .then(|| (segment_start, segment_end.min(window_start)));
 
         let (payload, payload_offset) = match self.state {
             // In LISTEN and SYN-SENT states, we have not yet synchronized with the remote end.
@@ -3049,6 +3067,16 @@ impl<'a> Socket<'a> {
         }
 
         let assembler_was_empty = self.assembler.is_empty();
+        // Or it waits already, after a gap.
+        if self.remote_has_sack && self.received_twice.is_none() {
+            let window_start = self.remote_seq_no + self.rx_buffer.len();
+            let (start, end) = (payload_offset, payload_offset + payload_len);
+            self.received_twice = self
+                .assembler
+                .from(start)
+                .find(|&(left, right)| left < end && start < right)
+                .map(|(left, right)| (window_start + start.max(left), window_start + end.min(right)));
+        }
 
         // Try adding payload octets to the assembler.
         let limit = if payload_offset > 0 {
@@ -3125,7 +3153,7 @@ impl<'a> Socket<'a> {
         // Per RFC 5681, we should send an immediate ACK when either:
         //  1) an out-of-order segment is received, or
         //  2) a segment arrives that fills in all or part of a gap in sequence space.
-        if !self.assembler.is_empty() || !assembler_was_empty {
+        if !self.assembler.is_empty() || !assembler_was_empty || self.received_twice.is_some() {
             // Note that we change the transmitter state here.
             // This is fine because smoltcp assumes that it can always transmit zero or one
             // packets for every packet it receives.
