@@ -31,6 +31,7 @@ Put changes for the upcoming release here!
 - Fixed (`ts_bart_packetfilter`): a rule for a network counts also where another rule is for a part of it, and a rule for
   all ports but the first or the last isn't taken for all ports. The node only uses this filter to check its other one,
   so nothing was let in or refused by this. (#82)
+- Fixed (`ts_packet`): copying a packet without any room no longer panics. (#82)
 
 ### New in 0.8.0+brianmacy.41
 
