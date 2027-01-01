@@ -94,7 +94,8 @@ impl Resends {
         mss: usize,
     ) -> bool {
         let enough = LOST_AFTER * mss;
-        self.on_arrival(0, self.place(ack_number), enough);
+        let acked = self.place(ack_number);
+        self.on_arrival(0, acked, enough);
         for &(start, end) in ranges.iter().flatten() {
             self.on_arrival(self.place(start), self.place(end), enough);
         }
@@ -115,7 +116,8 @@ impl Resends {
             if !segment.arrived {
                 let (start, end) = (segment.start, segment.end);
                 self.awaited.remove(&(start, self.done));
-                self.add_lost(start, end);
+                // Not what the ACK has of it: nothing would take that away again.
+                self.add_lost(start.max(acked), end);
                 found = true;
             }
             self.segments.pop_front();
@@ -245,7 +247,9 @@ mod tests {
                 if has_arrived {
                     arrived_later += segment.len();
                 } else if arrived_later >= LOST_AFTER * MSS || sent_to <= lost_before {
-                    self.lost.extend(segment);
+                    // Not what the ACK has of it.
+                    let acked = arrived.first().map_or(0, |range| range.end);
+                    self.lost.extend(segment.start.max(acked)..segment.end);
                     continue;
                 }
                 still.push((segment, sent_to, has_arrived));
@@ -315,6 +319,21 @@ mod tests {
         ];
         assert!(!resends.on_ack(BASE - 1, &ranges.map(Some), None, MSS));
         assert_eq!(resends.awaited.len(), 1);
+    }
+
+    /// What the ACK has of a segment that was lost once more isn't noted as lost: it would never go.
+    #[test]
+    fn what_is_acked_of_a_segment_lost_again_is_not_lost() {
+        let mut resends = Resends::new(BASE);
+        for i in 0..4 {
+            resends.on_send(BASE + i * MSS, BASE + (i + 1) * MSS, BASE + 4 * MSS, true);
+        }
+        // The three later ones arrived, and 4 octets of the first.
+        assert!(resends.on_ack(BASE + 4, &[Some((BASE + MSS, BASE + 4 * MSS))], None, MSS));
+        assert_eq!(resends.first_lost(), Some((BASE + 4, BASE + MSS)));
+        assert_eq!(resends.lost_len(), MSS - 4);
+        resends.on_send(BASE + 4, BASE + MSS, BASE + 4 * MSS, true);
+        assert_eq!((resends.first_lost(), resends.lost_len()), (None, 0));
     }
 
     /// A remote that reports single octets of what was lost once more doesn't get a piece noted for each.

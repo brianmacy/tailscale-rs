@@ -32,6 +32,12 @@ Put changes for the upcoming release here!
   all ports but the first or the last isn't taken for all ports. The node only uses this filter to check its other one,
   so nothing was let in or refused by this. (#82)
 - Fixed (`ts_packet`): copying a packet without any room no longer panics. (#82)
+- Fixed (`ts_netstack_smoltcp`): the netstack no longer panics on a long transfer to this node from a peer that was
+  near and is far now. (#81)
+- Fixed (`ts_netstack_smoltcp`): a TCP connection no longer sends empty segments in a loop after part of a segment
+  that it sent again is ACKed and the rest is lost once more. (#80)
+- Fixed (`ts_netstack_smoltcp`): an ACK of data that a TCP connection has not sent yet is answered with a challenge
+  ACK and changes nothing (RFC 5961). It was taken. (#82)
 
 ### New in 0.8.0+brianmacy.41
 
