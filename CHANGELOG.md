@@ -46,6 +46,8 @@ Put changes for the upcoming release here!
   an `ArgumentError`, and only `send/2` took anything, a list of bytes, which it no longer does.
 - Changed (`ts_elixir`): `Tailscale.Tcp.Stream.recv/1` and `Tailscale.Udp.recv/1` return the data as a binary, as their
   specs say, not as a list of bytes. Code that turns the list into a binary must stop doing so.
+- Changed (`tailscale`, `ts_netstack_smoltcp`): the blocking `write_all` of a TCP stream copies 256 KiB at a time. It
+  copied the whole buffer first, so a program that wrote a large one needed its memory twice. (Part of #37)
 
 ### New in 0.8.0+brianmacy.41
 

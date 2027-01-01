@@ -45,6 +45,11 @@ fn get_mut(futures: &mut Mutex<StreamFutures>) -> &mut StreamFutures {
 /// How much is copied for one command to send at most. More would not fit in the socket's buffer anyway.
 const MAX_SEND: usize = 64 * 1024;
 
+/// How much a blocking `write_all` copies at once. Each copy serves several commands; with [`MAX_SEND`] it takes more
+/// commands, and was a tenth slower.
+#[cfg(feature = "std")]
+const WRITE_ALL_COPY: usize = 4 * MAX_SEND;
+
 /// A TCP stream.
 pub struct TcpStream {
     sender: netcore::Channel,
@@ -554,14 +559,16 @@ impl std::io::Write for TcpStream {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        let mut buf = Bytes::copy_from_slice(buf);
         self.forget_room();
 
-        while !buf.is_empty() {
-            let resp = self.request_blocking(tcp::stream::Command::Send { buf: buf.clone() })?;
-            try_response_as!(resp, tcp::stream::Response::Sent { n });
-
-            let _consumed = buf.split_to(n);
+        for part in buf.chunks(WRITE_ALL_COPY) {
+            let mut part = Bytes::copy_from_slice(part);
+            while !part.is_empty() {
+                let resp =
+                    self.request_blocking(tcp::stream::Command::Send { buf: part.clone() })?;
+                try_response_as!(resp, tcp::stream::Response::Sent { n });
+                let _consumed = part.split_to(n);
+            }
         }
 
         Ok(())
